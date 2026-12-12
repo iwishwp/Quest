@@ -1,0 +1,298 @@
+export type TaskStatus = 'todo' | 'in_progress' | 'waiting_human' | 'done';
+
+export type TaskLinkRelation = 'spawns' | 'blocks' | 'relates';
+
+export type AgentRuntimeKind = 'acp' | 'pi-rpc' | 'mock';
+
+export type AgentSessionStatus = 'idle' | 'working' | 'blocked' | 'done' | 'error';
+
+export type TrustTier = 'read' | 'write' | 'external';
+
+export interface ProviderBotIdentity {
+  providerId: string;
+  displayName: string;
+  gitName: string;
+  gitEmail: string;
+}
+
+export interface AgentRole {
+  id: string;
+  name: string;
+  runtimeKind: AgentRuntimeKind;
+  command: string;
+  args: string[];
+  modelVendor?: string;
+  systemPrompt?: string;
+  providerBot?: ProviderBotIdentity;
+}
+
+export interface TaskParticipant {
+  type: 'human' | 'agent_role';
+  id: string;
+  name: string;
+  badge?: string;
+}
+
+export interface TaskLink {
+  id: string;
+  fromTaskId: string;
+  toTaskId: string;
+  relation: TaskLinkRelation;
+  createdAt: number;
+}
+
+export interface AgentSession {
+  id: string;
+  taskId: string;
+  roleId: string;
+  roleName: string;
+  runtimeKind: AgentRuntimeKind;
+  externalSessionId?: string;
+  status: AgentSessionStatus;
+  statusDetail?: string;
+  updatedAt: number;
+}
+
+export interface WorkItemRef {
+  providerId: string;
+  kind: 'issue' | 'mr' | 'pr';
+  externalId: string;
+  number: string;
+  title: string;
+  url?: string;
+}
+
+export interface WorktreeRef {
+  path: string;
+  branch: string;
+  repoPath: string;
+  archived: boolean;
+}
+
+export interface TaskStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'blocked';
+  updatedAt: number;
+}
+
+export interface Artifact {
+  id: string;
+  taskId: string;
+  toolViewKey?: string;
+  kind: 'markdown' | 'diff' | 'tool-result' | 'file';
+  label: string;
+  path?: string;
+  url?: string;
+  payload?: unknown;
+  createdAt: number;
+}
+
+export interface Task {
+  id: string;
+  code: string;
+  tags: string[];
+  title: string;
+  description: string;
+  status: TaskStatus;
+  cwd?: string;
+  participants: TaskParticipant[];
+  workItem?: WorkItemRef;
+  worktree?: WorktreeRef;
+  steps: TaskStep[];
+  artifacts: Artifact[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  title: string;
+  description: string;
+  trustTier: TrustTier;
+  status: 'pending' | 'approved' | 'rejected';
+  resolvedAt?: number;
+  note?: string;
+}
+
+export interface ConsensusRound {
+  round: number;
+  roleId: string;
+  roleName: string;
+  modelVendor: string;
+  verdict: 'approve' | 'revise';
+  summary: string;
+  createdAt: number;
+}
+
+export interface ConsensusRecord {
+  id: string;
+  topic: string;
+  status: 'running' | 'reached' | 'escalated';
+  participants: Array<{ roleId: string; roleName: string; modelVendor: string }>;
+  rounds: ConsensusRound[];
+  conclusion?: string;
+  createdAt: number;
+}
+
+export type ChannelMessageKind = 'user' | 'agent' | 'process' | 'approval' | 'consensus' | 'system';
+
+export interface ChannelMessage {
+  id: string;
+  taskId: string;
+  channelId: string;
+  clientMsgId?: string;
+  authorId: string;
+  authorName: string;
+  authorRole?: string;
+  kind: ChannelMessageKind;
+  content: string;
+  processSummary?: string;
+  approval?: ApprovalRequest;
+  consensus?: ConsensusRecord;
+  createdAt: number;
+}
+
+export interface ChannelBridgeInfo {
+  id: string;
+  name: string;
+  kind: 'runtime' | 'feishu' | 'slack';
+  enabled: boolean;
+  status: 'connected' | 'disconnected' | 'unconfigured';
+  detail?: string;
+}
+
+export interface GitLabRoleBotView {
+  roleId: string;
+  roleName: string;
+  displayName: string;
+  gitName: string;
+  gitEmail: string;
+  configured: boolean;
+}
+
+export interface GitLabProviderConfigView {
+  baseUrl: string;
+  projectId: string;
+  hasPersonalPat: boolean;
+  roleBots: GitLabRoleBotView[];
+}
+
+export interface SaveGitLabConfigInput {
+  baseUrl: string;
+  projectId: string;
+  personalPat?: string;
+  roleBotTokens?: Record<string, string>;
+}
+
+export interface FileTreeNode {
+  name: string;
+  path: string;
+  kind: 'file' | 'dir';
+  gitStatus?: 'M' | 'A' | 'D' | '?';
+  children?: FileTreeNode[];
+}
+
+export interface FileContentResponse {
+  path: string;
+  content: string;
+  isMarkdown: boolean;
+  diff?: string;
+}
+
+export interface Snapshot {
+  seq: number;
+  daemonVersion: string;
+  tasks: Task[];
+  links: TaskLink[];
+  roles: AgentRole[];
+  sessions: AgentSession[];
+  bridges: ChannelBridgeInfo[];
+  gitlabConfig: GitLabProviderConfigView;
+  messagesByTask: Record<string, ChannelMessage[]>;
+}
+
+export type QuestEventPayload =
+  | { type: 'task.upserted'; task: Task }
+  | { type: 'link.created'; link: TaskLink }
+  | { type: 'session.upserted'; session: AgentSession }
+  | { type: 'message.appended'; message: ChannelMessage }
+  | { type: 'message.delta'; taskId: string; messageId: string; delta: string }
+  | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
+  | { type: 'snapshot'; snapshot: Snapshot }
+  | { type: 'heartbeat' };
+
+export type QuestEvent = QuestEventPayload & {
+  seq: number;
+  ts: number;
+};
+
+export interface CreateTaskInput {
+  clientMsgId: string;
+  tags?: string[];
+  title: string;
+  description: string;
+  roleId?: string;
+  cwd?: string;
+  participants?: TaskParticipant[];
+}
+
+export interface SpawnTaskInput {
+  clientMsgId: string;
+  tags?: string[];
+  title: string;
+  description?: string;
+  roleId?: string;
+  relation?: TaskLinkRelation;
+  createWorktree?: boolean;
+}
+
+export interface CreateWorktreeInput {
+  repoPath?: string;
+  branch?: string;
+  baseRef?: string;
+}
+
+export interface SendMessageInput {
+  clientMsgId: string;
+  content: string;
+  targetRoleId?: string;
+}
+
+export interface ResolveApprovalInput {
+  clientMsgId: string;
+  approved: boolean;
+  note?: string;
+}
+
+export interface StartConsensusInput {
+  clientMsgId: string;
+  topic: string;
+  roleIds: string[];
+  maxRounds?: number;
+}
+
+export interface CreateDraftMrInput {
+  clientMsgId: string;
+  roleId: string;
+  sourceBranch: string;
+  targetBranch?: string;
+  title?: string;
+  description?: string;
+}
+
+export interface PostReviewCommentInput {
+  clientMsgId: string;
+  roleId: string;
+  mrIid: string;
+  body: string;
+}
+
+export interface ApproveMergeMrInput {
+  clientMsgId: string;
+  mrIid: string;
+}
+
+export interface UpdateTaskStatusInput {
+  status: TaskStatus;
+}

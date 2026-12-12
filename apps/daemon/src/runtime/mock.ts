@@ -1,0 +1,26 @@
+import type { AgentRole, Task } from '@quest/protocol';
+import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './types.js';
+
+export class MockAgentRuntime implements AgentRuntime {
+  readonly kind = 'mock' as const;
+
+  async start(_task: Task, role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+    callbacks.onStatus('idle', `${role.name} 就绪`);
+    return {
+      async sendTurn(prompt: string): Promise<string> {
+        callbacks.onStatus('working', '正在分析指令…');
+        callbacks.onProcess('读取任务上下文并检查工作区状态');
+        const reply = `收到你的指令：「${prompt}」。\n\n已按 Quest 纯 Bot 模式记录到当前 Task 频道并同步任务进度。如果你需要连接真实编码 Agent，可在新建任务时选择 **Quest Coder (agy · ACP)**。`;
+        for (const chunk of reply.match(/.{1,12}/g) ?? [reply]) {
+          await new Promise((r) => setTimeout(r, 18));
+          callbacks.onDelta(chunk);
+        }
+        callbacks.onStatus('idle');
+        return reply;
+      },
+      stop(): void {
+        callbacks.onStatus('done');
+      },
+    };
+  }
+}

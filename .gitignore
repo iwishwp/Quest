@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.quest-data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+quest-ui-prototype.html
+Task panle.png

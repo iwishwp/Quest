@@ -1,0 +1,273 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { WebSocket } from 'ws';
+import { QuestClient } from '@quest/client';
+import type { QuestEvent } from '@quest/protocol';
+import { startDaemonServer } from './server.js';
+import { QuestStore } from './store.js';
+
+test('Quest Daemon enforces Bearer auth, clientMsgId idempotency, and seq event replay', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: true });
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store });
+
+  try {
+    const unauth = await fetch(`${daemon.baseUrl}/api/snapshot`);
+    assert.equal(unauth.status, 401);
+
+    const bootRes = await fetch(`${daemon.baseUrl}/api/local-bootstrap`);
+    assert.equal(bootRes.status, 200);
+    const { token } = (await bootRes.json()) as { token: string };
+    assert.equal(token, daemon.token);
+
+    const client = new QuestClient({
+      baseUrl: daemon.baseUrl,
+      wsUrl: daemon.wsUrl,
+      token,
+      WebSocketImpl: WebSocket as unknown as typeof globalThis.WebSocket,
+    });
+    const snap = await client.getSnapshot();
+    assert.ok(snap.tasks.length >= 4);
+    assert.ok(snap.links.length >= 1);
+    const seqBefore = snap.seq;
+
+    const created1 = await client.createTask({
+      clientMsgId: 'idem-create-1',
+      tags: ['需求'],
+      title: '测试纯 Bot 模式任务',
+      description: '验证幂等与事件流',
+      roleId: 'role-demo-bot',
+    });
+    const created2 = await client.createTask({
+      clientMsgId: 'idem-create-1',
+      tags: ['需求'],
+      title: '测试纯 Bot 模式任务',
+      description: '验证幂等与事件流',
+      roleId: 'role-demo-bot',
+    });
+    assert.equal(created1.id, created2.id);
+
+    const replayed: QuestEvent[] = [];
+    const ws = new WebSocket(`${daemon.wsUrl}?token=${token}&afterSeq=${seqBefore}`);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for replay')), 3000);
+      ws.on('message', (data) => {
+        const ev = JSON.parse(String(data)) as QuestEvent;
+        replayed.push(ev);
+        if (ev.type === 'task.upserted' && ev.task.id === created1.id) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    ws.close();
+    assert.ok(replayed.some((e) => e.type === 'task.upserted' && e.task.id === created1.id));
+
+    await client.sendMessage(created1.id, {
+      clientMsgId: 'idem-msg-1',
+      content: '你好 Quest Bot',
+      targetRoleId: 'role-demo-bot',
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    const msgs = store.getTaskMessages(created1.id);
+    assert.ok(msgs.some((m) => m.kind === 'user' && m.content === '你好 Quest Bot'));
+    assert.ok(msgs.some((m) => m.kind === 'agent' && m.content.includes('你好 Quest Bot')));
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M1: TaskLink spawn, Worktree lifecycle + setup.sh, file tree, Markdown read, and path traversal guard', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m1-'));
+  const repoDir = path.join(tmpRoot, 'sample-repo');
+  const wtRoot = path.join(tmpRoot, 'worktrees');
+  fs.mkdirSync(path.join(repoDir, '.quest'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'DESIGN.md'), '# Sample Design\n\nHello **Quest**.\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, '.quest', 'setup.sh'), '#!/usr/bin/env bash\necho ok > .setup-ran\n', 'utf8');
+
+  execFileSync('git', ['init'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+  execFileSync('git', ['add', '.'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store, worktreesRoot: wtRoot });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, wsUrl: daemon.wsUrl, token: daemon.token });
+
+    // 1. Create upstream intent task
+    const upstream = await client.createTask({
+      tags: ['需求'],
+      title: '设计导出功能',
+      description: '明确需求与边界',
+      cwd: repoDir,
+    });
+
+    // 2. Spawn downstream delivery task (linked via TaskLink)
+    const spawned = await client.spawnDownstreamTask(upstream.id, {
+      clientMsgId: 'idem-spawn-1',
+      tags: ['开发', '后端'],
+      title: '开发导出功能',
+      roleId: 'role-demo-bot',
+    });
+    assert.deepEqual(spawned.task.tags, ['开发', '后端']);
+    assert.equal(spawned.link.fromTaskId, upstream.id);
+    assert.equal(spawned.link.toTaskId, spawned.task.id);
+    assert.equal(spawned.link.relation, 'spawns');
+
+    // 3. Create Worktree and verify .quest/setup.sh ran
+    const withWt = await client.createWorktree(spawned.task.id, { repoPath: repoDir });
+    assert.ok(withWt.worktree);
+    assert.equal(withWt.worktree.archived, false);
+    assert.ok(fs.existsSync(path.join(withWt.worktree.path, '.setup-ran')));
+
+    // Modify DESIGN.md inside the worktree to verify gitStatus + diff
+    fs.appendFileSync(path.join(withWt.worktree.path, 'DESIGN.md'), '\nUpdated line.\n', 'utf8');
+
+    const { tree } = await client.getFileTree(spawned.task.id);
+    const designNode = tree.find((n) => n.name === 'DESIGN.md');
+    assert.ok(designNode);
+    assert.equal(designNode.gitStatus, 'M');
+
+    const fileRes = await client.readFile(spawned.task.id, 'DESIGN.md');
+    assert.equal(fileRes.isMarkdown, true);
+    assert.ok(fileRes.content.includes('Updated line.'));
+    assert.ok(fileRes.diff?.includes('+Updated line.'));
+
+    // 4. Path traversal must be rejected with 403
+    const badRes = await fetch(
+      `${daemon.baseUrl}/api/tasks/${encodeURIComponent(spawned.task.id)}/file?path=../../etc/passwd`,
+      { headers: { Authorization: `Bearer ${daemon.token}` } },
+    );
+    assert.equal(badRes.status, 403);
+
+    // 5. Explicitly archive & remove Worktree
+    const archived = await client.archiveWorktree(spawned.task.id);
+    assert.equal(archived.worktree?.archived, true);
+    assert.equal(fs.existsSync(withWt.worktree.path), false);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('M2: Cross-model consensus card, ChannelBridge snapshot, and per-role GitLab Bot vs personal PAT guard', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m2-'));
+  const credsPath = path.join(tmpRoot, 'credentials.json');
+  const recordedCalls: Array<{ method: string; url: string; token: string | undefined }> = [];
+
+  // Local mock self-hosted GitLab REST API v4 server
+  const mockGitLab = http.createServer((req, res) => {
+    recordedCalls.push({
+      method: req.method ?? '',
+      url: req.url ?? '',
+      token: req.headers['private-token'] as string | undefined,
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'POST' && req.url?.endsWith('/merge_requests')) {
+      res.end(JSON.stringify({ iid: 77, title: 'Draft: 报表导出', web_url: 'http://gitlab.local/mr/77' }));
+    } else if (req.method === 'POST' && req.url?.endsWith('/notes')) {
+      res.end(JSON.stringify({ id: 901 }));
+    } else {
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  await new Promise<void>((resolve) => mockGitLab.listen(0, '127.0.0.1', () => resolve()));
+  const glAddr = mockGitLab.address();
+  const glPort = typeof glAddr === 'object' && glAddr ? glAddr.port : 0;
+  const glBaseUrl = `http://127.0.0.1:${glPort}`;
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store, credentialsPath: credsPath });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, wsUrl: daemon.wsUrl, token: daemon.token });
+
+    // 1. Snapshot includes ChannelBridges
+    const snap = await client.getSnapshot();
+    assert.ok(snap.bridges.some((b) => b.kind === 'runtime' && b.status === 'connected'));
+    assert.ok(snap.bridges.some((b) => b.kind === 'feishu' && b.status === 'unconfigured'));
+
+    // 2. Save GitLab Bot tokens WITHOUT personal PAT first
+    const cfg1 = await client.saveGitLabConfig({
+      baseUrl: glBaseUrl,
+      projectId: 'team/quest',
+      roleBotTokens: {
+        'role-agy-coder': 'glpat-coder-bot',
+        'role-pi-reviewer': 'glpat-reviewer-bot',
+      },
+    });
+    assert.equal(cfg1.hasPersonalPat, false);
+    assert.equal(cfg1.roleBots.find((b) => b.roleId === 'role-agy-coder')?.configured, true);
+    assert.equal(cfg1.roleBots.find((b) => b.roleId === 'role-pi-reviewer')?.configured, true);
+    // Verify 0600 file permissions
+    const mode = fs.statSync(credsPath).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    const task = await client.createTask({
+      tags: ['开发'],
+      title: '报表导出',
+      description: '跨模型互审与 GitLab Bot 提交流程',
+    });
+
+    // 3. Cross-model consensus debate
+    const consMsg = await client.startConsensus(task.id, {
+      topic: '异步流式导出架构',
+      roleIds: ['role-agy-coder', 'role-pi-reviewer'],
+      maxRounds: 2,
+    });
+    assert.equal(consMsg.kind, 'consensus');
+    assert.equal(consMsg.consensus?.status, 'reached');
+    assert.equal(consMsg.consensus?.participants.length, 2);
+
+    // 4. Coder Bot opens Draft MR
+    const { workItem } = await client.openDraftMr(task.id, {
+      roleId: 'role-agy-coder',
+      sourceBranch: 'quest/77-export',
+    });
+    assert.equal(workItem.number, '!77');
+    assert.equal(recordedCalls[0].token, 'glpat-coder-bot');
+
+    // 5. Reviewer Bot posts review comment
+    const { noteId } = await client.postReviewComment(task.id, {
+      roleId: 'role-pi-reviewer',
+      mrIid: '77',
+      body: 'LGTM from Quest Reviewer Bot',
+    });
+    assert.equal(noteId, 901);
+    assert.equal(recordedCalls[1].token, 'glpat-reviewer-bot');
+
+    // 6. Approve & Merge MUST fail with 403 when personal PAT is missing (cannot use bot tokens)
+    await assert.rejects(
+      () => client.approveAndMergeMr(task.id, { mrIid: '77' }),
+      /403/,
+    );
+
+    // 7. Configure personal PAT and verify Approve & Merge succeeds using personal PAT
+    const cfg2 = await client.saveGitLabConfig({
+      baseUrl: glBaseUrl,
+      projectId: 'team/quest',
+      personalPat: 'glpat-human-personal',
+    });
+    assert.equal(cfg2.hasPersonalPat, true);
+
+    const merged = await client.approveAndMergeMr(task.id, { mrIid: '77' });
+    assert.equal(merged.merged, true);
+    const mergeCall = recordedCalls.find((c) => c.method === 'PUT' && c.url.endsWith('/merge'));
+    assert.equal(mergeCall?.token, 'glpat-human-personal');
+    assert.equal(store.getTask(task.id)?.status, 'done');
+  } finally {
+    await daemon.close();
+    store.close();
+    await new Promise<void>((resolve) => mockGitLab.close(() => resolve()));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

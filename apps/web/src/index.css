@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --surface-bg: 255 255 255;
+  --surface-panel: 248 249 250;
+  --surface-card: 255 255 255;
+  --surface-inset: 253 253 253;
+  --surface-well: 255 255 255;
+  --surface-subtle: 241 243 245;
+  --surface-selected: 233 236 239;
+  --surface-chrome: 253 253 253;
+  --surface-code: 248 249 250;
+  --content-primary: 33 37 41;
+  --content-secondary: 108 117 125;
+  --content-tertiary: 173 181 189;
+  --divider: 222 226 230;
+  --brand: 239 68 68;
+  --brand-subtle: rgba(239, 68, 68, 0.06);
+  --success: 16 185 129;
+  --danger: 220 38 38;
+  --danger-light: rgba(220, 38, 38, 0.08);
+  --info: 59 130 246;
+  --accent: 245 158 11;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --surface-bg: 20 20 20;
+  --surface-panel: 13 13 13;
+  --surface-card: 34 34 34;
+  --surface-inset: 13 13 13;
+  --surface-well: 26 26 26;
+  --surface-subtle: 26 26 26;
+  --surface-selected: 26 26 26;
+  --surface-chrome: 20 20 20;
+  --surface-code: 13 13 13;
+  --content-primary: 245 245 245;
+  --content-secondary: 160 160 160;
+  --content-tertiary: 102 102 102;
+  --divider: 42 42 42;
+  --brand: 239 68 68;
+  --brand-subtle: rgba(239, 68, 68, 0.15);
+  --success: 16 185 129;
+  --danger: 248 113 113;
+  --danger-light: rgba(248, 113, 113, 0.14);
+  --info: 96 165 250;
+  --accent: 245 158 11;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;
+}

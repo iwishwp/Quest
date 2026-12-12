@@ -1,0 +1,679 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  AgentRole,
+  AgentSession,
+  ApprovalRequest,
+  ChannelBridgeInfo,
+  ChannelMessage,
+  GitLabProviderConfigView,
+  QuestEvent,
+  QuestEventPayload,
+  Snapshot,
+  Task,
+  TaskLink,
+  TaskLinkRelation,
+  TaskParticipant,
+  TaskStatus,
+} from '@quest/protocol';
+
+export interface StoreOptions {
+  dbPath: string;
+  seedDemo?: boolean;
+}
+
+const DAEMON_VERSION = '0.2.0';
+const MAX_RETAINED_EVENTS = 2000;
+
+export class QuestStore {
+  private readonly db: DatabaseSync;
+
+  constructor(opts: StoreOptions) {
+    if (opts.dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(opts.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.initSchema();
+    this.ensureDefaults(opts.seedDemo ?? false);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS roles (
+        id TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS task_links (
+        id TEXT PRIMARY KEY,
+        from_task_id TEXT NOT NULL,
+        to_task_id TEXT NOT NULL,
+        relation TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS idempotency (
+        client_msg_id TEXT PRIMARY KEY,
+        response_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
+      CREATE INDEX IF NOT EXISTS idx_links_from ON task_links(from_task_id);
+      CREATE INDEX IF NOT EXISTS idx_links_to ON task_links(to_task_id);
+    `);
+  }
+
+  private ensureDefaults(seedDemo: boolean): void {
+    const tokenRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as
+      | { value: string }
+      | undefined;
+    if (!tokenRow) {
+      const token = randomBytes(24).toString('hex');
+      this.db.prepare("INSERT INTO meta (key, value) VALUES ('pairing_token', ?)").run(token);
+    }
+
+    const seqRow = this.db.prepare("SELECT value FROM meta WHERE key = 'seq'").get() as
+      | { value: string }
+      | undefined;
+    if (!seqRow) {
+      this.db.prepare("INSERT INTO meta (key, value) VALUES ('seq', '0')").run();
+    }
+
+    const roleCount = (this.db.prepare('SELECT COUNT(*) as c FROM roles').get() as { c: number }).c;
+    if (roleCount === 0) {
+      const defaultRoles: AgentRole[] = [
+        {
+          id: 'role-agy-coder',
+          name: 'Quest Coder (agy)',
+          runtimeKind: 'acp',
+          command: 'agy',
+          args: ['acp', '--stdio'],
+          modelVendor: 'Antigravity',
+          providerBot: {
+            providerId: 'gitlab',
+            displayName: 'Quest Coder',
+            gitName: 'Quest Coder',
+            gitEmail: 'quest-coder@noreply.local',
+          },
+        },
+        {
+          id: 'role-pi-reviewer',
+          name: 'Quest Reviewer (pi)',
+          runtimeKind: 'pi-rpc',
+          command: 'pi',
+          args: ['--mode', 'rpc'],
+          modelVendor: 'Pi (Multi-Model)',
+          providerBot: {
+            providerId: 'gitlab',
+            displayName: 'Quest Reviewer',
+            gitName: 'Quest Reviewer',
+            gitEmail: 'quest-reviewer@noreply.local',
+          },
+        },
+        {
+          id: 'role-demo-bot',
+          name: 'Demo Bot (本地模拟)',
+          runtimeKind: 'mock',
+          command: 'mock',
+          args: [],
+          modelVendor: 'Local Mock',
+        },
+      ];
+      const stmt = this.db.prepare('INSERT INTO roles (id, json) VALUES (?, ?)');
+      for (const r of defaultRoles) stmt.run(r.id, JSON.stringify(r));
+    }
+
+    const taskCount = (this.db.prepare('SELECT COUNT(*) as c FROM tasks').get() as { c: number }).c;
+    if (seedDemo && taskCount === 0) {
+      this.seedDemoData();
+    }
+  }
+
+  private seedDemoData(): void {
+    const now = Date.now();
+    const t101: Task = {
+      id: 'task-101',
+      code: '#101',
+      tags: ['需求'],
+      title: '确定报表导出功能完整 Spec 与交互 Demo',
+      description:
+        '与团队成员和产品 AI 一起明确报表导出的边界条件（CSV/XLSX 格式、超 10 万行流式分片、时间戳文件名与进度条 Demo），确认后派生下游开发任务。',
+      status: 'done',
+      cwd: process.cwd(),
+      participants: [
+        { type: 'human', id: 'human-a', name: '你 (发起人)' },
+        { type: 'human', id: 'human-b', name: '人B (评审)' },
+        { type: 'agent_role', id: 'role-demo-bot', name: '产品 AI', badge: 'spec' },
+      ],
+      steps: [
+        { id: 's1', title: 'AI 补全需求方案与交互 Demo', status: 'done', updatedAt: now - 600_000 },
+        { id: 's2', title: '团队评审并收敛边界条件', status: 'done', updatedAt: now - 480_000 },
+        { id: 's3', title: '锁定意图并派生下游开发任务 #102', status: 'done', updatedAt: now - 400_000 },
+      ],
+      artifacts: [
+        { id: 'art-101-spec', taskId: 'task-101', kind: 'markdown', label: 'GLOSSARY.md', path: 'GLOSSARY.md', createdAt: now - 450_000 },
+      ],
+      createdAt: now - 700_000,
+      updatedAt: now - 400_000,
+    };
+
+    const t102: Task = {
+      id: 'task-102',
+      code: '#102',
+      tags: ['开发', '多模型'],
+      title: '报表导出功能全流程开发与跨模型 Review',
+      description:
+        '基于上游 #101 锁定的 Spec 与 Demo，由多厂家模型完成架构互审、编码、测试与 MR !52 Review，最终由你审阅工作总结并决定合入。',
+      status: 'waiting_human',
+      cwd: process.cwd(),
+      participants: [
+        { type: 'human', id: 'human-a', name: '你 (验收)' },
+        { type: 'agent_role', id: 'role-agy-coder', name: 'Quest Coder', badge: 'agy · acp' },
+        { type: 'agent_role', id: 'role-pi-reviewer', name: 'Quest Reviewer', badge: 'pi · rpc' },
+      ],
+      workItem: {
+        providerId: 'gitlab',
+        kind: 'mr',
+        externalId: '52',
+        number: '!52',
+        title: '报表异步流式导出实现',
+      },
+      steps: [
+        { id: 's1', title: '多厂家模型架构互审（达成共识）', status: 'done', updatedAt: now - 300_000 },
+        { id: 's2', title: 'Quest Coder 完成开发并跑通 24 单测', status: 'done', updatedAt: now - 180_000 },
+        { id: 's3', title: 'Quest Reviewer (Pi) 完成 Code Review', status: 'done', updatedAt: now - 90_000 },
+        { id: 's4', title: '等待你审阅总结并用个人 PAT 合入 MR !52', status: 'blocked', updatedAt: now - 30_000 },
+      ],
+      artifacts: [
+        { id: 'art-102-glossary', taskId: 'task-102', kind: 'markdown', label: 'GLOSSARY.md (继承)', path: 'GLOSSARY.md', createdAt: now - 390_000 },
+        { id: 'art-102-adr', taskId: 'task-102', kind: 'markdown', label: 'ADR 0003', path: 'docs/adr/0003-structured-bot-runtime-over-terminal-pty.md', createdAt: now - 120_000 },
+      ],
+      createdAt: now - 390_000,
+      updatedAt: now - 30_000,
+    };
+
+    const t118: Task = {
+      id: 'task-118',
+      code: '#118',
+      tags: ['开发'],
+      title: '实现 ACP 会话断线恢复与 session ID 持久化',
+      description: '通过 agy acp --stdio 保持结构化会话流，并在 Daemon 重启后使用 externalSessionId 自动恢复上下文。',
+      status: 'in_progress',
+      cwd: process.cwd(),
+      participants: [
+        { type: 'human', id: 'human-a', name: '你' },
+        { type: 'agent_role', id: 'role-agy-coder', name: 'Quest Coder', badge: 'agy · acp' },
+      ],
+      steps: [
+        { id: 's1', title: '实现 ACP JSON-RPC 2.0 握手', status: 'done', updatedAt: now - 200_000 },
+        { id: 's2', title: '接入 session/update 流式增量输出', status: 'in_progress', updatedAt: now - 40_000 },
+        { id: 's3', title: '补充端到端单测验证', status: 'pending', updatedAt: now - 40_000 },
+      ],
+      artifacts: [],
+      createdAt: now - 240_000,
+      updatedAt: now - 40_000,
+    };
+
+    const t131: Task = {
+      id: 'task-131',
+      code: '#131',
+      tags: ['需求', 'ToolView'],
+      title: 'Declarative ToolView 版本回滚与 GitLab 工作台方案',
+      description: '明确 GitLab 收件箱作为首个持久化生成式 UI 的组件目录、自定义迭代交互与 schemaHash 迁移提示。',
+      status: 'todo',
+      cwd: process.cwd(),
+      participants: [
+        { type: 'human', id: 'human-a', name: '你' },
+        { type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot', badge: 'mock' },
+      ],
+      steps: [
+        { id: 's1', title: '定义 View Registry 数据结构', status: 'pending', updatedAt: now },
+        { id: 's2', title: '确认 Declarative 组件目录', status: 'pending', updatedAt: now },
+      ],
+      artifacts: [],
+      createdAt: now - 120_000,
+      updatedAt: now - 120_000,
+    };
+
+    for (const t of [t101, t102, t118, t131]) {
+      this.db.prepare('INSERT INTO tasks (id, json, updated_at) VALUES (?, ?, ?)').run(t.id, JSON.stringify(t), t.updatedAt);
+    }
+
+    const link: TaskLink = {
+      id: 'link-101-102',
+      fromTaskId: 'task-101',
+      toTaskId: 'task-102',
+      relation: 'spawns',
+      createdAt: now - 390_000,
+    };
+    this.db
+      .prepare('INSERT INTO task_links (id, from_task_id, to_task_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(link.id, link.fromTaskId, link.toTaskId, link.relation, link.createdAt);
+
+    const s1: AgentSession = {
+      id: 'sess-102-coder',
+      taskId: 'task-102',
+      roleId: 'role-agy-coder',
+      roleName: 'Quest Coder (agy)',
+      runtimeKind: 'acp',
+      status: 'blocked',
+      statusDetail: '等待个人账号确认合并 MR !52',
+      updatedAt: now - 30_000,
+    };
+    const s2: AgentSession = {
+      id: 'sess-118-coder',
+      taskId: 'task-118',
+      roleId: 'role-agy-coder',
+      roleName: 'Quest Coder (agy)',
+      runtimeKind: 'acp',
+      status: 'idle',
+      updatedAt: now - 40_000,
+    };
+    for (const s of [s1, s2]) {
+      this.db.prepare('INSERT INTO sessions (id, task_id, json) VALUES (?, ?, ?)').run(s.id, s.taskId, JSON.stringify(s));
+    }
+
+    const demoMsgs: ChannelMessage[] = [
+      {
+        id: 'msg-101-1',
+        taskId: 'task-101',
+        channelId: 'ch-task-101',
+        authorId: 'role-demo-bot',
+        authorName: '产品 AI',
+        authorRole: 'spec',
+        kind: 'agent',
+        content: '已根据讨论整理出报表导出功能完整 Spec（CSV/XLSX 异步流式导出、峰值内存 ≤ 64MB、文件名带时间戳），团队确认无异议后即可派生下游开发任务。',
+        createdAt: now - 450_000,
+      },
+      {
+        id: 'msg-102-1',
+        taskId: 'task-102',
+        channelId: 'ch-task-102',
+        authorId: 'system',
+        authorName: '跨模型架构互审',
+        kind: 'consensus',
+        content: '2/2 模型在 2 轮互审后达成架构共识，可进入开发实现。',
+        consensus: {
+          id: 'cons-demo-102',
+          topic: '报表异步流式导出架构与背压控制',
+          status: 'reached',
+          participants: [
+            { roleId: 'role-agy-coder', roleName: 'Quest Coder (agy)', modelVendor: 'Antigravity' },
+            { roleId: 'role-pi-reviewer', roleName: 'Quest Reviewer (pi)', modelVendor: 'Pi (Multi-Model)' },
+          ],
+          rounds: [
+            {
+              round: 1,
+              roleId: 'role-agy-coder',
+              roleName: 'Quest Coder (agy)',
+              modelVendor: 'Antigravity',
+              verdict: 'approve',
+              summary: '提议采用分片队列 + 临时文件流式导出，支持 CSV/XLSX。',
+              createdAt: now - 220_000,
+            },
+            {
+              round: 1,
+              roleId: 'role-pi-reviewer',
+              roleName: 'Quest Reviewer (pi)',
+              modelVendor: 'Pi (Multi-Model)',
+              verdict: 'revise',
+              summary: '指出大文件导出可能 OOM，建议改为背压流式写入并限制峰值内存 ≤ 64MB。',
+              createdAt: now - 205_000,
+            },
+            {
+              round: 2,
+              roleId: 'role-agy-coder',
+              roleName: 'Quest Coder (agy)',
+              modelVendor: 'Antigravity',
+              verdict: 'approve',
+              summary: '已采纳背压流式写入方案，并在文件名加入时间戳。',
+              createdAt: now - 190_000,
+            },
+            {
+              round: 2,
+              roleId: 'role-pi-reviewer',
+              roleName: 'Quest Reviewer (pi)',
+              modelVendor: 'Pi (Multi-Model)',
+              verdict: 'approve',
+              summary: '方案风险已闭环，同意进入开发实现（APPROVE）。',
+              createdAt: now - 180_000,
+            },
+          ],
+          conclusion: '2/2 模型在 2 轮互审后达成架构共识：采用背压流式写入（峰值内存 ≤ 64MB）并附带时间戳文件名。',
+          createdAt: now - 180_000,
+        },
+        createdAt: now - 180_000,
+      },
+      {
+        id: 'msg-102-2',
+        taskId: 'task-102',
+        channelId: 'ch-task-102',
+        authorId: 'role-agy-coder',
+        authorName: 'Quest Coder',
+        authorRole: 'agy · acp',
+        kind: 'agent',
+        content:
+          'AI 交付工作总结：\n1. 需求核对：100% 覆盖上游 #101 锁定的 Spec 清单；\n2. 架构要点：采纳跨模型审稿意见，改用背压流式写入控制峰值内存；\n3. 质量背书：24 项自动化测试全部通过，Quest Reviewer Bot 已审核 MR !52 且零阻塞项。',
+        createdAt: now - 90_000,
+      },
+      {
+        id: 'msg-102-3',
+        taskId: 'task-102',
+        channelId: 'ch-task-102',
+        authorId: 'role-agy-coder',
+        authorName: 'Quest Coder',
+        authorRole: 'agy · acp',
+        kind: 'approval',
+        content: 'MR !52 已通过审核与流水线检查，等待你使用个人账号确认合并。',
+        approval: {
+          id: 'appr-mr-52',
+          title: '等待你的个人账号确认合并 MR !52',
+          description: '点击确认后将使用你的个人 GitLab PAT 执行 Approve 并合并到 main。',
+          trustTier: 'external',
+          status: 'pending',
+        },
+        createdAt: now - 30_000,
+      },
+    ];
+    for (const m of demoMsgs) {
+      this.db
+        .prepare('INSERT INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
+        .run(m.id, m.taskId, m.createdAt, JSON.stringify(m));
+    }
+  }
+
+  getPairingToken(): string {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as { value: string };
+    return row.value;
+  }
+
+  getCurrentSeq(): number {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'seq'").get() as { value: string };
+    return Number(row.value);
+  }
+
+  getIdempotent<T>(clientMsgId: string): T | null {
+    const row = this.db
+      .prepare('SELECT response_json FROM idempotency WHERE client_msg_id = ?')
+      .get(clientMsgId) as { response_json: string } | undefined;
+    return row ? (JSON.parse(row.response_json) as T) : null;
+  }
+
+  saveIdempotent(clientMsgId: string, response: unknown): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO idempotency (client_msg_id, response_json, created_at) VALUES (?, ?, ?)')
+      .run(clientMsgId, JSON.stringify(response), Date.now());
+  }
+
+  getRoles(): AgentRole[] {
+    const rows = this.db.prepare('SELECT json FROM roles').all() as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as AgentRole);
+  }
+
+  getRole(roleId: string): AgentRole | undefined {
+    const row = this.db.prepare('SELECT json FROM roles WHERE id = ?').get(roleId) as { json: string } | undefined;
+    return row ? (JSON.parse(row.json) as AgentRole) : undefined;
+  }
+
+  getTasks(): Task[] {
+    const rows = this.db.prepare('SELECT json FROM tasks ORDER BY updated_at DESC').all() as { json: string }[];
+    return rows.map((r) => {
+      const parsed = JSON.parse(r.json) as Task;
+      return {
+        ...parsed,
+        tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+        participants: parsed.participants ?? [],
+      };
+    });
+  }
+
+  getTask(taskId: string): Task | undefined {
+    const row = this.db.prepare('SELECT json FROM tasks WHERE id = ?').get(taskId) as { json: string } | undefined;
+    if (!row) return undefined;
+    const parsed = JSON.parse(row.json) as Task;
+    return {
+      ...parsed,
+      tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+      participants: parsed.participants ?? [],
+    };
+  }
+
+  getLinks(): TaskLink[] {
+    const rows = this.db
+      .prepare('SELECT id, from_task_id, to_task_id, relation, created_at FROM task_links ORDER BY created_at ASC')
+      .all() as Array<{
+      id: string;
+      from_task_id: string;
+      to_task_id: string;
+      relation: TaskLinkRelation;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      fromTaskId: r.from_task_id,
+      toTaskId: r.to_task_id,
+      relation: r.relation,
+      createdAt: r.created_at,
+    }));
+  }
+
+  createLink(fromTaskId: string, toTaskId: string, relation: TaskLinkRelation = 'spawns'): { link: TaskLink; event: QuestEvent } {
+    const link: TaskLink = {
+      id: `link-${randomUUID().slice(0, 8)}`,
+      fromTaskId,
+      toTaskId,
+      relation,
+      createdAt: Date.now(),
+    };
+    this.db
+      .prepare('INSERT INTO task_links (id, from_task_id, to_task_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(link.id, link.fromTaskId, link.toTaskId, link.relation, link.createdAt);
+    const event = this.recordEvent({ type: 'link.created', link });
+    return { link, event };
+  }
+
+  getSessions(): AgentSession[] {
+    const rows = this.db.prepare('SELECT json FROM sessions').all() as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as AgentSession);
+  }
+
+  getTaskSessions(taskId: string): AgentSession[] {
+    const rows = this.db.prepare('SELECT json FROM sessions WHERE task_id = ?').all(taskId) as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as AgentSession);
+  }
+
+  getTaskMessages(taskId: string): ChannelMessage[] {
+    const rows = this.db
+      .prepare('SELECT json FROM messages WHERE task_id = ? ORDER BY created_at ASC')
+      .all(taskId) as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as ChannelMessage);
+  }
+
+  getMessage(messageId: string): ChannelMessage | undefined {
+    const row = this.db.prepare('SELECT json FROM messages WHERE id = ?').get(messageId) as
+      | { json: string }
+      | undefined;
+    return row ? (JSON.parse(row.json) as ChannelMessage) : undefined;
+  }
+
+  getSnapshot(extras?: {
+    bridges?: ChannelBridgeInfo[];
+    gitlabConfig?: GitLabProviderConfigView;
+  }): Snapshot {
+    const tasks = this.getTasks();
+    const messagesByTask: Record<string, ChannelMessage[]> = {};
+    for (const t of tasks) {
+      messagesByTask[t.id] = this.getTaskMessages(t.id);
+    }
+    return {
+      seq: this.getCurrentSeq(),
+      daemonVersion: DAEMON_VERSION,
+      tasks,
+      links: this.getLinks(),
+      roles: this.getRoles(),
+      sessions: this.getSessions(),
+      bridges: extras?.bridges ?? [],
+      gitlabConfig: extras?.gitlabConfig ?? {
+        baseUrl: '',
+        projectId: '',
+        hasPersonalPat: false,
+        roleBots: [],
+      },
+      messagesByTask,
+    };
+  }
+
+  getEventsAfter(afterSeq: number): { events: QuestEvent[]; needsSnapshot: boolean } {
+    const currentSeq = this.getCurrentSeq();
+    if (afterSeq >= currentSeq) return { events: [], needsSnapshot: false };
+    const oldest = this.db.prepare('SELECT MIN(seq) as minSeq FROM events').get() as { minSeq: number | null };
+    if (oldest.minSeq === null || afterSeq < oldest.minSeq - 1) {
+      return { events: [], needsSnapshot: true };
+    }
+    const rows = this.db
+      .prepare('SELECT json FROM events WHERE seq > ? ORDER BY seq ASC')
+      .all(afterSeq) as { json: string }[];
+    return {
+      events: rows.map((r) => JSON.parse(r.json) as QuestEvent),
+      needsSnapshot: false,
+    };
+  }
+
+  recordEvent(payload: QuestEventPayload): QuestEvent {
+    const nextSeq = this.getCurrentSeq() + 1;
+    const ts = Date.now();
+    const event: QuestEvent = { ...payload, seq: nextSeq, ts };
+    this.db.prepare("UPDATE meta SET value = ? WHERE key = 'seq'").run(String(nextSeq));
+    this.db.prepare('INSERT INTO events (seq, ts, json) VALUES (?, ?, ?)').run(nextSeq, ts, JSON.stringify(event));
+    if (nextSeq > MAX_RETAINED_EVENTS) {
+      this.db.prepare('DELETE FROM events WHERE seq <= ?').run(nextSeq - MAX_RETAINED_EVENTS);
+    }
+    return event;
+  }
+
+  upsertTask(task: Task): QuestEvent {
+    task.updatedAt = Date.now();
+    this.db
+      .prepare('INSERT OR REPLACE INTO tasks (id, json, updated_at) VALUES (?, ?, ?)')
+      .run(task.id, JSON.stringify(task), task.updatedAt);
+    return this.recordEvent({ type: 'task.upserted', task });
+  }
+
+  createTask(input: {
+    tags?: string[];
+    title: string;
+    description: string;
+    cwd?: string;
+    participants?: TaskParticipant[];
+    inheritedArtifacts?: Task['artifacts'];
+  }): { task: Task; event: QuestEvent } {
+    const now = Date.now();
+    const shortNum = Math.floor(200 + Math.random() * 799);
+    const id = `task-${randomUUID().slice(0, 8)}`;
+    const task: Task = {
+      id,
+      code: `#${shortNum}`,
+      tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean),
+      title: input.title,
+      description: input.description,
+      status: 'todo',
+      cwd: input.cwd ?? process.cwd(),
+      participants: input.participants ?? [{ type: 'human', id: 'human-a', name: '你' }],
+      steps: [
+        { id: `step-${randomUUID().slice(0, 6)}`, title: '初始化任务上下文', status: 'done', updatedAt: now },
+        { id: `step-${randomUUID().slice(0, 6)}`, title: '等待成员或 Bot 执行', status: 'pending', updatedAt: now },
+      ],
+      artifacts: (input.inheritedArtifacts ?? []).map((a) => ({
+        ...a,
+        id: `art-${randomUUID().slice(0, 8)}`,
+        taskId: id,
+        label: a.label.includes('继承') ? a.label : `${a.label} (继承)`,
+      })),
+      createdAt: now,
+      updatedAt: now,
+    };
+    const event = this.upsertTask(task);
+    return { task, event };
+  }
+
+  updateTaskStatus(taskId: string, status: TaskStatus): { task: Task; event: QuestEvent } | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    task.status = status;
+    const event = this.upsertTask(task);
+    return { task, event };
+  }
+
+  upsertSession(session: AgentSession): QuestEvent {
+    session.updatedAt = Date.now();
+    this.db
+      .prepare('INSERT OR REPLACE INTO sessions (id, task_id, json) VALUES (?, ?, ?)')
+      .run(session.id, session.taskId, JSON.stringify(session));
+    return this.recordEvent({ type: 'session.upserted', session });
+  }
+
+  appendMessage(message: ChannelMessage): QuestEvent {
+    this.db
+      .prepare('INSERT OR REPLACE INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
+      .run(message.id, message.taskId, message.createdAt, JSON.stringify(message));
+    return this.recordEvent({ type: 'message.appended', message });
+  }
+
+  updateApproval(
+    taskId: string,
+    messageId: string,
+    approved: boolean,
+    note?: string,
+  ): { message: ChannelMessage; event: QuestEvent } | null {
+    const msg = this.getMessage(messageId);
+    if (!msg || msg.taskId !== taskId || !msg.approval) return null;
+    const approval: ApprovalRequest = {
+      ...msg.approval,
+      status: approved ? 'approved' : 'rejected',
+      resolvedAt: Date.now(),
+      ...(note ? { note } : {}),
+    };
+    msg.approval = approval;
+    this.db
+      .prepare('INSERT OR REPLACE INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
+      .run(msg.id, msg.taskId, msg.createdAt, JSON.stringify(msg));
+    const event = this.recordEvent({
+      type: 'approval.updated',
+      taskId,
+      messageId,
+      approval,
+    });
+    return { message: msg, event };
+  }
+}

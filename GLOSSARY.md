@@ -1,0 +1,115 @@
+# Quest
+
+A local-first workbench where a human directs AI agents to complete work across code repositories and external tools.
+
+一个本地优先的工作台，用于由人类指挥 AI Agent 跨代码仓库与外部工具完成任务。
+
+## Language (English)
+
+**Quest**:
+The workbench product itself, not an individual unit of work.
+_Avoid_: Using "Quest" to refer to a single task or session
+
+**Task**:
+A single unit of work directed by a human—acting as a collaboration group of humans and **AgentSessions**—optionally backed by a **WorkItem** and at most one **Worktree**, and optionally connected to other **Tasks** via **TaskLinks**.
+_Avoid_: Quest, job, mission, workspace
+
+**TaskLink**:
+A directional relationship between two **Tasks** (such as `spawns`, `blocks`, or `relates`), allowing downstream work to inherit upstream specifications and **Artifacts**.
+_Avoid_: Subtask, dependency edge
+
+**AgentRole**:
+A reusable role definition (such as coder or reviewer) specifying an agent runtime, prompt template, allowed external tools, and an optional **Provider** bot identity.
+_Avoid_: Persona, profile, template
+
+**AgentSession**:
+A live AI agent process (such as Antigravity or Pi) instantiated from an **AgentRole** and working inside a **Task**.
+_Avoid_: Terminal, pane, worker
+
+**Provider**:
+An optional external integration (such as self-hosted GitLab or GitHub) that supplies **WorkItems**, receives repository actions, and can be rendered through a **ToolView**.
+_Avoid_: Plugin, connector, integration
+
+**WorkItem**:
+An external issue, merge request, or pull request imported from a **Provider**.
+_Avoid_: Ticket, card
+
+**Worktree**:
+An isolated Git working directory optionally created for a single coding or bug-fix **Task** to enable parallel development.
+_Avoid_: Workspace, sandbox, branch
+
+**Channel**:
+A persistent communication room where **AgentSessions** and the human exchange messages, status updates, and approval requests.
+_Avoid_: Chat, bus, inbox
+
+**ChannelBridge**:
+A pluggable transport adapter connecting a **Channel** to an agent runtime (such as ACP or RPC) or an external IM platform (such as Feishu or Slack).
+_Avoid_: Webhook, notifier, forwarder
+
+**Relay**:
+A future stateless public server that forwards encrypted traffic between a remote client (such as a phone) and the user's local Quest Daemon, without executing tasks or storing workspace data.
+_Avoid_: Cloud backend, proxy server
+
+**ToolView**:
+A persistent, user-customizable interface bound to an external tool and versioned over time, reused across every invocation of that tool.
+_Avoid_: Widget, generative UI, extension page
+
+**Artifact**:
+A concrete output produced by an external tool invocation and rendered inside its bound **ToolView**.
+_Avoid_: Output, result, file
+
+---
+
+## 术语表（中文）
+
+**Quest（产品名）**：
+工作台产品本身，不用于指代单个工作任务。
+_避免使用_：用“Quest”指代单个任务或会话
+
+**Task（任务）**：
+由人类发起的单个工作单元，本身即一个由多个人与多个 **AgentSession** 组成的协作组，可选择关联一个 **WorkItem**、至多一个 **Worktree**，并通过 **TaskLink** 与上下游 **Task** 互联。
+_避免使用_：Quest、作业、工作区
+
+**TaskLink（任务链表关联）**：
+两个 **Task** 之间的有向关联（如派生 `spawns`、阻塞 `blocks`、关联 `relates`），用于让下游任务自动继承上游锁定的方案与 **Artifact**。
+_避免使用_：子任务、依赖边
+
+**AgentRole（角色）**：
+可复用的角色定义（如 coder、reviewer），规定其使用的 Agent 运行时、提示词模板、允许调用的外部工具，以及可选的 **Provider** Bot 身份。
+_避免使用_：人设、配置、模板
+
+**AgentSession（Agent 会话）**：
+根据某个 **AgentRole** 实例化、正在某个 **Task** 中运行的 AI Agent 进程（如 Antigravity 或 Pi）。
+_避免使用_：终端、窗格、Worker
+
+**Provider（外部平台源）**：
+可选的外部平台集成（如自建 GitLab 或 GitHub），用于拉取 **WorkItem**、承接仓库写操作，并可通过 **ToolView** 渲染其界面。
+_避免使用_：插件、连接器
+
+**WorkItem（外部工作项）**：
+从 **Provider** 导入的外部 Issue、Merge Request 或 Pull Request。
+_避免使用_：工单、卡片
+
+**Worktree（工作树）**：
+为单个编码或修复类 **Task** 可选创建的独立 Git 工作目录，仅用于支持并行开发。
+_避免使用_：工作区、沙箱、分支
+
+**Channel（频道）**：
+持久化的协作通信空间，供多个 **AgentSession** 与人类交换消息、进度状态及人工审批请求。
+_避免使用_：聊天框、总线、收件箱
+
+**ChannelBridge（通道桥接）**：
+可插拔的传输适配层，将 **Channel** 连接到 Agent 运行时（如 ACP / RPC）或外部 IM 平台（如飞书、Slack）。
+_避免使用_：Webhook、通知器、转发器
+
+**Relay（中继服务）**：
+未来用于公网远程控制的无状态转发服务器，仅在远程客户端（如手机）与用户本地 Quest Daemon 之间转发加密流量，不执行任务、不存储工作区数据。
+_避免使用_：云端后端、代理服务器
+
+**ToolView（工具视图）**：
+绑定到特定外部工具、持久保存且可按个人习惯迭代版本的专属界面，在每次调用该工具时自动复用。
+_避免使用_：小组件、一次性生成式 UI、扩展页
+
+**Artifact（产物）**：
+单次外部工具调用产生的具体输出数据，并在其绑定的 **ToolView** 中渲染展示。
+_避免使用_：输出、结果、文件

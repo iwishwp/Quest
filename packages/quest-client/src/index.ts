@@ -1,0 +1,334 @@
+import type {
+  ApproveMergeMrInput,
+  ChannelMessage,
+  CreateDraftMrInput,
+  CreateTaskInput,
+  CreateWorktreeInput,
+  FileContentResponse,
+  FileTreeNode,
+  GitLabProviderConfigView,
+  PostReviewCommentInput,
+  QuestEvent,
+  ResolveApprovalInput,
+  SaveGitLabConfigInput,
+  SendMessageInput,
+  Snapshot,
+  SpawnTaskInput,
+  StartConsensusInput,
+  Task,
+  TaskLink,
+  UpdateTaskStatusInput,
+  WorkItemRef,
+} from '@quest/protocol';
+
+export type ConnectionState = 'disconnected' | 'connecting' | 'connected';
+
+export interface QuestClientOptions {
+  baseUrl: string;
+  wsUrl?: string;
+  token: string;
+  fetchImpl?: typeof fetch;
+  WebSocketImpl?: typeof WebSocket;
+}
+
+export interface EventListener {
+  (event: QuestEvent): void;
+}
+
+export interface ConnectionListener {
+  (state: ConnectionState): void;
+}
+
+function makeClientMsgId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * DOM-free Quest API & Event Stream client.
+ * Shared across Web/PWA and future mobile or relay transports (ADR 0004).
+ */
+export class QuestClient {
+  private readonly baseUrl: string;
+  private readonly wsUrl: string;
+  private readonly token: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly WebSocketImpl: typeof WebSocket;
+
+  private ws: WebSocket | null = null;
+  private lastSeq = 0;
+  private closedByUser = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectionState: ConnectionState = 'disconnected';
+
+  private readonly eventListeners = new Set<EventListener>();
+  private readonly stateListeners = new Set<ConnectionListener>();
+
+  constructor(opts: QuestClientOptions) {
+    this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
+    this.wsUrl = (opts.wsUrl ?? this.baseUrl.replace(/^http/, 'ws') + '/ws').replace(/\/+$/, '');
+    this.token = opts.token;
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.WebSocketImpl = opts.WebSocketImpl ?? globalThis.WebSocket;
+  }
+
+  getLastSeq(): number {
+    return this.lastSeq;
+  }
+
+  getConnectionState(): ConnectionState {
+    return this.connectionState;
+  }
+
+  onEvent(listener: EventListener): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  onConnectionState(listener: ConnectionListener): () => void {
+    this.stateListeners.add(listener);
+    listener(this.connectionState);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  async getSnapshot(): Promise<Snapshot> {
+    const snap = await this.request<Snapshot>('GET', '/api/snapshot');
+    if (snap.seq > this.lastSeq) this.lastSeq = snap.seq;
+    return snap;
+  }
+
+  async createTask(input: Omit<CreateTaskInput, 'clientMsgId'> & { clientMsgId?: string }): Promise<Task> {
+    const payload: CreateTaskInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<Task>('POST', '/api/tasks', payload);
+  }
+
+  async spawnDownstreamTask(
+    fromTaskId: string,
+    input: Omit<SpawnTaskInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<{ task: Task; link: TaskLink }> {
+    const payload: SpawnTaskInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<{ task: Task; link: TaskLink }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(fromTaskId)}/spawn`,
+      payload,
+    );
+  }
+
+  async updateTaskStatus(taskId: string, input: UpdateTaskStatusInput): Promise<Task> {
+    return this.request<Task>('PATCH', `/api/tasks/${encodeURIComponent(taskId)}/status`, input);
+  }
+
+  async createWorktree(taskId: string, input: CreateWorktreeInput = {}): Promise<Task> {
+    return this.request<Task>('POST', `/api/tasks/${encodeURIComponent(taskId)}/worktree`, input);
+  }
+
+  async archiveWorktree(taskId: string): Promise<Task> {
+    return this.request<Task>('DELETE', `/api/tasks/${encodeURIComponent(taskId)}/worktree`);
+  }
+
+  async getFileTree(taskId: string): Promise<{ root: string; tree: FileTreeNode[] }> {
+    return this.request<{ root: string; tree: FileTreeNode[] }>(
+      'GET',
+      `/api/tasks/${encodeURIComponent(taskId)}/files`,
+    );
+  }
+
+  async readFile(taskId: string, filePath: string): Promise<FileContentResponse> {
+    return this.request<FileContentResponse>(
+      'GET',
+      `/api/tasks/${encodeURIComponent(taskId)}/file?path=${encodeURIComponent(filePath)}`,
+    );
+  }
+
+  async getGitDiff(taskId: string): Promise<{ diff: string }> {
+    return this.request<{ diff: string }>('GET', `/api/tasks/${encodeURIComponent(taskId)}/diff`);
+  }
+
+  async sendMessage(
+    taskId: string,
+    input: Omit<SendMessageInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<ChannelMessage> {
+    const payload: SendMessageInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<ChannelMessage>('POST', `/api/tasks/${encodeURIComponent(taskId)}/messages`, payload);
+  }
+
+  async startConsensus(
+    taskId: string,
+    input: Omit<StartConsensusInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<ChannelMessage> {
+    const payload: StartConsensusInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<ChannelMessage>('POST', `/api/tasks/${encodeURIComponent(taskId)}/consensus`, payload);
+  }
+
+  async resolveApproval(
+    taskId: string,
+    messageId: string,
+    input: Omit<ResolveApprovalInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<ChannelMessage> {
+    const payload: ResolveApprovalInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<ChannelMessage>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(messageId)}`,
+      payload,
+    );
+  }
+
+  async getGitLabConfig(): Promise<GitLabProviderConfigView> {
+    return this.request<GitLabProviderConfigView>('GET', '/api/providers/gitlab/config');
+  }
+
+  async saveGitLabConfig(input: SaveGitLabConfigInput): Promise<GitLabProviderConfigView> {
+    return this.request<GitLabProviderConfigView>('PUT', '/api/providers/gitlab/config', input);
+  }
+
+  async openDraftMr(
+    taskId: string,
+    input: Omit<CreateDraftMrInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<{ workItem: WorkItemRef }> {
+    const payload: CreateDraftMrInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<{ workItem: WorkItemRef }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/gitlab/draft-mr`,
+      payload,
+    );
+  }
+
+  async postReviewComment(
+    taskId: string,
+    input: Omit<PostReviewCommentInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<{ noteId: number }> {
+    const payload: PostReviewCommentInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<{ noteId: number }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/gitlab/review-comment`,
+      payload,
+    );
+  }
+
+  async approveAndMergeMr(
+    taskId: string,
+    input: Omit<ApproveMergeMrInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<{ merged: boolean; mrIid: string }> {
+    const payload: ApproveMergeMrInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<{ merged: boolean; mrIid: string }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/gitlab/approve-merge`,
+      payload,
+    );
+  }
+
+  connect(): void {
+    this.closedByUser = false;
+    this.openSocket();
+  }
+
+  disconnect(): void {
+    this.closedByUser = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    this.setState('disconnected');
+  }
+
+  private openSocket(): void {
+    if (this.ws) return;
+    this.setState('connecting');
+    const sep = this.wsUrl.includes('?') ? '&' : '?';
+    const url = `${this.wsUrl}${sep}token=${encodeURIComponent(this.token)}&afterSeq=${this.lastSeq}`;
+    const ws = new this.WebSocketImpl(url);
+    this.ws = ws;
+
+    ws.addEventListener('open', () => {
+      this.reconnectAttempt = 0;
+      this.setState('connected');
+    });
+
+    ws.addEventListener('message', (ev) => {
+      try {
+        const raw = typeof ev.data === 'string' ? ev.data : String(ev.data);
+        const event = JSON.parse(raw) as QuestEvent;
+        if (typeof event.seq === 'number' && event.seq > this.lastSeq) {
+          this.lastSeq = event.seq;
+        }
+        for (const listener of this.eventListeners) listener(event);
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      this.ws = null;
+      this.setState('disconnected');
+      if (!this.closedByUser) this.scheduleReconnect();
+    });
+
+    ws.addEventListener('error', () => {
+      // close event handles reconnect
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer) return;
+    const delay = Math.min(1000 * 2 ** this.reconnectAttempt, 15000);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedByUser) this.openSocket();
+    }, delay);
+  }
+
+  private setState(next: ConnectionState): void {
+    if (this.connectionState === next) return;
+    this.connectionState = next;
+    for (const listener of this.stateListeners) listener(next);
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Quest API ${method} ${path} failed (${res.status}): ${errText}`);
+    }
+    return (await res.json()) as T;
+  }
+}

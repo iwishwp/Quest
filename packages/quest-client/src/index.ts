@@ -153,6 +153,10 @@ export class QuestClient {
     return this.request<{ diff: string }>('GET', `/api/tasks/${encodeURIComponent(taskId)}/diff`);
   }
 
+  async interrupt(taskId: string, roleId: string, turnId: string) {
+    return this.request<{ accepted: boolean }>('POST', `/api/tasks/${encodeURIComponent(taskId)}/interrupt`, { roleId, turnId });
+  }
+
   async sendMessage(
     taskId: string,
     input: Omit<SendMessageInput, 'clientMsgId'> & { clientMsgId?: string },

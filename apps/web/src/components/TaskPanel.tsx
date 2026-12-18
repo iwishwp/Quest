@@ -49,8 +49,33 @@ interface TaskPanelProps {
   onLoadFileTree: (taskId: string) => Promise<{ root: string; tree: FileTreeNode[] }>;
   onReadFile: (taskId: string, filePath: string) => Promise<FileContentResponse>;
   onLoadDiff: (taskId: string) => Promise<{ diff: string }>;
-  onSendMessage: (content: string, targetRoleId: string) => Promise<void>;
+  onInterrupt: (roleId: string, turnId: string) => Promise<void>;
+  onSendMessage: (content: string, targetRoleId: string, steerTurnId?: string) => Promise<void>;
   onResolveApproval: (messageId: string, approved: boolean) => Promise<void>;
+}
+
+function formatControlError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart)) as { error?: string };
+      if (parsed.error) return parsed.error;
+    } catch {
+      // fall back to raw error message
+    }
+  }
+  return raw;
+}
+
+function pickInitialRoleId(sessions: AgentSession[], roles: AgentRole[]): string {
+  const active = sessions.find((s) => Boolean(s.activeTurnId) || s.status === 'working');
+  if (active) return active.roleId;
+  if (sessions.length > 0) {
+    const latest = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    return latest.roleId;
+  }
+  return roles[0]?.id ?? 'role-demo-bot';
 }
 
 export function TaskPanel({
@@ -70,14 +95,13 @@ export function TaskPanel({
   onLoadFileTree,
   onReadFile,
   onLoadDiff,
+  onInterrupt,
   onSendMessage,
   onResolveApproval,
 }: TaskPanelProps) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
-  const [selectedRoleId, setSelectedRoleId] = useState<string>(
-    sessions[0]?.roleId ?? roles[0]?.id ?? 'role-demo-bot',
-  );
+  const [selectedRoleId, setSelectedRoleId] = useState<string>(() => pickInitialRoleId(sessions, roles));
   const [leftView, setLeftView] = useState<'chat' | 'files'>('chat');
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'chat' | 'desc' | 'progress'>('chat');
@@ -88,6 +112,32 @@ export function TaskPanel({
   const [spawnRoleId, setSpawnRoleId] = useState('role-agy-coder');
   const [spawnWorktree, setSpawnWorktree] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [controlError, setControlError] = useState('');
+  const [stopping, setStopping] = useState(false);
+  const selected = sessions.find(s => s.roleId === selectedRoleId);
+  const turnId = selected?.activeTurnId;
+  const starting = turnId?.startsWith('starting-');
+
+  useEffect(() => {
+    if (!turnId) setStopping(false);
+  }, [turnId]);
+
+  useEffect(() => {
+    setStopping(false);
+    setControlError('');
+  }, [selectedRoleId]);
+
+  const interrupt = async () => {
+    if (!turnId || stopping) return;
+    setStopping(true);
+    setControlError('');
+    try {
+      await onInterrupt(selectedRoleId, turnId);
+    } catch (error) {
+      setStopping(false);
+      setControlError(formatControlError(error));
+    }
+  };
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -96,14 +146,15 @@ export function TaskPanel({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.repeat && !e.isComposing && !e.defaultPrevented) {
         if (showSpawnModal) setShowSpawnModal(false);
+        else if (turnId) void interrupt();
         else onCollapse();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onCollapse, showSpawnModal]);
+  }, [onCollapse, showSpawnModal, selectedRoleId, turnId, stopping, onInterrupt]);
 
   const taskMap = new Map(allTasks.map((t) => [t.id, t]));
   const upstreamTasks = links
@@ -117,11 +168,14 @@ export function TaskPanel({
 
   const handleSubmit = async () => {
     const text = input.trim();
-    if (!text || sending) return;
+    if (!text || sending || starting || (turnId && stopping)) return;
     setSending(true);
-    setInput('');
+    setControlError('');
     try {
-      await onSendMessage(text, selectedRoleId);
+      await onSendMessage(text, selectedRoleId, turnId);
+      setInput(value => value === input ? '' : value);
+    } catch (error) {
+      setControlError(formatControlError(error));
     } finally {
       setSending(false);
     }
@@ -492,6 +546,25 @@ export function TaskPanel({
               {/* Composer */}
               <div className="shrink-0 px-4 md:px-10 pb-4 pt-2">
                 <div className="max-w-[720px] mx-auto bg-surface-well border border-divider rounded-card p-3 flex flex-col gap-2.5 focus-within:border-content-primary/30">
+                  {controlError && <div role="alert" className="text-xs text-red-600">{controlError}</div>}
+                  {!turnId && selected?.status === 'error' && (
+                    <div role="alert" className="text-xs text-red-600">
+                      {selected.roleName} 异常：{selected.statusDetail || '执行失败，请重试'}
+                    </div>
+                  )}
+                  {!turnId && selected?.status !== 'error' && selected?.statusDetail && (
+                    <div className="text-xs text-content-secondary">
+                      {selected.roleName} · {selected.statusDetail}
+                    </div>
+                  )}
+                  {turnId && (
+                    <div className="flex justify-between text-xs text-content-secondary">
+                      <span>{starting ? '正在启动 Codex…' : 'Codex 执行中 · Enter 追加指令'}</span>
+                      <button type="button" disabled={stopping} onClick={() => void interrupt()}>
+                        {stopping ? '中断中…' : '停止 (Esc)'}
+                      </button>
+                    </div>
+                  )}
                   <textarea
                     rows={2}
                     value={input}
@@ -524,7 +597,7 @@ export function TaskPanel({
                     </div>
                     <button
                       type="button"
-                      disabled={!input.trim() || sending}
+                      disabled={!input.trim() || sending || starting || (!!turnId && stopping)}
                       onClick={() => void handleSubmit()}
                       className="w-8 h-8 rounded-btn bg-brand text-white flex items-center justify-center hover:opacity-90 disabled:opacity-40 shrink-0"
                       title="发送"

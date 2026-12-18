@@ -24,6 +24,7 @@ import { ChannelBridgeRegistry } from './channel/bridge.js';
 import { runCrossModelConsensus } from './consensus.js';
 import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
 import { GitLabCredentialStore } from './gitlab/credentials.js';
+import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { MockAgentRuntime } from './runtime/mock.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
@@ -87,6 +88,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const token = store.getPairingToken();
 
   const runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>> = {
+    codex: new CodexRuntime(),
     acp: new AcpAgentRuntime(),
     'pi-rpc': new PiRpcAgentRuntime(),
     mock: new MockAgentRuntime(),
@@ -103,6 +105,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       gitlabConfig: gitlabCreds.getPublicView(store.getRoles()),
     });
 
+  const busyCodex = new Map<string, { startupId: string; cancelled: boolean }>();
+  for (const session of store.getSessions()) {
+    if (session.runtimeKind === 'codex' && session.activeTurnId) {
+      session.activeTurnId = undefined;
+      session.status = 'idle';
+      session.statusDetail = '服务已重启';
+      store.upsertSession(session);
+    }
+  }
   const liveHandles = new Map<string, LiveAgentHandle>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const sockets = new Set<WebSocket>();
@@ -145,15 +156,47 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(session));
     }
 
+    const startup = busyCodex.get(key);
+    if (startup) {
+      session.activeTurnId = startup.startupId;
+      session.status = 'working';
+      session.statusDetail = '正在启动 Codex';
+      broadcast(store.upsertSession(session));
+    }
     const existingHandle = liveHandles.get(key);
-    if (existingHandle) return { session, handle: existingHandle };
+    if (existingHandle && (existingHandle.isAlive?.() ?? true)) {
+      return { session, handle: existingHandle };
+    }
+    if (existingHandle) {
+      existingHandle.stop();
+      liveHandles.delete(key);
+    }
 
     const runtime = runtimes[role.runtimeKind] ?? runtimes.mock;
     if (!runtime) throw new Error(`Runtime not available: ${role.runtimeKind}`);
 
     let activeStreamingMsgId: string | null = null;
+    const approvals = new Set<string>();
     const handle = await runtime.start(task, role, {
-      onStatus: (status, detail) => {
+      onStatus: (status, detail, turnId) => {
+        const pending = busyCodex.get(key);
+        session!.activeTurnId = turnId ?? (status === 'working' ? pending?.startupId : undefined);
+        if (turnId && pending?.cancelled) {
+          void liveHandles.get(key)?.interrupt?.(turnId).catch(error => {
+            if (session!.activeTurnId === turnId) {
+              session!.statusDetail = String(error);
+              broadcast(store.upsertSession(session!));
+            }
+          });
+        }
+        if (!turnId && role.runtimeKind === 'codex') {
+          for (const id of approvals) {
+            const update = store.updateApproval(taskId, id, false, '回合已结束');
+            if (update) broadcast(update.event);
+            pendingApprovals.get(id)?.(false);
+            pendingApprovals.delete(id);
+          }
+        }
         session!.status = status;
         session!.statusDetail = detail;
         broadcast(store.upsertSession(session!));
@@ -211,12 +254,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           broadcast(store.upsertTask(t));
         }
         return new Promise<boolean>((resolve) => {
-          pendingApprovals.set(msgId, resolve);
+          approvals.add(msgId);
+          pendingApprovals.set(msgId, approved => {
+            approvals.delete(msgId);
+            if (role.runtimeKind === 'codex' && !approvals.size && store.getTask(taskId)?.status === 'waiting_human') {
+              const update = store.updateTaskStatus(taskId, 'in_progress');
+              if (update) broadcast(update.event);
+            }
+            resolve(approved);
+          });
         });
       },
-    });
+    }, session.externalSessionId);
 
     const wrappedHandle: LiveAgentHandle = {
+      interrupt: handle.interrupt?.bind(handle),
+      steer: handle.steer?.bind(handle),
+      isAlive: handle.isAlive?.bind(handle),
       async sendTurn(prompt: string): Promise<string> {
         activeStreamingMsgId = null;
         return handle.sendTurn(prompt);
@@ -522,6 +576,34 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      const interruptMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/interrupt$/);
+      if (req.method === 'POST' && interruptMatch) {
+        const taskId = decodeURIComponent(interruptMatch[1]);
+        const { roleId, turnId } = await readJsonBody<{ roleId: string; turnId: string }>(req);
+        const key = `${taskId}:${roleId}`;
+        const startup = busyCodex.get(key);
+        const handle = liveHandles.get(key);
+        if (startup && startup.startupId === turnId) {
+          startup.cancelled = true;
+          const active = store.getTaskSessions(taskId).find(s => s.roleId === roleId)?.activeTurnId;
+          if (!active || active === turnId) return sendJson(res, 202, { accepted: true });
+          if (!handle?.interrupt) return sendJson(res, 409, { error: 'no_active_turn' });
+          try {
+            await handle.interrupt(active);
+            return sendJson(res, 200, { accepted: true });
+          } catch (error) {
+            return sendJson(res, 409, { error: String(error) });
+          }
+        }
+        if (!turnId || !handle?.interrupt) return sendJson(res, 409, { error: 'no_active_turn' });
+        try {
+          await handle.interrupt(turnId);
+          return sendJson(res, 200, { accepted: true });
+        } catch (error) {
+          return sendJson(res, 409, { error: String(error) });
+        }
+      }
+
       const msgMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/messages$/);
       if (req.method === 'POST' && msgMatch) {
         const taskId = decodeURIComponent(msgMatch[1]);
@@ -541,6 +623,22 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
+        const existingSession = store.getTaskSessions(taskId)[0];
+        const targetRoleId = body.targetRoleId ?? existingSession?.roleId ?? 'role-demo-bot';
+        const key = `${taskId}:${targetRoleId}`;
+        const isCodex = store.getRole(targetRoleId)?.runtimeKind === 'codex';
+        if (body.steerTurnId) {
+          const handle = liveHandles.get(key);
+          if (!handle?.steer) return sendJson(res, 409, { error: 'no_active_turn' });
+          try {
+            await handle.steer(body.steerTurnId, body.content.trim());
+          } catch (error) {
+            return sendJson(res, 409, { error: String(error) });
+          }
+        } else if (isCodex) {
+          if (busyCodex.has(key)) return sendJson(res, 409, { error: 'Codex 正忙，请稍后重试' });
+          busyCodex.set(key, { startupId: 'starting-' + randomUUID(), cancelled: false });
+        }
         const userMsg: ChannelMessage = {
           id: `msg-${randomUUID().slice(0, 8)}`,
           taskId,
@@ -560,13 +658,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           broadcast(store.upsertTask(task));
         }
 
-        const existingSession = store.getTaskSessions(taskId)[0];
-        const targetRoleId = body.targetRoleId ?? existingSession?.roleId ?? 'role-demo-bot';
+        if (body.steerTurnId) return sendJson(res, 201, userMsg);
         void (async () => {
           try {
             const { session, handle } = await ensureAgentHandle(taskId, targetRoleId);
             const role = store.getRole(session.roleId);
-            const replyText = await handle.sendTurn(userMsg.content);
+            const cancelled = busyCodex.get(key)?.cancelled;
+            if (cancelled) {
+              session.status = 'idle';
+              session.activeTurnId = undefined;
+              session.statusDetail = '已中断';
+              broadcast(store.upsertSession(session));
+            }
+            const replyText = cancelled ? '[已中断]' : await handle.sendTurn(userMsg.content);
             const agentMsg: ChannelMessage = {
               id: `msg-${randomUUID().slice(0, 8)}`,
               taskId,
@@ -580,6 +684,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             };
             broadcast(store.appendMessage(agentMsg));
           } catch (err) {
+            if (isCodex) {
+              liveHandles.get(key)?.stop();
+              liveHandles.delete(key);
+              const failed = store.getTaskSessions(taskId).find(s => s.roleId === targetRoleId);
+              if (failed?.activeTurnId) {
+                failed.activeTurnId = undefined;
+                failed.status = 'error';
+                failed.statusDetail = String(err);
+                broadcast(store.upsertSession(failed));
+              }
+            }
             const errMsg: ChannelMessage = {
               id: `msg-${randomUUID().slice(0, 8)}`,
               taskId,
@@ -591,6 +706,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               createdAt: Date.now(),
             };
             broadcast(store.appendMessage(errMsg));
+          } finally {
+            if (isCodex) busyCodex.delete(key);
           }
         })();
 
@@ -854,14 +971,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   });
 
+  await new Promise<void>((resolve, reject) => {
+    wss.once('error', reject);
+    server.listen(requestedPort, host, () => {
+      wss.off('error', reject);
+      resolve();
+    });
+  });
+
   const heartbeatTimer = setInterval(() => {
     const hb: QuestEvent = { type: 'heartbeat', seq: store.getCurrentSeq(), ts: Date.now() };
     broadcast(hb);
   }, 15_000);
-
-  await new Promise<void>((resolve) => {
-    server.listen(requestedPort, host, () => resolve());
-  });
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : requestedPort;

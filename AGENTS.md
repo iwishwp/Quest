@@ -1,5 +1,20 @@
 # Repository Guidelines
 
+## Working agreement
+
+- Follow [the risk-based workflow](docs/engineering/workflow.md). Read the applicable workspace AGENTS.md before changing files, including affected consumers across workspaces.
+- For code changes, follow [engineering principles](docs/engineering/principles.md). For behavior changes, identify the user outcome and acceptance scenario before implementing. Follow [the lightweight Spec guide](docs/specs/README.md).
+- Use [delivery checks](docs/engineering/definition-of-done.md) for the relevant risk level. Prefer an authorized independent reviewer from another model vendor of comparable capability. Report missing review or verification explicitly.
+- Write human-facing project guides in clear, concise Chinese. Lead with the decision or user impact. Prefer short lists or narrow plain text flows that work in a terminal.
+
+## Project skills
+
+Read the relevant SKILL.md when the workflow calls for it, including when automatic discovery is unavailable. Use only the steps appropriate to the task.
+
+- [Clarify intent](.agents/skills/clarify-intent/SKILL.md) for ambiguous behavior or a lightweight Spec.
+- [Review](.agents/skills/review/SKILL.md) for change review and independent reviewer handoff.
+- [Acceptance test](.agents/skills/acceptance-test/SKILL.md) for user-facing verification and evidence.
+
 ## Project Structure
 
 Quest uses npm workspaces. Define shared message and event types in `packages/quest-protocol/src/index.ts` and client behavior in `packages/quest-client/src/index.ts`. When changing a message format, check both the daemon and web client for affected consumers.

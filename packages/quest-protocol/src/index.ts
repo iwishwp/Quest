@@ -2,7 +2,7 @@ export type TaskStatus = 'todo' | 'in_progress' | 'waiting_human' | 'done';
 
 export type TaskLinkRelation = 'spawns' | 'blocks' | 'relates';
 
-export type AgentRuntimeKind = 'acp' | 'pi-rpc' | 'mock';
+export type AgentRuntimeKind = 'codex' | 'acp' | 'pi-rpc' | 'mock';
 
 export type AgentSessionStatus = 'idle' | 'working' | 'blocked' | 'done' | 'error';
 
@@ -47,6 +47,7 @@ export interface AgentSession {
   roleId: string;
   roleName: string;
   runtimeKind: AgentRuntimeKind;
+  activeTurnId?: string;
   externalSessionId?: string;
   status: AgentSessionStatus;
   statusDetail?: string;
@@ -257,6 +258,7 @@ export interface SendMessageInput {
   clientMsgId: string;
   content: string;
   targetRoleId?: string;
+  steerTurnId?: string;
 }
 
 export interface ResolveApprovalInput {

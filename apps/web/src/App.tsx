@@ -44,7 +44,7 @@ export function App() {
   });
   const [showSettings, setShowSettings] = useState(false);
   const [messagesByTask, setMessagesByTask] = useState<Record<string, ChannelMessage[]>>({});
-  const [streamingByTask, setStreamingByTask] = useState<Record<string, string>>({});
+  const [streamingByTask, setStreamingByTask] = useState<Record<string, { messageId: string; text: string }>>({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [newTags, setNewTags] = useState<string[]>(['需求']);
@@ -68,6 +68,7 @@ export function App() {
       setBridges(ev.snapshot.bridges);
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
+      setStreamingByTask({});
       return;
     }
     if (ev.type === 'task.upserted') {
@@ -92,13 +93,25 @@ export function App() {
         next[idx] = ev.session;
         return next;
       });
+      if (ev.session.status !== 'working') {
+        setStreamingByTask((prev) => {
+          if (!(ev.session.taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[ev.session.taskId];
+          return next;
+        });
+      }
       return;
     }
     if (ev.type === 'message.delta') {
-      setStreamingByTask((prev) => ({
-        ...prev,
-        [ev.taskId]: (prev[ev.taskId] ?? '') + ev.delta,
-      }));
+      setStreamingByTask((prev) => {
+        const existing = prev[ev.taskId];
+        const text = existing && existing.messageId === ev.messageId ? existing.text + ev.delta : ev.delta;
+        return {
+          ...prev,
+          [ev.taskId]: { messageId: ev.messageId, text },
+        };
+      });
       return;
     }
     if (ev.type === 'message.appended') {
@@ -388,13 +401,14 @@ export function App() {
           >
             <div className="w-[95vw] max-w-[1360px] h-[91vh] bg-surface-bg border border-divider rounded-card shadow-lg overflow-hidden flex">
               <TaskPanel
+                key={activeTask.id}
                 task={activeTask}
                 allTasks={tasks}
                 links={links}
                 roles={roles}
                 sessions={sessions.filter((s) => s.taskId === activeTask.id)}
                 messages={messagesByTask[activeTask.id] ?? []}
-                streamingText={streamingByTask[activeTask.id] ?? ''}
+                streamingText={streamingByTask[activeTask.id]?.text ?? ''}
                 onCollapse={() => setActiveTaskId(null)}
                 onSelectTask={(id) => setActiveTaskId(id)}
                 onSpawnDownstream={async (input) => {
@@ -426,9 +440,13 @@ export function App() {
                   if (!clientRef.current) return { diff: '' };
                   return clientRef.current.getGitDiff(id);
                 }}
-                onSendMessage={async (content, targetRoleId) => {
+                onInterrupt={async (roleId, turnId) => {
+                  if (!clientRef.current) throw Error('Not connected');
+                  await clientRef.current.interrupt(activeTask.id, roleId, turnId);
+                }}
+                onSendMessage={async (content, targetRoleId, steerTurnId) => {
                   if (!clientRef.current) return;
-                  await clientRef.current.sendMessage(activeTask.id, { content, targetRoleId });
+                  await clientRef.current.sendMessage(activeTask.id, { content, targetRoleId, steerTurnId });
                 }}
                 onResolveApproval={async (messageId, approved) => {
                   if (!clientRef.current) return;

@@ -154,6 +154,12 @@ export class QuestStore {
       for (const r of defaultRoles) stmt.run(r.id, JSON.stringify(r));
     }
 
+    const codex: AgentRole = {
+      id: 'role-codex', name: 'Codex', runtimeKind: 'codex',
+      command: 'codex', args: ['app-server'], modelVendor: 'OpenAI',
+    };
+    this.db.prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)').run(codex.id, JSON.stringify(codex));
+
     const taskCount = (this.db.prepare('SELECT COUNT(*) as c FROM tasks').get() as { c: number }).c;
     if (seedDemo && taskCount === 0) {
       this.seedDemoData();
@@ -556,7 +562,8 @@ export class QuestStore {
 
   getEventsAfter(afterSeq: number): { events: QuestEvent[]; needsSnapshot: boolean } {
     const currentSeq = this.getCurrentSeq();
-    if (afterSeq >= currentSeq) return { events: [], needsSnapshot: false };
+    if (afterSeq > currentSeq) return { events: [], needsSnapshot: true };
+    if (afterSeq === currentSeq) return { events: [], needsSnapshot: false };
     const oldest = this.db.prepare('SELECT MIN(seq) as minSeq FROM events').get() as { minSeq: number | null };
     if (oldest.minSeq === null || afterSeq < oldest.minSeq - 1) {
       return { events: [], needsSnapshot: true };

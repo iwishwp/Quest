@@ -1,0 +1,226 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import type { AgentRole, Task } from '@quest/protocol';
+import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './types.js';
+
+interface RpcResult {
+  thread?: { id: string };
+  turn?: { id: string };
+}
+
+interface Envelope {
+  id?: string | number;
+  method?: string;
+  result?: RpcResult;
+  error?: { message: string };
+  params?: {
+    threadId?: string;
+    turnId?: string;
+    turn?: { id: string; status: string; error?: { message: string } };
+    delta?: string;
+    item?: { type: string; text?: string };
+    command?: string;
+    cwd?: string;
+    reason?: string;
+    grantRoot?: string;
+  };
+}
+
+const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
+
+export class CodexRuntime implements AgentRuntime {
+  readonly kind = 'codex' as const;
+
+  async start(task: Task, role: AgentRole, callbacks: AgentCallbacks, threadId?: string) {
+    const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
+    if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
+    const child = spawn(role.command, role.args, { cwd, stdio: 'pipe' });
+    const handle = new CodexHandle(child, callbacks);
+    try {
+      await handle.connect(cwd, threadId);
+      return handle;
+    } catch (error) {
+      handle.stop();
+      throw error;
+    }
+  }
+}
+
+class CodexHandle implements LiveAgentHandle {
+  private seq = 0;
+  private threadId = '';
+  private closed = false;
+  private stderrTail = '';
+  private pending = new Map<number, {
+    resolve: (result: RpcResult) => void;
+    reject: (error: Error) => void;
+  }>();
+  private active?: {
+    id?: string;
+    text: string;
+    resolve: (text: string) => void;
+    reject: (error: Error) => void;
+  };
+
+  constructor(private child: ChildProcessWithoutNullStreams, private cb: AgentCallbacks) {
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const next = this.stderrTail + String(chunk);
+      this.stderrTail = next.length > 1024 ? next.slice(-1024) : next;
+    });
+    child.on('error', error => this.fail(error));
+    child.stdin.on('error', error => this.fail(error));
+    child.once('exit', (code, signal) => {
+      const detail = this.stderrTail.trim().split('\n').slice(-3).join(' | ');
+      const reason = code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`;
+      this.fail(Error(detail ? `Codex App Server exited (${reason}): ${detail}` : `Codex App Server exited (${reason})`));
+    });
+    createInterface({ input: child.stdout }).on('line', line => {
+      if (!line.trim()) return;
+      try {
+        this.receive(JSON.parse(line));
+      } catch (error) {
+        this.fail(Error(String(error)));
+      }
+    });
+  }
+
+  isAlive(): boolean {
+    return !this.closed && this.child.exitCode === null && !this.child.signalCode && this.child.stdin.writable;
+  }
+
+  private fail(error: Error) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.pending.values()) p.reject(error);
+    this.pending.clear();
+    const active = this.active;
+    this.active = undefined;
+    active?.reject(error);
+    this.terminateChild();
+  }
+
+  stop() {
+    if (this.closed) return;
+    this.closed = true;
+    this.terminateChild();
+  }
+
+  private terminateChild() {
+    if (this.child.stdin.writable) {
+      this.child.stdin.end();
+    }
+    const child = this.child;
+    setTimeout(() => {
+      if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+    }, 1500).unref();
+  }
+
+  private write(data: object) {
+    this.child.stdin.write(JSON.stringify(data) + '\n');
+  }
+
+  private rpc(method: string, params: object) {
+    return new Promise<RpcResult>((resolve, reject) => {
+      if (!this.child.stdin.writable) return reject(Error('Codex disconnected'));
+      const id = ++this.seq;
+      const timer = setTimeout(() => {
+        this.fail(Error(`Codex timeout: ${method}`));
+      }, 30000);
+      this.pending.set(id, {
+        resolve: result => { clearTimeout(timer); resolve(result); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
+      this.write({ id, method, params });
+    });
+  }
+
+  async connect(cwd: string, threadId?: string) {
+    await this.rpc('initialize', { clientInfo: { name: 'quest', version: '0.1.0' } });
+    this.write({ method: 'initialized' });
+    const result = await this.rpc(threadId ? 'thread/resume' : 'thread/start', {
+      cwd, threadId, approvalPolicy: 'on-request', sandbox: 'workspace-write',
+      model: process.env.QUEST_CODEX_MODEL || undefined,
+    });
+    if (!result.thread?.id) throw Error('Missing Codex thread ID');
+    this.threadId = result.thread.id;
+    this.cb.onExternalSessionId(this.threadId);
+  }
+
+  async sendTurn(prompt: string) {
+    if (this.active) throw Error('Codex 正在执行，请使用 Steer');
+    this.cb.onStatus('working', '正在启动 Codex 回合');
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        this.active = { resolve, reject, text: '' };
+        // Only turn/started confirms the turn can accept interrupts.
+        this.rpc('turn/start', { threadId: this.threadId, input: input(prompt) }).catch(reject);
+      });
+    } catch (error) {
+      this.active = undefined;
+      this.cb.onStatus('error', String(error));
+      throw error;
+    }
+  }
+
+  private started(id: string) {
+    if (!this.active || this.active.id) return;
+    this.active.id = id;
+    this.cb.onStatus('working', 'Codex 执行中', id);
+  }
+
+  async steer(turnId: string, text: string) {
+    if (!turnId || this.active?.id !== turnId) throw Error('回合已结束');
+    await this.rpc('turn/steer', { threadId: this.threadId, expectedTurnId: turnId, input: input(text) });
+  }
+
+  async interrupt(turnId: string) {
+    if (!turnId || this.active?.id !== turnId) throw Error('回合已结束');
+    await this.rpc('turn/interrupt', { threadId: this.threadId, turnId });
+  }
+
+  private receive(m: Envelope) {
+    if (!m.method) {
+      const p = this.pending.get(Number(m.id));
+      this.pending.delete(Number(m.id));
+      if (m.error) p?.reject(Error(m.error.message));
+      else p?.resolve(m.result ?? {});
+      return;
+    }
+    const data = m.params;
+    const current = this.active;
+    if (m.id != null) {
+      const command = m.method === 'item/commandExecution/requestApproval';
+      if (!current?.id || data?.threadId !== this.threadId || data.turnId !== current.id ||
+          (!command && m.method !== 'item/fileChange/requestApproval')) {
+        this.write({ id: m.id, error: { code: -32601, message: 'Unsupported request' } });
+        return;
+      }
+      const title = command ? 'Codex 请求执行命令' : 'Codex 请求修改文件';
+      void this.cb.onApprovalRequest({
+        id: String(m.id), title, trustTier: 'external',
+        description: [title, data.cwd, data.command, data.grantRoot, data.reason].filter(Boolean).join('\n'),
+      }).then(approved => {
+        if (this.active === current) this.write({ id: m.id, result: { decision: approved ? 'accept' : 'decline' } });
+      });
+      return;
+    }
+    if (!current || data?.threadId !== this.threadId) return;
+    if (m.method === 'turn/started' && data.turn) this.started(data.turn.id);
+    if (!current.id || (data.turnId ?? data.turn?.id) !== current.id) return;
+    if (m.method === 'item/agentMessage/delta' && data.delta) {
+      current.text += data.delta;
+      this.cb.onDelta(data.delta);
+    }
+    if (m.method === 'item/started' && data.item && ['commandExecution', 'fileChange', 'mcpToolCall'].includes(data.item.type)) {
+      this.cb.onProcess('Codex · ' + data.item.type);
+    }
+    if (m.method === 'turn/completed' && data.turn) {
+      this.active = undefined;
+      const { status, error } = data.turn;
+      if (status === 'failed') return current.reject(Error(error?.message ?? 'Codex turn failed'));
+      const interrupted = status === 'interrupted';
+      this.cb.onStatus('idle', interrupted ? '已中断' : undefined);
+      current.resolve(interrupted ? (current.text + '\n\n[已中断]').trim() : current.text);
+    }
+  }
+}

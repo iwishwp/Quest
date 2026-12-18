@@ -8,6 +8,7 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 import { QuestClient } from '@quest/client';
 import type { QuestEvent } from '@quest/protocol';
+import type { AgentRuntime, LiveAgentHandle } from './runtime/types.js';
 import { startDaemonServer } from './server.js';
 import { QuestStore } from './store.js';
 
@@ -269,5 +270,145 @@ test('M2: Cross-model consensus card, ChannelBridge snapshot, and per-role GitLa
     store.close();
     await new Promise<void>((resolve) => mockGitLab.close(() => resolve()));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex AgentSession lifecycle: interrupt, idle handle recovery, startup failure, and seq rollback snapshot', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  let startCount = 0;
+  let shouldFailStart = false;
+  let alive = true;
+  let resumedThreadId: string | undefined;
+
+  const fakeCodexRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(_task, _role, callbacks, threadId): Promise<LiveAgentHandle> {
+      startCount += 1;
+      resumedThreadId = threadId;
+      if (shouldFailStart) {
+        throw new Error('simulated codex startup failure');
+      }
+      alive = true;
+      callbacks.onExternalSessionId(threadId ?? 'thread-sim-1');
+      let resolveTurn: ((text: string) => void) | null = null;
+      let turnText = '';
+      let currentTurnId: string | null = null;
+      return {
+        isAlive: () => alive,
+        async sendTurn(prompt: string): Promise<string> {
+          turnText = '';
+          currentTurnId = `turn-${startCount}`;
+          callbacks.onStatus('working', 'Codex 执行中', currentTurnId);
+          if (prompt === 'long-task') {
+            turnText = 'partial-output';
+            callbacks.onDelta(turnText);
+            return await new Promise<string>((resolve) => {
+              resolveTurn = resolve;
+            });
+          }
+          turnText = `reply:${prompt}`;
+          callbacks.onDelta(turnText);
+          currentTurnId = null;
+          callbacks.onStatus('idle');
+          return turnText;
+        },
+        async steer(turnId: string, prompt: string): Promise<void> {
+          if (turnId !== currentTurnId) throw new Error('回合已结束');
+          turnText += ` + ${prompt}`;
+          callbacks.onDelta(` + ${prompt}`);
+        },
+        async interrupt(turnId: string): Promise<void> {
+          if (turnId !== currentTurnId || !resolveTurn) throw new Error('回合已结束');
+          const finish = resolveTurn;
+          resolveTurn = null;
+          currentTurnId = null;
+          callbacks.onStatus('idle', '已中断');
+          finish(`${turnText}\n\n[已中断]`);
+        },
+        stop(): void {
+          alive = false;
+        },
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { codex: fakeCodexRuntime },
+  });
+
+  try {
+    const client = new QuestClient({
+      baseUrl: daemon.baseUrl,
+      wsUrl: daemon.wsUrl,
+      token: daemon.token,
+      WebSocketImpl: WebSocket as unknown as typeof globalThis.WebSocket,
+    });
+
+    const taskA = await client.createTask({
+      title: 'Codex Task A',
+      description: 'Verify Codex lifecycle',
+      roleId: 'role-codex',
+    });
+    const taskB = await client.createTask({
+      title: 'Codex Task B',
+      description: 'Isolation check',
+      roleId: 'role-demo-bot',
+    });
+
+    // 1. Start long turn, steer in flight, interrupt, and continue
+    await client.sendMessage(taskA.id, { content: 'long-task', targetRoleId: 'role-codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    const runningSession = store.getTaskSessions(taskA.id).find((s) => s.roleId === 'role-codex');
+    assert.ok(runningSession?.activeTurnId);
+
+    await client.sendMessage(taskA.id, {
+      content: 'steer-note',
+      targetRoleId: 'role-codex',
+      steerTurnId: runningSession.activeTurnId,
+    });
+    const interruptRes = await client.interrupt(taskA.id, 'role-codex', runningSession.activeTurnId);
+    assert.equal(interruptRes.accepted, true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const msgsAfterInterrupt = store.getTaskMessages(taskA.id);
+    assert.ok(msgsAfterInterrupt.some((m) => m.kind === 'agent' && m.content.includes('partial-output + steer-note') && m.content.includes('[已中断]')));
+    assert.equal(store.getTaskMessages(taskB.id).length, 0);
+
+    // 2. Simulate idle process crash -> next turn seamlessly restarts and resumes threadId
+    alive = false;
+    await client.sendMessage(taskA.id, { content: 'after-crash', targetRoleId: 'role-codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(startCount, 2);
+    assert.equal(resumedThreadId, 'thread-sim-1');
+    assert.ok(store.getTaskMessages(taskA.id).some((m) => m.kind === 'agent' && m.content === 'reply:after-crash'));
+
+    // 3. Startup failure sets session status to error, clears activeTurnId, and appends system message
+    alive = false;
+    shouldFailStart = true;
+    await client.sendMessage(taskA.id, { content: 'will-fail', targetRoleId: 'role-codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    const failedSession = store.getTaskSessions(taskA.id).find((s) => s.roleId === 'role-codex');
+    assert.equal(failedSession?.status, 'error');
+    assert.equal(failedSession?.activeTurnId, undefined);
+    assert.ok(store.getTaskMessages(taskA.id).some((m) => m.kind === 'system' && m.content.includes('simulated codex startup failure')));
+
+    // 4. Reconnect with afterSeq > currentSeq must return a full snapshot
+    const futureSeq = store.getCurrentSeq() + 500;
+    const ws = new WebSocket(`${daemon.wsUrl}?token=${daemon.token}&afterSeq=${futureSeq}`);
+    const firstEvent = await new Promise<QuestEvent>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for snapshot')), 3000);
+      ws.on('message', (data) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(String(data)) as QuestEvent);
+      });
+    });
+    ws.close();
+    assert.equal(firstEvent.type, 'snapshot');
+  } finally {
+    await daemon.close();
+    store.close();
   }
 });

@@ -4,6 +4,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 export interface SelectOption {
   value: string;
   label: string;
+  icon?: ReactNode;
   badge?: string;
   description?: string;
 }
@@ -222,11 +223,14 @@ export function CompactSelect({
                       : 'text-content-secondary hover:bg-surface-subtle/70 hover:text-content-primary'
                 } ${active ? 'font-medium' : ''}`}
               >
-                <div className="min-w-0 flex flex-col">
-                  <span className="text-xs truncate">{opt.label}</span>
-                  {opt.description ? (
-                    <span className="text-[10px] text-content-tertiary truncate">{opt.description}</span>
-                  ) : null}
+                <div className="min-w-0 flex items-center gap-2">
+                  {opt.icon ? <span className="shrink-0 flex items-center">{opt.icon}</span> : null}
+                  <div className="min-w-0 flex flex-col">
+                    <span className="text-xs truncate">{opt.label}</span>
+                    {opt.description ? (
+                      <span className="text-[10px] text-content-tertiary truncate">{opt.description}</span>
+                    ) : null}
+                  </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {opt.badge ? (

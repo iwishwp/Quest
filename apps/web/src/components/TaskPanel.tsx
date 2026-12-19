@@ -12,7 +12,6 @@ import {
   AlertCircle,
   Archive,
   ArrowUp,
-  Bot,
   Brain,
   Check,
   CheckCircle2,
@@ -26,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { AgentIcon } from './AgentIcon';
 import { CompactSelect } from './CompactSelect';
 import { ConsensusCard } from './ConsensusCard';
 import { FilePreviewPane } from './FilePreviewPane';
@@ -429,19 +429,19 @@ export function TaskPanel({
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label className="text-xs text-content-secondary">指派 Bot 角色</label>
+              <label className="text-xs text-content-secondary">选择 Agent</label>
               <CompactSelect
-                ariaLabel="派生任务角色"
+                ariaLabel="派生任务 Agent"
                 variant="field"
                 placement="bottom"
                 menuMinWidth="w-full"
-                icon={<Bot className="w-3.5 h-3.5" />}
+                icon={<AgentIcon roleId={spawnRoleId} runtimeKind={spawnRole?.runtimeKind} />}
                 value={spawnRoleId}
-                displayLabel={spawnRole ? `${spawnRole.name}` : spawnRoleId}
+                displayLabel={spawnRole?.name ?? spawnRoleId}
                 options={roles.map((r) => ({
                   value: r.id,
                   label: r.name,
-                  badge: r.runtimeKind,
+                  icon: <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} />,
                 }))}
                 onChange={(nextRoleId) => {
                   setSpawnRoleId(nextRoleId);
@@ -685,13 +685,15 @@ export function TaskPanel({
 
                     return (
                       <div key={m.id} className="flex flex-col gap-1.5">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-medium text-content-primary">{m.authorName}</span>
-                          {m.authorRole ? (
-                            <span className="px-1.5 py-0.5 rounded-md text-[11px] font-mono bg-surface-subtle text-content-secondary border border-divider">
-                              {m.authorRole}
-                            </span>
+                        <div className="flex items-center gap-1.5">
+                          {m.kind === 'agent' ? (
+                            <AgentIcon
+                              roleId={m.authorId}
+                              runtimeKind={roles.find((r) => r.id === m.authorId)?.runtimeKind}
+                              className="w-3.5 h-3.5 text-content-secondary"
+                            />
                           ) : null}
+                          <span className="text-xs font-medium text-content-primary">{m.authorName}</span>
                         </div>
                         <div className="font-serif text-[15px] leading-relaxed text-content-primary whitespace-pre-wrap">
                           {m.content}
@@ -754,15 +756,15 @@ export function TaskPanel({
                         variant="pill"
                         placement="top"
                         accent
-                        menuMinWidth="min-w-[220px]"
-                        icon={<Bot className="w-3.5 h-3.5 text-brand" />}
+                        menuMinWidth="min-w-[180px]"
+                        icon={<AgentIcon roleId={selectedRoleId} runtimeKind={selectedRole?.runtimeKind} />}
                         value={selectedRoleId}
                         displayLabel={selectedRole?.name ?? selectedRoleId}
-                        title="切换执行 Agent"
+                        title="切换 Agent"
                         options={roles.map((r) => ({
                           value: r.id,
                           label: r.name,
-                          badge: r.runtimeKind,
+                          icon: <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} />,
                         }))}
                         onChange={(nextRoleId) => setSelectedRoleId(nextRoleId)}
                       />

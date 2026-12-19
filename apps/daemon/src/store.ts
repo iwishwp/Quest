@@ -115,35 +115,35 @@ export class QuestStore {
       const defaultRoles: AgentRole[] = [
         {
           id: 'role-agy-coder',
-          name: 'Quest Coder (agy)',
+          name: 'Antigravity',
           runtimeKind: 'acp',
           command: 'agy',
           args: ['acp', '--stdio'],
-          modelVendor: 'Antigravity',
+          modelVendor: 'Google',
           providerBot: {
             providerId: 'gitlab',
-            displayName: 'Quest Coder',
-            gitName: 'Quest Coder',
+            displayName: 'Antigravity',
+            gitName: 'Antigravity',
             gitEmail: 'quest-coder@noreply.local',
           },
         },
         {
           id: 'role-pi-reviewer',
-          name: 'Quest Reviewer (pi)',
+          name: 'Pi',
           runtimeKind: 'pi-rpc',
           command: 'pi',
           args: ['--mode', 'rpc'],
-          modelVendor: 'Pi (Multi-Model)',
+          modelVendor: 'Pi',
           providerBot: {
             providerId: 'gitlab',
-            displayName: 'Quest Reviewer',
-            gitName: 'Quest Reviewer',
+            displayName: 'Pi',
+            gitName: 'Pi',
             gitEmail: 'quest-reviewer@noreply.local',
           },
         },
         {
           id: 'role-demo-bot',
-          name: 'Demo Bot (本地模拟)',
+          name: 'Demo Bot',
           runtimeKind: 'mock',
           command: 'mock',
           args: [],
@@ -159,6 +159,22 @@ export class QuestStore {
       command: 'codex', args: ['app-server'], modelVendor: 'OpenAI',
     };
     this.db.prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)').run(codex.id, JSON.stringify(codex));
+
+    // Normalize legacy default role display names in existing local databases
+    const legacyNames: Record<string, { from: string[]; to: string }> = {
+      'role-agy-coder': { from: ['Quest Coder (agy)'], to: 'Antigravity' },
+      'role-pi-reviewer': { from: ['Quest Reviewer (pi)'], to: 'Pi' },
+      'role-demo-bot': { from: ['Demo Bot (本地模拟)'], to: 'Demo Bot' },
+    };
+    for (const [roleId, rule] of Object.entries(legacyNames)) {
+      const row = this.db.prepare('SELECT json FROM roles WHERE id = ?').get(roleId) as { json: string } | undefined;
+      if (!row) continue;
+      const parsed = JSON.parse(row.json) as AgentRole;
+      if (rule.from.includes(parsed.name)) {
+        parsed.name = rule.to;
+        this.db.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(parsed), roleId);
+      }
+    }
 
     const taskCount = (this.db.prepare('SELECT COUNT(*) as c FROM tasks').get() as { c: number }).c;
     if (seedDemo && taskCount === 0) {
@@ -205,8 +221,8 @@ export class QuestStore {
       cwd: process.cwd(),
       participants: [
         { type: 'human', id: 'human-a', name: '你 (验收)' },
-        { type: 'agent_role', id: 'role-agy-coder', name: 'Quest Coder', badge: 'agy · acp' },
-        { type: 'agent_role', id: 'role-pi-reviewer', name: 'Quest Reviewer', badge: 'pi · rpc' },
+        { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
+        { type: 'agent_role', id: 'role-pi-reviewer', name: 'Pi' },
       ],
       workItem: {
         providerId: 'gitlab',
@@ -239,7 +255,7 @@ export class QuestStore {
       cwd: process.cwd(),
       participants: [
         { type: 'human', id: 'human-a', name: '你' },
-        { type: 'agent_role', id: 'role-agy-coder', name: 'Quest Coder', badge: 'agy · acp' },
+        { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
       ],
       steps: [
         { id: 's1', title: '实现 ACP JSON-RPC 2.0 握手', status: 'done', updatedAt: now - 200_000 },
@@ -261,7 +277,7 @@ export class QuestStore {
       cwd: process.cwd(),
       participants: [
         { type: 'human', id: 'human-a', name: '你' },
-        { type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot', badge: 'mock' },
+        { type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot' },
       ],
       steps: [
         { id: 's1', title: '定义 View Registry 数据结构', status: 'pending', updatedAt: now },
@@ -291,7 +307,7 @@ export class QuestStore {
       id: 'sess-102-coder',
       taskId: 'task-102',
       roleId: 'role-agy-coder',
-      roleName: 'Quest Coder (agy)',
+      roleName: 'Antigravity',
       runtimeKind: 'acp',
       status: 'blocked',
       statusDetail: '等待个人账号确认合并 MR !52',
@@ -301,7 +317,7 @@ export class QuestStore {
       id: 'sess-118-coder',
       taskId: 'task-118',
       roleId: 'role-agy-coder',
-      roleName: 'Quest Coder (agy)',
+      roleName: 'Antigravity',
       runtimeKind: 'acp',
       status: 'idle',
       updatedAt: now - 40_000,
@@ -386,8 +402,7 @@ export class QuestStore {
         taskId: 'task-102',
         channelId: 'ch-task-102',
         authorId: 'role-agy-coder',
-        authorName: 'Quest Coder',
-        authorRole: 'agy · acp',
+        authorName: 'Antigravity',
         kind: 'agent',
         content:
           'AI 交付工作总结：\n1. 需求核对：100% 覆盖上游 #101 锁定的 Spec 清单；\n2. 架构要点：采纳跨模型审稿意见，改用背压流式写入控制峰值内存；\n3. 质量背书：24 项自动化测试全部通过，Quest Reviewer Bot 已审核 MR !52 且零阻塞项。',
@@ -398,8 +413,7 @@ export class QuestStore {
         taskId: 'task-102',
         channelId: 'ch-task-102',
         authorId: 'role-agy-coder',
-        authorName: 'Quest Coder',
-        authorRole: 'agy · acp',
+        authorName: 'Antigravity',
         kind: 'approval',
         content: 'MR !52 已通过审核与流水线检查，等待你使用个人账号确认合并。',
         approval: {

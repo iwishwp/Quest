@@ -269,7 +269,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           channelId: `ch-${taskId}`,
           authorId: role.id,
           authorName: role.name,
-          authorRole: `${role.command} · ${role.runtimeKind}`,
           kind: 'process',
           content: summary,
           processSummary: summary,
@@ -298,7 +297,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           channelId: `ch-${taskId}`,
           authorId: role.id,
           authorName: role.name,
-          authorRole: `${role.command} · ${role.runtimeKind}`,
           kind: 'approval',
           content: req.description,
           approval: { ...req, status: 'pending' },
@@ -424,7 +422,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const participants: TaskParticipant[] = body.participants ?? [
           { type: 'human', id: 'human-a', name: '你' },
           ...(role
-            ? [{ type: 'agent_role' as const, id: role.id, name: role.name, badge: role.runtimeKind }]
+            ? [{ type: 'agent_role' as const, id: role.id, name: role.name }]
             : []),
         ];
 
@@ -482,7 +480,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const participants: TaskParticipant[] = [
           { type: 'human', id: 'human-a', name: '你' },
           ...(role
-            ? [{ type: 'agent_role' as const, id: role.id, name: role.name, badge: role.runtimeKind }]
+            ? [{ type: 'agent_role' as const, id: role.id, name: role.name }]
             : []),
         ];
 
@@ -829,8 +827,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               taskId,
               channelId: `ch-${taskId}`,
               authorId: session.roleId,
-              authorName: session.roleName,
-              authorRole: role ? `${role.command} · ${role.runtimeKind}` : session.runtimeKind,
+              authorName: role?.name ?? session.roleName,
               kind: 'agent',
               content: replyText,
               createdAt: Date.now(),

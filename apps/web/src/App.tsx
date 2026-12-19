@@ -12,7 +12,6 @@ import type {
 } from '@quest/protocol';
 import {
   Blocks,
-  Bot,
   Brain,
   Cpu,
   GitPullRequest,
@@ -24,8 +23,10 @@ import {
   Plus,
   Settings,
   Sun,
+  User,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgentIcon } from './components/AgentIcon';
 import { CompactSelect } from './components/CompactSelect';
 import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
@@ -402,13 +403,19 @@ export function App() {
             </div>
 
             <div className="border-t border-divider pt-2 flex items-center justify-between px-1">
-              <div className="flex items-center gap-1.5 text-[11px] font-mono text-content-secondary">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    connectionState === 'connected' ? 'bg-success' : 'bg-accent'
-                  }`}
-                />
-                <span>{connectionState === 'connected' ? 'ACP / RPC 就绪' : '连接中…'}</span>
+              <div
+                className="flex items-center gap-2 text-xs text-content-secondary min-w-0"
+                title={connectionState === 'connected' ? '已连接本地服务' : '正在连接本地服务…'}
+              >
+                <span className="relative w-6 h-6 rounded-full bg-surface-subtle border border-divider flex items-center justify-center shrink-0">
+                  <User className="w-3.5 h-3.5 text-content-secondary" />
+                  <span
+                    className={`absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full ring-2 ring-surface-panel ${
+                      connectionState === 'connected' ? 'bg-success' : 'bg-accent'
+                    }`}
+                  />
+                </span>
+                <span className="truncate font-medium text-content-primary">本地用户</span>
               </div>
               <div className="flex items-center gap-1">
                 <button
@@ -567,19 +574,19 @@ export function App() {
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label className="text-xs text-content-secondary">指派 Bot 角色</label>
+              <label className="text-xs text-content-secondary">选择 Agent</label>
               <CompactSelect
-                ariaLabel="新任务角色"
+                ariaLabel="新任务 Agent"
                 variant="field"
                 placement="bottom"
                 menuMinWidth="w-full"
-                icon={<Bot className="w-3.5 h-3.5" />}
+                icon={<AgentIcon roleId={newRoleId} runtimeKind={newRole?.runtimeKind} />}
                 value={newRoleId}
                 displayLabel={newRole?.name ?? newRoleId}
                 options={roles.map((r) => ({
                   value: r.id,
                   label: r.name,
-                  badge: r.runtimeKind,
+                  icon: <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} />,
                 }))}
                 onChange={(nextRoleId) => {
                   setNewRoleId(nextRoleId);

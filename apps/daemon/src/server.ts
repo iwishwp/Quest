@@ -222,15 +222,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
     let activeStreamingMsgId: string | null = null;
     const approvals = new Set<string>();
+    const updateSession = (mutate: (current: AgentSession) => void): AgentSession => {
+      const current = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session!;
+      mutate(current);
+      session = current;
+      broadcast(store.upsertSession(current));
+      return current;
+    };
     const handle = await runtime.start(task, role, {
       onStatus: (status, detail, turnId) => {
         const pending = busyCodex.get(key);
-        session!.activeTurnId = turnId ?? (status === 'working' ? pending?.startupId : undefined);
+        const nextActiveTurnId = turnId ?? (status === 'working' ? pending?.startupId : undefined);
         if (turnId && pending?.cancelled) {
           void liveHandles.get(key)?.interrupt?.(turnId).catch(error => {
-            if (session!.activeTurnId === turnId) {
-              session!.statusDetail = String(error);
-              broadcast(store.upsertSession(session!));
+            const latest = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+            if (latest?.activeTurnId === turnId) {
+              updateSession((current) => {
+                current.statusDetail = String(error);
+              });
             }
           });
         }
@@ -242,13 +251,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             pendingApprovals.delete(id);
           }
         }
-        session!.status = status;
-        session!.statusDetail = detail;
-        broadcast(store.upsertSession(session!));
+        updateSession((current) => {
+          current.activeTurnId = nextActiveTurnId;
+          current.status = status;
+          current.statusDetail = detail;
+        });
       },
       onExternalSessionId: (extId) => {
-        session!.externalSessionId = extId;
-        broadcast(store.upsertSession(session!));
+        updateSession((current) => {
+          current.externalSessionId = extId;
+        });
       },
       onProcess: (summary) => {
         const procMsg: ChannelMessage = {
@@ -673,12 +685,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             updatedAt: Date.now(),
           };
         }
-        if ('model' in body) {
-          session.model = body.model?.trim() || undefined;
-        }
-        if ('reasoningEffort' in body) {
-          session.reasoningEffort = body.reasoningEffort?.trim() || undefined;
-        }
+        const nextModel = 'model' in body ? body.model?.trim() || undefined : undefined;
+        const nextEffort = 'reasoningEffort' in body ? body.reasoningEffort?.trim() || undefined : undefined;
+        const applyConfigPatch = (target: AgentSession) => {
+          if ('model' in body) target.model = nextModel;
+          if ('reasoningEffort' in body) target.reasoningEffort = nextEffort;
+        };
+        applyConfigPatch(session);
         const handle = liveHandles.get(`${taskId}:${role.id}`);
         if (handle && (handle.isAlive?.() ?? true)) {
           await handle.setModelConfig?.({
@@ -686,8 +699,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             reasoningEffort: session.reasoningEffort,
           });
         }
-        broadcast(store.upsertSession(session));
-        sendJson(res, 200, session);
+        const latestSession = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session;
+        applyConfigPatch(latestSession);
+        broadcast(store.upsertSession(latestSession));
+        sendJson(res, 200, latestSession);
         return;
       }
 
@@ -802,10 +817,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const role = store.getRole(session.roleId);
             const cancelled = busyCodex.get(key)?.cancelled;
             if (cancelled) {
-              session.status = 'idle';
-              session.activeTurnId = undefined;
-              session.statusDetail = '已中断';
-              broadcast(store.upsertSession(session));
+              const latest = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? session;
+              latest.status = 'idle';
+              latest.activeTurnId = undefined;
+              latest.statusDetail = '已中断';
+              broadcast(store.upsertSession(latest));
             }
             const replyText = cancelled ? '[已中断]' : await handle.sendTurn(userMsg.content);
             const agentMsg: ChannelMessage = {

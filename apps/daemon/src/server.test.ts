@@ -523,6 +523,24 @@ test('Role model catalog, task creation with model/effort, and live session-conf
       store.getTaskMessages(taskA.id).some((m) => m.kind === 'agent' && m.content === 'turn2 [gpt-6.2-sol/medium]'),
     );
     assert.ok(seenConfigs.some((c) => c.phase === 'set' && c.model === 'gpt-6.2-sol' && c.reasoningEffort === 'medium'));
+
+    // 4. Persisted session config must survive turn2's onStatus updates and apply to turn3
+    const persistedAfterTurn2 = store.getTaskSessions(taskA.id).find((s) => s.roleId === 'role-codex');
+    assert.equal(persistedAfterTurn2?.model, 'gpt-6.2-sol');
+    assert.equal(persistedAfterTurn2?.reasoningEffort, 'medium');
+
+    await client.sendMessage(taskA.id, { content: 'turn3', targetRoleId: 'role-codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      store.getTaskMessages(taskA.id).some((m) => m.kind === 'agent' && m.content === 'turn3 [gpt-6.2-sol/medium]'),
+    );
+    const snap = await client.getSnapshot();
+    const snapSessA = snap.sessions.find((s) => s.taskId === taskA.id && s.roleId === 'role-codex');
+    const snapSessB = snap.sessions.find((s) => s.taskId === taskB.id && s.roleId === 'role-codex');
+    assert.equal(snapSessA?.model, 'gpt-6.2-sol');
+    assert.equal(snapSessA?.reasoningEffort, 'medium');
+    assert.equal(snapSessB?.model, undefined);
+    assert.equal(snapSessB?.reasoningEffort, undefined);
   } finally {
     await daemon.close();
     store.close();

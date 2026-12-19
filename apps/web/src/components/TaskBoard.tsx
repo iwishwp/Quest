@@ -1,10 +1,12 @@
-import type { AgentSession, Task, TaskLink, TaskStatus } from '@quest/protocol';
+import type { AgentRole, AgentSession, Task, TaskLink, TaskStatus } from '@quest/protocol';
 import { GitPullRequest, SlidersHorizontal } from 'lucide-react';
 import { useState } from 'react';
+import { resolveParticipantDisplayName, resolveRoleDisplayName } from '../utils/agentDisplay';
 
 interface TaskBoardProps {
   tasks: Task[];
   links: TaskLink[];
+  roles: AgentRole[];
   sessions: AgentSession[];
   onSelectTask: (taskId: string) => void;
   onOpenNewTask: () => void;
@@ -17,7 +19,7 @@ const COLUMNS: Array<{ status: TaskStatus; title: string; dotClass: string }> = 
   { status: 'done', title: '已完成', dotClass: 'bg-success' },
 ];
 
-export function TaskBoard({ tasks, links, sessions, onSelectTask, onOpenNewTask }: TaskBoardProps) {
+export function TaskBoard({ tasks, links, roles, sessions, onSelectTask, onOpenNewTask }: TaskBoardProps) {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
 
   const taskById = new Map(tasks.map((t) => [t.id, t]));
@@ -96,10 +98,16 @@ export function TaskBoard({ tasks, links, sessions, onSelectTask, onOpenNewTask 
                     const chainSummary = getChainSummary(t.id);
                     const memberNames =
                       t.participants.length > 0
-                        ? t.participants.map((p) => p.name).join(' · ')
+                        ? t.participants
+                            .map((p) =>
+                              p.type === 'agent_role'
+                                ? resolveParticipantDisplayName(p.id, p.name, roles)
+                                : p.name,
+                            )
+                            .join(' · ')
                         : sessions
                             .filter((s) => s.taskId === t.id)
-                            .map((s) => s.roleName)
+                            .map((s) => resolveRoleDisplayName(s.roleId, s.roleName, roles))
                             .join(' · ') || '未指派';
                     const highlight = t.status === 'waiting_human';
                     return (

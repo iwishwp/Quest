@@ -451,6 +451,7 @@ export function App() {
         <TaskBoard
           tasks={tasks}
           links={links}
+          roles={roles}
           sessions={sessions}
           onSelectTask={(id) => setActiveTaskId(id)}
           onOpenNewTask={() => setShowNewModal(true)}

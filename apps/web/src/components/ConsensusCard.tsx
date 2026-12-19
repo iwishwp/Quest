@@ -1,12 +1,14 @@
-import type { ConsensusRecord } from '@quest/protocol';
+import type { AgentRole, ConsensusRecord } from '@quest/protocol';
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight } from 'lucide-react';
 import { useState } from 'react';
+import { resolveRoleDisplayName } from '../utils/agentDisplay';
 
 interface ConsensusCardProps {
   consensus: ConsensusRecord;
+  roles: AgentRole[];
 }
 
-export function ConsensusCard({ consensus }: ConsensusCardProps) {
+export function ConsensusCard({ consensus, roles }: ConsensusCardProps) {
   const [expanded, setExpanded] = useState(false);
   const reached = consensus.status === 'reached';
 
@@ -39,7 +41,7 @@ export function ConsensusCard({ consensus }: ConsensusCardProps) {
             key={p.roleId}
             className="px-2 py-0.5 rounded-md text-[11px] font-mono bg-surface-bg text-content-secondary border border-divider"
           >
-            {p.roleName} · {p.modelVendor} {reached ? '✓' : ''}
+            {resolveRoleDisplayName(p.roleId, p.roleName, roles)} · {p.modelVendor} {reached ? '✓' : ''}
           </span>
         ))}
       </div>
@@ -57,7 +59,7 @@ export function ConsensusCard({ consensus }: ConsensusCardProps) {
             >
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-medium text-content-primary">
-                  第 {r.round} 轮 · {r.roleName}{' '}
+                  第 {r.round} 轮 · {resolveRoleDisplayName(r.roleId, r.roleName, roles)}{' '}
                   <span className="font-mono text-content-tertiary">({r.modelVendor})</span>
                 </span>
                 <span

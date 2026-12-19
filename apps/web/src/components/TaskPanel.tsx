@@ -30,6 +30,11 @@ import { CompactSelect } from './CompactSelect';
 import { ConsensusCard } from './ConsensusCard';
 import { FilePreviewPane } from './FilePreviewPane';
 import { TagPicker } from './TagPicker';
+import {
+  filterParticipantBadge,
+  resolveParticipantDisplayName,
+  resolveRoleDisplayName,
+} from '../utils/agentDisplay';
 
 interface TaskPanelProps {
   task: Task;
@@ -616,7 +621,7 @@ export function TaskPanel({
                     }
 
                     if (m.kind === 'consensus' && m.consensus) {
-                      return <ConsensusCard key={m.id} consensus={m.consensus} />;
+                      return <ConsensusCard key={m.id} consensus={m.consensus} roles={roles} />;
                     }
 
                     if (m.kind === 'approval' && m.approval) {
@@ -693,7 +698,11 @@ export function TaskPanel({
                               className="w-3.5 h-3.5 text-content-secondary"
                             />
                           ) : null}
-                          <span className="text-xs font-medium text-content-primary">{m.authorName}</span>
+                          <span className="text-xs font-medium text-content-primary">
+                            {m.kind === 'agent'
+                              ? resolveParticipantDisplayName(m.authorId, m.authorName, roles)
+                              : m.authorName}
+                          </span>
                         </div>
                         <div className="font-serif text-[15px] leading-relaxed text-content-primary whitespace-pre-wrap">
                           {m.content}
@@ -720,12 +729,12 @@ export function TaskPanel({
                   {controlError && <div role="alert" className="text-xs text-red-600">{controlError}</div>}
                   {!turnId && selected?.status === 'error' && (
                     <div role="alert" className="text-xs text-red-600">
-                      {selected.roleName} 异常：{selected.statusDetail || '执行失败，请重试'}
+                      {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 异常：{selected.statusDetail || '执行失败，请重试'}
                     </div>
                   )}
                   {!turnId && selected?.status !== 'error' && selected?.statusDetail && (
                     <div className="text-xs text-content-secondary">
-                      {selected.roleName} · {selected.statusDetail}
+                      {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} · {selected.statusDetail}
                     </div>
                   )}
                   {turnId && (
@@ -882,15 +891,31 @@ export function TaskPanel({
             <div className="border-t border-divider pt-2.5 flex flex-col gap-1.5">
               <span className="text-[11px] font-medium text-content-tertiary">协作组成员 (人 + AI)</span>
               <div className="flex flex-wrap gap-1.5">
-                {task.participants.map((p) => (
-                  <span
-                    key={`${p.type}-${p.id}`}
-                    className="px-2 py-0.5 rounded-md text-[11px] bg-surface-subtle text-content-primary border border-divider"
-                  >
-                    {p.name}
-                    {p.badge ? <span className="ml-1 font-mono text-content-tertiary">{p.badge}</span> : null}
-                  </span>
-                ))}
+                {task.participants.map((p) => {
+                  const isAgent = p.type === 'agent_role';
+                  const displayName = isAgent
+                    ? resolveParticipantDisplayName(p.id, p.name, roles)
+                    : p.name;
+                  const visibleBadge = filterParticipantBadge(p.badge, isAgent);
+                  return (
+                    <span
+                      key={`${p.type}-${p.id}`}
+                      className="px-2 py-0.5 rounded-md text-[11px] bg-surface-subtle text-content-primary border border-divider inline-flex items-center gap-1"
+                    >
+                      {isAgent ? (
+                        <AgentIcon
+                          roleId={p.id}
+                          runtimeKind={roles.find((r) => r.id === p.id)?.runtimeKind}
+                          className="w-3 h-3 text-content-secondary"
+                        />
+                      ) : null}
+                      <span>{displayName}</span>
+                      {visibleBadge ? (
+                        <span className="font-mono text-content-tertiary">{visibleBadge}</span>
+                      ) : null}
+                    </span>
+                  );
+                })}
               </div>
             </div>
 

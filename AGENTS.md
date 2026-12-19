@@ -15,6 +15,10 @@ Read the relevant SKILL.md when the workflow calls for it, including when automa
 - [Review](.agents/skills/review/SKILL.md) for change review and independent reviewer handoff.
 - [Acceptance test](.agents/skills/acceptance-test/SKILL.md) for user-facing verification and evidence.
 
+## Platform support
+
+Quest targets Windows, Linux and macOS equally. Consider all three during product design, implementation and review. Use portable path, process and test APIs. Isolate OS-specific behavior behind adapters. Report actual platform coverage and unverified cases separately.
+
 ## Project Structure
 
 Quest uses npm workspaces. Define shared message and event types in `packages/quest-protocol/src/index.ts` and client behavior in `packages/quest-client/src/index.ts`. When changing a message format, check both the daemon and web client for affected consumers.
@@ -43,5 +47,7 @@ Run `npm test` for the daemon suite. Confirm the runner discovers tests. To run 
 Place `*.test.ts` files alongside daemon code. Use `node:test` and `node:assert/strict`, name tests after observable behavior, and isolate server tests with an in-memory store and port zero. No coverage threshold is configured.
 
 ## Commits and Pull Requests
+
+On development branches, commit each coherent change locally once its self-checks pass. Stage only related files. After the full feature passes testing, organize local commits by subfeature and recheck the result. Preserve shared history and respect explicit instructions about commits. Local commits do not authorize pushing.
 
 Use short, imperative commit subjects such as `Fix event replay after reconnect`. In pull requests, describe the behavior change, link related issues, and list checks run. Include screenshots for visible UI changes and flag protocol changes that require coordinated updates.

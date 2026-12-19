@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { QuestClient } from '@quest/client';
@@ -544,5 +545,60 @@ test('Role model catalog, task creation with model/effort, and live session-conf
   } finally {
     await daemon.close();
     store.close();
+  }
+});
+
+test('Fresh and upgraded SQLite stores normalize native agent names while preserving Git bot identities and history', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-store-upgrade-'));
+  try {
+    // 1. Fresh DB uses native agent names in demo seed and keeps original Git bot identities
+    const freshStore = new QuestStore({ dbPath: path.join(tmpRoot, 'fresh.sqlite'), seedDemo: true });
+    const freshAgy = freshStore.getRole('role-agy-coder');
+    const freshPi = freshStore.getRole('role-pi-reviewer');
+    assert.equal(freshAgy?.name, 'Antigravity');
+    assert.equal(freshAgy?.providerBot?.gitName, 'Quest Coder');
+    assert.equal(freshAgy?.providerBot?.displayName, 'Quest Coder');
+    assert.equal(freshPi?.name, 'Pi');
+    assert.equal(freshPi?.providerBot?.gitName, 'Quest Reviewer');
+    assert.equal(freshPi?.providerBot?.displayName, 'Quest Reviewer');
+
+    const freshT102 = freshStore.getTask('task-102');
+    assert.ok(freshT102?.steps.some((s) => s.title.includes('Antigravity')));
+    assert.ok(freshT102?.steps.some((s) => s.title.includes('Pi')));
+    assert.ok(!freshT102?.steps.some((s) => s.title.includes('Quest Coder') || s.title.includes('Quest Reviewer')));
+    const freshConsensus = freshStore.getTaskMessages('task-102').find((m) => m.kind === 'consensus')?.consensus;
+    assert.deepEqual(
+      freshConsensus?.participants.map((p) => p.roleName),
+      ['Antigravity', 'Pi'],
+    );
+    assert.ok(freshConsensus?.rounds.every((r) => r.roleName === 'Antigravity' || r.roleName === 'Pi'));
+    freshStore.close();
+
+    // 2. Legacy DB upgraded in place updates role.name without rewriting historical records or Git bot identity
+    const legacyPath = path.join(tmpRoot, 'legacy.sqlite');
+    const seed = new QuestStore({ dbPath: legacyPath, seedDemo: true });
+    seed.close();
+
+    const db = new DatabaseSync(legacyPath);
+    const agyRow = JSON.parse((db.prepare('SELECT json FROM roles WHERE id = ?').get('role-agy-coder') as { json: string }).json);
+    agyRow.name = 'Quest Coder (agy)';
+    db.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(agyRow), 'role-agy-coder');
+    const t102Row = JSON.parse((db.prepare('SELECT json FROM tasks WHERE id = ?').get('task-102') as { json: string }).json);
+    t102Row.participants = [
+      { type: 'human', id: 'human-a', name: '你 (验收)' },
+      { type: 'agent_role', id: 'role-agy-coder', name: 'Quest Coder', badge: 'agy · acp' },
+    ];
+    db.prepare('UPDATE tasks SET json = ? WHERE id = ?').run(JSON.stringify(t102Row), 'task-102');
+    db.close();
+
+    const upgraded = new QuestStore({ dbPath: legacyPath, seedDemo: true });
+    const upgAgy = upgraded.getRole('role-agy-coder');
+    assert.equal(upgAgy?.name, 'Antigravity');
+    assert.equal(upgAgy?.providerBot?.gitName, 'Quest Coder');
+    // Historical task participants remain untouched in SQLite (UI resolves display name dynamically by roleId)
+    assert.equal(upgraded.getTask('task-102')?.participants[1]?.name, 'Quest Coder');
+    upgraded.close();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

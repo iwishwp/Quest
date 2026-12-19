@@ -233,8 +233,8 @@ export class QuestStore {
       },
       steps: [
         { id: 's1', title: '多厂家模型架构互审（达成共识）', status: 'done', updatedAt: now - 300_000 },
-        { id: 's2', title: 'Quest Coder 完成开发并跑通 24 单测', status: 'done', updatedAt: now - 180_000 },
-        { id: 's3', title: 'Quest Reviewer (Pi) 完成 Code Review', status: 'done', updatedAt: now - 90_000 },
+        { id: 's2', title: 'Antigravity 完成开发并跑通 24 单测', status: 'done', updatedAt: now - 180_000 },
+        { id: 's3', title: 'Pi 完成 Code Review', status: 'done', updatedAt: now - 90_000 },
         { id: 's4', title: '等待你审阅总结并用个人 PAT 合入 MR !52', status: 'blocked', updatedAt: now - 30_000 },
       ],
       artifacts: [
@@ -351,15 +351,15 @@ export class QuestStore {
           topic: '报表异步流式导出架构与背压控制',
           status: 'reached',
           participants: [
-            { roleId: 'role-agy-coder', roleName: 'Quest Coder (agy)', modelVendor: 'Antigravity' },
-            { roleId: 'role-pi-reviewer', roleName: 'Quest Reviewer (pi)', modelVendor: 'Pi (Multi-Model)' },
+            { roleId: 'role-agy-coder', roleName: 'Antigravity', modelVendor: 'Google' },
+            { roleId: 'role-pi-reviewer', roleName: 'Pi', modelVendor: 'Pi' },
           ],
           rounds: [
             {
               round: 1,
               roleId: 'role-agy-coder',
-              roleName: 'Quest Coder (agy)',
-              modelVendor: 'Antigravity',
+              roleName: 'Antigravity',
+              modelVendor: 'Google',
               verdict: 'approve',
               summary: '提议采用分片队列 + 临时文件流式导出，支持 CSV/XLSX。',
               createdAt: now - 220_000,
@@ -367,8 +367,8 @@ export class QuestStore {
             {
               round: 1,
               roleId: 'role-pi-reviewer',
-              roleName: 'Quest Reviewer (pi)',
-              modelVendor: 'Pi (Multi-Model)',
+              roleName: 'Pi',
+              modelVendor: 'Pi',
               verdict: 'revise',
               summary: '指出大文件导出可能 OOM，建议改为背压流式写入并限制峰值内存 ≤ 64MB。',
               createdAt: now - 205_000,
@@ -376,8 +376,8 @@ export class QuestStore {
             {
               round: 2,
               roleId: 'role-agy-coder',
-              roleName: 'Quest Coder (agy)',
-              modelVendor: 'Antigravity',
+              roleName: 'Antigravity',
+              modelVendor: 'Google',
               verdict: 'approve',
               summary: '已采纳背压流式写入方案，并在文件名加入时间戳。',
               createdAt: now - 190_000,
@@ -385,8 +385,8 @@ export class QuestStore {
             {
               round: 2,
               roleId: 'role-pi-reviewer',
-              roleName: 'Quest Reviewer (pi)',
-              modelVendor: 'Pi (Multi-Model)',
+              roleName: 'Pi',
+              modelVendor: 'Pi',
               verdict: 'approve',
               summary: '方案风险已闭环，同意进入开发实现（APPROVE）。',
               createdAt: now - 180_000,
@@ -405,7 +405,7 @@ export class QuestStore {
         authorName: 'Antigravity',
         kind: 'agent',
         content:
-          'AI 交付工作总结：\n1. 需求核对：100% 覆盖上游 #101 锁定的 Spec 清单；\n2. 架构要点：采纳跨模型审稿意见，改用背压流式写入控制峰值内存；\n3. 质量背书：24 项自动化测试全部通过，Quest Reviewer Bot 已审核 MR !52 且零阻塞项。',
+          'AI 交付工作总结：\n1. 需求核对：100% 覆盖上游 #101 锁定的 Spec 清单；\n2. 架构要点：采纳跨模型审稿意见，改用背压流式写入控制峰值内存；\n3. 质量背书：24 项自动化测试全部通过，Pi 已审核 MR !52 且零阻塞项。',
         createdAt: now - 90_000,
       },
       {

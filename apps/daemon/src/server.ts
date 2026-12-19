@@ -3,7 +3,9 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
+  AgentModelOption,
   AgentRole,
+  AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
   ChannelMessage,
@@ -18,6 +20,7 @@ import type {
   SpawnTaskInput,
   StartConsensusInput,
   TaskParticipant,
+  UpdateSessionConfigInput,
   UpdateTaskStatusInput,
 } from '@quest/protocol';
 import { ChannelBridgeRegistry } from './channel/bridge.js';
@@ -117,6 +120,44 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const liveHandles = new Map<string, LiveAgentHandle>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const sockets = new Set<WebSocket>();
+  const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+  const roleModelsCache = new Map<string, { models: AgentModelOption[]; fetchedAt: number }>();
+  const roleModelsInFlight = new Map<string, Promise<AgentModelOption[]>>();
+
+  const getRoleModels = async (role: AgentRole, refresh = false): Promise<AgentRoleModelsResponse> => {
+    const runtime = runtimes[role.runtimeKind];
+    if (!runtime?.listModels) {
+      return { roleId: role.id, runtimeKind: role.runtimeKind, models: [] };
+    }
+    const cached = roleModelsCache.get(role.id);
+    let models: AgentModelOption[];
+    if (!refresh && cached && Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS) {
+      models = cached.models;
+    } else {
+      let pending = roleModelsInFlight.get(role.id);
+      if (!pending) {
+        pending = runtime
+          .listModels(role, process.cwd())
+          .then((list) => {
+            roleModelsCache.set(role.id, { models: list, fetchedAt: Date.now() });
+            return list;
+          })
+          .finally(() => {
+            roleModelsInFlight.delete(role.id);
+          });
+        roleModelsInFlight.set(role.id, pending);
+      }
+      models = await pending;
+    }
+    const defaultModel = models.find((m) => m.isDefault) ?? models[0];
+    return {
+      roleId: role.id,
+      runtimeKind: role.runtimeKind,
+      models,
+      defaultModelId: defaultModel?.id,
+      defaultReasoningEffort: defaultModel?.defaultReasoningEffort,
+    };
+  };
 
   const broadcast = (event: QuestEvent): void => {
     const raw = JSON.stringify(event);
@@ -165,6 +206,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
     const existingHandle = liveHandles.get(key);
     if (existingHandle && (existingHandle.isAlive?.() ?? true)) {
+      await existingHandle.setModelConfig?.({
+        model: session.model,
+        reasoningEffort: session.reasoningEffort,
+      });
       return { session, handle: existingHandle };
     }
     if (existingHandle) {
@@ -265,11 +310,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
         });
       },
-    }, session.externalSessionId);
+    }, session.externalSessionId, {
+      model: session.model,
+      reasoningEffort: session.reasoningEffort,
+    });
 
     const wrappedHandle: LiveAgentHandle = {
       interrupt: handle.interrupt?.bind(handle),
       steer: handle.steer?.bind(handle),
+      setModelConfig: handle.setModelConfig?.bind(handle),
       isAlive: handle.isAlive?.bind(handle),
       async sendTurn(prompt: string): Promise<string> {
         activeStreamingMsgId = null;
@@ -317,6 +366,20 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
       if (req.method === 'GET' && pathname === '/api/snapshot') {
         sendJson(res, 200, buildSnapshot());
+        return;
+      }
+
+      const roleModelsMatch = pathname.match(/^\/api\/roles\/([^/]+)\/models$/);
+      if (req.method === 'GET' && roleModelsMatch) {
+        const roleId = decodeURIComponent(roleModelsMatch[1]);
+        const role = store.getRole(roleId);
+        if (!role) {
+          sendJson(res, 404, { error: 'role_not_found' });
+          return;
+        }
+        const refresh = url.searchParams.get('refresh') === '1';
+        const catalog = await getRoleModels(role, refresh);
+        sendJson(res, 200, catalog);
         return;
       }
 
@@ -369,6 +432,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             roleId: role.id,
             roleName: role.name,
             runtimeKind: role.runtimeKind,
+            ...(body.model ? { model: body.model } : {}),
+            ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}),
             status: 'idle',
             updatedAt: Date.now(),
           };
@@ -447,6 +512,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             roleId: role.id,
             roleName: role.name,
             runtimeKind: role.runtimeKind,
+            ...(body.model ? { model: body.model } : {}),
+            ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}),
             status: 'idle',
             updatedAt: Date.now(),
           };
@@ -576,6 +643,54 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      const sessionConfigMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/session-config$/);
+      if (req.method === 'PATCH' && sessionConfigMatch) {
+        const taskId = decodeURIComponent(sessionConfigMatch[1]);
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        const body = await readJsonBody<UpdateSessionConfigInput>(req);
+        if (!body.roleId) {
+          sendJson(res, 400, { error: 'roleId is required' });
+          return;
+        }
+        const role = store.getRole(body.roleId);
+        if (!role) {
+          sendJson(res, 404, { error: 'role_not_found' });
+          return;
+        }
+        let session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+        if (!session) {
+          session = {
+            id: `sess-${randomUUID().slice(0, 8)}`,
+            taskId,
+            roleId: role.id,
+            roleName: role.name,
+            runtimeKind: role.runtimeKind,
+            status: 'idle',
+            updatedAt: Date.now(),
+          };
+        }
+        if ('model' in body) {
+          session.model = body.model?.trim() || undefined;
+        }
+        if ('reasoningEffort' in body) {
+          session.reasoningEffort = body.reasoningEffort?.trim() || undefined;
+        }
+        const handle = liveHandles.get(`${taskId}:${role.id}`);
+        if (handle && (handle.isAlive?.() ?? true)) {
+          await handle.setModelConfig?.({
+            model: session.model,
+            reasoningEffort: session.reasoningEffort,
+          });
+        }
+        broadcast(store.upsertSession(session));
+        sendJson(res, 200, session);
+        return;
+      }
+
       const interruptMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/interrupt$/);
       if (req.method === 'POST' && interruptMatch) {
         const taskId = decodeURIComponent(interruptMatch[1]);
@@ -627,6 +742,28 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const targetRoleId = body.targetRoleId ?? existingSession?.roleId ?? 'role-demo-bot';
         const key = `${taskId}:${targetRoleId}`;
         const isCodex = store.getRole(targetRoleId)?.runtimeKind === 'codex';
+        if (body.model !== undefined || body.reasoningEffort !== undefined) {
+          const targetRole = store.getRole(targetRoleId);
+          if (targetRole) {
+            let targetSession = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
+            if (!targetSession) {
+              targetSession = {
+                id: `sess-${randomUUID().slice(0, 8)}`,
+                taskId,
+                roleId: targetRole.id,
+                roleName: targetRole.name,
+                runtimeKind: targetRole.runtimeKind,
+                status: 'idle',
+                updatedAt: Date.now(),
+              };
+            }
+            if (body.model !== undefined) targetSession.model = body.model.trim() || undefined;
+            if (body.reasoningEffort !== undefined) {
+              targetSession.reasoningEffort = body.reasoningEffort.trim() || undefined;
+            }
+            broadcast(store.upsertSession(targetSession));
+          }
+        }
         if (body.steerTurnId) {
           const handle = liveHandles.get(key);
           if (!handle?.steer) return sendJson(res, 409, { error: 'no_active_turn' });

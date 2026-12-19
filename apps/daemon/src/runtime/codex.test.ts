@@ -138,3 +138,84 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(handle.isAlive?.(), false);
 });
+
+test('Codex lists models and applies model and reasoning effort on start and switch', { timeout: 5000 }, async t => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: true });
+  t.after(() => store.close());
+  const role = store.getRole('role-codex')!;
+  const script = `
+const send = data => console.log(JSON.stringify(data));
+let turn = 0;
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: {} });
+  if (method === 'model/list') {
+    send({
+      id,
+      result: {
+        data: [
+          {
+            id: 'gpt-6.3-astra',
+            model: 'gpt-6.3-astra',
+            displayName: 'GPT-6.3-Astra',
+            isDefault: true,
+            hidden: false,
+            defaultReasoningEffort: 'low',
+            supportedReasoningEfforts: [
+              { reasoningEffort: 'low', description: 'Fast' },
+              { reasoningEffort: 'high', description: 'Deep' },
+            ],
+          },
+          {
+            id: 'hidden-model',
+            displayName: 'Hidden',
+            hidden: true,
+          },
+        ],
+      },
+    });
+  }
+  if (method === 'thread/start') {
+    send({ id, result: { thread: { id: 'thread-m-' + (params.model || 'default') } } });
+  }
+  if (method === 'turn/start') {
+    const tid = 'turn-' + (++turn);
+    send({ id, result: { turn: { id: tid } } });
+    send({ method: 'turn/started', params: { threadId: params.threadId, turn: { id: tid } } });
+    send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: params.threadId, turnId: tid, delta: (params.model || 'default') + '/' + (params.effort || 'default') },
+    });
+    send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: tid, status: 'completed' } } });
+  }
+});
+`;
+  const testRole = { ...role, command: process.execPath, args: ['-e', script] };
+  const runtime = new CodexRuntime();
+  const models = await runtime.listModels(testRole);
+  assert.equal(models.length, 1);
+  assert.equal(models[0].id, 'gpt-6.3-astra');
+  assert.deepEqual(
+    models[0].supportedReasoningEfforts?.map((e) => e.id),
+    ['low', 'high'],
+  );
+
+  const handle = await runtime.start(
+    store.getTask('task-101')!,
+    testRole,
+    {
+      onStatus: () => {},
+      onDelta: () => {},
+      onExternalSessionId: () => {},
+      onProcess: () => {},
+      onApprovalRequest: async () => false,
+    },
+    undefined,
+    { model: 'gpt-6.3-astra', reasoningEffort: 'high' },
+  );
+  t.after(() => handle.stop());
+  assert.equal(await handle.sendTurn('first'), 'gpt-6.3-astra/high');
+  await handle.setModelConfig?.({ model: 'gpt-6.2-sol', reasoningEffort: 'medium' });
+  assert.equal(await handle.sendTurn('second'), 'gpt-6.2-sol/medium');
+});

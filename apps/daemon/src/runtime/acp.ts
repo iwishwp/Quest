@@ -1,8 +1,82 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
-import type { AgentRole, Task } from '@quest/protocol';
-import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './types.js';
+import type { AgentModelOption, AgentReasoningEffortOption, AgentRole, Task } from '@quest/protocol';
+import type { AgentCallbacks, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+
+interface AcpConfigOptionValue {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+interface AcpConfigOption {
+  id: string;
+  name?: string;
+  category?: string;
+  type?: string;
+  currentValue?: string;
+  options?: AcpConfigOptionValue[];
+}
+
+interface AcpSessionNewResult {
+  sessionId?: string;
+  models?: {
+    currentModelId?: string;
+    availableModels?: Array<{ modelId: string; name?: string }>;
+  };
+  configOptions?: AcpConfigOption[];
+}
+
+function parseAcpModels(result: AcpSessionNewResult): AgentModelOption[] {
+  const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
+  const modelOpt = configOptions.find((c) => c.category === 'model' || c.id === 'model');
+  const effortOpt = configOptions.find((c) => c.category === 'thought_level' || c.id === 'thought_level');
+  const availableVariants = result.models?.availableModels ?? [];
+
+  if (modelOpt?.options?.length) {
+    const allEfforts: AgentReasoningEffortOption[] = (effortOpt?.options ?? []).map((o) => ({
+      id: o.value,
+      label: o.name || o.value,
+      description: o.description,
+    }));
+    const defaultEffort = effortOpt?.currentValue;
+
+    return modelOpt.options.map((opt) => {
+      let supportedEfforts = allEfforts;
+      if (availableVariants.length > 0 && allEfforts.length > 0) {
+        const prefix = `${opt.value}-`;
+        const matched = allEfforts.filter((e) =>
+          availableVariants.some((v) => v.modelId === `${prefix}${e.id}`),
+        );
+        const exactOnly = availableVariants.some((v) => v.modelId === opt.value);
+        if (matched.length > 0) {
+          supportedEfforts = matched;
+        } else if (exactOnly) {
+          supportedEfforts = [];
+        }
+      }
+      const modelDefaultEffort =
+        defaultEffort && supportedEfforts.some((e) => e.id === defaultEffort)
+          ? defaultEffort
+          : supportedEfforts[0]?.id;
+      return {
+        id: opt.value,
+        displayName: opt.name || opt.value,
+        description: opt.description,
+        isDefault: opt.value === modelOpt.currentValue,
+        defaultReasoningEffort: modelDefaultEffort,
+        supportedReasoningEfforts: supportedEfforts,
+      };
+    });
+  }
+
+  return availableVariants.map((m) => ({
+    id: m.modelId,
+    displayName: m.name || m.modelId,
+    isDefault: m.modelId === result.models?.currentModelId,
+  }));
+}
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -20,7 +94,13 @@ interface JsonRpcRequest {
 export class AcpAgentRuntime implements AgentRuntime {
   readonly kind = 'acp' as const;
 
-  async start(task: Task, role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+  async start(
+    task: Task,
+    role: AgentRole,
+    callbacks: AgentCallbacks,
+    _threadId?: string,
+    modelConfig?: AgentModelConfig,
+  ): Promise<LiveAgentHandle> {
     const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
     const child = spawn(role.command, role.args, {
       cwd,
@@ -38,9 +118,35 @@ export class AcpAgentRuntime implements AgentRuntime {
       },
     });
 
-    const handle = new AcpProcessHandle(child, cwd, callbacks);
-    await handle.initialize();
-    return handle;
+    const handle = new AcpProcessHandle(child, cwd, callbacks, modelConfig);
+    try {
+      await handle.initialize();
+      return handle;
+    } catch (error) {
+      handle.stop();
+      throw error;
+    }
+  }
+
+  async listModels(role: AgentRole, cwd?: string): Promise<AgentModelOption[]> {
+    const workdir = cwd && !cwd.startsWith('~') ? cwd : process.cwd();
+    const child = spawn(role.command, role.args, {
+      cwd: workdir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const noopCb: AgentCallbacks = {
+      onStatus: () => {},
+      onDelta: () => {},
+      onProcess: () => {},
+      onApprovalRequest: async () => false,
+      onExternalSessionId: () => {},
+    };
+    const handle = new AcpProcessHandle(child, workdir, noopCb);
+    try {
+      return await handle.fetchModels();
+    } finally {
+      handle.stop();
+    }
   }
 }
 
@@ -48,6 +154,11 @@ class AcpProcessHandle implements LiveAgentHandle {
   private nextId = 1;
   private sessionId: string | null = null;
   private turnBuffer = '';
+  private closed = false;
+  private busy = false;
+  private configOptions: AcpConfigOption[] = [];
+  private desiredConfig: AgentModelConfig;
+  private configDirty = false;
   private readonly pending = new Map<
     number,
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
@@ -57,7 +168,13 @@ class AcpProcessHandle implements LiveAgentHandle {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly cwd: string,
     private readonly callbacks: AgentCallbacks,
+    modelConfig?: AgentModelConfig,
   ) {
+    this.desiredConfig = {
+      model: modelConfig?.model || undefined,
+      reasoningEffort: modelConfig?.reasoningEffort || undefined,
+    };
+    child.stderr.resume();
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
       const trimmed = line.trim();
@@ -71,11 +188,32 @@ class AcpProcessHandle implements LiveAgentHandle {
     });
 
     child.on('exit', (code, signal) => {
+      this.closed = true;
       const err = new Error(`ACP process exited (code=${code}, signal=${signal})`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
       this.callbacks.onStatus(code === 0 ? 'done' : 'error', err.message);
     });
+  }
+
+  isAlive(): boolean {
+    return !this.closed && this.child.exitCode === null && !this.child.signalCode && this.child.stdin.writable;
+  }
+
+  async fetchModels(): Promise<AgentModelOption[]> {
+    await this.rpc('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: { name: 'quest-daemon', version: '0.1.0' },
+    });
+    const created = (await this.rpc('session/new', {
+      cwd: this.cwd,
+      mcpServers: [],
+    })) as AcpSessionNewResult;
+    return parseAcpModels(created ?? {});
   }
 
   async initialize(): Promise<void> {
@@ -92,18 +230,76 @@ class AcpProcessHandle implements LiveAgentHandle {
     const created = (await this.rpc('session/new', {
       cwd: this.cwd,
       mcpServers: [],
-    })) as { sessionId?: string };
+    })) as AcpSessionNewResult;
 
     if (!created?.sessionId) {
       throw new Error('ACP session/new did not return a sessionId');
     }
     this.sessionId = created.sessionId;
+    this.configOptions = Array.isArray(created.configOptions) ? created.configOptions : [];
+    await this.applyDesiredConfig();
     this.callbacks.onExternalSessionId(created.sessionId);
     this.callbacks.onStatus('idle', 'ACP 会话已就绪');
   }
 
+  async setModelConfig(config: AgentModelConfig): Promise<void> {
+    this.desiredConfig = {
+      model: config.model || undefined,
+      reasoningEffort: config.reasoningEffort || undefined,
+    };
+    this.configDirty = true;
+    if (!this.busy && this.sessionId) {
+      await this.applyDesiredConfig();
+    }
+  }
+
+  private async applyDesiredConfig(): Promise<void> {
+    if (!this.sessionId) return;
+    this.configDirty = false;
+    const hasConfigOptions = this.configOptions.length > 0;
+    if (this.desiredConfig.model) {
+      const modelOpt = this.configOptions.find((c) => c.category === 'model' || c.id === 'model');
+      if (modelOpt && modelOpt.currentValue !== this.desiredConfig.model) {
+        const res = (await this.rpc('session/set_config_option', {
+          sessionId: this.sessionId,
+          configId: modelOpt.id,
+          value: this.desiredConfig.model,
+        })) as { configOptions?: AcpConfigOption[] } | undefined;
+        if (Array.isArray(res?.configOptions)) {
+          this.configOptions = res.configOptions;
+        }
+      } else if (!hasConfigOptions) {
+        await this.rpc('session/set_model', {
+          sessionId: this.sessionId,
+          modelId: this.desiredConfig.model,
+        });
+      }
+    }
+
+    if (this.desiredConfig.reasoningEffort) {
+      const effortOpt = this.configOptions.find(
+        (c) => c.category === 'thought_level' || c.id === 'thought_level',
+      );
+      const valid = effortOpt?.options?.some((o) => o.value === this.desiredConfig.reasoningEffort);
+      if (effortOpt && valid && effortOpt.currentValue !== this.desiredConfig.reasoningEffort) {
+        const res = (await this.rpc('session/set_config_option', {
+          sessionId: this.sessionId,
+          configId: effortOpt.id,
+          value: this.desiredConfig.reasoningEffort,
+        })) as { configOptions?: AcpConfigOption[] } | undefined;
+        if (Array.isArray(res?.configOptions)) {
+          this.configOptions = res.configOptions;
+        }
+      }
+    }
+  }
+
   async sendTurn(prompt: string): Promise<string> {
     if (!this.sessionId) throw new Error('ACP session not initialized');
+    if (this.configDirty) {
+      await this.applyDesiredConfig();
+    }
+    this.busy = true;
     this.turnBuffer = '';
     this.callbacks.onStatus('working', '思考与执行中…');
     try {
@@ -116,10 +312,14 @@ class AcpProcessHandle implements LiveAgentHandle {
     } catch (err) {
       this.callbacks.onStatus('error', err instanceof Error ? err.message : String(err));
       throw err;
+    } finally {
+      this.busy = false;
     }
   }
 
   stop(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.child.kill('SIGTERM');
   }
 

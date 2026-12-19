@@ -1,4 +1,6 @@
 import type {
+  AgentRoleModelsResponse,
+  AgentSession,
   ApproveMergeMrInput,
   ChannelMessage,
   CreateDraftMrInput,
@@ -17,6 +19,7 @@ import type {
   StartConsensusInput,
   Task,
   TaskLink,
+  UpdateSessionConfigInput,
   UpdateTaskStatusInput,
   WorkItemRef,
 } from '@quest/protocol';
@@ -98,6 +101,22 @@ export class QuestClient {
     const snap = await this.request<Snapshot>('GET', '/api/snapshot');
     if (snap.seq > this.lastSeq) this.lastSeq = snap.seq;
     return snap;
+  }
+
+  async getRoleModels(roleId: string, refresh = false): Promise<AgentRoleModelsResponse> {
+    const suffix = refresh ? '?refresh=1' : '';
+    return this.request<AgentRoleModelsResponse>(
+      'GET',
+      `/api/roles/${encodeURIComponent(roleId)}/models${suffix}`,
+    );
+  }
+
+  async updateSessionConfig(taskId: string, input: UpdateSessionConfigInput): Promise<AgentSession> {
+    return this.request<AgentSession>(
+      'PATCH',
+      `/api/tasks/${encodeURIComponent(taskId)}/session-config`,
+      input,
+    );
   }
 
   async createTask(input: Omit<CreateTaskInput, 'clientMsgId'> & { clientMsgId?: string }): Promise<Task> {

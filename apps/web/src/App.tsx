@@ -1,6 +1,7 @@
 import { QuestClient, type ConnectionState } from '@quest/client';
 import type {
   AgentRole,
+  AgentRoleModelsResponse,
   AgentSession,
   ChannelBridgeInfo,
   ChannelMessage,
@@ -11,6 +12,9 @@ import type {
 } from '@quest/protocol';
 import {
   Blocks,
+  Bot,
+  Brain,
+  Cpu,
   GitPullRequest,
   Kanban,
   MessageSquare,
@@ -22,6 +26,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CompactSelect } from './components/CompactSelect';
 import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
@@ -51,9 +56,40 @@ export function App() {
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newRoleId, setNewRoleId] = useState('role-demo-bot');
+  const [newModel, setNewModel] = useState('');
+  const [newReasoningEffort, setNewReasoningEffort] = useState('');
+  const [modelsByRole, setModelsByRole] = useState<Record<string, AgentRoleModelsResponse>>({});
+  const [loadingModelsByRole, setLoadingModelsByRole] = useState<Record<string, boolean>>({});
+  const [modelErrorByRole, setModelErrorByRole] = useState<Record<string, string>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const clientRef = useRef<QuestClient | null>(null);
+  const modelsLoadedRef = useRef<Set<string>>(new Set());
+
+  const loadRoleModels = useCallback(async (roleId: string, refresh = false) => {
+    if (!roleId || !clientRef.current) return;
+    if (!refresh && modelsLoadedRef.current.has(roleId)) return;
+    modelsLoadedRef.current.add(roleId);
+    setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: true }));
+    setModelErrorByRole((prev) => {
+      if (!(roleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roleId];
+      return next;
+    });
+    try {
+      const catalog = await clientRef.current.getRoleModels(roleId, refresh);
+      setModelsByRole((prev) => ({ ...prev, [roleId]: catalog }));
+    } catch (err) {
+      modelsLoadedRef.current.delete(roleId);
+      setModelErrorByRole((prev) => ({
+        ...prev,
+        [roleId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: false }));
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -185,6 +221,12 @@ export function App() {
     };
   }, [applyEvent]);
 
+  useEffect(() => {
+    if (showNewModal && newRoleId) {
+      void loadRoleModels(newRoleId);
+    }
+  }, [showNewModal, newRoleId, loadRoleModels]);
+
   const handleCreateTask = async () => {
     if (!clientRef.current || !newTitle.trim()) return;
     const created = await clientRef.current.createTask({
@@ -192,13 +234,29 @@ export function App() {
       title: newTitle.trim(),
       description: newDesc.trim(),
       roleId: newRoleId,
+      ...(newModel ? { model: newModel } : {}),
+      ...(newReasoningEffort ? { reasoningEffort: newReasoningEffort } : {}),
     });
     setNewTitle('');
     setNewDesc('');
     setNewTags(['需求']);
+    setNewModel('');
+    setNewReasoningEffort('');
     setShowNewModal(false);
     setActiveTaskId(created.id);
   };
+
+  const newRole = roles.find((r) => r.id === newRoleId);
+  const newRoleCatalog = modelsByRole[newRoleId];
+  const newRoleModels = newRoleCatalog?.models ?? [];
+  const defaultNewModel = newRoleModels.find((m) => m.isDefault) ?? newRoleModels[0];
+  const effectiveNewModel =
+    newRoleModels.find((m) => m.id === newModel) ?? defaultNewModel;
+  const newRoleEfforts = effectiveNewModel?.supportedReasoningEfforts ?? [];
+  const effectiveNewEffort =
+    newRoleEfforts.find((ef) => ef.id === newReasoningEffort) ??
+    newRoleEfforts.find((ef) => ef.id === effectiveNewModel?.defaultReasoningEffort) ??
+    newRoleEfforts[0];
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
 
@@ -407,6 +465,14 @@ export function App() {
                 links={links}
                 roles={roles}
                 sessions={sessions.filter((s) => s.taskId === activeTask.id)}
+                modelsByRole={modelsByRole}
+                loadingModelsByRole={loadingModelsByRole}
+                modelErrorByRole={modelErrorByRole}
+                onLoadRoleModels={loadRoleModels}
+                onUpdateSessionConfig={async (roleId, config) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.updateSessionConfig(activeTask.id, { roleId, ...config });
+                }}
                 messages={messagesByTask[activeTask.id] ?? []}
                 streamingText={streamingByTask[activeTask.id]?.text ?? ''}
                 onCollapse={() => setActiveTaskId(null)}
@@ -502,18 +568,98 @@ export function App() {
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">指派 Bot 角色</label>
-              <select
+              <CompactSelect
+                ariaLabel="新任务角色"
+                variant="field"
+                placement="bottom"
+                menuMinWidth="w-full"
+                icon={<Bot className="w-3.5 h-3.5" />}
                 value={newRoleId}
-                onChange={(e) => setNewRoleId(e.target.value)}
-                className="border border-divider rounded-md px-3 py-1.5 text-sm bg-surface-bg text-content-primary focus:outline-none"
-              >
-                {roles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name} ({r.runtimeKind})
-                  </option>
-                ))}
-              </select>
+                displayLabel={newRole?.name ?? newRoleId}
+                options={roles.map((r) => ({
+                  value: r.id,
+                  label: r.name,
+                  badge: r.runtimeKind,
+                }))}
+                onChange={(nextRoleId) => {
+                  setNewRoleId(nextRoleId);
+                  setNewModel('');
+                  setNewReasoningEffort('');
+                }}
+              />
             </div>
+            {loadingModelsByRole[newRoleId] && newRoleModels.length === 0 ? (
+              <div className="text-xs text-content-tertiary">正在加载模型列表…</div>
+            ) : newRoleModels.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs text-content-secondary">模型</label>
+                  <CompactSelect
+                    ariaLabel="新任务模型"
+                    variant="field"
+                    placement="bottom"
+                    menuMinWidth="w-full"
+                    icon={<Cpu className="w-3.5 h-3.5" />}
+                    value={newModel}
+                    displayLabel={effectiveNewModel?.displayName ?? '默认'}
+                    options={[
+                      {
+                        value: '',
+                        label: '跟随默认',
+                        badge: defaultNewModel?.displayName,
+                      },
+                      ...newRoleModels.map((m) => ({
+                        value: m.id,
+                        label: m.displayName,
+                        badge: m.isDefault ? '默认' : undefined,
+                      })),
+                    ]}
+                    onChange={(nextModelId) => {
+                      setNewModel(nextModelId);
+                      const nextModelObj =
+                        newRoleModels.find((m) => m.id === nextModelId) ??
+                        newRoleModels.find((m) => m.isDefault) ??
+                        newRoleModels[0];
+                      const supported = nextModelObj?.supportedReasoningEfforts ?? [];
+                      if (newReasoningEffort && !supported.some((ef) => ef.id === newReasoningEffort)) {
+                        setNewReasoningEffort('');
+                      }
+                    }}
+                  />
+                </div>
+                {newRoleEfforts.length > 0 ? (
+                  <div className="flex flex-col gap-1">
+                    <label className="text-xs text-content-secondary">思考档位</label>
+                    <CompactSelect
+                      ariaLabel="新任务思考档位"
+                      variant="field"
+                      placement="bottom"
+                      menuMinWidth="w-full"
+                      icon={<Brain className="w-3.5 h-3.5" />}
+                      value={newReasoningEffort}
+                      displayLabel={effectiveNewEffort?.label ?? '默认'}
+                      options={[
+                        {
+                          value: '',
+                          label: '跟随默认',
+                          badge: newRoleEfforts.find((ef) => ef.id === effectiveNewModel?.defaultReasoningEffort)?.label,
+                        },
+                        ...newRoleEfforts.map((ef) => ({
+                          value: ef.id,
+                          label: ef.label,
+                          description: ef.description,
+                        })),
+                      ]}
+                      onChange={(nextEffort) => setNewReasoningEffort(nextEffort)}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : modelErrorByRole[newRoleId] ? (
+              <div className="text-[11px] text-content-tertiary">
+                模型列表加载失败，将使用默认模型（{modelErrorByRole[newRoleId]}）
+              </div>
+            ) : null}
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"

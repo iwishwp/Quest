@@ -412,3 +412,119 @@ test('Codex AgentSession lifecycle: interrupt, idle handle recovery, startup fai
     store.close();
   }
 });
+
+test('Role model catalog, task creation with model/effort, and live session-config switching', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  let listCalls = 0;
+  const seenConfigs: Array<{ phase: string; model?: string; reasoningEffort?: string }> = [];
+
+  const fakeCodexRuntime: AgentRuntime = {
+    kind: 'codex',
+    async listModels() {
+      listCalls += 1;
+      return [
+        {
+          id: 'gpt-6.3-astra',
+          displayName: 'GPT-6.3-Astra',
+          isDefault: true,
+          defaultReasoningEffort: 'low',
+          supportedReasoningEfforts: [
+            { id: 'low', label: 'Low' },
+            { id: 'high', label: 'High' },
+          ],
+        },
+        {
+          id: 'gpt-6.2-sol',
+          displayName: 'GPT-6.2-Sol',
+          isDefault: false,
+          defaultReasoningEffort: 'medium',
+          supportedReasoningEfforts: [{ id: 'medium', label: 'Medium' }],
+        },
+      ];
+    },
+    async start(_task, _role, callbacks, _threadId, modelConfig): Promise<LiveAgentHandle> {
+      let current = { ...modelConfig };
+      seenConfigs.push({ phase: 'start', ...current });
+      return {
+        isAlive: () => true,
+        async setModelConfig(next) {
+          current = { ...next };
+          seenConfigs.push({ phase: 'set', ...current });
+        },
+        async sendTurn(prompt: string) {
+          callbacks.onStatus('working', 'running', 't1');
+          const out = `${prompt} [${current.model ?? 'default'}/${current.reasoningEffort ?? 'default'}]`;
+          callbacks.onDelta(out);
+          callbacks.onStatus('idle');
+          return out;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { codex: fakeCodexRuntime },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, wsUrl: daemon.wsUrl, token: daemon.token });
+
+    // 1. Model catalog is cached unless refresh=true
+    const cat1 = await client.getRoleModels('role-codex');
+    const cat2 = await client.getRoleModels('role-codex');
+    assert.equal(cat1.models.length, 2);
+    assert.equal(cat1.defaultModelId, 'gpt-6.3-astra');
+    assert.equal(listCalls, 1);
+    assert.equal(cat2.models.length, 2);
+    await client.getRoleModels('role-codex', true);
+    assert.equal(listCalls, 2);
+
+    // 2. Create Task A with explicit model + reasoningEffort, Task B with default
+    const taskA = await client.createTask({
+      title: 'Model Task A',
+      description: 'Test model selection',
+      roleId: 'role-codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+    });
+    const taskB = await client.createTask({
+      title: 'Model Task B',
+      description: 'Default config task',
+      roleId: 'role-codex',
+    });
+
+    await client.sendMessage(taskA.id, { content: 'turn1', targetRoleId: 'role-codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      store.getTaskMessages(taskA.id).some((m) => m.kind === 'agent' && m.content === 'turn1 [gpt-6.3-astra/high]'),
+    );
+
+    // 3. Switch model & reasoningEffort in Task A live via PATCH session-config
+    const updatedSession = await client.updateSessionConfig(taskA.id, {
+      roleId: 'role-codex',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'medium',
+    });
+    assert.equal(updatedSession.model, 'gpt-6.2-sol');
+    assert.equal(updatedSession.reasoningEffort, 'medium');
+
+    // Task B must remain untouched
+    const sessB = store.getTaskSessions(taskB.id).find((s) => s.roleId === 'role-codex');
+    assert.equal(sessB?.model, undefined);
+    assert.equal(sessB?.reasoningEffort, undefined);
+
+    await client.sendMessage(taskA.id, { content: 'turn2', targetRoleId: 'role-codex' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      store.getTaskMessages(taskA.id).some((m) => m.kind === 'agent' && m.content === 'turn2 [gpt-6.2-sol/medium]'),
+    );
+    assert.ok(seenConfigs.some((c) => c.phase === 'set' && c.model === 'gpt-6.2-sol' && c.reasoningEffort === 'medium'));
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

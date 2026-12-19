@@ -1,11 +1,23 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import type { AgentRole, Task } from '@quest/protocol';
-import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './types.js';
+import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
+import type { AgentCallbacks, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+
+interface CodexModelEntry {
+  id: string;
+  model?: string;
+  displayName?: string;
+  description?: string;
+  hidden?: boolean;
+  isDefault?: boolean;
+  defaultReasoningEffort?: string;
+  supportedReasoningEfforts?: Array<{ reasoningEffort: string; description?: string }>;
+}
 
 interface RpcResult {
   thread?: { id: string };
   turn?: { id: string };
+  data?: CodexModelEntry[];
 }
 
 interface Envelope {
@@ -26,16 +38,34 @@ interface Envelope {
   };
 }
 
+const EFFORT_LABELS: Record<string, string> = {
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+  ultra: 'Ultra',
+  persistent: 'Persistent',
+};
+
 const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
 
 export class CodexRuntime implements AgentRuntime {
   readonly kind = 'codex' as const;
 
-  async start(task: Task, role: AgentRole, callbacks: AgentCallbacks, threadId?: string) {
+  async start(
+    task: Task,
+    role: AgentRole,
+    callbacks: AgentCallbacks,
+    threadId?: string,
+    modelConfig?: AgentModelConfig,
+  ) {
     const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
     if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
     const child = spawn(role.command, role.args, { cwd, stdio: 'pipe' });
-    const handle = new CodexHandle(child, callbacks);
+    const handle = new CodexHandle(child, callbacks, modelConfig);
     try {
       await handle.connect(cwd, threadId);
       return handle;
@@ -44,11 +74,31 @@ export class CodexRuntime implements AgentRuntime {
       throw error;
     }
   }
+
+  async listModels(role: AgentRole, cwd?: string): Promise<AgentModelOption[]> {
+    const workdir = cwd && !cwd.startsWith('~') ? cwd : process.cwd();
+    const child = spawn(role.command, role.args, { cwd: workdir, stdio: 'pipe' });
+    const noopCb: AgentCallbacks = {
+      onStatus: () => {},
+      onDelta: () => {},
+      onProcess: () => {},
+      onApprovalRequest: async () => false,
+      onExternalSessionId: () => {},
+    };
+    const handle = new CodexHandle(child, noopCb);
+    try {
+      return await handle.fetchModels();
+    } finally {
+      handle.stop();
+    }
+  }
 }
 
 class CodexHandle implements LiveAgentHandle {
   private seq = 0;
   private threadId = '';
+  private model?: string;
+  private reasoningEffort?: string;
   private closed = false;
   private stderrTail = '';
   private pending = new Map<number, {
@@ -62,7 +112,13 @@ class CodexHandle implements LiveAgentHandle {
     reject: (error: Error) => void;
   };
 
-  constructor(private child: ChildProcessWithoutNullStreams, private cb: AgentCallbacks) {
+  constructor(
+    private child: ChildProcessWithoutNullStreams,
+    private cb: AgentCallbacks,
+    modelConfig?: AgentModelConfig,
+  ) {
+    this.model = modelConfig?.model || undefined;
+    this.reasoningEffort = modelConfig?.reasoningEffort || undefined;
     child.stderr.on('data', (chunk: Buffer | string) => {
       const next = this.stderrTail + String(chunk);
       this.stderrTail = next.length > 1024 ? next.slice(-1024) : next;
@@ -134,16 +190,42 @@ class CodexHandle implements LiveAgentHandle {
     });
   }
 
+  async fetchModels(): Promise<AgentModelOption[]> {
+    await this.rpc('initialize', { clientInfo: { name: 'quest', version: '0.1.0' } });
+    this.write({ method: 'initialized' });
+    const res = await this.rpc('model/list', {});
+    const entries = Array.isArray(res.data) ? res.data : [];
+    return entries
+      .filter((m) => !m.hidden)
+      .map((m) => ({
+        id: m.model || m.id,
+        displayName: m.displayName || m.model || m.id,
+        description: m.description || undefined,
+        isDefault: Boolean(m.isDefault),
+        defaultReasoningEffort: m.defaultReasoningEffort || undefined,
+        supportedReasoningEfforts: (m.supportedReasoningEfforts ?? []).map((e) => ({
+          id: e.reasoningEffort,
+          label: EFFORT_LABELS[e.reasoningEffort] ?? e.reasoningEffort,
+          description: e.description || undefined,
+        })),
+      }));
+  }
+
   async connect(cwd: string, threadId?: string) {
     await this.rpc('initialize', { clientInfo: { name: 'quest', version: '0.1.0' } });
     this.write({ method: 'initialized' });
     const result = await this.rpc(threadId ? 'thread/resume' : 'thread/start', {
       cwd, threadId, approvalPolicy: 'on-request', sandbox: 'workspace-write',
-      model: process.env.QUEST_CODEX_MODEL || undefined,
+      model: this.model || process.env.QUEST_CODEX_MODEL || undefined,
     });
     if (!result.thread?.id) throw Error('Missing Codex thread ID');
     this.threadId = result.thread.id;
     this.cb.onExternalSessionId(this.threadId);
+  }
+
+  async setModelConfig(config: AgentModelConfig): Promise<void> {
+    this.model = config.model || undefined;
+    this.reasoningEffort = config.reasoningEffort || undefined;
   }
 
   async sendTurn(prompt: string) {
@@ -153,7 +235,10 @@ class CodexHandle implements LiveAgentHandle {
       return await new Promise<string>((resolve, reject) => {
         this.active = { resolve, reject, text: '' };
         // Only turn/started confirms the turn can accept interrupts.
-        this.rpc('turn/start', { threadId: this.threadId, input: input(prompt) }).catch(reject);
+        const params: Record<string, unknown> = { threadId: this.threadId, input: input(prompt) };
+        if (this.model) params.model = this.model;
+        if (this.reasoningEffort) params.effort = this.reasoningEffort;
+        this.rpc('turn/start', params).catch(reject);
       });
     } catch (error) {
       this.active = undefined;

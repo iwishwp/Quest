@@ -41,12 +41,37 @@ export interface TaskLink {
   createdAt: number;
 }
 
+export interface AgentReasoningEffortOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface AgentModelOption {
+  id: string;
+  displayName: string;
+  description?: string;
+  isDefault?: boolean;
+  defaultReasoningEffort?: string;
+  supportedReasoningEfforts?: AgentReasoningEffortOption[];
+}
+
+export interface AgentRoleModelsResponse {
+  roleId: string;
+  runtimeKind: AgentRuntimeKind;
+  models: AgentModelOption[];
+  defaultModelId?: string;
+  defaultReasoningEffort?: string;
+}
+
 export interface AgentSession {
   id: string;
   taskId: string;
   roleId: string;
   roleName: string;
   runtimeKind: AgentRuntimeKind;
+  model?: string;
+  reasoningEffort?: string;
   activeTurnId?: string;
   externalSessionId?: string;
   status: AgentSessionStatus;
@@ -234,6 +259,8 @@ export interface CreateTaskInput {
   title: string;
   description: string;
   roleId?: string;
+  model?: string;
+  reasoningEffort?: string;
   cwd?: string;
   participants?: TaskParticipant[];
 }
@@ -244,6 +271,8 @@ export interface SpawnTaskInput {
   title: string;
   description?: string;
   roleId?: string;
+  model?: string;
+  reasoningEffort?: string;
   relation?: TaskLinkRelation;
   createWorktree?: boolean;
 }
@@ -258,7 +287,15 @@ export interface SendMessageInput {
   clientMsgId: string;
   content: string;
   targetRoleId?: string;
+  model?: string;
+  reasoningEffort?: string;
   steerTurnId?: string;
+}
+
+export interface UpdateSessionConfigInput {
+  roleId: string;
+  model?: string;
+  reasoningEffort?: string;
 }
 
 export interface ResolveApprovalInput {

@@ -122,8 +122,8 @@ export class QuestStore {
           modelVendor: 'Google',
           providerBot: {
             providerId: 'gitlab',
-            displayName: 'Antigravity',
-            gitName: 'Antigravity',
+            displayName: 'Quest Coder',
+            gitName: 'Quest Coder',
             gitEmail: 'quest-coder@noreply.local',
           },
         },
@@ -136,8 +136,8 @@ export class QuestStore {
           modelVendor: 'Pi',
           providerBot: {
             providerId: 'gitlab',
-            displayName: 'Pi',
-            gitName: 'Pi',
+            displayName: 'Quest Reviewer',
+            gitName: 'Quest Reviewer',
             gitEmail: 'quest-reviewer@noreply.local',
           },
         },

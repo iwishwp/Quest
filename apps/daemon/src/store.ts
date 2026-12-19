@@ -160,18 +160,66 @@ export class QuestStore {
     };
     this.db.prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)').run(codex.id, JSON.stringify(codex));
 
-    // Normalize legacy default role display names in existing local databases
-    const legacyNames: Record<string, { from: string[]; to: string }> = {
-      'role-agy-coder': { from: ['Quest Coder (agy)'], to: 'Antigravity' },
-      'role-pi-reviewer': { from: ['Quest Reviewer (pi)'], to: 'Pi' },
-      'role-demo-bot': { from: ['Demo Bot (本地模拟)'], to: 'Demo Bot' },
+    // Normalize legacy built-in role defaults in existing local databases without touching custom values
+    const legacyRoleDefaults: Record<
+      string,
+      {
+        names?: { from: string[]; to: string };
+        providerBot?: {
+          providerId: string;
+          gitEmail: string;
+          fromName: string;
+          toName: string;
+        };
+      }
+    > = {
+      'role-agy-coder': {
+        names: { from: ['Quest Coder (agy)'], to: 'Antigravity' },
+        providerBot: {
+          providerId: 'gitlab',
+          gitEmail: 'quest-coder@noreply.local',
+          fromName: 'Antigravity',
+          toName: 'Quest Coder',
+        },
+      },
+      'role-pi-reviewer': {
+        names: { from: ['Quest Reviewer (pi)'], to: 'Pi' },
+        providerBot: {
+          providerId: 'gitlab',
+          gitEmail: 'quest-reviewer@noreply.local',
+          fromName: 'Pi',
+          toName: 'Quest Reviewer',
+        },
+      },
+      'role-demo-bot': {
+        names: { from: ['Demo Bot (本地模拟)'], to: 'Demo Bot' },
+      },
     };
-    for (const [roleId, rule] of Object.entries(legacyNames)) {
+    for (const [roleId, rule] of Object.entries(legacyRoleDefaults)) {
       const row = this.db.prepare('SELECT json FROM roles WHERE id = ?').get(roleId) as { json: string } | undefined;
       if (!row) continue;
       const parsed = JSON.parse(row.json) as AgentRole;
-      if (rule.from.includes(parsed.name)) {
-        parsed.name = rule.to;
+      let changed = false;
+      if (rule.names && rule.names.from.includes(parsed.name)) {
+        parsed.name = rule.names.to;
+        changed = true;
+      }
+      if (
+        rule.providerBot &&
+        parsed.providerBot &&
+        parsed.providerBot.providerId === rule.providerBot.providerId &&
+        parsed.providerBot.gitEmail === rule.providerBot.gitEmail
+      ) {
+        if (parsed.providerBot.displayName === rule.providerBot.fromName) {
+          parsed.providerBot.displayName = rule.providerBot.toName;
+          changed = true;
+        }
+        if (parsed.providerBot.gitName === rule.providerBot.fromName) {
+          parsed.providerBot.gitName = rule.providerBot.toName;
+          changed = true;
+        }
+      }
+      if (changed) {
         this.db.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(parsed), roleId);
       }
     }

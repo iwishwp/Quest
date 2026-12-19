@@ -165,6 +165,7 @@ export class QuestStore {
       string,
       {
         names?: { from: string[]; to: string };
+        modelVendors?: { from: string[]; to: string };
         providerBot?: {
           providerId: string;
           gitEmail: string;
@@ -175,6 +176,7 @@ export class QuestStore {
     > = {
       'role-agy-coder': {
         names: { from: ['Quest Coder (agy)'], to: 'Antigravity' },
+        modelVendors: { from: ['Antigravity'], to: 'Google' },
         providerBot: {
           providerId: 'gitlab',
           gitEmail: 'quest-coder@noreply.local',
@@ -184,6 +186,7 @@ export class QuestStore {
       },
       'role-pi-reviewer': {
         names: { from: ['Quest Reviewer (pi)'], to: 'Pi' },
+        modelVendors: { from: ['Pi (Multi-Model)'], to: 'Pi' },
         providerBot: {
           providerId: 'gitlab',
           gitEmail: 'quest-reviewer@noreply.local',
@@ -202,6 +205,10 @@ export class QuestStore {
       let changed = false;
       if (rule.names && rule.names.from.includes(parsed.name)) {
         parsed.name = rule.names.to;
+        changed = true;
+      }
+      if (rule.modelVendors && parsed.modelVendor && rule.modelVendors.from.includes(parsed.modelVendor)) {
+        parsed.modelVendor = rule.modelVendors.to;
         changed = true;
       }
       if (

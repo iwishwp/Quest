@@ -548,17 +548,19 @@ test('Role model catalog, task creation with model/effort, and live session-conf
   }
 });
 
-test('Fresh and upgraded SQLite stores normalize native agent names while preserving Git bot identities and history', () => {
+test('Fresh and upgraded SQLite stores normalize native agent defaults while protecting custom configs and history', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-store-upgrade-'));
   try {
-    // 1. Fresh DB uses native agent names in demo seed and keeps original Git bot identities
+    // 1. Fresh DB uses native agent names, Google/Pi vendors, and original Git bot identities
     const freshStore = new QuestStore({ dbPath: path.join(tmpRoot, 'fresh.sqlite'), seedDemo: true });
     const freshAgy = freshStore.getRole('role-agy-coder');
     const freshPi = freshStore.getRole('role-pi-reviewer');
     assert.equal(freshAgy?.name, 'Antigravity');
+    assert.equal(freshAgy?.modelVendor, 'Google');
     assert.equal(freshAgy?.providerBot?.gitName, 'Quest Coder');
     assert.equal(freshAgy?.providerBot?.displayName, 'Quest Coder');
     assert.equal(freshPi?.name, 'Pi');
+    assert.equal(freshPi?.modelVendor, 'Pi');
     assert.equal(freshPi?.providerBot?.gitName, 'Quest Reviewer');
     assert.equal(freshPi?.providerBot?.displayName, 'Quest Reviewer');
 
@@ -568,36 +570,138 @@ test('Fresh and upgraded SQLite stores normalize native agent names while preser
     assert.ok(!freshT102?.steps.some((s) => s.title.includes('Quest Coder') || s.title.includes('Quest Reviewer')));
     const freshConsensus = freshStore.getTaskMessages('task-102').find((m) => m.kind === 'consensus')?.consensus;
     assert.deepEqual(
-      freshConsensus?.participants.map((p) => p.roleName),
-      ['Antigravity', 'Pi'],
+      freshConsensus?.participants.map((p) => ({ name: p.roleName, vendor: p.modelVendor })),
+      [
+        { name: 'Antigravity', vendor: 'Google' },
+        { name: 'Pi', vendor: 'Pi' },
+      ],
     );
     assert.ok(freshConsensus?.rounds.every((r) => r.roleName === 'Antigravity' || r.roleName === 'Pi'));
     freshStore.close();
 
-    // 2. Legacy DB upgraded in place updates role.name without rewriting historical records or Git bot identity
-    const legacyPath = path.join(tmpRoot, 'legacy.sqlite');
-    const seed = new QuestStore({ dbPath: legacyPath, seedDemo: true });
-    seed.close();
-
-    const db = new DatabaseSync(legacyPath);
-    const agyRow = JSON.parse((db.prepare('SELECT json FROM roles WHERE id = ?').get('role-agy-coder') as { json: string }).json);
-    agyRow.name = 'Quest Coder (agy)';
-    db.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(agyRow), 'role-agy-coder');
-    const t102Row = JSON.parse((db.prepare('SELECT json FROM tasks WHERE id = ?').get('task-102') as { json: string }).json);
-    t102Row.participants = [
+    // 2. b2b04ba legacy DB upgrade: normalizes name & modelVendor, preserves historical records, and new consensus uses Google/Pi
+    const legacyB2Path = path.join(tmpRoot, 'legacy-b2b04ba.sqlite');
+    new QuestStore({ dbPath: legacyB2Path, seedDemo: true }).close();
+    const rawB2 = new DatabaseSync(legacyB2Path);
+    const b2Agy = JSON.parse((rawB2.prepare('SELECT json FROM roles WHERE id = ?').get('role-agy-coder') as { json: string }).json);
+    b2Agy.name = 'Quest Coder (agy)';
+    b2Agy.modelVendor = 'Antigravity';
+    rawB2.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(b2Agy), 'role-agy-coder');
+    const b2Pi = JSON.parse((rawB2.prepare('SELECT json FROM roles WHERE id = ?').get('role-pi-reviewer') as { json: string }).json);
+    b2Pi.name = 'Quest Reviewer (pi)';
+    b2Pi.modelVendor = 'Pi (Multi-Model)';
+    rawB2.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(b2Pi), 'role-pi-reviewer');
+    const b2T102 = JSON.parse((rawB2.prepare('SELECT json FROM tasks WHERE id = ?').get('task-102') as { json: string }).json);
+    b2T102.participants = [
       { type: 'human', id: 'human-a', name: '你 (验收)' },
       { type: 'agent_role', id: 'role-agy-coder', name: 'Quest Coder', badge: 'agy · acp' },
     ];
-    db.prepare('UPDATE tasks SET json = ? WHERE id = ?').run(JSON.stringify(t102Row), 'task-102');
-    db.close();
+    rawB2.prepare('UPDATE tasks SET json = ? WHERE id = ?').run(JSON.stringify(b2T102), 'task-102');
+    const b2HistCons = JSON.parse((rawB2.prepare('SELECT json FROM messages WHERE id = ?').get('msg-102-1') as { json: string }).json);
+    b2HistCons.consensus.participants[0].modelVendor = 'Antigravity';
+    b2HistCons.consensus.participants[1].modelVendor = 'Pi (Multi-Model)';
+    rawB2.prepare('UPDATE messages SET json = ? WHERE id = ?').run(JSON.stringify(b2HistCons), 'msg-102-1');
+    rawB2.close();
 
-    const upgraded = new QuestStore({ dbPath: legacyPath, seedDemo: true });
-    const upgAgy = upgraded.getRole('role-agy-coder');
-    assert.equal(upgAgy?.name, 'Antigravity');
-    assert.equal(upgAgy?.providerBot?.gitName, 'Quest Coder');
-    // Historical task participants remain untouched in SQLite (UI resolves display name dynamically by roleId)
-    assert.equal(upgraded.getTask('task-102')?.participants[1]?.name, 'Quest Coder');
-    upgraded.close();
+    const upgradedB2 = new QuestStore({ dbPath: legacyB2Path, seedDemo: true });
+    assert.equal(upgradedB2.getRole('role-agy-coder')?.name, 'Antigravity');
+    assert.equal(upgradedB2.getRole('role-agy-coder')?.modelVendor, 'Google');
+    assert.equal(upgradedB2.getRole('role-agy-coder')?.providerBot?.gitName, 'Quest Coder');
+    assert.equal(upgradedB2.getRole('role-pi-reviewer')?.name, 'Pi');
+    assert.equal(upgradedB2.getRole('role-pi-reviewer')?.modelVendor, 'Pi');
+    assert.equal(upgradedB2.getRole('role-pi-reviewer')?.providerBot?.gitName, 'Quest Reviewer');
+    // Historical task participants & historical consensus remain untouched in SQLite
+    assert.equal(upgradedB2.getTask('task-102')?.participants[1]?.name, 'Quest Coder');
+    assert.equal(upgradedB2.getMessage('msg-102-1')?.consensus?.participants[0]?.modelVendor, 'Antigravity');
+
+    // Newly generated consensus after upgrade uses normalized Google / Pi vendors
+    const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store: upgradedB2 });
+    try {
+      const client = new QuestClient({ baseUrl: daemon.baseUrl, wsUrl: daemon.wsUrl, token: daemon.token });
+      const newCons = await client.startConsensus('task-102', {
+        topic: '升级后新互审主题',
+        roleIds: ['role-agy-coder', 'role-pi-reviewer'],
+        maxRounds: 1,
+      });
+      assert.deepEqual(
+        newCons.consensus?.participants.map((p) => ({ name: p.roleName, vendor: p.modelVendor })),
+        [
+          { name: 'Antigravity', vendor: 'Google' },
+          { name: 'Pi', vendor: 'Pi' },
+        ],
+      );
+      assert.ok(newCons.consensus?.rounds.every((r) => r.modelVendor === 'Google' || r.modelVendor === 'Pi'));
+    } finally {
+      await daemon.close();
+      upgradedB2.close();
+    }
+
+    // Repeated open is idempotent
+    const reopenedB2 = new QuestStore({ dbPath: legacyB2Path, seedDemo: true });
+    assert.equal(reopenedB2.getRole('role-agy-coder')?.modelVendor, 'Google');
+    assert.equal(reopenedB2.getRole('role-pi-reviewer')?.modelVendor, 'Pi');
+    reopenedB2.close();
+
+    // 3. 77a8f60 intermediate DB upgrade restores built-in default providerBot gitName/displayName while keeping UI name
+    const legacy77Path = path.join(tmpRoot, 'legacy-77a8f60.sqlite');
+    new QuestStore({ dbPath: legacy77Path, seedDemo: false }).close();
+    const raw77 = new DatabaseSync(legacy77Path);
+    for (const [id, uiName] of [
+      ['role-agy-coder', 'Antigravity'],
+      ['role-pi-reviewer', 'Pi'],
+    ] as const) {
+      const row = JSON.parse((raw77.prepare('SELECT json FROM roles WHERE id = ?').get(id) as { json: string }).json);
+      row.providerBot.displayName = uiName;
+      row.providerBot.gitName = uiName;
+      raw77.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(row), id);
+    }
+    raw77.close();
+
+    const upgraded77 = new QuestStore({ dbPath: legacy77Path, seedDemo: false });
+    assert.equal(upgraded77.getRole('role-agy-coder')?.name, 'Antigravity');
+    assert.equal(upgraded77.getRole('role-agy-coder')?.providerBot?.displayName, 'Quest Coder');
+    assert.equal(upgraded77.getRole('role-agy-coder')?.providerBot?.gitName, 'Quest Coder');
+    assert.equal(upgraded77.getRole('role-pi-reviewer')?.name, 'Pi');
+    assert.equal(upgraded77.getRole('role-pi-reviewer')?.providerBot?.displayName, 'Quest Reviewer');
+    assert.equal(upgraded77.getRole('role-pi-reviewer')?.providerBot?.gitName, 'Quest Reviewer');
+    upgraded77.close();
+
+    // Reopening 77a8f60 DB again is idempotent
+    const reopened77 = new QuestStore({ dbPath: legacy77Path, seedDemo: false });
+    assert.equal(reopened77.getRole('role-agy-coder')?.providerBot?.gitName, 'Quest Coder');
+    assert.equal(reopened77.getRole('role-pi-reviewer')?.providerBot?.gitName, 'Quest Reviewer');
+    reopened77.close();
+
+    // 4. Custom user role configurations are never overwritten on open
+    const customPath = path.join(tmpRoot, 'custom-user.sqlite');
+    new QuestStore({ dbPath: customPath, seedDemo: false }).close();
+    const rawCustom = new DatabaseSync(customPath);
+    const customAgy = JSON.parse((rawCustom.prepare('SELECT json FROM roles WHERE id = ?').get('role-agy-coder') as { json: string }).json);
+    customAgy.name = 'My Custom Coder';
+    customAgy.modelVendor = 'Internal Gateway';
+    customAgy.providerBot = {
+      providerId: 'gitlab',
+      displayName: 'Antigravity',
+      gitName: 'Antigravity',
+      gitEmail: 'custom-bot@corp.local',
+    };
+    rawCustom.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(customAgy), 'role-agy-coder');
+    const customPi = JSON.parse((rawCustom.prepare('SELECT json FROM roles WHERE id = ?').get('role-pi-reviewer') as { json: string }).json);
+    customPi.providerBot.displayName = 'Team Review Bot';
+    customPi.providerBot.gitName = 'Team Review Bot';
+    rawCustom.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(customPi), 'role-pi-reviewer');
+    rawCustom.close();
+
+    const openedCustom = new QuestStore({ dbPath: customPath, seedDemo: false });
+    const keptAgy = openedCustom.getRole('role-agy-coder');
+    const keptPi = openedCustom.getRole('role-pi-reviewer');
+    assert.equal(keptAgy?.name, 'My Custom Coder');
+    assert.equal(keptAgy?.modelVendor, 'Internal Gateway');
+    assert.equal(keptAgy?.providerBot?.gitName, 'Antigravity');
+    assert.equal(keptAgy?.providerBot?.gitEmail, 'custom-bot@corp.local');
+    assert.equal(keptPi?.providerBot?.displayName, 'Team Review Bot');
+    assert.equal(keptPi?.providerBot?.gitName, 'Team Review Bot');
+    openedCustom.close();
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

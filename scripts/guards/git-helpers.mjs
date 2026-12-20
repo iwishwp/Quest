@@ -152,6 +152,9 @@ export function checkProtectedBranches(updates, protectedBranches = ['main']) {
     const dedupeKeys = blockedRefs.map((ref) =>
       buildDedupeKey(RULES.NO_DIRECT_PUSH_MAIN.id, 'DIRECT_PUSH_PROTECTED_BRANCH', ref),
     );
+    const safeLabels = blockedRefs.map((ref) =>
+      ref === 'refs/heads/main' ? ref : `refHash=${buildDedupeKey(RULES.NO_DIRECT_PUSH_MAIN.id, 'REF', ref)}`,
+    );
     return {
       rule: RULES.NO_DIRECT_PUSH_MAIN,
       status: 'fail',
@@ -159,11 +162,12 @@ export function checkProtectedBranches(updates, protectedBranches = ['main']) {
       reasonCodes: ['DIRECT_PUSH_PROTECTED_BRANCH'],
       findings: blockedRefs.map((ref, idx) => ({
         remoteRef: ref,
+        safeRefLabel: safeLabels[idx],
         reasonCode: 'DIRECT_PUSH_PROTECTED_BRANCH',
         dedupeKey: dedupeKeys[idx],
       })),
       dedupeKeys,
-      message: `Direct push to protected branch (${blockedRefs.join(', ')}) is blocked. Use a PR or MR instead.`,
+      message: `Direct push to protected branch (${safeLabels.join(', ')}) is blocked. Use a PR or MR instead.`,
     };
   }
 
@@ -191,6 +195,11 @@ function isLocalCommit(cwd, sha) {
   return res.status === 0;
 }
 
+function parseTagTargetSha(tagContent) {
+  const match = /^object ([0-9a-f]{40,64})$/m.exec(String(tagContent ?? ''));
+  return match ? match[1] : null;
+}
+
 export function collectPushObjects(cwd, updates) {
   const seenCommits = new Set();
   const commits = [];
@@ -207,31 +216,47 @@ export function collectPushObjects(cwd, updates) {
       refNames.push(update.remoteRef);
     }
 
-    const objType = getGitObjectType(cwd, update.localSha);
-    if (!objType) {
+    let currentSha = update.localSha;
+    let commitTargetSha = null;
+    const chainVisited = new Set();
+    const MAX_TAG_DEPTH = 32;
+
+    for (let depth = 0; depth <= MAX_TAG_DEPTH; depth += 1) {
+      if (chainVisited.has(currentSha)) {
+        throw new Error('UNSUPPORTED_PUSH_OBJECT');
+      }
+      chainVisited.add(currentSha);
+
+      const objType = getGitObjectType(cwd, currentSha);
+      if (objType === 'commit') {
+        commitTargetSha = currentSha;
+        break;
+      }
+
+      if (objType === 'tag') {
+        if (depth === MAX_TAG_DEPTH) {
+          throw new Error('UNSUPPORTED_PUSH_OBJECT');
+        }
+        if (!seenTags.has(currentSha)) {
+          seenTags.add(currentSha);
+          tags.push(currentSha);
+        }
+        const tagRes = runGit(['cat-file', '-p', currentSha], { cwd });
+        if (tagRes.status !== 0) {
+          throw new Error('UNSUPPORTED_PUSH_OBJECT');
+        }
+        const nextSha = parseTagTargetSha(tagRes.stdout);
+        if (!nextSha) {
+          throw new Error('UNSUPPORTED_PUSH_OBJECT');
+        }
+        currentSha = nextSha;
+        continue;
+      }
+
       throw new Error('UNSUPPORTED_PUSH_OBJECT');
     }
 
-    let commitTargetSha = null;
-
-    if (objType === 'commit') {
-      commitTargetSha = update.localSha;
-    } else if (objType === 'tag') {
-      if (!seenTags.has(update.localSha)) {
-        seenTags.add(update.localSha);
-        tags.push(update.localSha);
-      }
-      const peelRes = runGit(['rev-parse', `${update.localSha}^{}`], { cwd });
-      if (peelRes.status !== 0) {
-        throw new Error('UNSUPPORTED_PUSH_OBJECT');
-      }
-      const peeledSha = peelRes.stdout.trim();
-      const peeledType = getGitObjectType(cwd, peeledSha);
-      if (peeledType !== 'commit') {
-        throw new Error('UNSUPPORTED_PUSH_OBJECT');
-      }
-      commitTargetSha = peeledSha;
-    } else {
+    if (!commitTargetSha) {
       throw new Error('UNSUPPORTED_PUSH_OBJECT');
     }
 

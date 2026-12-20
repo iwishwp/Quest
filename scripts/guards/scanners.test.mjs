@@ -57,12 +57,13 @@ test('watchlist fails closed when file is missing or invalid JSON', () => {
     const badRegexPath = path.join(tempDir, 'bad-regex.json');
     fs.writeFileSync(
       badRegexPath,
-      JSON.stringify({ version: 1, terms: [{ id: 'bad', pattern: '[unclosed' }] }),
+      JSON.stringify({ version: 1, terms: [{ id: 'secret-host.example.invalid', pattern: '[unclosed' }] }),
       'utf8',
     );
     const badRegexRes = loadWatchlist({ watchlistPath: badRegexPath });
     assert.equal(badRegexRes.ok, false);
     assert.equal(badRegexRes.reasonCode, 'WATCHLIST_INVALID');
+    assert.ok(!badRegexRes.message.includes('secret-host.example.invalid'));
 
     const emptyTermsPath = path.join(tempDir, 'empty-terms.json');
     fs.writeFileSync(emptyTermsPath, JSON.stringify({ version: 1, terms: [] }), 'utf8');
@@ -158,6 +159,24 @@ test('gitleaks runner handles pass, leak (redacted), missing binary, and executi
     const errRes = runGitleaksOnDir(scanDir, { gitleaksBin: errBin });
     assert.equal(errRes.status, 'error');
     assert.deepEqual(errRes.reasonCodes, ['GITLEAKS_EXEC_ERROR']);
+
+    // Verify --ignore-gitleaks-allow is always passed to gitleaks.
+    const argsCaptureBin = path.join(tempDir, 'capture-args-gitleaks.mjs');
+    const argsOut = path.join(tempDir, 'captured-args.json');
+    fs.writeFileSync(
+      argsCaptureBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(argsOut)}, JSON.stringify(process.argv.slice(2)), 'utf8');
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+    const capRes = runGitleaksOnDir(scanDir, { gitleaksBin: argsCaptureBin });
+    assert.equal(capRes.status, 'pass');
+    const capturedArgs = JSON.parse(fs.readFileSync(argsOut, 'utf8'));
+    assert.ok(capturedArgs.includes('--ignore-gitleaks-allow'));
+    assert.ok(capturedArgs.includes('--redact'));
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

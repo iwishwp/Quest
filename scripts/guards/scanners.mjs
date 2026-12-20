@@ -55,13 +55,14 @@ export function loadWatchlist(options = {}) {
   }
 
   const compiledTerms = [];
-  for (const entry of parsed.terms) {
+  for (let i = 0; i < parsed.terms.length; i += 1) {
+    const entry = parsed.terms[i];
     if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id.trim()) {
       return {
         ok: false,
         status: 'error',
         reasonCode: 'WATCHLIST_INVALID',
-        message: 'Each watchlist entry must have a non-empty string "id".',
+        message: `Watchlist entry #${i + 1} must have a non-empty string "id".`,
       };
     }
 
@@ -91,7 +92,7 @@ export function loadWatchlist(options = {}) {
           ok: false,
           status: 'error',
           reasonCode: 'WATCHLIST_INVALID',
-          message: `Watchlist regex failed to compile for term "${id}".`,
+          message: `Watchlist regex failed to compile for entry #${i + 1}.`,
         };
       }
       continue;
@@ -101,7 +102,7 @@ export function loadWatchlist(options = {}) {
       ok: false,
       status: 'error',
       reasonCode: 'WATCHLIST_INVALID',
-      message: `Watchlist term "${id}" must define a non-empty "value" or "pattern".`,
+      message: `Watchlist entry #${i + 1} must define a non-empty "value" or "pattern".`,
     };
   }
 
@@ -260,6 +261,7 @@ export function runGitleaksOnDir(targetDir, options = {}) {
       targetDir,
       '--no-banner',
       '--redact',
+      '--ignore-gitleaks-allow',
       '--exit-code',
       '2',
       '--report-format',

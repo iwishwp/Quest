@@ -26,6 +26,7 @@ export interface StoreOptions {
 
 const DAEMON_VERSION = '0.2.0';
 const MAX_RETAINED_EVENTS = 2000;
+const CURRENT_SCHEMA_VERSION = 1;
 
 export class QuestStore {
   private readonly db: DatabaseSync;
@@ -94,6 +95,101 @@ export class QuestStore {
     `);
   }
 
+  private getSchemaVersion(): number {
+    const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+    return Number(row?.user_version ?? 0);
+  }
+
+  private setSchemaVersion(version: number): void {
+    this.db.exec(`PRAGMA user_version = ${Math.trunc(version)};`);
+  }
+
+  private migrateV0ToV1(): void {
+    // One-shot migration for unversioned legacy DBs (b2b04ba / 77a8f60 / c41632f).
+    // Only exact recognizable built-in defaults are normalized; mixed custom identities are preserved.
+    const legacyRoleDefaults: Record<
+      string,
+      {
+        names?: { from: string[]; to: string };
+        modelVendors?: { from: string[]; to: string };
+        providerBot?: {
+          providerId: string;
+          gitEmail: string;
+          fromName: string;
+          toName: string;
+        };
+      }
+    > = {
+      'role-agy-coder': {
+        names: { from: ['Quest Coder (agy)'], to: 'Antigravity' },
+        modelVendors: { from: ['Antigravity'], to: 'Google' },
+        providerBot: {
+          providerId: 'gitlab',
+          gitEmail: 'quest-coder@noreply.local',
+          fromName: 'Antigravity',
+          toName: 'Quest Coder',
+        },
+      },
+      'role-pi-reviewer': {
+        names: { from: ['Quest Reviewer (pi)'], to: 'Pi' },
+        modelVendors: { from: ['Pi (Multi-Model)'], to: 'Pi' },
+        providerBot: {
+          providerId: 'gitlab',
+          gitEmail: 'quest-reviewer@noreply.local',
+          fromName: 'Pi',
+          toName: 'Quest Reviewer',
+        },
+      },
+      'role-demo-bot': {
+        names: { from: ['Demo Bot (本地模拟)'], to: 'Demo Bot' },
+      },
+    };
+    for (const [roleId, rule] of Object.entries(legacyRoleDefaults)) {
+      const row = this.db.prepare('SELECT json FROM roles WHERE id = ?').get(roleId) as { json: string } | undefined;
+      if (!row) continue;
+      const parsed = JSON.parse(row.json) as AgentRole;
+      let changed = false;
+      if (rule.names && rule.names.from.includes(parsed.name)) {
+        parsed.name = rule.names.to;
+        changed = true;
+      }
+      if (rule.modelVendors && parsed.modelVendor && rule.modelVendors.from.includes(parsed.modelVendor)) {
+        parsed.modelVendor = rule.modelVendors.to;
+        changed = true;
+      }
+      if (
+        rule.providerBot &&
+        parsed.providerBot &&
+        parsed.providerBot.providerId === rule.providerBot.providerId &&
+        parsed.providerBot.gitEmail === rule.providerBot.gitEmail &&
+        parsed.providerBot.displayName === rule.providerBot.fromName &&
+        parsed.providerBot.gitName === rule.providerBot.fromName
+      ) {
+        parsed.providerBot.displayName = rule.providerBot.toName;
+        parsed.providerBot.gitName = rule.providerBot.toName;
+        changed = true;
+      }
+      if (changed) {
+        this.db.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(parsed), roleId);
+      }
+    }
+  }
+
+  private runMigrations(fromVersion: number): void {
+    if (fromVersion >= CURRENT_SCHEMA_VERSION) return;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (fromVersion < 1) {
+        this.migrateV0ToV1();
+        this.setSchemaVersion(1);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
   private ensureDefaults(seedDemo: boolean): void {
     const tokenRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as
       | { value: string }
@@ -160,75 +256,13 @@ export class QuestStore {
     };
     this.db.prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)').run(codex.id, JSON.stringify(codex));
 
-    // Normalize legacy built-in role defaults in existing local databases without touching custom values
-    const legacyRoleDefaults: Record<
-      string,
-      {
-        names?: { from: string[]; to: string };
-        modelVendors?: { from: string[]; to: string };
-        providerBot?: {
-          providerId: string;
-          gitEmail: string;
-          fromName: string;
-          toName: string;
-        };
+    const schemaVersion = this.getSchemaVersion();
+    if (roleCount === 0) {
+      if (schemaVersion < CURRENT_SCHEMA_VERSION) {
+        this.setSchemaVersion(CURRENT_SCHEMA_VERSION);
       }
-    > = {
-      'role-agy-coder': {
-        names: { from: ['Quest Coder (agy)'], to: 'Antigravity' },
-        modelVendors: { from: ['Antigravity'], to: 'Google' },
-        providerBot: {
-          providerId: 'gitlab',
-          gitEmail: 'quest-coder@noreply.local',
-          fromName: 'Antigravity',
-          toName: 'Quest Coder',
-        },
-      },
-      'role-pi-reviewer': {
-        names: { from: ['Quest Reviewer (pi)'], to: 'Pi' },
-        modelVendors: { from: ['Pi (Multi-Model)'], to: 'Pi' },
-        providerBot: {
-          providerId: 'gitlab',
-          gitEmail: 'quest-reviewer@noreply.local',
-          fromName: 'Pi',
-          toName: 'Quest Reviewer',
-        },
-      },
-      'role-demo-bot': {
-        names: { from: ['Demo Bot (本地模拟)'], to: 'Demo Bot' },
-      },
-    };
-    for (const [roleId, rule] of Object.entries(legacyRoleDefaults)) {
-      const row = this.db.prepare('SELECT json FROM roles WHERE id = ?').get(roleId) as { json: string } | undefined;
-      if (!row) continue;
-      const parsed = JSON.parse(row.json) as AgentRole;
-      let changed = false;
-      if (rule.names && rule.names.from.includes(parsed.name)) {
-        parsed.name = rule.names.to;
-        changed = true;
-      }
-      if (rule.modelVendors && parsed.modelVendor && rule.modelVendors.from.includes(parsed.modelVendor)) {
-        parsed.modelVendor = rule.modelVendors.to;
-        changed = true;
-      }
-      if (
-        rule.providerBot &&
-        parsed.providerBot &&
-        parsed.providerBot.providerId === rule.providerBot.providerId &&
-        parsed.providerBot.gitEmail === rule.providerBot.gitEmail
-      ) {
-        if (parsed.providerBot.displayName === rule.providerBot.fromName) {
-          parsed.providerBot.displayName = rule.providerBot.toName;
-          changed = true;
-        }
-        if (parsed.providerBot.gitName === rule.providerBot.fromName) {
-          parsed.providerBot.gitName = rule.providerBot.toName;
-          changed = true;
-        }
-      }
-      if (changed) {
-        this.db.prepare('UPDATE roles SET json = ? WHERE id = ?').run(JSON.stringify(parsed), roleId);
-      }
+    } else if (schemaVersion < CURRENT_SCHEMA_VERSION) {
+      this.runMigrations(schemaVersion);
     }
 
     const taskCount = (this.db.prepare('SELECT COUNT(*) as c FROM tasks').get() as { c: number }).c;

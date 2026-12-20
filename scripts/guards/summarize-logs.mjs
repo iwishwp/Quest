@@ -17,7 +17,7 @@ export function summarizeEvents(events) {
     if (event.status in byStatus) {
       byStatus[event.status] += 1;
     }
-    if (event.commitSha && event.changeId) {
+    if (event.status === 'pass' && event.commitSha && event.changeId) {
       linkedChanges.set(event.changeId, event.commitSha);
     }
 

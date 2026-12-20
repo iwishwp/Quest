@@ -21,10 +21,10 @@ import {
   parsePrePushStdin,
 } from './git-helpers.mjs';
 import {
+  acquireActiveChangeState,
   appendGuardEvent,
-  consumeActiveChangeId,
+  consumeActiveChangeState,
   createChangeId,
-  getOrCreateActiveChangeId,
   hashIdentifier,
 } from './logger.mjs';
 import { runGitleaksOnDir, scanEntriesWithWatchlist } from './scanners.mjs';
@@ -42,12 +42,18 @@ function formatRedactedFindings(result) {
       );
     } else if (finding.ruleId === RULES.WATCHLIST.id) {
       const targetHash = hashIdentifier(finding.targetLabel ?? 'unknown');
+      const termHash = hashIdentifier(finding.termId ?? 'unknown');
       const commitPart = finding.commitShortSha ? ` commit=${finding.commitShortSha}` : '';
       lines.push(
-        `  - kind=${finding.targetKind}${commitPart} targetHash=${targetHash} line=${finding.line} term=${finding.termId}`,
+        `  - kind=${finding.targetKind}${commitPart} targetHash=${targetHash} line=${finding.line} termHash=${termHash}`,
       );
-    } else if (finding.remoteRef) {
-      lines.push(`  - ref=${finding.remoteRef}`);
+    } else if (finding.safeRefLabel || finding.remoteRef) {
+      const refLabel =
+        finding.safeRefLabel ??
+        (finding.remoteRef === 'refs/heads/main'
+          ? 'refs/heads/main'
+          : `refHash=${hashIdentifier(finding.remoteRef)}`);
+      lines.push(`  - ref=${refLabel}`);
     } else if (finding.reasonCode) {
       lines.push(`  - reason=${finding.reasonCode}${finding.line ? ` line=${finding.line}` : ''}`);
     }
@@ -107,12 +113,22 @@ function recordAndEvaluate(result, context) {
   return action;
 }
 
+function warnStateFailure(reasonCode) {
+  process.stderr.write(
+    `[quest-guards][WARN] meta.change-state: Change correlation state unavailable (${reasonCode}). Security checks still apply.\n`,
+  );
+}
+
 export function runPreCommit(options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
   const worktreeKey = getWorktreeGitDir(cwd);
-  const changeId = getOrCreateActiveChangeId(worktreeKey, { env });
+  const stateRes = acquireActiveChangeState(worktreeKey, { env });
+  if (!stateRes.ok) {
+    warnStateFailure(stateRes.reasonCode);
+  }
+  const changeId = stateRes.changeId;
   const ctx = { repoId, stage: 'pre-commit', changeId, env, logWarned: false };
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-precommit-'));
@@ -148,7 +164,11 @@ export function runCommitMsg(msgFilePath, options = {}) {
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
   const worktreeKey = getWorktreeGitDir(cwd);
-  const changeId = getOrCreateActiveChangeId(worktreeKey, { env });
+  const stateRes = acquireActiveChangeState(worktreeKey, { env });
+  if (!stateRes.ok) {
+    warnStateFailure(stateRes.reasonCode);
+  }
+  const changeId = stateRes.changeId;
   const ctx = { repoId, stage: 'commit-msg', changeId, env, logWarned: false };
 
   if (!msgFilePath || !fs.existsSync(msgFilePath)) {
@@ -204,20 +224,41 @@ export function runPostCommit(options = {}) {
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
   const worktreeKey = getWorktreeGitDir(cwd);
-  const changeId = consumeActiveChangeId(worktreeKey, { env });
+  const stateRes = consumeActiveChangeState(worktreeKey, { env });
   const commitSha = getHeadSha(cwd);
+
+  if (!stateRes.ok) {
+    warnStateFailure(stateRes.reasonCode);
+  }
+
+  let status = 'pass';
+  const reasonCodes = [];
+  if (!commitSha) {
+    status = 'missing_evidence';
+    reasonCodes.push('HEAD_SHA_MISSING');
+  }
+  if (!stateRes.ok || !stateRes.linked) {
+    status = 'missing_evidence';
+    reasonCodes.push(stateRes.reasonCode ?? 'CHANGE_STATE_MISSING');
+  }
+  if (status === 'pass') {
+    reasonCodes.push('COMMIT_LINKED');
+  }
 
   recordAndEvaluate(
     {
       rule: RULES.COMMIT_LINK,
-      status: commitSha ? 'pass' : 'missing_evidence',
+      status,
       durationMs: 0,
-      reasonCodes: [commitSha ? 'COMMIT_LINKED' : 'HEAD_SHA_MISSING'],
+      reasonCodes,
       findings: [],
       dedupeKeys: [],
-      message: 'Linked commit SHA to change ID.',
+      message:
+        status === 'pass'
+          ? 'Linked commit SHA to change ID.'
+          : 'Commit correlation evidence is missing.',
     },
-    { repoId, stage: 'post-commit', changeId, commitSha, env, logWarned: false },
+    { repoId, stage: 'post-commit', changeId: stateRes.changeId, commitSha, env, logWarned: false },
   );
   return 0;
 }

@@ -40,18 +40,21 @@ export function getStateFilePath(logDir, stateKey) {
   return path.join(logDir, 'state', `${hashIdentifier(stateKey ?? 'unknown')}.json`);
 }
 
-export function getOrCreateActiveChangeId(stateKey, options = {}) {
+export function acquireActiveChangeState(stateKey, options = {}) {
   const logDir = options.logDir ?? resolveLogDir(options.env);
   const statePath = getStateFilePath(logDir, stateKey);
+
   try {
-    if (fs.existsSync(statePath)) {
-      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (parsed && typeof parsed.changeId === 'string' && parsed.changeId.startsWith('chg_')) {
-        return parsed.changeId;
-      }
+    const raw = fs.readFileSync(statePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.changeId === 'string' && parsed.changeId.startsWith('chg_')) {
+      return { changeId: parsed.changeId, ok: true, reasonCode: null };
     }
-  } catch {
-    // Fall through to create a fresh state file if corrupted.
+  } catch (err) {
+    if (err && err.code && err.code !== 'ENOENT') {
+      return { changeId: createChangeId(), ok: false, reasonCode: 'STATE_READ_FAILED' };
+    }
+    // ENOENT or corrupted JSON falls through to create a fresh state file.
   }
 
   const changeId = createChangeId();
@@ -62,28 +65,83 @@ export function getOrCreateActiveChangeId(stateKey, options = {}) {
       JSON.stringify({ changeId, updatedAt: new Date().toISOString() }) + '\n',
       'utf8',
     );
+    return { changeId, ok: true, reasonCode: null };
   } catch {
-    // Caller's audit-log write will emit the sanitized LOG_WRITE_FAILED warning.
+    return { changeId, ok: false, reasonCode: 'STATE_WRITE_FAILED' };
   }
-  return changeId;
+}
+
+export function consumeActiveChangeState(stateKey, options = {}) {
+  const logDir = options.logDir ?? resolveLogDir(options.env);
+  const statePath = getStateFilePath(logDir, stateKey);
+
+  let parsedChangeId = null;
+  let existed = false;
+
+  try {
+    const raw = fs.readFileSync(statePath, 'utf8');
+    existed = true;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.changeId === 'string' && parsed.changeId.startsWith('chg_')) {
+      parsedChangeId = parsed.changeId;
+    }
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return {
+        changeId: createChangeId(),
+        linked: false,
+        ok: true,
+        reasonCode: 'CHANGE_STATE_MISSING',
+      };
+    }
+    if (err && err.code) {
+      return {
+        changeId: createChangeId(),
+        linked: false,
+        ok: false,
+        reasonCode: 'STATE_READ_FAILED',
+      };
+    }
+    // Corrupted JSON; still try to remove it and report missing correlation evidence.
+    existed = true;
+  }
+
+  if (existed) {
+    try {
+      fs.rmSync(statePath, { force: true });
+    } catch {
+      return {
+        changeId: parsedChangeId ?? createChangeId(),
+        linked: false,
+        ok: false,
+        reasonCode: 'STATE_CLEANUP_FAILED',
+      };
+    }
+  }
+
+  if (!parsedChangeId) {
+    return {
+      changeId: createChangeId(),
+      linked: false,
+      ok: true,
+      reasonCode: 'CHANGE_STATE_INVALID',
+    };
+  }
+
+  return {
+    changeId: parsedChangeId,
+    linked: true,
+    ok: true,
+    reasonCode: 'COMMIT_LINKED',
+  };
+}
+
+export function getOrCreateActiveChangeId(stateKey, options = {}) {
+  return acquireActiveChangeState(stateKey, options).changeId;
 }
 
 export function consumeActiveChangeId(stateKey, options = {}) {
-  const logDir = options.logDir ?? resolveLogDir(options.env);
-  const statePath = getStateFilePath(logDir, stateKey);
-  let changeId = null;
-  try {
-    if (fs.existsSync(statePath)) {
-      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (parsed && typeof parsed.changeId === 'string' && parsed.changeId.startsWith('chg_')) {
-        changeId = parsed.changeId;
-      }
-      fs.rmSync(statePath, { force: true });
-    }
-  } catch {
-    // Ignore cleanup errors.
-  }
-  return changeId ?? createChangeId();
+  return consumeActiveChangeState(stateKey, options).changeId;
 }
 
 export function createSanitizedEvent(input) {

@@ -528,6 +528,29 @@ test('sensitive filenames blocked and redacted in pre-commit and pre-push (B4, M
     assert.notEqual(blockedBlobTagPush.status, 0);
     assert.ok(blockedBlobTagPush.stderr.includes('unsupported Git object'));
 
+    // B5 nested tags: inner annotated tag has sensitive text, outer annotated tag has clean text.
+    // Pushing only the outer tag must walk the full tag chain and block.
+    assert.equal(
+      git(
+        repoDir,
+        ['tag', '-a', 'inner-secret-tag', 'HEAD', '-m', 'Inner note secret-host.example.invalid'],
+        env,
+      ).status,
+      0,
+    );
+    assert.equal(
+      git(
+        repoDir,
+        ['tag', '-a', 'outer-clean-tag', 'inner-secret-tag', '-m', 'Clean outer tag'],
+        env,
+      ).status,
+      0,
+    );
+    const blockedNestedTagPush = git(repoDir, ['push', 'origin', 'outer-clean-tag'], env);
+    assert.notEqual(blockedNestedTagPush.status, 0);
+    assert.ok(blockedNestedTagPush.stderr.includes('sec.watchlist'));
+    assert.ok(!blockedNestedTagPush.stderr.includes('secret-host.example.invalid'));
+
     const rawLog = fs.readFileSync(getEventsFilePath(logDir), 'utf8');
     assert.ok(!rawLog.includes('secret-host.example.invalid'));
     assert.ok(!rawLog.includes(sensitiveName));
@@ -624,6 +647,76 @@ test('commit-msg scans # lines (M4), worktrees isolate state (M2/M3), main stays
     assert.ok(unwritableLogCommit.stderr.includes('sec.watchlist'));
     assert.ok(!unwritableLogCommit.stderr.includes(blockedLogPath));
     assert.ok(!unwritableLogCommit.stderr.includes('secret-host.example.invalid'));
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('termId/custom-ref redaction (M1 residual) and unwritable state subdir visibility (M6 residual)', () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-e2e-m1-m6-residual-'));
+  try {
+    const { repoDir, env } = setupTempRepoWithGuards(baseDir);
+
+    // M1 residual: watchlist term id itself equals the fictional sensitive domain; stderr must hash it.
+    const sensitiveTermIdWl = path.join(baseDir, 'wl-sensitive-id.json');
+    fs.writeFileSync(
+      sensitiveTermIdWl,
+      JSON.stringify({
+        version: 1,
+        terms: [{ id: 'secret-host.example.invalid', value: 'secret-host.example.invalid' }],
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repoDir, 'x.txt'), 'secret-host.example.invalid\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'x.txt'], env).status, 0);
+    const termIdLeak = git(
+      repoDir,
+      ['commit', '-m', 'Test term id\n\nDoc-Impact: Unaffected - test'],
+      { ...env, QUEST_GUARDS_WATCHLIST: sensitiveTermIdWl },
+    );
+    assert.notEqual(termIdLeak.status, 0);
+    assert.ok(termIdLeak.stderr.includes('termHash='));
+    assert.ok(!termIdLeak.stderr.includes('secret-host.example.invalid'));
+
+    // M1 residual: custom protected branch name containing sensitive term must not echo verbatim.
+    fs.writeFileSync(path.join(repoDir, 'x.txt'), 'clean\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'x.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '-m', 'Clean\n\nDoc-Impact: Unaffected - init'], env).status,
+      0,
+    );
+    const customBranch = 'secret-host.example.invalid';
+    assert.equal(git(repoDir, ['checkout', '-b', customBranch], env).status, 0);
+    const customProtectedPush = git(repoDir, ['push', 'origin', customBranch], {
+      ...env,
+      QUEST_GUARDS_PROTECTED_BRANCHES: customBranch,
+    });
+    assert.notEqual(customProtectedPush.status, 0);
+    assert.ok(customProtectedPush.stderr.includes('refHash='));
+    assert.ok(!customProtectedPush.stderr.includes(customBranch));
+
+    // M6 residual: logDir is writable, but logDir/state is a regular file.
+    // Commit emits sanitized state warning and post-commit records missing_evidence (not COMMIT_LINKED).
+    const partialLogDir = path.join(baseDir, 'partial-logs');
+    fs.mkdirSync(partialLogDir, { recursive: true });
+    fs.writeFileSync(path.join(partialLogDir, 'state'), 'blocking state subdir\n', 'utf8');
+
+    fs.writeFileSync(path.join(repoDir, 'x.txt'), 'clean v2\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'x.txt'], env).status, 0);
+    const partialLogCommit = git(
+      repoDir,
+      ['commit', '-m', 'Clean v2\n\nDoc-Impact: Unaffected - test'],
+      { ...env, QUEST_GUARDS_LOG_DIR: partialLogDir },
+    );
+    assert.equal(partialLogCommit.status, 0, partialLogCommit.stderr);
+    assert.ok(partialLogCommit.stderr.includes('meta.change-state'));
+    assert.ok(!partialLogCommit.stderr.includes(partialLogDir));
+
+    const partialEvents = readGuardEvents({ logDir: partialLogDir });
+    const postEvent = partialEvents.find((e) => e.stage === 'post-commit');
+    assert.ok(postEvent);
+    assert.equal(postEvent.status, 'missing_evidence');
+    assert.ok(!postEvent.reasonCodes.includes('COMMIT_LINKED'));
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true });
   }

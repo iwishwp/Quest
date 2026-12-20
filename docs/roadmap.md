@@ -2,7 +2,7 @@
 
 Quest 是本地优先的工作台。用户定义目标、组织协作、处理关键决策，并根据证据验收成果。首个使用场景是用 Quest 开发 Quest。
 
-当前先推进[工程路线图](engineering/roadmap.md)中的发布保护与 UI 规范。下一项产品里程碑是 M3。本文采用调整后的顺序，早期原型与代码注释中的 M3、M4 编号仅作历史参考。
+[工程路线图](engineering/roadmap.md)中的 Git 守卫和 UI 规范已合入本地 main。下一项产品里程碑是 M3，首次发布仍暂停。本文采用调整后的顺序，早期原型与代码注释中的 M3、M4 编号仅作历史参考。
 
 ## 产品里程碑
 
@@ -16,6 +16,10 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 | M7 | 通过 [Relay](adr/0004-remote-relay-ready-protocol.md)、移动端或外部消息通道协作 | 规划 |
 
 ## M3 如何交付
+
+[群聊 Spec](specs/task-channel.md) 和[频道工具决策](adr/0005-channel-tools.md)已记录目标行为。开发与审查之间的交接已在 Herdr 中试过，Quest 内仍需独立验收。
+
+**建议先验证**。在同一 Task 加入 Codex 和 Antigravity，发一条不点名的备注，再分别点名两位成员。备注不启动任何成员，每次点名只启动目标成员。切到另一 Task 再返回，继续点名时复用各自的会话，历史不串台。通过后再开放自动交接。
 
 1. **成员与会话**。添加成员或复制预设组。每种 BaseAgent 在 Task 内保留一个主要会话。优先使用个人 Git 身份，Bot 配置延后。验证[会话恢复](specs/codex-agent-session.md)与[模型选择](specs/agent-model-selection.md)。
 2. **群聊与消息**。点名才投递，支持引用和排队。两个成员并发输出时，用户能分辨进度并独立停止其中一个。详见[群聊 Spec](specs/task-channel.md)。

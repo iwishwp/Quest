@@ -2,10 +2,19 @@
 /**
  * Lightweight static UI consistency check for Quest Web (`apps/web/src`).
  *
- * Rule: ui.semantic-color-tokens (v1.0.0)
+ * Rule: ui.semantic-color-tokens (v1.1.0)
  * Enforces semantic theme tokens (defined in apps/web/src/index.css and
- * apps/web/tailwind.config.js) instead of raw Tailwind palette colors or
- * hardcoded hex/rgb/hsl literals in TS/TSX components.
+ * apps/web/tailwind.config.js) instead of raw Tailwind palette/black/white
+ * classes or hardcoded hex/rgb/hsl color literals in TS/TSX components.
+ *
+ * Scope & boundaries (zero external AST dependencies):
+ * - Scans Tailwind class strings inside JSX `className` attributes (string
+ *   literals and `{...}` expressions) and `*Class`/`*ClassName`/`cls`
+ *   variable/property string literals. Plain JSX prose text is ignored.
+ * - Scans inline `style={{ ... }}` / CSS color property string literals.
+ * - Allows `text-white` only when paired with `bg-brand` in the same class
+ *   expression.
+ * - Does not evaluate arbitrary runtime/dynamic class builders across files.
  */
 
 import fs from 'node:fs';
@@ -13,25 +22,35 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const RULE_ID = 'ui.semantic-color-tokens';
-export const RULE_VERSION = '1.0.0';
+export const RULE_VERSION = '1.1.0';
 
 const DEFAULT_SCAN_ROOT = 'apps/web/src';
 
 /**
- * Known pre-existing violations explicitly baselined to avoid blocking
- * unrelated changes. Any new occurrence beyond `maxCount` fails the check.
+ * Narrowly scoped pre-existing violations explicitly baselined to avoid
+ * blocking unrelated changes. Each entry binds to the exact legacy alert
+ * context so new violations (including `hover:text-red-600` or `text-red-600`
+ * on another element) are still flagged, and fixing legacy lines always passes.
  */
 export const DEFAULT_LEGACY_BASELINE = [
   {
     file: 'apps/web/src/components/TaskPanel.tsx',
-    token: 'text-red-600',
-    maxCount: 2,
-    reason: 'Legacy error text; migrate to text-danger when modifying this area.',
+    rawToken: 'text-red-600',
+    lineIncludes: 'controlError && <div role="alert" className="text-xs text-red-600">',
+    maxCount: 1,
+    reason: 'Legacy controlError alert in TaskPanel; migrate to text-danger when modifying this area.',
+  },
+  {
+    file: 'apps/web/src/components/TaskPanel.tsx',
+    rawToken: 'text-red-600',
+    lineEquals: '<div role="alert" className="text-xs text-red-600">',
+    maxCount: 1,
+    reason: 'Legacy session error alert in TaskPanel; migrate to text-danger when modifying this area.',
   },
 ];
 
 const COLOR_UTILITY_PREFIX =
-  '(?:bg|text|border|ring|outline|divide|fill|stroke|from|via|to|decoration|accent|caret|shadow)';
+  '(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|outline|divide|fill|stroke|from|via|to|decoration|accent|caret|shadow)';
 
 const TAILWIND_PALETTE_NAMES =
   '(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)';
@@ -39,17 +58,21 @@ const TAILWIND_PALETTE_NAMES =
 const TAILWIND_SHADES = '(?:50|100|200|300|400|500|600|700|800|900|950)';
 
 const RAW_TW_PALETTE_RE = new RegExp(
-  `(?<![\\w-])(?:[a-z0-9-]+:)*(${COLOR_UTILITY_PREFIX}-${TAILWIND_PALETTE_NAMES}-${TAILWIND_SHADES})(?:\\/(?:\\d+|\\[[^\\]]+\\]))?(?![\\w-])`,
+  `(?<![\\w-])((?:[a-z0-9-]+:)*(${COLOR_UTILITY_PREFIX}-(?:${TAILWIND_PALETTE_NAMES}-${TAILWIND_SHADES}|black|white)))(?:\\/(?:\\d+|\\[[^\\]]+\\]))?(?![\\w-])`,
   'g',
 );
 
 const ARBITRARY_TW_COLOR_RE = new RegExp(
-  `(?<![\\w-])(?:[a-z0-9-]+:)*(${COLOR_UTILITY_PREFIX}-\\[\\s*(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?)\\([^\\]]+\\))\\s*\\])`,
+  `(?<![\\w-])((?:[a-z0-9-]+:)*(${COLOR_UTILITY_PREFIX}-\\[\\s*(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?)\\([^\\]]+\\))\\s*\\]))`,
   'g',
 );
 
-const INLINE_STYLE_COLOR_RE =
-  /\b(?:color|backgroundColor|borderColor|fill|stroke|outlineColor)\s*:\s*(['"`])\s*(#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?)\([^)]+\))\s*\1/g;
+const BG_BRAND_RE = /(?<![\w-])(?:[a-z0-9-]+:)*bg-brand(?:\/(?:\d+|\[[^\]]+\]))?(?![\w-])/;
+
+const INLINE_STYLE_PROP_RE =
+  /\b(?:color|background|backgroundColor|border|borderTop|borderRight|borderBottom|borderLeft|borderColor|borderTopColor|borderRightColor|borderBottomColor|borderLeftColor|outline|outlineColor|fill|stroke|boxShadow|textDecorationColor|caretColor|accentColor)\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+
+const CSS_COLOR_LITERAL_RE = /#[0-9a-fA-F]{3,8}\b|(?:rgba?|hsla?)\([^)]+\)/g;
 
 /**
  * Replaces JS/TS comments with spaces while preserving line breaks and string literals.
@@ -63,7 +86,6 @@ export function stripCommentsPreserveLines(source) {
     const ch = source[i];
     const next = source[i + 1];
 
-    // String literals: single, double, or template
     if (ch === "'" || ch === '"' || ch === '`') {
       const quote = ch;
       out += ch;
@@ -82,7 +104,6 @@ export function stripCommentsPreserveLines(source) {
       continue;
     }
 
-    // Single-line comment
     if (ch === '/' && next === '/') {
       out += '  ';
       i += 2;
@@ -93,7 +114,6 @@ export function stripCommentsPreserveLines(source) {
       continue;
     }
 
-    // Block comment
     if (ch === '/' && next === '*') {
       out += '  ';
       i += 2;
@@ -120,81 +140,347 @@ function toPosixPath(filePath) {
   return filePath.split(path.sep).join('/');
 }
 
+function buildLineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') starts.push(i + 1);
+  }
+  return starts;
+}
+
+function offsetToLineCol(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  const lineIdx = Math.max(0, hi);
+  return { line: lineIdx + 1, column: offset - lineStarts[lineIdx] + 1 };
+}
+
+/**
+ * Reads a balanced `{ ... }` block starting at `openBraceIdx`, returning the
+ * index of the matching `}` (or -1 if unbalanced).
+ */
+function findMatchingBrace(text, openBraceIdx) {
+  let depth = 0;
+  let i = openBraceIdx;
+  const len = text.length;
+
+  while (i < len) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      while (i < len) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '$' && text[i + 1] === '{') {
+          const endExpr = findMatchingBrace(text, i + 1);
+          if (endExpr === -1) return -1;
+          i = endExpr + 1;
+          continue;
+        }
+        if (text[i] === '`') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Extracts string literal / template literal static segments from a JS expression
+ * slice, preserving their exact character offset in the original source.
+ */
+function extractStringSegments(text, startIdx, endIdx) {
+  const segments = [];
+  let i = startIdx;
+
+  while (i < endIdx) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const contentStart = i + 1;
+      i += 1;
+      while (i < endIdx) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      segments.push({ text: text.slice(contentStart, i), offset: contentStart });
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      let segStart = i;
+      while (i < endIdx) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '$' && text[i + 1] === '{') {
+          if (i > segStart) {
+            segments.push({ text: text.slice(segStart, i), offset: segStart });
+          }
+          const closeBrace = findMatchingBrace(text, i + 1);
+          if (closeBrace === -1 || closeBrace >= endIdx) {
+            return segments;
+          }
+          segments.push(...extractStringSegments(text, i + 2, closeBrace));
+          i = closeBrace + 1;
+          segStart = i;
+          continue;
+        }
+        if (text[i] === '`') {
+          if (i > segStart) {
+            segments.push({ text: text.slice(segStart, i), offset: segStart });
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+
+  return segments;
+}
+
+/**
+ * Extracts class-bearing regions from cleaned TS/TSX source:
+ * 1. JSX `className="..."`, `className='...'`, and `className={...}` attributes.
+ * 2. Assignments/properties to identifiers named `cls`, `className`, `classNames`,
+ *    or ending in `Class` / `Classes` / `ClassName`.
+ */
+function extractClassContexts(cleaned) {
+  const contexts = [];
+  const seenOffsets = new Set();
+
+  // 1. JSX className attributes
+  const attrRe = /\bclassName\s*=\s*/g;
+  for (const m of cleaned.matchAll(attrRe)) {
+    const valStart = (m.index ?? 0) + m[0].length;
+    const ch = cleaned[valStart];
+    if (ch === '"' || ch === "'") {
+      const segs = extractStringSegments(cleaned, valStart, cleaned.length);
+      if (segs.length > 0) {
+        const first = segs[0];
+        if (!seenOffsets.has(first.offset)) {
+          seenOffsets.add(first.offset);
+          contexts.push({ segments: [first] });
+        }
+      }
+    } else if (ch === '{') {
+      const closeIdx = findMatchingBrace(cleaned, valStart);
+      if (closeIdx !== -1) {
+        const segs = extractStringSegments(cleaned, valStart + 1, closeIdx);
+        const fresh = segs.filter((s) => !seenOffsets.has(s.offset));
+        for (const s of fresh) seenOffsets.add(s.offset);
+        if (fresh.length > 0) contexts.push({ segments: fresh });
+      }
+    }
+  }
+
+  // 2. Class-named variables or object properties (e.g. dotClass, triggerClass, cls)
+  const classVarRe =
+    /\b(?:[A-Za-z0-9_]*(?:Class|Classes|ClassName)|cls)\s*(?:=|:)\s*/g;
+  for (const m of cleaned.matchAll(classVarRe)) {
+    // Skip `className=` already handled above
+    if (/^className\s*=/.test(m[0])) continue;
+    const valStart = (m.index ?? 0) + m[0].length;
+    // Scan up to statement end (`;`, `,`, `}`, or newline when single-line)
+    let endIdx = valStart;
+    while (endIdx < cleaned.length) {
+      const c = cleaned[endIdx];
+      if (c === ';' || c === '\n') {
+        // Keep scanning if multi-line expression continues via ternary/concat
+        if (c === ';') break;
+        const rest = cleaned.slice(endIdx + 1).trimStart();
+        if (!rest.startsWith('?') && !rest.startsWith(':') && !rest.startsWith('+')) {
+          break;
+        }
+      }
+      if (c === ',' || c === '}') break;
+      if (c === "'" || c === '"' || c === '`') {
+        const quote = c;
+        endIdx += 1;
+        while (endIdx < cleaned.length) {
+          if (cleaned[endIdx] === '\\') {
+            endIdx += 2;
+            continue;
+          }
+          if (cleaned[endIdx] === quote) {
+            endIdx += 1;
+            break;
+          }
+          endIdx += 1;
+        }
+        continue;
+      }
+      endIdx += 1;
+    }
+    const segs = extractStringSegments(cleaned, valStart, endIdx);
+    const fresh = segs.filter((s) => !seenOffsets.has(s.offset));
+    for (const s of fresh) seenOffsets.add(s.offset);
+    if (fresh.length > 0) contexts.push({ segments: fresh });
+  }
+
+  return contexts;
+}
+
 /**
  * Checks a single TS/TSX source string and returns all raw findings (before baseline filtering).
  */
 export function scanSource(source, relPath) {
   const normalizedPath = toPosixPath(relPath);
   const cleaned = stripCommentsPreserveLines(source);
-  const lines = cleaned.split(/\r?\n/);
+  const rawLines = source.split(/\r?\n/);
+  const lineStarts = buildLineStarts(cleaned);
   const findings = [];
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    const lineNum = idx + 1;
+  // 1. Scan Tailwind class contexts (ignores plain JSX prose text)
+  const contexts = extractClassContexts(cleaned);
+  for (const ctx of contexts) {
+    const hasBgBrand = ctx.segments.some((seg) => BG_BRAND_RE.test(seg.text));
 
-    RAW_TW_PALETTE_RE.lastIndex = 0;
-    for (const match of line.matchAll(RAW_TW_PALETTE_RE)) {
-      findings.push({
-        ruleId: RULE_ID,
-        file: normalizedPath,
-        line: lineNum,
-        column: (match.index ?? 0) + 1,
-        token: match[1],
-        kind: 'raw-tailwind-palette',
-        message: `Raw Tailwind palette color "${match[1]}" bypasses Quest theme tokens; use a semantic token from apps/web/tailwind.config.js.`,
-      });
+    for (const seg of ctx.segments) {
+      RAW_TW_PALETTE_RE.lastIndex = 0;
+      for (const match of seg.text.matchAll(RAW_TW_PALETTE_RE)) {
+        const rawToken = match[1];
+        const baseToken = match[2];
+        // Allow `text-white` when paired with `bg-brand` in the same class expression
+        if (baseToken === 'text-white' && hasBgBrand) continue;
+
+        const absOffset = seg.offset + (match.index ?? 0);
+        const { line, column } = offsetToLineCol(lineStarts, absOffset);
+        findings.push({
+          ruleId: RULE_ID,
+          file: normalizedPath,
+          line,
+          column,
+          token: baseToken,
+          rawToken,
+          lineText: rawLines[line - 1] ?? '',
+          kind: 'raw-tailwind-palette',
+          message: `Raw Tailwind color "${rawToken}" bypasses Quest theme tokens; use a semantic token from apps/web/tailwind.config.js.`,
+        });
+      }
+
+      ARBITRARY_TW_COLOR_RE.lastIndex = 0;
+      for (const match of seg.text.matchAll(ARBITRARY_TW_COLOR_RE)) {
+        const rawToken = match[1];
+        const baseToken = match[2];
+        const absOffset = seg.offset + (match.index ?? 0);
+        const { line, column } = offsetToLineCol(lineStarts, absOffset);
+        findings.push({
+          ruleId: RULE_ID,
+          file: normalizedPath,
+          line,
+          column,
+          token: baseToken,
+          rawToken,
+          lineText: rawLines[line - 1] ?? '',
+          kind: 'arbitrary-color-utility',
+          message: `Arbitrary color utility "${rawToken}" bypasses Quest theme tokens; use a semantic token from apps/web/tailwind.config.js.`,
+        });
+      }
     }
+  }
 
-    ARBITRARY_TW_COLOR_RE.lastIndex = 0;
-    for (const match of line.matchAll(ARBITRARY_TW_COLOR_RE)) {
+  // 2. Scan inline CSS color literals in style objects (e.g. style={{ background: '#123456' }})
+  INLINE_STYLE_PROP_RE.lastIndex = 0;
+  for (const propMatch of cleaned.matchAll(INLINE_STYLE_PROP_RE)) {
+    const valStr = propMatch[2];
+    const valOffset = (propMatch.index ?? 0) + propMatch[0].indexOf(propMatch[1]) + 1;
+    CSS_COLOR_LITERAL_RE.lastIndex = 0;
+    for (const colorMatch of valStr.matchAll(CSS_COLOR_LITERAL_RE)) {
+      if (/\bvar\s*\(--/.test(colorMatch[0])) continue;
+      const absOffset = valOffset + (colorMatch.index ?? 0);
+      const { line, column } = offsetToLineCol(lineStarts, absOffset);
       findings.push({
         ruleId: RULE_ID,
         file: normalizedPath,
-        line: lineNum,
-        column: (match.index ?? 0) + 1,
-        token: match[1],
-        kind: 'arbitrary-color-utility',
-        message: `Arbitrary color utility "${match[1]}" bypasses Quest theme tokens; use a semantic token from apps/web/tailwind.config.js.`,
-      });
-    }
-
-    INLINE_STYLE_COLOR_RE.lastIndex = 0;
-    for (const match of line.matchAll(INLINE_STYLE_COLOR_RE)) {
-      findings.push({
-        ruleId: RULE_ID,
-        file: normalizedPath,
-        line: lineNum,
-        column: (match.index ?? 0) + 1,
-        token: match[2],
+        line,
+        column,
+        token: colorMatch[0],
+        rawToken: colorMatch[0],
+        lineText: rawLines[line - 1] ?? '',
         kind: 'inline-style-color',
-        message: `Hardcoded inline style color "${match[2]}" bypasses Quest theme tokens; use CSS variables or Tailwind semantic classes.`,
+        message: `Hardcoded inline style color "${colorMatch[0]}" bypasses Quest theme tokens; use CSS variables or Tailwind semantic classes.`,
       });
     }
   }
 
+  findings.sort((a, b) => a.line - b.line || a.column - b.column);
   return findings;
 }
 
+function matchesBaselineEntry(finding, entry) {
+  if (toPosixPath(entry.file) !== finding.file) return false;
+  if (entry.rawToken && entry.rawToken !== finding.rawToken) return false;
+  if (entry.token && entry.token !== finding.token) return false;
+  const trimmedLine = (finding.lineText ?? '').trim();
+  if (entry.lineEquals !== undefined && trimmedLine !== entry.lineEquals) return false;
+  if (entry.lineIncludes !== undefined && !trimmedLine.includes(entry.lineIncludes)) return false;
+  return true;
+}
+
 /**
- * Applies the legacy baseline so existing untouched debt does not cause false positives,
- * while any new occurrence beyond `maxCount` is reported as a violation.
+ * Applies the narrow legacy baseline so existing untouched debt does not cause
+ * false positives, while any new or altered violation is reported and fixing
+ * legacy debt always passes.
  */
 export function applyBaseline(findings, baseline = DEFAULT_LEGACY_BASELINE) {
-  const budget = new Map();
-  for (const entry of baseline) {
-    const key = `${toPosixPath(entry.file)}::${entry.token}`;
-    budget.set(key, (budget.get(key) ?? 0) + entry.maxCount);
-  }
-
+  const remainingByIndex = baseline.map((entry) => entry.maxCount ?? 1);
   const violations = [];
   const baselined = [];
 
   for (const finding of findings) {
-    const key = `${finding.file}::${finding.token}`;
-    const remaining = budget.get(key) ?? 0;
-    if (remaining > 0) {
-      budget.set(key, remaining - 1);
+    let matchedIdx = -1;
+    for (let i = 0; i < baseline.length; i += 1) {
+      if (remainingByIndex[i] > 0 && matchesBaselineEntry(finding, baseline[i])) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx !== -1) {
+      remainingByIndex[matchedIdx] -= 1;
       baselined.push(finding);
     } else {
       violations.push(finding);

@@ -22,7 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const RULE_ID = 'ui.semantic-color-tokens';
-export const RULE_VERSION = '1.1.0';
+export const RULE_VERSION = '1.1.1';
 
 const DEFAULT_SCAN_ROOT = 'apps/web/src';
 
@@ -58,7 +58,7 @@ const TAILWIND_PALETTE_NAMES =
 const TAILWIND_SHADES = '(?:50|100|200|300|400|500|600|700|800|900|950)';
 
 const RAW_TW_PALETTE_RE = new RegExp(
-  `(?<![\\w-])((?:[a-z0-9-]+:)*(${COLOR_UTILITY_PREFIX}-(?:${TAILWIND_PALETTE_NAMES}-${TAILWIND_SHADES}|black|white)))(?:\\/(?:\\d+|\\[[^\\]]+\\]))?(?![\\w-])`,
+  `(?<![\\w-])(((?:[a-z0-9-]+:)*)(${COLOR_UTILITY_PREFIX}-(?:${TAILWIND_PALETTE_NAMES}-${TAILWIND_SHADES}|black|white)))(?:\\/(?:\\d+|\\[[^\\]]+\\]))?(?![\\w-])`,
   'g',
 );
 
@@ -67,7 +67,7 @@ const ARBITRARY_TW_COLOR_RE = new RegExp(
   'g',
 );
 
-const BG_BRAND_RE = /(?<![\w-])(?:[a-z0-9-]+:)*bg-brand(?:\/(?:\d+|\[[^\]]+\]))?(?![\w-])/;
+const BG_BRAND_TOKEN_RE = /(?<![\w-])((?:[a-z0-9-]+:)*)bg-brand(?:\/(?:\d+|\[[^\]]+\]))?(?![\w-])/g;
 
 const INLINE_STYLE_PROP_RE =
   /\b(?:color|background|backgroundColor|border|borderTop|borderRight|borderBottom|borderLeft|borderColor|borderTopColor|borderRightColor|borderBottomColor|borderLeftColor|outline|outlineColor|fill|stroke|boxShadow|textDecorationColor|caretColor|accentColor)\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
@@ -365,6 +365,37 @@ function extractClassContexts(cleaned) {
 }
 
 /**
+ * Extracts inline style object slices from JSX `style={...}` attributes and
+ * `*Style`/`style`/`styles` object literal assignments, ignoring plain JSX prose.
+ */
+function extractStyleBlocks(cleaned) {
+  const blocks = [];
+  const seenStarts = new Set();
+
+  const styleRe = /\b(?:style|[A-Za-z0-9_]*Style|styles)\s*=\s*\{/g;
+  for (const m of cleaned.matchAll(styleRe)) {
+    const braceStart = (m.index ?? 0) + m[0].length - 1;
+    if (seenStarts.has(braceStart)) continue;
+    const closeIdx = findMatchingBrace(cleaned, braceStart);
+    if (closeIdx !== -1) {
+      seenStarts.add(braceStart);
+      blocks.push({ text: cleaned.slice(braceStart, closeIdx + 1), offset: braceStart });
+    }
+  }
+
+  return blocks;
+}
+
+function getBgBrandVariants(segmentText) {
+  const variants = new Set();
+  BG_BRAND_TOKEN_RE.lastIndex = 0;
+  for (const m of segmentText.matchAll(BG_BRAND_TOKEN_RE)) {
+    variants.add(m[1]);
+  }
+  return variants;
+}
+
+/**
  * Checks a single TS/TSX source string and returns all raw findings (before baseline filtering).
  */
 export function scanSource(source, relPath) {
@@ -377,15 +408,21 @@ export function scanSource(source, relPath) {
   // 1. Scan Tailwind class contexts (ignores plain JSX prose text)
   const contexts = extractClassContexts(cleaned);
   for (const ctx of contexts) {
-    const hasBgBrand = ctx.segments.some((seg) => BG_BRAND_RE.test(seg.text));
-
     for (const seg of ctx.segments) {
+      const bgBrandVariants = getBgBrandVariants(seg.text);
+
       RAW_TW_PALETTE_RE.lastIndex = 0;
       for (const match of seg.text.matchAll(RAW_TW_PALETTE_RE)) {
         const rawToken = match[1];
-        const baseToken = match[2];
-        // Allow `text-white` when paired with `bg-brand` in the same class expression
-        if (baseToken === 'text-white' && hasBgBrand) continue;
+        const variantPrefix = match[2];
+        const baseToken = match[3];
+        // Allow `text-white` only in the same static segment with matching `bg-brand` state
+        if (
+          baseToken === 'text-white' &&
+          (bgBrandVariants.has('') || (variantPrefix !== '' && bgBrandVariants.has(variantPrefix)))
+        ) {
+          continue;
+        }
 
         const absOffset = seg.offset + (match.index ?? 0);
         const { line, column } = offsetToLineCol(lineStarts, absOffset);
@@ -406,6 +443,9 @@ export function scanSource(source, relPath) {
       for (const match of seg.text.matchAll(ARBITRARY_TW_COLOR_RE)) {
         const rawToken = match[1];
         const baseToken = match[2];
+        // Allow CSS variable references like bg-[rgb(var(--surface-panel))]
+        if (/\bvar\s*\(--/.test(rawToken)) continue;
+
         const absOffset = seg.offset + (match.index ?? 0);
         const { line, column } = offsetToLineCol(lineStarts, absOffset);
         findings.push({
@@ -423,27 +463,30 @@ export function scanSource(source, relPath) {
     }
   }
 
-  // 2. Scan inline CSS color literals in style objects (e.g. style={{ background: '#123456' }})
-  INLINE_STYLE_PROP_RE.lastIndex = 0;
-  for (const propMatch of cleaned.matchAll(INLINE_STYLE_PROP_RE)) {
-    const valStr = propMatch[2];
-    const valOffset = (propMatch.index ?? 0) + propMatch[0].indexOf(propMatch[1]) + 1;
-    CSS_COLOR_LITERAL_RE.lastIndex = 0;
-    for (const colorMatch of valStr.matchAll(CSS_COLOR_LITERAL_RE)) {
-      if (/\bvar\s*\(--/.test(colorMatch[0])) continue;
-      const absOffset = valOffset + (colorMatch.index ?? 0);
-      const { line, column } = offsetToLineCol(lineStarts, absOffset);
-      findings.push({
-        ruleId: RULE_ID,
-        file: normalizedPath,
-        line,
-        column,
-        token: colorMatch[0],
-        rawToken: colorMatch[0],
-        lineText: rawLines[line - 1] ?? '',
-        kind: 'inline-style-color',
-        message: `Hardcoded inline style color "${colorMatch[0]}" bypasses Quest theme tokens; use CSS variables or Tailwind semantic classes.`,
-      });
+  // 2. Scan inline CSS color literals only inside style={...} / *Style={...} blocks
+  const styleBlocks = extractStyleBlocks(cleaned);
+  for (const block of styleBlocks) {
+    INLINE_STYLE_PROP_RE.lastIndex = 0;
+    for (const propMatch of block.text.matchAll(INLINE_STYLE_PROP_RE)) {
+      const valStr = propMatch[2];
+      const valOffset = block.offset + (propMatch.index ?? 0) + propMatch[0].indexOf(propMatch[1]) + 1;
+      CSS_COLOR_LITERAL_RE.lastIndex = 0;
+      for (const colorMatch of valStr.matchAll(CSS_COLOR_LITERAL_RE)) {
+        if (/\bvar\s*\(--/.test(colorMatch[0])) continue;
+        const absOffset = valOffset + (colorMatch.index ?? 0);
+        const { line, column } = offsetToLineCol(lineStarts, absOffset);
+        findings.push({
+          ruleId: RULE_ID,
+          file: normalizedPath,
+          line,
+          column,
+          token: colorMatch[0],
+          rawToken: colorMatch[0],
+          lineText: rawLines[line - 1] ?? '',
+          kind: 'inline-style-color',
+          message: `Hardcoded inline style color "${colorMatch[0]}" bypasses Quest theme tokens; use CSS variables or Tailwind semantic classes.`,
+        });
+      }
     }
   }
 

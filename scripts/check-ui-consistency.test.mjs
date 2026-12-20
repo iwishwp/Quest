@@ -24,6 +24,8 @@ test('positive: allows Quest semantic tokens, bg-brand text-white, and CSS var s
             #102 Task · https://example.com/#section
           </span>
           <button className="bg-brand text-white hover:opacity-90">新任务</button>
+          <button className="hover:bg-brand hover:text-white">悬浮品牌态</button>
+          <div className="bg-[rgb(var(--surface-panel))] text-[rgb(var(--content-primary)/0.8)]" />
           <span className="bg-info text-success border-accent" />
         </div>
       );
@@ -43,6 +45,7 @@ test('positive: ignores color-like class names in plain JSX prose and comments',
       return (
         <div className="text-content-secondary">
           <p>比如 bg-red-500、border-t-red-500 或 bg-black text-white 都不应出现在样式里</p>
+          <p>示例 color: "#fff" 与 background: "#123456" 属于说明正文</p>
         </div>
       );
     }
@@ -72,6 +75,27 @@ test('negative: flags bg-black, unpaired text-white, directional borders, and va
       { rawToken: 'text-white', kind: 'raw-tailwind-palette' },
       { rawToken: 'hover:bg-slate-200', kind: 'raw-tailwind-palette' },
       { rawToken: 'dark:border-zinc-800', kind: 'raw-tailwind-palette' },
+    ],
+  );
+});
+
+test('negative: flags text-white when bg-brand is only on hover or in a mutually exclusive branch', () => {
+  const sample = `
+    export function MismatchedBrand({ active }: { active: boolean }) {
+      return (
+        <>
+          <div className="hover:bg-brand text-white" />
+          <div className={active ? 'bg-brand' : 'text-white'} />
+        </>
+      );
+    }
+  `;
+  const findings = scanSource(sample, 'apps/web/src/components/MismatchedBrand.tsx');
+  assert.deepEqual(
+    findings.map((f) => ({ rawToken: f.rawToken, line: f.line })),
+    [
+      { rawToken: 'text-white', line: 5 },
+      { rawToken: 'text-white', line: 6 },
     ],
   );
 });

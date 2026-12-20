@@ -12,7 +12,12 @@
     "dev:web": "npm -w @quest/web run dev",
     "build": "npm -w @quest/protocol run build && npm -w @quest/client run build && npm -w @quest/daemon run build && npm -w @quest/web run build",
     "typecheck": "npm -w @quest/protocol run typecheck && npm -w @quest/client run typecheck && npm -w @quest/daemon run typecheck && npm -w @quest/web run typecheck",
-    "test": "npm -w @quest/daemon run test"
+    "test": "npm -w @quest/daemon run test",
+    "test:guards": "node --test scripts/guards/*.test.mjs",
+    "guards:status": "node scripts/guards/install-hooks.mjs --status",
+    "guards:enable": "node scripts/guards/install-hooks.mjs --enable",
+    "guards:disable": "node scripts/guards/install-hooks.mjs --disable",
+    "guards:summary": "node scripts/guards/summarize-logs.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

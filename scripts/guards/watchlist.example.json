@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "terms": [
+    {
+      "id": "internal-domain",
+      "value": "internal.example.invalid",
+      "caseSensitive": false
+    },
+    {
+      "id": "corp-email-domain",
+      "pattern": "@corp\\.example\\.invalid\\b",
+      "flags": "i"
+    },
+    {
+      "id": "private-gitlab-host",
+      "value": "git.acme.example.test",
+      "caseSensitive": false
+    }
+  ]
+}

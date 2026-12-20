@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { loadWatchlist, runGitleaksOnDir, scanEntriesWithWatchlist } from './scanners.mjs';
+
+function createFakeGitleaks(dir, mode) {
+  const scriptPath = path.join(dir, `fake-gitleaks-${mode}.mjs`);
+  const content = `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const reportIdx = args.indexOf('--report-path');
+const sourceIdx = args.indexOf('--source');
+const reportPath = reportIdx !== -1 ? args[reportIdx + 1] : null;
+const sourceDir = sourceIdx !== -1 ? args[sourceIdx + 1] : '';
+const mode = ${JSON.stringify(mode)};
+if (mode === 'clean') {
+  if (reportPath) fs.writeFileSync(reportPath, '[]', 'utf8');
+  process.exit(0);
+}
+if (mode === 'leak') {
+  if (reportPath) {
+    fs.writeFileSync(reportPath, JSON.stringify([
+      {
+        RuleID: 'generic-api-key',
+        File: sourceDir + '/app.txt',
+        StartLine: 3,
+        Secret: 'FAKE_SECRET_DO_NOT_ECHO_12345',
+        Match: 'token=FAKE_SECRET_DO_NOT_ECHO_12345'
+      }
+    ]), 'utf8');
+  }
+  process.exit(2);
+}
+process.exit(1);
+`;
+  fs.writeFileSync(scriptPath, content, { mode: 0o755 });
+  return scriptPath;
+}
+
+test('watchlist fails closed when file is missing or invalid JSON', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-watchlist-test-'));
+  try {
+    const missingRes = scanEntriesWithWatchlist([], {
+      watchlistPath: path.join(tempDir, 'missing.json'),
+    });
+    assert.equal(missingRes.status, 'error');
+    assert.deepEqual(missingRes.reasonCodes, ['WATCHLIST_MISSING']);
+
+    const badJsonPath = path.join(tempDir, 'bad.json');
+    fs.writeFileSync(badJsonPath, '{not json', 'utf8');
+    const badRes = loadWatchlist({ watchlistPath: badJsonPath });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.reasonCode, 'WATCHLIST_INVALID');
+
+    const badRegexPath = path.join(tempDir, 'bad-regex.json');
+    fs.writeFileSync(
+      badRegexPath,
+      JSON.stringify({ version: 1, terms: [{ id: 'bad', pattern: '[unclosed' }] }),
+      'utf8',
+    );
+    const badRegexRes = loadWatchlist({ watchlistPath: badRegexPath });
+    assert.equal(badRegexRes.ok, false);
+    assert.equal(badRegexRes.reasonCode, 'WATCHLIST_INVALID');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('watchlist detects fictional private terms and never echoes sensitive values', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-watchlist-match-'));
+  try {
+    const wlPath = path.join(tempDir, 'watchlist.json');
+    fs.writeFileSync(
+      wlPath,
+      JSON.stringify({
+        version: 1,
+        terms: [
+          { id: 'internal-host', value: 'secret-host.example.invalid' },
+          { id: 'corp-mail', pattern: '@corp\\.example\\.invalid\\b', flags: 'i' },
+        ],
+      }),
+      'utf8',
+    );
+
+    const res = scanEntriesWithWatchlist(
+      [
+        {
+          targetKind: 'staged-file',
+          targetLabel: 'config.txt',
+          content: 'line1\nendpoint = https://secret-host.example.invalid/api\nowner = dev@corp.example.invalid\n',
+        },
+      ],
+      { watchlistPath: wlPath },
+    );
+
+    assert.equal(res.status, 'fail');
+    assert.equal(res.findings.length, 2);
+    assert.equal(res.findings[0].line, 2);
+    assert.equal(res.findings[1].line, 3);
+    const serialized = JSON.stringify(res);
+    assert.ok(!serialized.includes('secret-host.example.invalid'));
+    assert.ok(!serialized.includes('dev@corp.example.invalid'));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('gitleaks runner handles pass, leak (redacted), missing binary, and execution error', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-gitleaks-test-'));
+  const scanDir = path.join(tempDir, 'scan');
+  fs.mkdirSync(scanDir);
+  try {
+    const missingRes = runGitleaksOnDir(scanDir, {
+      gitleaksBin: path.join(tempDir, 'does-not-exist-gitleaks'),
+    });
+    assert.equal(missingRes.status, 'error');
+    assert.deepEqual(missingRes.reasonCodes, ['GITLEAKS_UNAVAILABLE']);
+
+    const cleanBin = createFakeGitleaks(tempDir, 'clean');
+    const cleanRes = runGitleaksOnDir(scanDir, { gitleaksBin: cleanBin });
+    assert.equal(cleanRes.status, 'pass');
+    assert.equal(cleanRes.findings.length, 0);
+
+    const leakBin = createFakeGitleaks(tempDir, 'leak');
+    const leakRes = runGitleaksOnDir(scanDir, { gitleaksBin: leakBin });
+    assert.equal(leakRes.status, 'fail');
+    assert.equal(leakRes.findings.length, 1);
+    assert.equal(leakRes.findings[0].gitleaksRule, 'generic-api-key');
+    assert.equal(leakRes.findings[0].line, 3);
+    const serialized = JSON.stringify(leakRes);
+    assert.ok(!serialized.includes('FAKE_SECRET_DO_NOT_ECHO_12345'));
+
+    const errBin = createFakeGitleaks(tempDir, 'error');
+    const errRes = runGitleaksOnDir(scanDir, { gitleaksBin: errBin });
+    assert.equal(errRes.status, 'error');
+    assert.deepEqual(errRes.reasonCodes, ['GITLEAKS_EXEC_ERROR']);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

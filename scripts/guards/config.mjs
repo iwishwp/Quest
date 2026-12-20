@@ -90,12 +90,16 @@ export function resolveGitleaksBinary(env = process.env) {
 }
 
 export function resolveProtectedBranches(env = process.env) {
+  const branches = ['main'];
   if (env.QUEST_GUARDS_PROTECTED_BRANCHES && env.QUEST_GUARDS_PROTECTED_BRANCHES.trim() !== '') {
-    return env.QUEST_GUARDS_PROTECTED_BRANCHES.split(',')
-      .map((branch) => branch.trim())
-      .filter(Boolean);
+    for (const branch of env.QUEST_GUARDS_PROTECTED_BRANCHES.split(',')) {
+      const trimmed = branch.trim();
+      if (trimmed) {
+        branches.push(trimmed);
+      }
+    }
   }
-  return ['main'];
+  return Array.from(new Set(branches));
 }
 
 export function resolveRuleSeverity(rule, env = process.env) {

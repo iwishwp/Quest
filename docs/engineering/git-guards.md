@@ -4,21 +4,21 @@
 
 ## 检查范围
 
-- **pre-commit**：扫描暂存区实际内容（不含未暂存工作区修改），依次执行 Gitleaks 与仓库外私有词表匹配。
-- **commit-msg**：扫描提交信息中的密钥与私有词表，并校验 `Doc-Impact:` 声明。
-- **post-commit**：将同一次变更的重试记录关联到最终提交 SHA。
-- **pre-push**：禁止直接推送 `main`，并扫描本次待推送范围内的全部提交（含中间提交、作者/提交者元数据与提交内容）。
+- **pre-commit**：扫描暂存区实际内容与文件路径（不含未暂存工作区修改），依次执行 Gitleaks 与仓库外私有词表匹配。
+- **commit-msg**：对原始提交信息（含 `git commit -m` 保留的 `#` 开头行）执行密钥与私有词表扫描，并校验 `Doc-Impact:` 声明。
+- **post-commit**：按工作树独立关联同一次变更的重试记录与最终提交 SHA。
+- **pre-push**：禁止直接推送 `main`（`QUEST_GUARDS_PROTECTED_BRANCHES` 仅追加受保护分支，不可移除 `main`），扫描本次待推送范围内的全部提交（含中间提交、合并提交新增文件、路径、元数据）、附注标签及其注释；对无法可靠扫描的对象类型直接阻断。
 
 ## 前置准备
 
 1. 安装 `gitleaks` 并确保在 `PATH` 中可用（或通过 `QUEST_GITLEAKS_BIN` 指定路径）。
-2. 在**仓库外**创建私有词表 JSON（参考 [watchlist.example.json](../../scripts/guards/watchlist.example.json)，仅示例虚构域名）：
+2. 在**仓库外**创建私有词表 JSON（参考 [watchlist.example.json](../../scripts/guards/watchlist.example.json)，仅示例虚构域名，`terms` 至少包含一条有效规则）：
    - Linux：`${XDG_CONFIG_HOME:-~/.config}/quest-guards/watchlist.json`
    - macOS：`~/Library/Application Support/quest-guards/watchlist.json`
    - Windows：`%APPDATA%\quest-guards\watchlist.json`
    - 或设置环境变量 `QUEST_GUARDS_WATCHLIST=/path/to/watchlist.json`
 
-Gitleaks 缺失/执行异常或私有词表缺失/格式无效时，默认**阻断操作**（fail-closed）。
+Gitleaks 缺失/执行异常、私有词表缺失/为空/格式无效时，默认**阻断操作**（fail-closed）。日志写入失败时输出脱敏告警，不影响安全阻断。
 
 ## 显式启用与停用
 

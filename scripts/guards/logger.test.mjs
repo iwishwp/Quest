@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   decideAction,
+  resolveProtectedBranches,
   resolveRuleSeverity,
   RULES,
 } from './config.mjs';
@@ -14,6 +15,7 @@ import {
   consumeActiveChangeId,
   getEventsFilePath,
   getOrCreateActiveChangeId,
+  getStateFilePath,
   readGuardEvents,
 } from './logger.mjs';
 import { summarizeEvents } from './summarize-logs.mjs';
@@ -105,6 +107,39 @@ test('logger correlates retries to one changeId, links commitSha, deduplicates, 
     assert.equal(summary.linkedCommitCount, 1);
     assert.equal(summary.byAction.block, 1);
     assert.equal(summary.byRule['sec.watchlist@1.0.0'].uniqueFindings, 1);
+  } finally {
+    fs.rmSync(tempLogDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveProtectedBranches always keeps main and only appends extra branches (M5)', () => {
+  assert.deepEqual(resolveProtectedBranches({}), ['main']);
+  assert.deepEqual(
+    resolveProtectedBranches({ QUEST_GUARDS_PROTECTED_BRANCHES: 'release, staging' }),
+    ['main', 'release', 'staging'],
+  );
+  assert.deepEqual(
+    resolveProtectedBranches({ QUEST_GUARDS_PROTECTED_BRANCHES: 'main, release' }),
+    ['main', 'release'],
+  );
+});
+
+test('state file paths are hashed and isolated per worktree key (M2/M3)', () => {
+  const tempLogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-guards-wt-state-'));
+  try {
+    const wtA = '/tmp/secret-repo-name/.git/worktrees/wt-a';
+    const wtB = '/tmp/secret-repo-name/.git/worktrees/wt-b';
+    const statePathA = getStateFilePath(tempLogDir, wtA);
+    assert.ok(!statePathA.includes('secret-repo-name'), 'state path must not contain raw repo path');
+    assert.match(path.basename(statePathA), /^[a-f0-9]{16}\.json$/);
+
+    const idA = getOrCreateActiveChangeId(wtA, { logDir: tempLogDir });
+    const idB = getOrCreateActiveChangeId(wtB, { logDir: tempLogDir });
+    assert.notEqual(idA, idB);
+
+    const consumedB = consumeActiveChangeId(wtB, { logDir: tempLogDir });
+    assert.equal(consumedB, idB);
+    assert.equal(getOrCreateActiveChangeId(wtA, { logDir: tempLogDir }), idA);
   } finally {
     fs.rmSync(tempLogDir, { recursive: true, force: true });
   }

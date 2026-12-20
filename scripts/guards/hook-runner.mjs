@@ -9,14 +9,15 @@ import {
   resolveRuleSeverity,
   RULES,
 } from './config.mjs';
-import { stripGitComments, validateDocImpactMessage } from './doc-impact.mjs';
+import { validateDocImpactMessage } from './doc-impact.mjs';
 import {
   checkProtectedBranches,
-  collectPushCommits,
+  collectPushObjects,
   exportPushRangeEntries,
   exportStagedEntries,
   getHeadSha,
   getRepoCommonDir,
+  getWorktreeGitDir,
   parsePrePushStdin,
 } from './git-helpers.mjs';
 import {
@@ -24,6 +25,7 @@ import {
   consumeActiveChangeId,
   createChangeId,
   getOrCreateActiveChangeId,
+  hashIdentifier,
 } from './logger.mjs';
 import { runGitleaksOnDir, scanEntriesWithWatchlist } from './scanners.mjs';
 
@@ -34,9 +36,16 @@ function formatRedactedFindings(result) {
   const lines = [];
   for (const finding of result.findings.slice(0, 10)) {
     if (finding.ruleId === RULES.GITLEAKS.id) {
-      lines.push(`  - target=${finding.targetLabel} line=${finding.line} rule=${finding.gitleaksRule}`);
+      const targetHash = hashIdentifier(finding.targetLabel ?? 'unknown');
+      lines.push(
+        `  - kind=${finding.targetKind ?? 'gitleaks-target'} targetHash=${targetHash} line=${finding.line} rule=${finding.gitleaksRule}`,
+      );
     } else if (finding.ruleId === RULES.WATCHLIST.id) {
-      lines.push(`  - target=${finding.targetLabel} line=${finding.line} term=${finding.termId}`);
+      const targetHash = hashIdentifier(finding.targetLabel ?? 'unknown');
+      const commitPart = finding.commitShortSha ? ` commit=${finding.commitShortSha}` : '';
+      lines.push(
+        `  - kind=${finding.targetKind}${commitPart} targetHash=${targetHash} line=${finding.line} term=${finding.termId}`,
+      );
     } else if (finding.remoteRef) {
       lines.push(`  - ref=${finding.remoteRef}`);
     } else if (finding.reasonCode) {
@@ -74,7 +83,13 @@ function recordAndEvaluate(result, context) {
       { env: context.env },
     );
   } catch {
-    // Logging failure must never suppress a security block or leak sensitive details.
+    // M6: Emit a sanitized warning without exposing paths/OS details, while preserving security block.
+    if (!context.logWarned) {
+      context.logWarned = true;
+      process.stderr.write(
+        '[quest-guards][WARN] meta.audit-log: Failed to write sanitized audit log (LOG_WRITE_FAILED). Security checks still apply.\n',
+      );
+    }
   }
 
   if (action === 'warn') {
@@ -96,8 +111,9 @@ export function runPreCommit(options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
-  const changeId = getOrCreateActiveChangeId(repoId, { env });
-  const ctx = { repoId, stage: 'pre-commit', changeId, env };
+  const worktreeKey = getWorktreeGitDir(cwd);
+  const changeId = getOrCreateActiveChangeId(worktreeKey, { env });
+  const ctx = { repoId, stage: 'pre-commit', changeId, env, logWarned: false };
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-precommit-'));
   try {
@@ -131,8 +147,9 @@ export function runCommitMsg(msgFilePath, options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
-  const changeId = getOrCreateActiveChangeId(repoId, { env });
-  const ctx = { repoId, stage: 'commit-msg', changeId, env };
+  const worktreeKey = getWorktreeGitDir(cwd);
+  const changeId = getOrCreateActiveChangeId(worktreeKey, { env });
+  const ctx = { repoId, stage: 'commit-msg', changeId, env, logWarned: false };
 
   if (!msgFilePath || !fs.existsSync(msgFilePath)) {
     recordAndEvaluate(
@@ -151,11 +168,11 @@ export function runCommitMsg(msgFilePath, options = {}) {
   }
 
   const rawMessage = fs.readFileSync(msgFilePath, 'utf8');
-  const strippedMessage = stripGitComments(rawMessage);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-commitmsg-'));
 
   try {
-    fs.writeFileSync(path.join(tempDir, 'commit-msg.txt'), strippedMessage, 'utf8');
+    // M4: Security scanners inspect the raw commit message (including # lines preserved by `git commit -m`).
+    fs.writeFileSync(path.join(tempDir, 'commit-msg.txt'), rawMessage, 'utf8');
 
     const gitleaksResult = runGitleaksOnDir(tempDir, { env });
     const watchlistResult = scanEntriesWithWatchlist(
@@ -163,11 +180,12 @@ export function runCommitMsg(msgFilePath, options = {}) {
         {
           targetKind: 'commit-message',
           targetLabel: 'commit-msg',
-          content: strippedMessage,
+          content: rawMessage,
         },
       ],
       { env },
     );
+    // Doc-Impact parser strips git comments so commented templates do not satisfy the declaration.
     const docImpactResult = validateDocImpactMessage(rawMessage);
 
     const actions = [
@@ -185,7 +203,8 @@ export function runPostCommit(options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
-  const changeId = consumeActiveChangeId(repoId, { env });
+  const worktreeKey = getWorktreeGitDir(cwd);
+  const changeId = consumeActiveChangeId(worktreeKey, { env });
   const commitSha = getHeadSha(cwd);
 
   recordAndEvaluate(
@@ -198,7 +217,7 @@ export function runPostCommit(options = {}) {
       dedupeKeys: [],
       message: 'Linked commit SHA to change ID.',
     },
-    { repoId, stage: 'post-commit', changeId, commitSha, env },
+    { repoId, stage: 'post-commit', changeId, commitSha, env, logWarned: false },
   );
   return 0;
 }
@@ -208,7 +227,7 @@ export function runPrePush(remoteName, stdinText, options = {}) {
   const env = options.env ?? process.env;
   const repoId = getRepoCommonDir(cwd);
   const changeId = createChangeId();
-  const ctx = { repoId, stage: 'pre-push', changeId, env };
+  const ctx = { repoId, stage: 'pre-push', changeId, env, logWarned: false };
 
   const updates = parsePrePushStdin(stdinText);
   const branchResult = checkProtectedBranches(updates, resolveProtectedBranches(env));
@@ -216,8 +235,8 @@ export function runPrePush(remoteName, stdinText, options = {}) {
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-prepush-'));
   try {
-    const commits = collectPushCommits(cwd, remoteName, updates);
-    const entries = exportPushRangeEntries(cwd, commits, tempDir);
+    const pushObjects = collectPushObjects(cwd, updates);
+    const entries = exportPushRangeEntries(cwd, pushObjects, tempDir);
 
     const gitleaksResult = runGitleaksOnDir(tempDir, { env });
     const watchlistResult = scanEntriesWithWatchlist(entries, { env });
@@ -225,16 +244,19 @@ export function runPrePush(remoteName, stdinText, options = {}) {
     actions.push(recordAndEvaluate(gitleaksResult, ctx));
     actions.push(recordAndEvaluate(watchlistResult, ctx));
     return actions.includes('block') ? 1 : 0;
-  } catch {
+  } catch (err) {
+    const isUnsupported = err instanceof Error && err.message === 'UNSUPPORTED_PUSH_OBJECT';
     recordAndEvaluate(
       {
         rule: RULES.GITLEAKS,
         status: 'error',
         durationMs: 0,
-        reasonCodes: ['PRE_PUSH_SCAN_ERROR'],
+        reasonCodes: [isUnsupported ? 'UNSUPPORTED_PUSH_OBJECT' : 'PRE_PUSH_SCAN_ERROR'],
         findings: [],
         dedupeKeys: [],
-        message: 'Failed to export or scan push range; push blocked for safety.',
+        message: isUnsupported
+          ? 'Push includes an unsupported Git object type that cannot be safely scanned; push blocked.'
+          : 'Failed to export or scan push range; push blocked for safety.',
       },
       ctx,
     );

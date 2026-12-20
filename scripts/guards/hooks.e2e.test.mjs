@@ -388,3 +388,243 @@ test('install-hooks refuses to mutate shared repo config from a linked worktree 
     fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });
+
+test('pre-push catches evil-merge new sensitive file (B1) and first push to local path/URL remote (B2)', () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-e2e-b1-b2-'));
+  try {
+    const { repoDir, env } = setupTempRepoWithGuards(baseDir);
+
+    // Base commit on main.
+    fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'base.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '-m', 'Base\n\nDoc-Impact: Unaffected - init'], env).status,
+      0,
+    );
+
+    // Create two clean branches A and B.
+    assert.equal(git(repoDir, ['checkout', '-b', 'dev/branch-a'], env).status, 0);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'clean a\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'a.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '-m', 'Branch A\n\nDoc-Impact: Unaffected - test'], env).status,
+      0,
+    );
+
+    assert.equal(git(repoDir, ['checkout', 'main'], env).status, 0);
+    assert.equal(git(repoDir, ['checkout', '-b', 'dev/branch-b'], env).status, 0);
+    fs.writeFileSync(path.join(repoDir, 'b.txt'), 'clean b\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'b.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '-m', 'Branch B\n\nDoc-Impact: Unaffected - test'], env).status,
+      0,
+    );
+
+    // B1: Evil merge introduces a new sensitive file only in the merge commit.
+    assert.equal(git(repoDir, ['merge', '--no-commit', '--no-ff', 'dev/branch-a'], env).status, 0);
+    fs.writeFileSync(
+      path.join(repoDir, 'merge-only.txt'),
+      'added only in merge: secret-host.example.invalid\n',
+      'utf8',
+    );
+    assert.equal(git(repoDir, ['add', 'merge-only.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '--no-verify', '-m', 'Evil merge'], env).status,
+      0,
+    );
+
+    const pushEvilMerge = git(repoDir, ['push', '-u', 'origin', 'dev/branch-b'], env);
+    assert.notEqual(pushEvilMerge.status, 0);
+    assert.ok(pushEvilMerge.stderr.includes('sec.watchlist'));
+    assert.ok(!pushEvilMerge.stderr.includes('secret-host.example.invalid'));
+
+    // B2: Commit already tracked by origin is pushed to a brand-new bare repo via local path.
+    assert.equal(git(repoDir, ['checkout', '-b', 'dev/tracked-leak', 'dev/branch-a'], env).status, 0);
+    fs.writeFileSync(path.join(repoDir, 'leak.txt'), 'secret-host.example.invalid\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'leak.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '--no-verify', '-m', 'Tracked leak'], env).status,
+      0,
+    );
+    // Simulate commit already present on origin (using --no-verify on origin push so refs/remotes/origin/dev/tracked-leak exists).
+    assert.equal(
+      git(repoDir, ['push', '--no-verify', '-u', 'origin', 'dev/tracked-leak'], env).status,
+      0,
+    );
+
+    const secondBareDir = path.join(baseDir, 'second-remote.git');
+    fs.mkdirSync(secondBareDir, { recursive: true });
+    assert.equal(git(secondBareDir, ['init', '--bare'], env).status, 0);
+
+    const pushToPathRemote = git(repoDir, ['push', secondBareDir, 'dev/tracked-leak'], env);
+    assert.notEqual(pushToPathRemote.status, 0);
+    assert.ok(pushToPathRemote.stderr.includes('sec.watchlist'));
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('sensitive filenames blocked and redacted in pre-commit and pre-push (B4, M1), and annotated tags/blobs covered (B5)', () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-e2e-b4-b5-m1-'));
+  try {
+    const { repoDir, logDir, env } = setupTempRepoWithGuards(baseDir);
+
+    // Clean initial commit on main.
+    fs.writeFileSync(path.join(repoDir, 'clean.txt'), 'clean\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'clean.txt'], env).status, 0);
+    assert.equal(
+      git(repoDir, ['commit', '-m', 'Initial clean\n\nDoc-Impact: Unaffected - init'], env).status,
+      0,
+    );
+
+    // B4 + M1 (pre-commit): clean content, sensitive filename -> blocked & filename redacted from stderr and log.
+    assert.equal(git(repoDir, ['checkout', '-b', 'dev/path-leak'], env).status, 0);
+    const sensitiveName = 'config-secret-host.example.invalid.txt';
+    fs.writeFileSync(path.join(repoDir, sensitiveName), 'completely clean content\n', 'utf8');
+    assert.equal(git(repoDir, ['add', sensitiveName], env).status, 0);
+    const blockedPathCommit = git(
+      repoDir,
+      ['commit', '-m', 'Add file\n\nDoc-Impact: Unaffected - test'],
+      env,
+    );
+    assert.notEqual(blockedPathCommit.status, 0);
+    assert.ok(blockedPathCommit.stderr.includes('sec.watchlist'));
+    assert.ok(!blockedPathCommit.stderr.includes('secret-host.example.invalid'));
+    assert.ok(!blockedPathCommit.stderr.includes(sensitiveName));
+
+    // B4 + M1 (pre-push): commit bypassed with --no-verify, then pushed -> blocked & filename redacted.
+    assert.equal(
+      git(repoDir, ['commit', '--no-verify', '-m', 'Bypassed path leak'], env).status,
+      0,
+    );
+    const blockedPathPush = git(repoDir, ['push', '-u', 'origin', 'dev/path-leak'], env);
+    assert.notEqual(blockedPathPush.status, 0);
+    assert.ok(blockedPathPush.stderr.includes('sec.watchlist'));
+    assert.ok(!blockedPathPush.stderr.includes('secret-host.example.invalid'));
+    assert.ok(!blockedPathPush.stderr.includes(sensitiveName));
+
+    // B5: Annotated tag with sensitive annotation message -> blocked on pre-push & redacted.
+    assert.equal(git(repoDir, ['checkout', '-b', 'dev/clean-tags', 'main'], env).status, 0);
+    assert.equal(
+      git(
+        repoDir,
+        ['tag', '-a', 'v1.0.0', '-m', 'Release from secret-host.example.invalid'],
+        env,
+      ).status,
+      0,
+    );
+    const blockedTagPush = git(repoDir, ['push', 'origin', 'v1.0.0'], env);
+    assert.notEqual(blockedTagPush.status, 0);
+    assert.ok(blockedTagPush.stderr.includes('sec.watchlist'));
+    assert.ok(!blockedTagPush.stderr.includes('secret-host.example.invalid'));
+
+    // B5: Annotated tag pointing to a raw blob (unsupported non-commit object) -> blocked.
+    const blobSha = git(repoDir, ['hash-object', '-w', 'clean.txt'], env).stdout.trim();
+    assert.equal(
+      git(repoDir, ['tag', '-a', 'blob-tag', blobSha, '-m', 'clean tag message'], env).status,
+      0,
+    );
+    const blockedBlobTagPush = git(repoDir, ['push', 'origin', 'blob-tag'], env);
+    assert.notEqual(blockedBlobTagPush.status, 0);
+    assert.ok(blockedBlobTagPush.stderr.includes('unsupported Git object'));
+
+    const rawLog = fs.readFileSync(getEventsFilePath(logDir), 'utf8');
+    assert.ok(!rawLog.includes('secret-host.example.invalid'));
+    assert.ok(!rawLog.includes(sensitiveName));
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('commit-msg scans # lines (M4), worktrees isolate state (M2/M3), main stays protected (M5), and log failure warns without bypassing block (M6)', () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-e2e-m2-m6-'));
+  try {
+    const { repoDir, logDir, env } = setupTempRepoWithGuards(baseDir);
+
+    // M4: `git commit -m "# secret..."` preserves # lines; security scan must block it.
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'clean\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'a.txt'], env).status, 0);
+    const hashLineLeak = git(
+      repoDir,
+      ['commit', '-m', '# secret-host.example.invalid\n\nDoc-Impact: Unaffected - test'],
+      env,
+    );
+    assert.notEqual(hashLineLeak.status, 0);
+    assert.ok(hashLineLeak.stderr.includes('sec.watchlist'));
+    assert.ok(!hashLineLeak.stderr.includes('secret-host.example.invalid'));
+
+    // Make a clean base commit so we can test worktrees and pre-push.
+    assert.equal(
+      git(repoDir, ['commit', '-m', 'Base\n\nDoc-Impact: Unaffected - init'], env).status,
+      0,
+    );
+
+    // M5: QUEST_GUARDS_PROTECTED_BRANCHES=release still blocks main AND blocks release.
+    const pushMainStillBlocked = git(repoDir, ['push', 'origin', 'main'], {
+      ...env,
+      QUEST_GUARDS_PROTECTED_BRANCHES: 'release',
+    });
+    assert.notEqual(pushMainStillBlocked.status, 0);
+    assert.ok(pushMainStillBlocked.stderr.includes('git.no-direct-push-main'));
+
+    // M2/M3: Linked worktree state is isolated from main checkout and filenames are hashed.
+    const wtDir = path.join(baseDir, 'wt-isolated');
+    assert.equal(git(repoDir, ['worktree', 'add', '-b', 'dev/wt-test', wtDir], env).status, 0);
+    // In real repos .githooks and scripts/guards are tracked in git; copy them into the temp worktree.
+    fs.cpSync(path.join(repoDir, '.githooks'), path.join(wtDir, '.githooks'), { recursive: true });
+    fs.cpSync(path.join(repoDir, 'scripts', 'guards'), path.join(wtDir, 'scripts', 'guards'), {
+      recursive: true,
+    });
+
+    // Fail a commit in main repo -> creates changeId for main repo.
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'main v2\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'a.txt'], env).status, 0);
+    assert.notEqual(git(repoDir, ['commit', '-m', 'Missing doc impact in main'], env).status, 0);
+
+    // Succeed a commit in linked worktree -> must NOT consume main repo's changeId.
+    fs.writeFileSync(path.join(wtDir, 'wt.txt'), 'wt v1\n', 'utf8');
+    assert.equal(git(wtDir, ['add', 'wt.txt'], env).status, 0);
+    const wtCommit = git(
+      wtDir,
+      ['commit', '-m', 'WT commit\n\nDoc-Impact: Unaffected - wt test'],
+      env,
+    );
+    assert.equal(wtCommit.status, 0, wtCommit.stderr);
+
+    // Now succeed the retry in main repo -> should link to main repo's failed attempt!
+    const mainRetry = git(
+      repoDir,
+      ['commit', '-m', 'Main retry\n\nDoc-Impact: Unaffected - main retry'],
+      env,
+    );
+    assert.equal(mainRetry.status, 0, mainRetry.stderr);
+
+    const events = readGuardEvents({ logDir });
+    const mainFail = events.find(
+      (e) => e.ruleId === 'doc.impact-declaration' && e.action === 'block',
+    );
+    const postCommits = events.filter((e) => e.stage === 'post-commit');
+    assert.ok(mainFail);
+    assert.equal(postCommits.length, 3); // base + wt + mainRetry
+    assert.notEqual(postCommits[1].changeId, mainFail.changeId, 'worktree commit must have its own changeId');
+    assert.equal(postCommits[2].changeId, mainFail.changeId, 'main retry must correlate to main failure');
+
+    // M6: Unwritable log dir (file instead of dir) emits sanitized warning and still blocks secret!
+    const blockedLogPath = path.join(baseDir, 'not-a-directory');
+    fs.writeFileSync(blockedLogPath, 'occupying path\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'secret-host.example.invalid\n', 'utf8');
+    assert.equal(git(repoDir, ['add', 'a.txt'], env).status, 0);
+    const unwritableLogCommit = git(
+      repoDir,
+      ['commit', '-m', 'Leak with bad log dir\n\nDoc-Impact: Unaffected - test'],
+      { ...env, QUEST_GUARDS_LOG_DIR: blockedLogPath },
+    );
+    assert.notEqual(unwritableLogCommit.status, 0);
+    assert.ok(unwritableLogCommit.stderr.includes('LOG_WRITE_FAILED'));
+    assert.ok(unwritableLogCommit.stderr.includes('sec.watchlist'));
+    assert.ok(!unwritableLogCommit.stderr.includes(blockedLogPath));
+    assert.ok(!unwritableLogCommit.stderr.includes('secret-host.example.invalid'));
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});

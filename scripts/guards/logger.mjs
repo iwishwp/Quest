@@ -36,13 +36,13 @@ export function getEventsFilePath(logDir) {
   return path.join(logDir, 'events.jsonl');
 }
 
-function getStateFilePath(logDir, repoId) {
-  return path.join(logDir, 'state', `${repoId}.json`);
+export function getStateFilePath(logDir, stateKey) {
+  return path.join(logDir, 'state', `${hashIdentifier(stateKey ?? 'unknown')}.json`);
 }
 
-export function getOrCreateActiveChangeId(repoId, options = {}) {
+export function getOrCreateActiveChangeId(stateKey, options = {}) {
   const logDir = options.logDir ?? resolveLogDir(options.env);
-  const statePath = getStateFilePath(logDir, repoId);
+  const statePath = getStateFilePath(logDir, stateKey);
   try {
     if (fs.existsSync(statePath)) {
       const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -55,18 +55,22 @@ export function getOrCreateActiveChangeId(repoId, options = {}) {
   }
 
   const changeId = createChangeId();
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  fs.writeFileSync(
-    statePath,
-    JSON.stringify({ changeId, updatedAt: new Date().toISOString() }) + '\n',
-    'utf8',
-  );
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({ changeId, updatedAt: new Date().toISOString() }) + '\n',
+      'utf8',
+    );
+  } catch {
+    // Caller's audit-log write will emit the sanitized LOG_WRITE_FAILED warning.
+  }
   return changeId;
 }
 
-export function consumeActiveChangeId(repoId, options = {}) {
+export function consumeActiveChangeId(stateKey, options = {}) {
   const logDir = options.logDir ?? resolveLogDir(options.env);
-  const statePath = getStateFilePath(logDir, repoId);
+  const statePath = getStateFilePath(logDir, stateKey);
   let changeId = null;
   try {
     if (fs.existsSync(statePath)) {

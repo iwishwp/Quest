@@ -18,12 +18,24 @@ _Avoid_: Quest, job, mission, workspace
 A directional relationship between two **Tasks** (such as `spawns`, `blocks`, or `relates`), allowing downstream work to inherit upstream specifications and **Artifacts**.
 _Avoid_: Subtask, dependency edge
 
+**BaseAgent**:
+An AI coding tool available to a **Task**, such as Codex, Antigravity or Pi. Each **BaseAgent** can participate at most once in a given **Task** for now.
+_Avoid_: Model, task assignment
+
 **AgentRole**:
-A reusable role definition (such as coder or reviewer) specifying an agent runtime, prompt template, allowed external tools, and an optional **Provider** bot identity.
-_Avoid_: Persona, profile, template
+A reusable profile for a **BaseAgent** that can reference a Git identity and a **Provider** bot. Responsibilities such as implementation or review are assigned within the **Task**.
+_Avoid_: Job title, step owner
+
+**AgentGroup**:
+A reusable selection of **BaseAgents** and their profiles for a context such as personal or company work. It can supply default assignments when creating a **Task**.
+_Avoid_: Channel, running team
+
+**TaskStep**:
+A unit of work within a **Task** with one primary owner once assigned and optional collaborators.
+_Avoid_: AgentRole, separate Task
 
 **AgentSession**:
-A live AI agent process (such as Antigravity or Pi) instantiated from an **AgentRole** and working inside a **Task**.
+A continuing conversation with a **BaseAgent** in one **Task**, with its own context, settings and execution state.
 _Avoid_: Terminal, pane, worker
 
 **Provider**:
@@ -74,12 +86,24 @@ _避免使用_：Quest、作业、工作区
 两个 **Task** 之间的有向关联（如派生 `spawns`、阻塞 `blocks`、关联 `relates`），用于让下游任务自动继承上游锁定的方案与 **Artifact**。
 _避免使用_：子任务、依赖边
 
-**AgentRole（角色）**：
-可复用的角色定义（如 coder、reviewer），规定其使用的 Agent 运行时、提示词模板、允许调用的外部工具，以及可选的 **Provider** Bot 身份。
-_避免使用_：人设、配置、模板
+**BaseAgent（Agent 基座）**：
+**Task** 可选用的 AI 编码工具，如 Codex、Antigravity 或 Pi。现阶段，同一 **BaseAgent** 在一个 **Task** 中最多加入一次。
+_避免使用_：模型、任务分工
+
+**AgentRole（基座配置）**：
+可复用的 **BaseAgent** 配置，可关联 Git 身份和 **Provider** Bot。开发、审查等职责由具体 **Task** 分配。
+_避免使用_：职位、步骤负责人
+
+**AgentGroup（协作组预设）**：
+为个人或公司等场景保存的一组 **BaseAgent** 及其配置，可在创建 **Task** 时提供默认分工。
+_避免使用_：频道、运行中的团队
+
+**TaskStep（任务步骤）**：
+**Task** 内的一项工作，分配后有一位主要负责人，可以有多位协作者。
+_避免使用_：AgentRole、独立任务
 
 **AgentSession（Agent 会话）**：
-根据某个 **AgentRole** 实例化、正在某个 **Task** 中运行的 AI Agent 进程（如 Antigravity 或 Pi）。
+某个 **BaseAgent** 在一个 **Task** 中持续参与协作的逻辑会话，拥有独立的上下文、配置与执行状态。
 _避免使用_：终端、窗格、Worker
 
 **Provider（外部平台源）**：

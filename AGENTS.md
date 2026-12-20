@@ -50,4 +50,6 @@ Place `*.test.ts` files alongside daemon code. Use `node:test` and `node:assert/
 
 On development branches, commit each coherent change locally once its self-checks pass. Stage only related files. After the full feature passes testing, organize local commits by subfeature and recheck the result. Preserve shared history and respect explicit instructions about commits. Local commits do not authorize pushing.
 
+Check [documentation impact](docs/engineering/workflow.md) against the staged change before committing. Integrate changes through a PR or MR. Never push directly to the default branch.
+
 Use short, imperative commit subjects such as `Fix event replay after reconnect`. In pull requests, describe the behavior change, link related issues, and list checks run. Include screenshots for visible UI changes and flag protocol changes that require coordinated updates.

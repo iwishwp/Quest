@@ -28,6 +28,14 @@ export function getRepoCommonDir(cwd = process.cwd()) {
   return path.resolve(cwd, res.stdout.trim());
 }
 
+export function getWorktreeGitDir(cwd = process.cwd()) {
+  const res = runGit(['rev-parse', '--git-dir'], { cwd });
+  if (res.status !== 0) {
+    return path.resolve(cwd);
+  }
+  return path.resolve(cwd, res.stdout.trim());
+}
+
 export function getHeadSha(cwd = process.cwd()) {
   const res = runGit(['rev-parse', 'HEAD'], { cwd });
   if (res.status !== 0) {
@@ -95,12 +103,13 @@ export function exportStagedEntries(cwd, tempDir) {
     }
     const blobRes = runGit(['show', `:${change.path}`], { cwd, buffer: true });
     if (blobRes.status !== 0) {
-      throw new Error(`Failed to read staged blob.`);
+      throw new Error('Failed to read staged blob.');
     }
     safeWriteTempFile(tempDir, change.path, blobRes.stdout);
     entries.push({
       targetKind: 'staged-file',
       targetLabel: change.path,
+      targetPath: change.path,
       content: blobRes.stdout,
     });
   }
@@ -169,23 +178,73 @@ export function checkProtectedBranches(updates, protectedBranches = ['main']) {
   };
 }
 
-export function collectPushCommits(cwd, remoteName, updates) {
-  const seen = new Set();
+function getGitObjectType(cwd, sha) {
+  const res = runGit(['cat-file', '-t', sha], { cwd });
+  if (res.status !== 0) {
+    return null;
+  }
+  return res.stdout.trim();
+}
+
+function isLocalCommit(cwd, sha) {
+  const res = runGit(['cat-file', '-e', `${sha}^{commit}`], { cwd });
+  return res.status === 0;
+}
+
+export function collectPushObjects(cwd, updates) {
+  const seenCommits = new Set();
   const commits = [];
+  const seenTags = new Set();
+  const tags = [];
+  const refNames = [];
 
   for (const update of updates) {
     if (!update.localSha || update.localSha === ZERO_SHA) {
       continue;
     }
 
-    let revArgs;
-    if (update.remoteSha && update.remoteSha !== ZERO_SHA) {
-      revArgs = ['rev-list', `${update.remoteSha}..${update.localSha}`];
-    } else if (remoteName && /^[a-zA-Z0-9._-]+$/.test(remoteName)) {
-      revArgs = ['rev-list', update.localSha, '--not', `--remotes=${remoteName}`];
-    } else {
-      revArgs = ['rev-list', update.localSha, '--not', '--remotes'];
+    if (update.remoteRef) {
+      refNames.push(update.remoteRef);
     }
+
+    const objType = getGitObjectType(cwd, update.localSha);
+    if (!objType) {
+      throw new Error('UNSUPPORTED_PUSH_OBJECT');
+    }
+
+    let commitTargetSha = null;
+
+    if (objType === 'commit') {
+      commitTargetSha = update.localSha;
+    } else if (objType === 'tag') {
+      if (!seenTags.has(update.localSha)) {
+        seenTags.add(update.localSha);
+        tags.push(update.localSha);
+      }
+      const peelRes = runGit(['rev-parse', `${update.localSha}^{}`], { cwd });
+      if (peelRes.status !== 0) {
+        throw new Error('UNSUPPORTED_PUSH_OBJECT');
+      }
+      const peeledSha = peelRes.stdout.trim();
+      const peeledType = getGitObjectType(cwd, peeledSha);
+      if (peeledType !== 'commit') {
+        throw new Error('UNSUPPORTED_PUSH_OBJECT');
+      }
+      commitTargetSha = peeledSha;
+    } else {
+      throw new Error('UNSUPPORTED_PUSH_OBJECT');
+    }
+
+    // B2: Never narrow a first push (remoteSha === ZERO_SHA) using local remote-tracking refs.
+    // Only use remoteSha..commitTargetSha when remoteSha is provided by the remote AND exists locally as a commit.
+    const useRange =
+      update.remoteSha &&
+      update.remoteSha !== ZERO_SHA &&
+      isLocalCommit(cwd, update.remoteSha);
+
+    const revArgs = useRange
+      ? ['rev-list', `${update.remoteSha}..${commitTargetSha}`]
+      : ['rev-list', commitTargetSha];
 
     const res = runGit(revArgs, { cwd });
     if (res.status !== 0) {
@@ -194,20 +253,54 @@ export function collectPushCommits(cwd, remoteName, updates) {
 
     for (const line of res.stdout.split('\n')) {
       const sha = line.trim();
-      if (sha && !seen.has(sha)) {
-        seen.add(sha);
+      if (sha && !seenCommits.has(sha)) {
+        seenCommits.add(sha);
         commits.push(sha);
       }
     }
   }
 
-  return commits;
+  return { commits, tags, refNames };
 }
 
-export function exportPushRangeEntries(cwd, commitShas, tempDir) {
+export function collectPushCommits(cwd, _remoteName, updates) {
+  return collectPushObjects(cwd, updates).commits;
+}
+
+export function exportPushRangeEntries(cwd, pushObjects, tempDir) {
+  const { commits, tags, refNames } = Array.isArray(pushObjects)
+    ? { commits: pushObjects, tags: [], refNames: [] }
+    : pushObjects;
+
   const entries = [];
 
-  for (const sha of commitShas) {
+  // Scan pushed ref names (branch/tag names) against watchlist.
+  for (const refName of refNames) {
+    entries.push({
+      targetKind: 'push-ref',
+      targetLabel: refName,
+      targetPath: refName,
+      content: '',
+    });
+  }
+
+  // B5: Export annotated tag objects (tagger metadata + annotation message).
+  for (const tagSha of tags) {
+    const tagRes = runGit(['cat-file', '-p', tagSha], { cwd });
+    if (tagRes.status !== 0) {
+      throw new Error('Failed to read annotated tag object.');
+    }
+    const shortSha = tagSha.slice(0, 8);
+    safeWriteTempFile(tempDir, path.join('tags', tagSha, 'tag.txt'), tagRes.stdout);
+    entries.push({
+      targetKind: 'tag-object',
+      targetLabel: `tag:${shortSha}`,
+      commitShortSha: shortSha,
+      content: tagRes.stdout,
+    });
+  }
+
+  for (const sha of commits) {
     const metaRes = runGit(
       ['show', '-s', '--format=author_name: %an%nauthor_email: %ae%ncommitter_name: %cn%ncommitter_email: %ce%nsubject: %s%n%b', sha],
       { cwd },
@@ -221,11 +314,13 @@ export function exportPushRangeEntries(cwd, commitShas, tempDir) {
     entries.push({
       targetKind: 'commit-metadata',
       targetLabel: `${shortSha}:metadata`,
+      commitShortSha: shortSha,
       content: metaRes.stdout,
     });
 
+    // B1: Use -m so merge commits (including evil merges introducing new files) are diffed against each parent.
     const treeRes = runGit(
-      ['diff-tree', '--root', '-r', '--no-commit-id', '--name-status', '-z', sha],
+      ['diff-tree', '--root', '-m', '-r', '--no-commit-id', '--name-status', '-z', sha],
       { cwd },
     );
     if (treeRes.status !== 0) {
@@ -233,10 +328,13 @@ export function exportPushRangeEntries(cwd, commitShas, tempDir) {
     }
 
     const changes = parseNameStatusZ(treeRes.stdout);
+    const seenPaths = new Set();
     for (const change of changes) {
-      if (change.status === 'D') {
+      if (change.status === 'D' || seenPaths.has(change.path)) {
         continue;
       }
+      seenPaths.add(change.path);
+
       const blobRes = runGit(['show', `${sha}:${change.path}`], { cwd, buffer: true });
       if (blobRes.status !== 0) {
         throw new Error('Failed to read commit file blob.');
@@ -249,6 +347,8 @@ export function exportPushRangeEntries(cwd, commitShas, tempDir) {
       entries.push({
         targetKind: 'commit-content',
         targetLabel: `${shortSha}:${change.path}`,
+        targetPath: change.path,
+        commitShortSha: shortSha,
         content: blobRes.stdout,
       });
     }

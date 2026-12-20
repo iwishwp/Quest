@@ -45,6 +45,15 @@ export function loadWatchlist(options = {}) {
     };
   }
 
+  if (parsed.terms.length === 0) {
+    return {
+      ok: false,
+      status: 'error',
+      reasonCode: 'WATCHLIST_EMPTY',
+      message: 'External private watchlist must contain at least one term.',
+    };
+  }
+
   const compiledTerms = [];
   for (const entry of parsed.terms) {
     if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id.trim()) {
@@ -113,6 +122,35 @@ function findLineNumber(text, index) {
   return line;
 }
 
+function matchTermsAgainstText(text, terms) {
+  if (!text) {
+    return [];
+  }
+  const lowerText = text.toLowerCase();
+  const matches = [];
+
+  for (const term of terms) {
+    let matchIndex = -1;
+    if (term.kind === 'literal') {
+      const haystack = term.caseSensitive ? text : lowerText;
+      const needle = term.caseSensitive ? term.value : term.value.toLowerCase();
+      matchIndex = haystack.indexOf(needle);
+    } else {
+      term.regex.lastIndex = 0;
+      const match = term.regex.exec(text);
+      if (match) {
+        matchIndex = match.index;
+      }
+    }
+
+    if (matchIndex !== -1) {
+      matches.push({ term, matchIndex });
+    }
+  }
+
+  return matches;
+}
+
 export function scanEntriesWithWatchlist(entries, options = {}) {
   const startedAt = Date.now();
   const loaded = options.watchlist ?? loadWatchlist(options);
@@ -132,56 +170,71 @@ export function scanEntriesWithWatchlist(entries, options = {}) {
   const seenKeys = new Set();
 
   for (const item of entries) {
-    const text = Buffer.isBuffer(item.content)
-      ? item.content.toString('utf8')
-      : String(item.content ?? '');
-    if (!text) {
-      continue;
-    }
-    const lowerText = text.toLowerCase();
-
-    for (const term of loaded.terms) {
-      let matchIndex = -1;
-      if (term.kind === 'literal') {
-        const haystack = term.caseSensitive ? text : lowerText;
-        const needle = term.caseSensitive ? term.value : term.value.toLowerCase();
-        matchIndex = haystack.indexOf(needle);
-      } else {
-        term.regex.lastIndex = 0;
-        const match = term.regex.exec(text);
-        if (match) {
-          matchIndex = match.index;
-        }
-      }
-
-      if (matchIndex !== -1) {
-        const line = findLineNumber(text, matchIndex);
+    // 1. Scan file path / name if present (B4).
+    if (typeof item.targetPath === 'string' && item.targetPath.length > 0) {
+      const pathMatches = matchTermsAgainstText(item.targetPath, loaded.terms);
+      for (const { term } of pathMatches) {
+        const pathKind = `${item.targetKind}:path`;
         const dedupeKey = buildDedupeKey(
           RULES.WATCHLIST.id,
-          'WATCHLIST_MATCH',
-          `${item.targetKind}:${item.targetLabel}:${term.id}:${line}`,
+          'WATCHLIST_PATH_MATCH',
+          `${pathKind}:${item.targetLabel}:${term.id}:0`,
         );
         if (!seenKeys.has(dedupeKey)) {
           seenKeys.add(dedupeKey);
           findings.push({
             ruleId: RULES.WATCHLIST.id,
             termId: term.id,
-            targetKind: item.targetKind,
+            targetKind: pathKind,
             targetLabel: item.targetLabel,
-            line,
-            reasonCode: 'WATCHLIST_MATCH',
+            commitShortSha: item.commitShortSha ?? null,
+            line: 0,
+            reasonCode: 'WATCHLIST_PATH_MATCH',
             dedupeKey,
           });
         }
       }
     }
+
+    // 2. Scan entry content.
+    const text = Buffer.isBuffer(item.content)
+      ? item.content.toString('utf8')
+      : String(item.content ?? '');
+    if (!text) {
+      continue;
+    }
+
+    const contentMatches = matchTermsAgainstText(text, loaded.terms);
+    for (const { term, matchIndex } of contentMatches) {
+      const line = findLineNumber(text, matchIndex);
+      const dedupeKey = buildDedupeKey(
+        RULES.WATCHLIST.id,
+        'WATCHLIST_MATCH',
+        `${item.targetKind}:${item.targetLabel}:${term.id}:${line}`,
+      );
+      if (!seenKeys.has(dedupeKey)) {
+        seenKeys.add(dedupeKey);
+        findings.push({
+          ruleId: RULES.WATCHLIST.id,
+          termId: term.id,
+          targetKind: item.targetKind,
+          targetLabel: item.targetLabel,
+          commitShortSha: item.commitShortSha ?? null,
+          line,
+          reasonCode: 'WATCHLIST_MATCH',
+          dedupeKey,
+        });
+      }
+    }
   }
+
+  const reasonCodes = Array.from(new Set(findings.map((f) => f.reasonCode)));
 
   return {
     rule: RULES.WATCHLIST,
     status: findings.length > 0 ? 'fail' : 'pass',
     durationMs: Date.now() - startedAt,
-    reasonCodes: findings.length > 0 ? ['WATCHLIST_MATCH'] : [],
+    reasonCodes,
     findings,
     dedupeKeys: findings.map((f) => f.dedupeKey),
     message:
@@ -277,6 +330,7 @@ export function runGitleaksOnDir(targetDir, options = {}) {
                 findings.push({
                   ruleId: RULES.GITLEAKS.id,
                   gitleaksRule,
+                  targetKind: 'gitleaks-target',
                   targetLabel: normalizedFile,
                   line,
                   reasonCode: 'SECRET_DETECTED',
@@ -295,6 +349,7 @@ export function runGitleaksOnDir(targetDir, options = {}) {
         findings.push({
           ruleId: RULES.GITLEAKS.id,
           gitleaksRule: 'secret',
+          targetKind: 'gitleaks-target',
           targetLabel: 'redacted',
           line: 0,
           reasonCode: 'SECRET_DETECTED',

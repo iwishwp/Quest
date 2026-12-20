@@ -63,6 +63,12 @@ test('watchlist fails closed when file is missing or invalid JSON', () => {
     const badRegexRes = loadWatchlist({ watchlistPath: badRegexPath });
     assert.equal(badRegexRes.ok, false);
     assert.equal(badRegexRes.reasonCode, 'WATCHLIST_INVALID');
+
+    const emptyTermsPath = path.join(tempDir, 'empty-terms.json');
+    fs.writeFileSync(emptyTermsPath, JSON.stringify({ version: 1, terms: [] }), 'utf8');
+    const emptyRes = scanEntriesWithWatchlist([], { watchlistPath: emptyTermsPath });
+    assert.equal(emptyRes.status, 'error');
+    assert.deepEqual(emptyRes.reasonCodes, ['WATCHLIST_EMPTY']);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -102,6 +108,22 @@ test('watchlist detects fictional private terms and never echoes sensitive value
     const serialized = JSON.stringify(res);
     assert.ok(!serialized.includes('secret-host.example.invalid'));
     assert.ok(!serialized.includes('dev@corp.example.invalid'));
+
+    // B4: Clean content with sensitive term in file path must still be detected.
+    const pathRes = scanEntriesWithWatchlist(
+      [
+        {
+          targetKind: 'staged-file',
+          targetLabel: 'docs/secret-host.example.invalid/readme.txt',
+          targetPath: 'docs/secret-host.example.invalid/readme.txt',
+          content: 'completely clean content\n',
+        },
+      ],
+      { watchlistPath: wlPath },
+    );
+    assert.equal(pathRes.status, 'fail');
+    assert.deepEqual(pathRes.reasonCodes, ['WATCHLIST_PATH_MATCH']);
+    assert.equal(pathRes.findings[0].line, 0);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

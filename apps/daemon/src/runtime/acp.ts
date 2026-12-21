@@ -129,7 +129,7 @@ export class AcpAgentRuntime implements AgentRuntime {
     task: Task,
     role: AgentRole,
     callbacks: AgentCallbacks,
-    _threadId?: string,
+    threadId?: string,
     modelConfig?: AgentModelConfig,
   ): Promise<LiveAgentHandle> {
     const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
@@ -151,7 +151,7 @@ export class AcpAgentRuntime implements AgentRuntime {
 
     const handle = new AcpProcessHandle(child, cwd, callbacks, modelConfig, this.rpcTimeoutMs);
     try {
-      await handle.initialize();
+      await handle.initialize(threadId);
       return handle;
     } catch (error) {
       handle.stop();
@@ -279,30 +279,59 @@ class AcpProcessHandle implements LiveAgentHandle {
     return parseAcpModels(created ?? {});
   }
 
-  async initialize(): Promise<void> {
-    this.callbacks.onStatus('working', '正在建立 ACP 连接…');
-    await this.rpc('initialize', {
+  async initialize(resumeSessionId?: string): Promise<void> {
+    this.callbacks.onStatus('working', resumeSessionId ? '正在恢复 ACP 会话…' : '正在建立 ACP 连接…');
+    const initResult = (await this.rpc('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
       clientInfo: { name: 'quest-daemon', version: '0.1.0' },
-    });
+    })) as {
+      agentCapabilities?: {
+        loadSession?: boolean;
+        load_session?: boolean;
+        sessionCapabilities?: { resume?: unknown; load?: unknown };
+        session_capabilities?: { resume?: unknown; load?: unknown };
+      };
+    } | undefined;
 
-    const created = (await this.rpc('session/new', {
-      cwd: this.cwd,
-      mcpServers: [],
-    })) as AcpSessionNewResult;
+    let sessionResult: AcpSessionNewResult;
+    if (resumeSessionId) {
+      const caps = initResult?.agentCapabilities;
+      const canResume = Boolean(caps?.sessionCapabilities?.resume || caps?.session_capabilities?.resume);
+      const canLoad = Boolean(
+        caps?.loadSession || caps?.load_session || caps?.sessionCapabilities?.load || caps?.session_capabilities?.load,
+      );
+      if (!canResume && !canLoad) {
+        throw new Error(`ACP 运行时不支持恢复历史会话 (${resumeSessionId})`);
+      }
+      const method = canResume ? 'session/resume' : 'session/load';
+      const resumed = (await this.rpc(method, {
+        sessionId: resumeSessionId,
+        cwd: this.cwd,
+        mcpServers: [],
+      })) as AcpSessionNewResult | undefined;
+      sessionResult = {
+        ...resumed,
+        sessionId: resumed?.sessionId || resumeSessionId,
+      };
+    } else {
+      sessionResult = (await this.rpc('session/new', {
+        cwd: this.cwd,
+        mcpServers: [],
+      })) as AcpSessionNewResult;
+    }
 
-    if (!created?.sessionId) {
+    if (!sessionResult?.sessionId) {
       throw new Error('ACP session/new did not return a sessionId');
     }
-    this.sessionId = created.sessionId;
-    this.configOptions = Array.isArray(created.configOptions) ? created.configOptions : [];
+    this.sessionId = sessionResult.sessionId;
+    this.configOptions = Array.isArray(sessionResult.configOptions) ? sessionResult.configOptions : [];
     await this.applyDesiredConfig();
-    this.callbacks.onExternalSessionId(created.sessionId);
-    this.callbacks.onStatus('idle', 'ACP 会话已就绪');
+    this.callbacks.onExternalSessionId(sessionResult.sessionId);
+    this.callbacks.onStatus('idle', resumeSessionId ? 'ACP 会话已恢复' : 'ACP 会话已就绪');
   }
 
   async setModelConfig(config: AgentModelConfig): Promise<void> {

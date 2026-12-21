@@ -1196,3 +1196,185 @@ rl.on('line', (line) => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniqueness, and native resume failure reopen decision', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-mock-alt',
+    name: 'Mock Alt',
+    runtimeKind: 'mock',
+    command: 'mock',
+    args: [],
+  });
+
+  const failResumeFor = new Set<string>(['ext-broken-thread']);
+  let startCounter = 0;
+  const fakeCodexRuntime = {
+    kind: 'codex' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: {
+        onStatus: (s: 'idle' | 'working' | 'blocked' | 'done' | 'error', d?: string) => void;
+        onDelta: (t: string) => void;
+        onExternalSessionId: (id: string) => void;
+      },
+      threadId?: string,
+    ) {
+      if (threadId && failResumeFor.has(threadId)) {
+        throw new Error('thread not found on server');
+      }
+      startCounter += 1;
+      const extId = threadId ?? `ext-fresh-${startCounter}`;
+      cb.onExternalSessionId(extId);
+      cb.onStatus('idle', 'ready');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          cb.onStatus('working', 'running');
+          cb.onDelta(`[${extId}] `);
+          cb.onStatus('idle');
+          return `[${extId}] echo:${prompt}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { codex: fakeCodexRuntime },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // 1. Default preset exists; create custom AgentGroup preset
+    const initialGroups = await client.listAgentGroups();
+    assert.ok(initialGroups.length >= 1);
+
+    // Reject duplicate BaseAgent in AgentGroup
+    await assert.rejects(
+      () =>
+        client.createAgentGroup({
+          name: 'Invalid Duplicate',
+          members: [
+            { roleId: 'role-demo-bot', responsibility: '开发' },
+            { roleId: 'role-mock-alt', responsibility: '审查' },
+          ],
+        }),
+      /duplicate_base_agent/,
+    );
+
+    const group = await client.createAgentGroup({
+      name: '核心双人组',
+      description: 'Codex 开发 + Demo Bot 审查',
+      members: [
+        { roleId: 'role-codex', model: 'gpt-5', reasoningEffort: 'high', responsibility: '开发' },
+        { roleId: 'role-demo-bot', responsibility: '审查' },
+      ],
+    });
+
+    // 2. Create Task A copying preset directly, and Task B copying & adjusting preset
+    const taskA = await client.createTask({
+      title: 'Preset Task A',
+      description: 'Copied directly',
+      agentGroupId: group.id,
+    });
+    const taskB = await client.createTask({
+      title: 'Adjusted Task B',
+      description: 'Adjusted responsibility & model',
+      members: [
+        { roleId: 'role-codex', model: 'gpt-5-mini', reasoningEffort: 'low', responsibility: '审查' },
+        { roleId: 'role-demo-bot', responsibility: '开发' },
+      ],
+    });
+
+    // Modify and then delete the original AgentGroup preset
+    await client.updateAgentGroup(group.id, {
+      name: '核心双人组（已改）',
+      members: [{ roleId: 'role-codex', model: 'other-model', responsibility: '方案' }],
+    });
+    await client.deleteAgentGroup(group.id);
+
+    // Existing Task A & Task B must be completely unaffected by preset mutation/deletion
+    const snapAfterGroupDelete = await client.getSnapshot();
+    const sessACodex = snapAfterGroupDelete.sessions.find(
+      (s) => s.taskId === taskA.id && s.roleId === 'role-codex',
+    );
+    const sessADemo = snapAfterGroupDelete.sessions.find(
+      (s) => s.taskId === taskA.id && s.roleId === 'role-demo-bot',
+    );
+    const sessBCodex = snapAfterGroupDelete.sessions.find(
+      (s) => s.taskId === taskB.id && s.roleId === 'role-codex',
+    );
+    assert.equal(sessACodex?.model, 'gpt-5');
+    assert.equal(sessACodex?.reasoningEffort, 'high');
+    assert.equal(sessACodex?.responsibility, '开发');
+    assert.equal(sessADemo?.responsibility, '审查');
+    assert.equal(sessBCodex?.model, 'gpt-5-mini');
+    assert.equal(sessBCodex?.responsibility, '审查');
+
+    // 3. Enforce BaseAgent uniqueness on addTaskMember & createTask
+    await assert.rejects(
+      () => client.addTaskMember(taskA.id, { roleId: 'role-mock-alt', responsibility: '重复测试' }),
+      /duplicate_base_agent/,
+    );
+    const added = await client.addTaskMember(taskA.id, {
+      roleId: 'role-agy-coder',
+      responsibility: '设计',
+    });
+    assert.equal(added.session.roleId, 'role-agy-coder');
+    assert.equal(added.session.responsibility, '设计');
+
+    // 4. Native session resume failure preserves externalSessionId, sets recoveryError, and lets user decide to reopen
+    assert.ok(sessACodex);
+    sessACodex.externalSessionId = 'ext-broken-thread';
+    store.upsertSession(sessACodex);
+
+    await client.sendMessage(taskA.id, {
+      content: '尝试恢复上下文',
+      targetRoleId: 'role-codex',
+    });
+
+    let failedSession = (await client.getSnapshot()).sessions.find(
+      (s) => s.taskId === taskA.id && s.roleId === 'role-codex',
+    );
+    for (let i = 0; i < 20 && !failedSession?.recoveryError; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      failedSession = (await client.getSnapshot()).sessions.find(
+        (s) => s.taskId === taskA.id && s.roleId === 'role-codex',
+      );
+    }
+    assert.equal(failedSession?.status, 'error');
+    assert.equal(failedSession?.externalSessionId, 'ext-broken-thread');
+    assert.match(failedSession?.recoveryError ?? '', /thread not found/);
+
+    const msgsAfterFail = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
+    assert.ok(msgsAfterFail.some((m) => m.kind === 'system' && m.content.includes('原生会话恢复失败')));
+
+    // User explicitly decides to reopen fresh session -> clears externalSessionId & recoveryError, preserves channel history
+    const reopened = await client.reopenSession(taskA.id, 'role-codex');
+    assert.equal(reopened.externalSessionId, undefined);
+    assert.equal(reopened.recoveryError, undefined);
+    assert.equal(reopened.status, 'idle');
+
+    // Sending next message succeeds on a fresh native session
+    await client.sendMessage(taskA.id, {
+      content: '重开后的第一条消息',
+      targetRoleId: 'role-codex',
+    });
+    let recoveredMsgs = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
+    for (let i = 0; i < 20 && !recoveredMsgs.some((m) => m.kind === 'agent' && m.content.includes('echo:重开后的第一条消息')); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      recoveredMsgs = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
+    }
+    assert.ok(recoveredMsgs.some((m) => m.kind === 'agent' && m.content.includes('echo:重开后的第一条消息')));
+    assert.ok(recoveredMsgs.some((m) => m.kind === 'user' && m.content === '尝试恢复上下文'));
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AgentGroup,
   AgentRole,
   AgentSession,
   ApprovalRequest,
@@ -54,6 +55,11 @@ export class QuestStore {
       CREATE TABLE IF NOT EXISTS roles (
         id TEXT PRIMARY KEY,
         json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_groups (
+        id TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY,
@@ -255,6 +261,25 @@ export class QuestStore {
       command: 'codex', args: ['app-server'], modelVendor: 'OpenAI',
     };
     this.db.prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)').run(codex.id, JSON.stringify(codex));
+
+    const groupCount = (this.db.prepare('SELECT COUNT(*) as c FROM agent_groups').get() as { c: number }).c;
+    if (groupCount === 0) {
+      const now = Date.now();
+      const defaultGroup: AgentGroup = {
+        id: 'group-dev-review',
+        name: '双 Agent 协作（开发 + 审查）',
+        description: 'Antigravity 负责实现，Codex 负责独立审查',
+        members: [
+          { roleId: 'role-agy-coder', responsibility: '开发' },
+          { roleId: 'role-codex', responsibility: '审查' },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.db
+        .prepare('INSERT OR IGNORE INTO agent_groups (id, json, updated_at) VALUES (?, ?, ?)')
+        .run(defaultGroup.id, JSON.stringify(defaultGroup), now);
+    }
 
     const schemaVersion = this.getSchemaVersion();
     if (roleCount === 0) {
@@ -561,6 +586,34 @@ export class QuestStore {
       .run(role.id, JSON.stringify(role));
   }
 
+  getAgentGroups(): AgentGroup[] {
+    const rows = this.db
+      .prepare('SELECT json FROM agent_groups ORDER BY updated_at DESC')
+      .all() as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as AgentGroup);
+  }
+
+  getAgentGroup(groupId: string): AgentGroup | undefined {
+    const row = this.db.prepare('SELECT json FROM agent_groups WHERE id = ?').get(groupId) as
+      | { json: string }
+      | undefined;
+    return row ? (JSON.parse(row.json) as AgentGroup) : undefined;
+  }
+
+  upsertAgentGroup(group: AgentGroup): QuestEvent {
+    group.updatedAt = Date.now();
+    this.db
+      .prepare('INSERT OR REPLACE INTO agent_groups (id, json, updated_at) VALUES (?, ?, ?)')
+      .run(group.id, JSON.stringify(group), group.updatedAt);
+    return this.recordEvent({ type: 'agent_group.upserted', group });
+  }
+
+  deleteAgentGroup(groupId: string): QuestEvent | null {
+    const res = this.db.prepare('DELETE FROM agent_groups WHERE id = ?').run(groupId);
+    if (!res.changes) return null;
+    return this.recordEvent({ type: 'agent_group.deleted', groupId });
+  }
+
   getTasks(): Task[] {
     const rows = this.db.prepare('SELECT json FROM tasks ORDER BY updated_at DESC').all() as { json: string }[];
     return rows.map((r) => {
@@ -657,6 +710,7 @@ export class QuestStore {
       tasks,
       links: this.getLinks(),
       roles: this.getRoles(),
+      agentGroups: this.getAgentGroups(),
       sessions: this.getSessions(),
       bridges: extras?.bridges ?? [],
       gitlabConfig: extras?.gitlabConfig ?? {

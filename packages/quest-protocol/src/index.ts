@@ -26,11 +26,28 @@ export interface AgentRole {
   providerBot?: ProviderBotIdentity;
 }
 
+export interface AgentGroupMember {
+  roleId: string;
+  model?: string;
+  reasoningEffort?: string;
+  responsibility?: string;
+}
+
+export interface AgentGroup {
+  id: string;
+  name: string;
+  description?: string;
+  members: AgentGroupMember[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TaskParticipant {
   type: 'human' | 'agent_role';
   id: string;
   name: string;
   badge?: string;
+  responsibility?: string;
 }
 
 export interface TaskLink {
@@ -73,8 +90,10 @@ export interface AgentSession {
   runtimeKind: AgentRuntimeKind;
   model?: string;
   reasoningEffort?: string;
+  responsibility?: string;
   activeTurnId?: string;
   externalSessionId?: string;
+  recoveryError?: string;
   status: AgentSessionStatus;
   statusDetail?: string;
   updatedAt: number;
@@ -233,6 +252,7 @@ export interface Snapshot {
   tasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
+  agentGroups: AgentGroup[];
   sessions: AgentSession[];
   bridges: ChannelBridgeInfo[];
   gitlabConfig: GitLabProviderConfigView;
@@ -242,9 +262,11 @@ export interface Snapshot {
 export type QuestEventPayload =
   | { type: 'task.upserted'; task: Task }
   | { type: 'link.created'; link: TaskLink }
+  | { type: 'agent_group.upserted'; group: AgentGroup }
+  | { type: 'agent_group.deleted'; groupId: string }
   | { type: 'session.upserted'; session: AgentSession }
   | { type: 'message.appended'; message: ChannelMessage }
-  | { type: 'message.delta'; taskId: string; messageId: string; delta: string }
+  | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
   | { type: 'snapshot'; snapshot: Snapshot }
   | { type: 'heartbeat' };
@@ -262,6 +284,8 @@ export interface CreateTaskInput {
   roleId?: string;
   model?: string;
   reasoningEffort?: string;
+  agentGroupId?: string;
+  members?: AgentGroupMember[];
   cwd?: string;
   participants?: TaskParticipant[];
 }
@@ -274,8 +298,30 @@ export interface SpawnTaskInput {
   roleId?: string;
   model?: string;
   reasoningEffort?: string;
+  agentGroupId?: string;
+  members?: AgentGroupMember[];
   relation?: TaskLinkRelation;
   createWorktree?: boolean;
+}
+
+export interface CreateAgentGroupInput {
+  clientMsgId: string;
+  name: string;
+  description?: string;
+  members: AgentGroupMember[];
+}
+
+export interface UpdateAgentGroupInput {
+  name?: string;
+  description?: string;
+  members?: AgentGroupMember[];
+}
+
+export interface AddTaskMemberInput {
+  roleId: string;
+  model?: string;
+  reasoningEffort?: string;
+  responsibility?: string;
 }
 
 export interface CreateWorktreeInput {
@@ -297,6 +343,7 @@ export interface UpdateSessionConfigInput {
   roleId: string;
   model?: string;
   reasoningEffort?: string;
+  responsibility?: string;
 }
 
 export interface ResolveApprovalInput {

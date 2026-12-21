@@ -3,12 +3,16 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
+  AddTaskMemberInput,
+  AgentGroup,
+  AgentGroupMember,
   AgentModelOption,
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
   ChannelMessage,
+  CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
@@ -20,6 +24,7 @@ import type {
   SpawnTaskInput,
   StartConsensusInput,
   TaskParticipant,
+  UpdateAgentGroupInput,
   UpdateSessionConfigInput,
   UpdateTaskStatusInput,
 } from '@quest/protocol';
@@ -123,6 +128,15 @@ function formatModelDiscoveryError(err: unknown): string {
   return 'MODEL_DISCOVERY_FAILED: 获取模型列表失败，请重试或在终端检查 CLI 状态';
 }
 
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -221,6 +235,79 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     };
   };
 
+  const validateMembers = (
+    rawMembers: AgentGroupMember[],
+    existingRoles: AgentRole[] = [],
+  ): Array<{ role: AgentRole; member: AgentGroupMember }> => {
+    const seenRoleIds = new Set<string>(existingRoles.map((r) => r.id));
+    const seenBaseAgents = new Set<string>(existingRoles.map((r) => r.runtimeKind));
+    const resolved: Array<{ role: AgentRole; member: AgentGroupMember }> = [];
+
+    for (const raw of rawMembers) {
+      const roleId = raw.roleId?.trim();
+      if (!roleId) {
+        throw new HttpError(400, 'member roleId is required');
+      }
+      const role = store.getRole(roleId);
+      if (!role) {
+        throw new HttpError(400, `unknown_role: ${roleId}`);
+      }
+      if (seenRoleIds.has(role.id) || seenBaseAgents.has(role.runtimeKind)) {
+        throw new HttpError(
+          400,
+          `duplicate_base_agent: 同一个 Task 中每种 BaseAgent 最多加入一位（重复：${role.name} / ${role.runtimeKind}）`,
+        );
+      }
+      seenRoleIds.add(role.id);
+      seenBaseAgents.add(role.runtimeKind);
+      resolved.push({
+        role,
+        member: {
+          roleId: role.id,
+          ...(raw.model?.trim() ? { model: raw.model.trim() } : {}),
+          ...(raw.reasoningEffort?.trim() ? { reasoningEffort: raw.reasoningEffort.trim() } : {}),
+          ...(raw.responsibility?.trim() ? { responsibility: raw.responsibility.trim() } : {}),
+        },
+      });
+    }
+    return resolved;
+  };
+
+  const resolveTaskMembersInput = (
+    input: {
+      members?: AgentGroupMember[];
+      agentGroupId?: string;
+      roleId?: string;
+      model?: string;
+      reasoningEffort?: string;
+    },
+    fallbackRoleId: string,
+  ): Array<{ role: AgentRole; member: AgentGroupMember }> => {
+    if (Array.isArray(input.members) && input.members.length > 0) {
+      return validateMembers(input.members);
+    }
+    if (input.agentGroupId) {
+      const group = store.getAgentGroup(input.agentGroupId);
+      if (!group) {
+        throw new HttpError(404, 'agent_group_not_found');
+      }
+      return validateMembers(group.members);
+    }
+    const roleId = input.roleId ?? fallbackRoleId;
+    const role = store.getRole(roleId);
+    if (!role) return [];
+    return [
+      {
+        role,
+        member: {
+          roleId: role.id,
+          ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+          ...(input.reasoningEffort?.trim() ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
+        },
+      },
+    ];
+  };
+
   const broadcast = (event: QuestEvent): void => {
     const raw = JSON.stringify(event);
     for (const ws of sockets) {
@@ -291,101 +378,128 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(current));
       return current;
     };
-    const handle = await runtime.start(task, role, {
-      onStatus: (status, detail, turnId) => {
-        const pending = busyCodex.get(key);
-        const nextActiveTurnId = turnId ?? (status === 'working' ? pending?.startupId : undefined);
-        if (turnId && pending?.cancelled) {
-          void liveHandles.get(key)?.interrupt?.(turnId).catch(error => {
-            const latest = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
-            if (latest?.activeTurnId === turnId) {
-              updateSession((current) => {
-                current.statusDetail = String(error);
-              });
-            }
-          });
-        }
-        if (!turnId && role.runtimeKind === 'codex') {
-          for (const id of approvals) {
-            const update = store.updateApproval(taskId, id, false, '回合已结束');
-            if (update) broadcast(update.event);
-            pendingApprovals.get(id)?.(false);
-            pendingApprovals.delete(id);
+    const attemptingResume = Boolean(session.externalSessionId);
+    let handle: LiveAgentHandle;
+    try {
+      handle = await runtime.start(task, role, {
+        onStatus: (status, detail, turnId) => {
+          const pending = busyCodex.get(key);
+          const nextActiveTurnId = turnId ?? (status === 'working' ? pending?.startupId : undefined);
+          if (turnId && pending?.cancelled) {
+            void liveHandles.get(key)?.interrupt?.(turnId).catch(error => {
+              const latest = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+              if (latest?.activeTurnId === turnId) {
+                updateSession((current) => {
+                  current.statusDetail = String(error);
+                });
+              }
+            });
           }
-        }
-        updateSession((current) => {
-          current.activeTurnId = nextActiveTurnId;
-          current.status = status;
-          current.statusDetail = detail;
-        });
-      },
-      onExternalSessionId: (extId) => {
-        updateSession((current) => {
-          current.externalSessionId = extId;
-        });
-      },
-      onProcess: (summary) => {
-        const procMsg: ChannelMessage = {
-          id: `msg-${randomUUID().slice(0, 8)}`,
-          taskId,
-          channelId: `ch-${taskId}`,
-          authorId: role.id,
-          authorName: role.name,
-          kind: 'process',
-          content: summary,
-          processSummary: summary,
-          createdAt: Date.now(),
-        };
-        broadcast(store.appendMessage(procMsg));
-      },
-      onDelta: (delta) => {
-        if (!activeStreamingMsgId) {
-          activeStreamingMsgId = `stream-${randomUUID().slice(0, 8)}`;
-        }
-        broadcast({
-          type: 'message.delta',
-          taskId,
-          messageId: activeStreamingMsgId,
-          delta,
-          seq: store.getCurrentSeq(),
-          ts: Date.now(),
-        });
-      },
-      onApprovalRequest: (req) => {
-        const msgId = `msg-${randomUUID().slice(0, 8)}`;
-        const approvalMsg: ChannelMessage = {
-          id: msgId,
-          taskId,
-          channelId: `ch-${taskId}`,
-          authorId: role.id,
-          authorName: role.name,
-          kind: 'approval',
-          content: req.description,
-          approval: { ...req, status: 'pending' },
-          createdAt: Date.now(),
-        };
-        broadcast(store.appendMessage(approvalMsg));
-        const t = store.getTask(taskId);
-        if (t && t.status !== 'waiting_human') {
-          t.status = 'waiting_human';
-          broadcast(store.upsertTask(t));
-        }
-        return new Promise<boolean>((resolve) => {
-          approvals.add(msgId);
-          pendingApprovals.set(msgId, approved => {
-            approvals.delete(msgId);
-            if (role.runtimeKind === 'codex' && !approvals.size && store.getTask(taskId)?.status === 'waiting_human') {
-              const update = store.updateTaskStatus(taskId, 'in_progress');
+          if (!turnId && role.runtimeKind === 'codex') {
+            for (const id of approvals) {
+              const update = store.updateApproval(taskId, id, false, '回合已结束');
               if (update) broadcast(update.event);
+              pendingApprovals.get(id)?.(false);
+              pendingApprovals.delete(id);
             }
-            resolve(approved);
+          }
+          updateSession((current) => {
+            current.activeTurnId = nextActiveTurnId;
+            current.status = status;
+            current.statusDetail = detail;
           });
+        },
+        onExternalSessionId: (extId) => {
+          updateSession((current) => {
+            current.externalSessionId = extId;
+            current.recoveryError = undefined;
+          });
+        },
+        onProcess: (summary) => {
+          const procMsg: ChannelMessage = {
+            id: `msg-${randomUUID().slice(0, 8)}`,
+            taskId,
+            channelId: `ch-${taskId}`,
+            authorId: role.id,
+            authorName: role.name,
+            kind: 'process',
+            content: summary,
+            processSummary: summary,
+            createdAt: Date.now(),
+          };
+          broadcast(store.appendMessage(procMsg));
+        },
+        onDelta: (delta) => {
+          if (!activeStreamingMsgId) {
+            activeStreamingMsgId = `stream-${randomUUID().slice(0, 8)}`;
+          }
+          broadcast({
+            type: 'message.delta',
+            taskId,
+            messageId: activeStreamingMsgId,
+            roleId: role.id,
+            authorName: role.name,
+            delta,
+            seq: store.getCurrentSeq(),
+            ts: Date.now(),
+          });
+        },
+        onApprovalRequest: (req) => {
+          const msgId = `msg-${randomUUID().slice(0, 8)}`;
+          const approvalMsg: ChannelMessage = {
+            id: msgId,
+            taskId,
+            channelId: `ch-${taskId}`,
+            authorId: role.id,
+            authorName: role.name,
+            kind: 'approval',
+            content: req.description,
+            approval: { ...req, status: 'pending' },
+            createdAt: Date.now(),
+          };
+          broadcast(store.appendMessage(approvalMsg));
+          const t = store.getTask(taskId);
+          if (t && t.status !== 'waiting_human') {
+            t.status = 'waiting_human';
+            broadcast(store.upsertTask(t));
+          }
+          return new Promise<boolean>((resolve) => {
+            approvals.add(msgId);
+            pendingApprovals.set(msgId, approved => {
+              approvals.delete(msgId);
+              if (role.runtimeKind === 'codex' && !approvals.size && store.getTask(taskId)?.status === 'waiting_human') {
+                const update = store.updateTaskStatus(taskId, 'in_progress');
+                if (update) broadcast(update.event);
+              }
+              resolve(approved);
+            });
+          });
+        },
+      }, session.externalSessionId, {
+        model: session.model,
+        reasoningEffort: session.reasoningEffort,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (attemptingResume) {
+        updateSession((current) => {
+          current.activeTurnId = undefined;
+          current.status = 'error';
+          current.recoveryError = reason;
+          current.statusDetail = `原生会话恢复失败：${reason}`;
         });
-      },
-    }, session.externalSessionId, {
-      model: session.model,
-      reasoningEffort: session.reasoningEffort,
-    });
+        throw new Error(
+          `${role.name} 原生会话恢复失败（原上下文标识 ${session.externalSessionId}，Quest 频道历史已保留）：${reason}。你可以重试恢复，或在面板中确认「重开新会话」。`,
+        );
+      }
+      throw err;
+    }
+
+    if (session.recoveryError) {
+      updateSession((current) => {
+        current.recoveryError = undefined;
+      });
+    }
 
     const wrappedHandle: LiveAgentHandle = {
       interrupt: handle.interrupt?.bind(handle),
@@ -471,6 +585,85 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/agent-groups') {
+        sendJson(res, 200, store.getAgentGroups());
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent-groups') {
+        const body = await readJsonBody<CreateAgentGroupInput>(req);
+        if (!body.name?.trim() || !body.clientMsgId) {
+          sendJson(res, 400, { error: 'name and clientMsgId are required' });
+          return;
+        }
+        const cached = store.getIdempotent(body.clientMsgId);
+        if (cached) {
+          sendJson(res, 200, cached);
+          return;
+        }
+        if (!Array.isArray(body.members) || body.members.length === 0) {
+          sendJson(res, 400, { error: 'at least one member is required' });
+          return;
+        }
+        const validated = validateMembers(body.members);
+        const now = Date.now();
+        const group: AgentGroup = {
+          id: `group-${randomUUID().slice(0, 8)}`,
+          name: body.name.trim(),
+          ...(body.description?.trim() ? { description: body.description.trim() } : {}),
+          members: validated.map((v) => v.member),
+          createdAt: now,
+          updatedAt: now,
+        };
+        broadcast(store.upsertAgentGroup(group));
+        store.saveIdempotent(body.clientMsgId, group);
+        sendJson(res, 201, group);
+        return;
+      }
+
+      const groupMatch = pathname.match(/^\/api\/agent-groups\/([^/]+)$/);
+      if (groupMatch) {
+        const groupId = decodeURIComponent(groupMatch[1]);
+        if (req.method === 'PATCH') {
+          const existing = store.getAgentGroup(groupId);
+          if (!existing) {
+            sendJson(res, 404, { error: 'agent_group_not_found' });
+            return;
+          }
+          const body = await readJsonBody<UpdateAgentGroupInput>(req);
+          if (body.name !== undefined) {
+            if (!body.name.trim()) {
+              sendJson(res, 400, { error: 'name cannot be empty' });
+              return;
+            }
+            existing.name = body.name.trim();
+          }
+          if (body.description !== undefined) {
+            existing.description = body.description.trim() || undefined;
+          }
+          if (body.members !== undefined) {
+            if (!Array.isArray(body.members) || body.members.length === 0) {
+              sendJson(res, 400, { error: 'at least one member is required' });
+              return;
+            }
+            existing.members = validateMembers(body.members).map((v) => v.member);
+          }
+          broadcast(store.upsertAgentGroup(existing));
+          sendJson(res, 200, existing);
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const ev = store.deleteAgentGroup(groupId);
+          if (!ev) {
+            sendJson(res, 404, { error: 'agent_group_not_found' });
+            return;
+          }
+          broadcast(ev);
+          sendJson(res, 200, { deleted: true });
+          return;
+        }
+      }
+
       if (req.method === 'POST' && pathname === '/api/tasks') {
         const body = await readJsonBody<CreateTaskInput>(req);
         if (!body.title?.trim() || !body.clientMsgId) {
@@ -483,13 +676,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        const roleId = body.roleId ?? 'role-demo-bot';
-        const role = store.getRole(roleId);
+        const resolvedMembers = resolveTaskMembersInput(body, 'role-demo-bot');
         const participants: TaskParticipant[] = body.participants ?? [
           { type: 'human', id: 'human-a', name: '你' },
-          ...(role
-            ? [{ type: 'agent_role' as const, id: role.id, name: role.name }]
-            : []),
+          ...resolvedMembers.map(({ role, member }) => ({
+            type: 'agent_role' as const,
+            id: role.id,
+            name: role.name,
+            ...(member.responsibility ? { responsibility: member.responsibility, badge: member.responsibility } : {}),
+          })),
         ];
 
         const { task, event } = store.createTask({
@@ -501,15 +696,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         });
         broadcast(event);
 
-        if (role) {
+        for (const { role, member } of resolvedMembers) {
           const session: AgentSession = {
             id: `sess-${randomUUID().slice(0, 8)}`,
             taskId: task.id,
             roleId: role.id,
             roleName: role.name,
             runtimeKind: role.runtimeKind,
-            ...(body.model ? { model: body.model } : {}),
-            ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}),
+            ...(member.model ? { model: member.model } : {}),
+            ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
+            ...(member.responsibility ? { responsibility: member.responsibility } : {}),
             status: 'idle',
             updatedAt: Date.now(),
           };
@@ -541,13 +737,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        const roleId = body.roleId ?? 'role-agy-coder';
-        const role = store.getRole(roleId);
+        const resolvedMembers = resolveTaskMembersInput(body, 'role-agy-coder');
         const participants: TaskParticipant[] = [
           { type: 'human', id: 'human-a', name: '你' },
-          ...(role
-            ? [{ type: 'agent_role' as const, id: role.id, name: role.name }]
-            : []),
+          ...resolvedMembers.map(({ role, member }) => ({
+            type: 'agent_role' as const,
+            id: role.id,
+            name: role.name,
+            ...(member.responsibility ? { responsibility: member.responsibility, badge: member.responsibility } : {}),
+          })),
         ];
 
         const { task, event: taskEv } = store.createTask({
@@ -581,15 +779,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const { link, event: linkEv } = store.createLink(fromTaskId, task.id, body.relation ?? 'spawns');
         broadcast(linkEv);
 
-        if (role) {
+        for (const { role, member } of resolvedMembers) {
           const session: AgentSession = {
             id: `sess-${randomUUID().slice(0, 8)}`,
             taskId: task.id,
             roleId: role.id,
             roleName: role.name,
             runtimeKind: role.runtimeKind,
-            ...(body.model ? { model: body.model } : {}),
-            ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}),
+            ...(member.model ? { model: member.model } : {}),
+            ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
+            ...(member.responsibility ? { responsibility: member.responsibility } : {}),
             status: 'idle',
             updatedAt: Date.now(),
           };
@@ -599,6 +798,102 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const result = { task, link };
         store.saveIdempotent(body.clientMsgId, result);
         sendJson(res, 201, result);
+        return;
+      }
+
+      const addMemberMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/members$/);
+      if (req.method === 'POST' && addMemberMatch) {
+        const taskId = decodeURIComponent(addMemberMatch[1]);
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        const body = await readJsonBody<AddTaskMemberInput>(req);
+        const existingSessions = store.getTaskSessions(taskId);
+        const existingRoles = existingSessions
+          .map((s) => store.getRole(s.roleId))
+          .filter((r): r is AgentRole => Boolean(r));
+        const [{ role, member }] = validateMembers([body], existingRoles);
+
+        const hasParticipant = task.participants.some((p) => p.type === 'agent_role' && p.id === role.id);
+        if (!hasParticipant) {
+          task.participants.push({
+            type: 'agent_role',
+            id: role.id,
+            name: role.name,
+            ...(member.responsibility ? { responsibility: member.responsibility, badge: member.responsibility } : {}),
+          });
+          broadcast(store.upsertTask(task));
+        }
+
+        const session: AgentSession = {
+          id: `sess-${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          roleId: role.id,
+          roleName: role.name,
+          runtimeKind: role.runtimeKind,
+          ...(member.model ? { model: member.model } : {}),
+          ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
+          ...(member.responsibility ? { responsibility: member.responsibility } : {}),
+          status: 'idle',
+          updatedAt: Date.now(),
+        };
+        broadcast(store.upsertSession(session));
+        sendJson(res, 201, { task, session });
+        return;
+      }
+
+      const reopenMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/sessions\/([^/]+)\/reopen$/);
+      if (req.method === 'POST' && reopenMatch) {
+        const taskId = decodeURIComponent(reopenMatch[1]);
+        const roleId = decodeURIComponent(reopenMatch[2]);
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        const role = store.getRole(roleId);
+        if (!role) {
+          sendJson(res, 404, { error: 'role_not_found' });
+          return;
+        }
+        const key = `${taskId}:${role.id}`;
+        liveHandles.get(key)?.stop();
+        liveHandles.delete(key);
+        busyCodex.delete(key);
+
+        let session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+        if (!session) {
+          session = {
+            id: `sess-${randomUUID().slice(0, 8)}`,
+            taskId,
+            roleId: role.id,
+            roleName: role.name,
+            runtimeKind: role.runtimeKind,
+            status: 'idle',
+            updatedAt: Date.now(),
+          };
+        }
+        session.externalSessionId = undefined;
+        session.recoveryError = undefined;
+        session.activeTurnId = undefined;
+        session.status = 'idle';
+        session.statusDetail = '已重开新会话';
+        broadcast(store.upsertSession(session));
+
+        const sysMsg: ChannelMessage = {
+          id: `msg-${randomUUID().slice(0, 8)}`,
+          taskId,
+          channelId: `ch-${taskId}`,
+          authorId: 'system',
+          authorName: 'Quest Daemon',
+          kind: 'system',
+          content: `已确认重开 ${role.name} 的原生会话。原有 Quest 频道历史已保留，下一条发送给 ${role.name} 的消息将开启新的原生上下文。`,
+          createdAt: Date.now(),
+        };
+        broadcast(store.appendMessage(sysMsg));
+        sendJson(res, 200, session);
         return;
       }
 
@@ -739,6 +1034,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         let session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
         if (!session) {
+          const existingRoles = store
+            .getTaskSessions(taskId)
+            .map((s) => store.getRole(s.roleId))
+            .filter((r): r is AgentRole => Boolean(r));
+          validateMembers([{ roleId: role.id }], existingRoles);
           session = {
             id: `sess-${randomUUID().slice(0, 8)}`,
             taskId,
@@ -751,9 +1051,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         const nextModel = 'model' in body ? body.model?.trim() || undefined : undefined;
         const nextEffort = 'reasoningEffort' in body ? body.reasoningEffort?.trim() || undefined : undefined;
+        const nextResponsibility = 'responsibility' in body ? body.responsibility?.trim() || undefined : undefined;
         const applyConfigPatch = (target: AgentSession) => {
           if ('model' in body) target.model = nextModel;
           if ('reasoningEffort' in body) target.reasoningEffort = nextEffort;
+          if ('responsibility' in body) target.responsibility = nextResponsibility;
         };
         applyConfigPatch(session);
         const handle = liveHandles.get(`${taskId}:${role.id}`);
@@ -766,6 +1068,27 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const latestSession = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session;
         applyConfigPatch(latestSession);
         broadcast(store.upsertSession(latestSession));
+        if ('responsibility' in body) {
+          const latestTask = store.getTask(taskId);
+          if (latestTask) {
+            const pIdx = latestTask.participants.findIndex((p) => p.type === 'agent_role' && p.id === role.id);
+            if (pIdx !== -1) {
+              latestTask.participants[pIdx] = {
+                ...latestTask.participants[pIdx],
+                responsibility: nextResponsibility,
+                badge: nextResponsibility,
+              };
+            } else {
+              latestTask.participants.push({
+                type: 'agent_role',
+                id: role.id,
+                name: role.name,
+                ...(nextResponsibility ? { responsibility: nextResponsibility, badge: nextResponsibility } : {}),
+              });
+            }
+            broadcast(store.upsertTask(latestTask));
+          }
+        }
         sendJson(res, 200, latestSession);
         return;
       }
@@ -1158,7 +1481,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
       sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { error: err.message });
+      } else {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
     }
   });
 

@@ -1,8 +1,11 @@
 import type {
+  AddTaskMemberInput,
+  AgentGroup,
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
   ChannelMessage,
+  CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
@@ -19,6 +22,7 @@ import type {
   StartConsensusInput,
   Task,
   TaskLink,
+  UpdateAgentGroupInput,
   UpdateSessionConfigInput,
   UpdateTaskStatusInput,
   WorkItemRef,
@@ -117,6 +121,43 @@ export class QuestClient {
       `/api/tasks/${encodeURIComponent(taskId)}/session-config`,
       input,
     );
+  }
+
+  async addTaskMember(taskId: string, input: AddTaskMemberInput): Promise<{ task: Task; session: AgentSession }> {
+    return this.request<{ task: Task; session: AgentSession }>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/members`,
+      input,
+    );
+  }
+
+  async reopenSession(taskId: string, roleId: string): Promise<AgentSession> {
+    return this.request<AgentSession>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(roleId)}/reopen`,
+    );
+  }
+
+  async listAgentGroups(): Promise<AgentGroup[]> {
+    return this.request<AgentGroup[]>('GET', '/api/agent-groups');
+  }
+
+  async createAgentGroup(
+    input: Omit<CreateAgentGroupInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<AgentGroup> {
+    const payload: CreateAgentGroupInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<AgentGroup>('POST', '/api/agent-groups', payload);
+  }
+
+  async updateAgentGroup(groupId: string, input: UpdateAgentGroupInput): Promise<AgentGroup> {
+    return this.request<AgentGroup>('PATCH', `/api/agent-groups/${encodeURIComponent(groupId)}`, input);
+  }
+
+  async deleteAgentGroup(groupId: string): Promise<{ deleted: boolean }> {
+    return this.request<{ deleted: boolean }>('DELETE', `/api/agent-groups/${encodeURIComponent(groupId)}`);
   }
 
   async createTask(input: Omit<CreateTaskInput, 'clientMsgId'> & { clientMsgId?: string }): Promise<Task> {

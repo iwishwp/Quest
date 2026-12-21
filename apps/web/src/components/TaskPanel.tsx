@@ -5,9 +5,12 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
+  ChannelDeliveryMode,
   ChannelMessage,
+  ChannelMessageDelivery,
   FileContentResponse,
   FileTreeNode,
+  ReconcileDeliveryAction,
   Task,
   TaskLink,
   TaskParticipant,
@@ -24,6 +27,7 @@ import {
   GitBranchPlus,
   MessageSquare,
   Plus,
+  Quote,
   RotateCcw,
   Scale,
   X,
@@ -86,7 +90,13 @@ interface TaskPanelProps {
   onReadFile: (taskId: string, filePath: string) => Promise<FileContentResponse>;
   onLoadDiff: (taskId: string) => Promise<{ diff: string }>;
   onInterrupt: (roleId: string, turnId: string) => Promise<void>;
-  onSendMessage: (content: string, targetRoleId: string, steerTurnId?: string) => Promise<void>;
+  onSendMessage: (input: {
+    content: string;
+    targetRoleIds: string[];
+    quoteMessageIds?: string[];
+    deliveryMode?: ChannelDeliveryMode;
+  }) => Promise<void>;
+  onReconcileDelivery: (deliveryId: string, action: ReconcileDeliveryAction) => Promise<void>;
   onResolveApproval: (messageId: string, approved: boolean) => Promise<void>;
 }
 
@@ -118,6 +128,66 @@ function writeStoredSelectedRole(taskId: string, roleId: string): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+function readStoredRecipients(taskId: string): string[] | null {
+  try {
+    const raw = window.sessionStorage.getItem(`quest.recipients.${taskId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredRecipients(taskId: string, roleIds: string[]): void {
+  try {
+    window.sessionStorage.setItem(`quest.recipients.${taskId}`, JSON.stringify(roleIds));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function deliveryStatusMeta(d: ChannelMessageDelivery): { label: string; badgeCls: string } {
+  switch (d.status) {
+    case 'queued':
+      return {
+        label: '排队中',
+        badgeCls: 'bg-surface-subtle text-content-secondary border border-divider',
+      };
+    case 'delivering':
+      return {
+        label: '投递中',
+        badgeCls: 'bg-surface-subtle text-info border border-divider',
+      };
+    case 'delivered':
+      return {
+        label: d.deliveryMethod === 'steer' ? '已追加' : '已投递',
+        badgeCls: 'bg-surface-subtle text-success border border-divider',
+      };
+    case 'failed':
+      return {
+        label: '失败',
+        badgeCls: 'bg-danger-light text-danger border border-divider',
+      };
+    case 'pending_reconcile':
+      return {
+        label: '待确认',
+        badgeCls: 'bg-surface-subtle text-accent border border-divider',
+      };
+    default:
+      return {
+        label: '仅记录',
+        badgeCls: 'bg-surface-subtle text-content-secondary border border-divider',
+      };
+  }
+}
+
+function formatQuoteSnippet(text: string, maxLen = 96): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
 function pickInitialRoleId(
@@ -175,6 +245,7 @@ export function TaskPanel({
   onLoadDiff,
   onInterrupt,
   onSendMessage,
+  onReconcileDelivery,
   onResolveApproval,
 }: TaskPanelProps) {
   const [input, setInput] = useState('');
@@ -182,6 +253,16 @@ export function TaskPanel({
   const [selectedRoleId, setSelectedRoleId] = useState<string>(() =>
     pickInitialRoleId(task.id, sessions, roles, task.participants),
   );
+  const [selectedRecipientIds, setSelectedRecipientIds] = useState<string[]>(() => {
+    const stored = readStoredRecipients(task.id);
+    if (stored !== null) {
+      return stored.filter((id) => roles.some((r) => r.id === id));
+    }
+    return [];
+  });
+  const [quotedMessageIds, setQuotedMessageIds] = useState<string[]>([]);
+  const [busyDeliveryChoice, setBusyDeliveryChoice] = useState<'auto' | 'queue'>('auto');
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [leftView, setLeftView] = useState<'chat' | 'files'>('chat');
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'chat' | 'desc' | 'progress'>('chat');
@@ -199,12 +280,23 @@ export function TaskPanel({
   const [stopping, setStopping] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const selected = sessions.find((s) => s.roleId === selectedRoleId);
-  const turnId = selected?.activeTurnId;
-  const starting = turnId?.startsWith('starting-');
+  const activeRunningSession = sessions.find(
+    (s) => Boolean(s.activeTurnId) || s.status === 'working',
+  );
+  const runningTurnId = activeRunningSession?.activeTurnId;
+  const starting = runningTurnId?.startsWith('starting-') || runningTurnId?.startsWith('resuming-');
+  const canSteerRunning = Boolean(
+    activeRunningSession &&
+      selectedRecipientIds.length === 1 &&
+      selectedRecipientIds[0] === activeRunningSession.roleId &&
+      activeRunningSession.runtimeKind === 'codex' &&
+      runningTurnId &&
+      !starting,
+  );
 
   useEffect(() => {
-    if (!turnId) setStopping(false);
-  }, [turnId]);
+    if (!runningTurnId) setStopping(false);
+  }, [runningTurnId]);
 
   useEffect(() => {
     setStopping(false);
@@ -214,6 +306,10 @@ export function TaskPanel({
       void onLoadRoleModels(selectedRoleId);
     }
   }, [task.id, selectedRoleId, onLoadRoleModels]);
+
+  useEffect(() => {
+    writeStoredRecipients(task.id, selectedRecipientIds);
+  }, [task.id, selectedRecipientIds]);
 
   useEffect(() => {
     if (showSpawnModal) {
@@ -272,6 +368,33 @@ export function TaskPanel({
     }
   };
 
+  const toggleRecipient = (roleId: string) => {
+    setSelectedRoleId(roleId);
+    setSelectedRecipientIds((prev) =>
+      prev.includes(roleId) ? prev.filter((id) => id !== roleId) : [...prev, roleId],
+    );
+  };
+
+  const toggleQuoteMessage = (messageId: string) => {
+    setQuotedMessageIds((prev) =>
+      prev.includes(messageId) ? prev.filter((id) => id !== messageId) : [...prev, messageId],
+    );
+    inputRef.current?.focus();
+  };
+
+  const handleReconcile = async (deliveryId: string, action: ReconcileDeliveryAction) => {
+    if (reconcilingId) return;
+    setReconcilingId(deliveryId);
+    setControlError('');
+    try {
+      await onReconcileDelivery(deliveryId, action);
+    } catch (error) {
+      setControlError(formatControlError(error));
+    } finally {
+      setReconcilingId(null);
+    }
+  };
+
   const handleReopenSession = async () => {
     if (reopening || retryingResume || !selected?.externalSessionId) return;
     setReopening(true);
@@ -309,11 +432,11 @@ export function TaskPanel({
   };
 
   const interrupt = async () => {
-    if (!turnId || stopping) return;
+    if (!activeRunningSession || !runningTurnId || stopping) return;
     setStopping(true);
     setControlError('');
     try {
-      await onInterrupt(selectedRoleId, turnId);
+      await onInterrupt(activeRunningSession.roleId, runningTurnId);
     } catch (error) {
       setStopping(false);
       setControlError(formatControlError(error));
@@ -329,13 +452,13 @@ export function TaskPanel({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.repeat && !e.isComposing && !e.defaultPrevented) {
         if (showSpawnModal) setShowSpawnModal(false);
-        else if (turnId) void interrupt();
+        else if (runningTurnId) void interrupt();
         else onCollapse();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onCollapse, showSpawnModal, selectedRoleId, turnId, stopping, onInterrupt]);
+  }, [onCollapse, showSpawnModal, activeRunningSession, runningTurnId, stopping, onInterrupt]);
 
   const taskMap = new Map(allTasks.map((t) => [t.id, t]));
   const upstreamTasks = links
@@ -347,14 +470,33 @@ export function TaskPanel({
     .map((l) => taskMap.get(l.toTaskId))
     .filter((t): t is Task => Boolean(t));
 
+  const validRecipientIds = selectedRecipientIds.filter((id) => taskMemberRoleIds.includes(id));
+  const quotedMessages = quotedMessageIds
+    .map((id) => messages.find((m) => m.id === id))
+    .filter((m): m is ChannelMessage => Boolean(m));
+
   const handleSubmit = async () => {
     const text = input.trim();
-    if (!text || sending || starting || (turnId && stopping)) return;
+    if (!text || sending) return;
     setSending(true);
     setControlError('');
     try {
-      await onSendMessage(text, selectedRoleId, turnId);
-      setInput(value => value === input ? '' : value);
+      const deliveryMode: ChannelDeliveryMode | undefined =
+        validRecipientIds.length === 0
+          ? undefined
+          : canSteerRunning
+            ? busyDeliveryChoice
+            : activeRunningSession
+              ? 'queue'
+              : 'auto';
+      await onSendMessage({
+        content: text,
+        targetRoleIds: validRecipientIds,
+        ...(quotedMessages.length > 0 ? { quoteMessageIds: quotedMessages.map((m) => m.id) } : {}),
+        ...(deliveryMode ? { deliveryMode } : {}),
+      });
+      setInput((value) => (value === input ? '' : value));
+      setQuotedMessageIds([]);
     } catch (error) {
       setControlError(formatControlError(error));
     } finally {
@@ -607,12 +749,161 @@ export function TaskPanel({
               <div className="flex-1 overflow-y-auto px-4 md:px-10 py-6">
                 <div className="max-w-[720px] mx-auto flex flex-col gap-4">
                   {messages.map((m) => {
+                    const isQuoted = quotedMessageIds.includes(m.id);
                     if (m.kind === 'user') {
+                      const isRecordOnlyNote =
+                        Array.isArray(m.targetRoleIds) && m.targetRoleIds.length === 0;
+                      const deliveries = m.deliveries ?? [];
                       return (
-                        <div key={m.id} className="flex justify-end mt-2">
-                          <div className="max-w-[80%] bg-surface-selected rounded-bubble px-3.5 py-2.5 font-serif text-[15px] leading-relaxed text-content-primary">
-                            {m.content}
+                        <div key={m.id} className="flex flex-col items-end gap-1.5 mt-2">
+                          <div className="max-w-[82%] bg-surface-selected rounded-bubble px-3.5 py-2.5 flex flex-col gap-1.5 text-content-primary">
+                            {m.quotes && m.quotes.length > 0 ? (
+                              <div className="flex flex-col gap-1 border-l-2 border-divider pl-2 text-xs text-content-secondary">
+                                {m.quotes.map((q) => (
+                                  <div key={q.messageId} className="min-w-0 truncate">
+                                    <span className="font-medium text-content-primary">
+                                      {q.authorName}
+                                    </span>
+                                    <span>：{q.excerpt}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {m.targetRoleIds && m.targetRoleIds.length > 0 ? (
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {m.targetRoleIds.map((rId) => {
+                                  const role = roles.find((r) => r.id === rId);
+                                  return (
+                                    <span
+                                      key={rId}
+                                      className="inline-flex items-center gap-1 rounded-md bg-brand-subtle border border-divider px-1.5 py-0.5 text-[11px] font-medium text-content-primary"
+                                    >
+                                      @{resolveRoleDisplayName(rId, role?.name ?? rId, roles)}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+
+                            <div className="font-serif text-[15px] leading-relaxed whitespace-pre-wrap break-words">
+                              {m.content}
+                            </div>
                           </div>
+
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap max-w-[85%]">
+                            {isRecordOnlyNote ? (
+                              <span className="px-2 py-0.5 rounded-md text-[11px] bg-surface-subtle text-content-secondary border border-divider">
+                                仅记录
+                              </span>
+                            ) : null}
+
+                            {deliveries.map((d) => {
+                              const meta = deliveryStatusMeta(d);
+                              const roleName = resolveRoleDisplayName(d.roleId, d.roleName, roles);
+                              const busyReconcile = reconcilingId === d.id;
+                              return (
+                                <div
+                                  key={d.id}
+                                  className="inline-flex items-center gap-1 flex-wrap"
+                                  title={d.statusDetail || `${roleName} · ${meta.label}`}
+                                >
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] ${meta.badgeCls}`}
+                                  >
+                                    <span>@{roleName}</span>
+                                    <span>·</span>
+                                    <span>{meta.label}</span>
+                                  </span>
+                                  {d.status === 'pending_reconcile' ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busyReconcile}
+                                        onClick={() => void handleReconcile(d.id, 'retry')}
+                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                                      >
+                                        重新投递
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyReconcile}
+                                        onClick={() => void handleReconcile(d.id, 'confirm_delivered')}
+                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-content-primary disabled:opacity-40"
+                                      >
+                                        确认已完成
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyReconcile}
+                                        onClick={() => void handleReconcile(d.id, 'cancel')}
+                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-danger disabled:opacity-40"
+                                      >
+                                        取消
+                                      </button>
+                                    </>
+                                  ) : d.status === 'failed' ? (
+                                    <button
+                                      type="button"
+                                      disabled={busyReconcile}
+                                      onClick={() => void handleReconcile(d.id, 'retry')}
+                                      className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                                    >
+                                      重试
+                                    </button>
+                                  ) : d.status === 'queued' ? (
+                                    <button
+                                      type="button"
+                                      disabled={busyReconcile}
+                                      onClick={() => void handleReconcile(d.id, 'cancel')}
+                                      className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-danger disabled:opacity-40"
+                                    >
+                                      取消排队
+                                    </button>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+
+                            <button
+                              type="button"
+                              aria-label="引用此消息"
+                              onClick={() => toggleQuoteMessage(m.id)}
+                              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] border transition-colors ${
+                                isQuoted
+                                  ? 'bg-brand-subtle border-divider text-content-primary'
+                                  : 'bg-surface-bg border-divider/60 text-content-tertiary hover:text-content-primary'
+                              }`}
+                            >
+                              <Quote className="w-3 h-3" />
+                              <span>{isQuoted ? '已引用' : '引用'}</span>
+                            </button>
+                          </div>
+
+                          {deliveries.some(
+                            (d) =>
+                              (d.status === 'failed' || d.status === 'pending_reconcile') &&
+                              d.statusDetail,
+                          ) ? (
+                            <div className="flex flex-col items-end gap-0.5 max-w-[85%]">
+                              {deliveries
+                                .filter(
+                                  (d) =>
+                                    (d.status === 'failed' || d.status === 'pending_reconcile') &&
+                                    d.statusDetail,
+                                )
+                                .map((d) => (
+                                  <div
+                                    key={`${d.id}-detail`}
+                                    className={`text-[11px] ${
+                                      d.status === 'failed' ? 'text-danger' : 'text-accent'
+                                    }`}
+                                  >
+                                    @{resolveRoleDisplayName(d.roleId, d.roleName, roles)}：{d.statusDetail}
+                                  </div>
+                                ))}
+                            </div>
+                          ) : null}
                         </div>
                       );
                     }
@@ -699,21 +990,36 @@ export function TaskPanel({
 
                     return (
                       <div key={m.id} className="flex flex-col gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          {m.kind === 'agent' ? (
-                            <AgentIcon
-                              roleId={m.authorId}
-                              runtimeKind={roles.find((r) => r.id === m.authorId)?.runtimeKind}
-                              className="w-3.5 h-3.5 text-content-secondary"
-                            />
-                          ) : null}
-                          <span className="text-xs font-medium text-content-primary">
-                            {m.kind === 'agent'
-                              ? resolveParticipantDisplayName(m.authorId, m.authorName, roles)
-                              : m.authorName}
-                          </span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {m.kind === 'agent' ? (
+                              <AgentIcon
+                                roleId={m.authorId}
+                                runtimeKind={roles.find((r) => r.id === m.authorId)?.runtimeKind}
+                                className="w-3.5 h-3.5 text-content-secondary shrink-0"
+                              />
+                            ) : null}
+                            <span className="text-xs font-medium text-content-primary truncate">
+                              {m.kind === 'agent'
+                                ? resolveParticipantDisplayName(m.authorId, m.authorName, roles)
+                                : m.authorName}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label="引用此消息"
+                            onClick={() => toggleQuoteMessage(m.id)}
+                            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] border shrink-0 transition-colors ${
+                              isQuoted
+                                ? 'bg-brand-subtle border-divider text-content-primary'
+                                : 'bg-surface-bg border-divider/60 text-content-tertiary hover:text-content-primary'
+                            }`}
+                          >
+                            <Quote className="w-3 h-3" />
+                            <span>{isQuoted ? '已引用' : '引用'}</span>
+                          </button>
                         </div>
-                        <div className="font-serif text-[15px] leading-relaxed text-content-primary whitespace-pre-wrap">
+                        <div className="font-serif text-[15px] leading-relaxed text-content-primary whitespace-pre-wrap break-words">
                           {m.content}
                         </div>
                       </div>
@@ -747,15 +1053,28 @@ export function TaskPanel({
               {/* Composer */}
               <div className="shrink-0 px-4 md:px-10 pb-4 pt-2">
                 <div className="max-w-[720px] mx-auto bg-surface-well border border-divider rounded-card p-3 flex flex-col gap-2.5 focus-within:border-content-primary/30">
-                  {/* Member strip: switch between independent Task member sessions or add a BaseAgent */}
+                  {/* Recipient selector strip: explicit record-only note vs structured @ members */}
                   <div className="flex items-center gap-1.5 flex-wrap pb-1.5 border-b border-divider/70">
-                    <span className="text-[11px] text-content-tertiary shrink-0">对话成员：</span>
+                    <span className="text-[11px] text-content-tertiary shrink-0">收件人：</span>
+                    <button
+                      type="button"
+                      aria-pressed={validRecipientIds.length === 0}
+                      onClick={() => setSelectedRecipientIds([])}
+                      className={`inline-flex items-center gap-1 rounded-btn px-2 py-0.5 text-xs border transition-colors ${
+                        validRecipientIds.length === 0
+                          ? 'bg-brand-subtle border-divider text-content-primary font-medium'
+                          : 'bg-surface-bg border-divider/70 text-content-secondary hover:text-content-primary'
+                      }`}
+                      title="仅在频道留记录，不唤醒任何成员"
+                    >
+                      <span>仅留记录</span>
+                    </button>
                     {taskMemberRoleIds.map((rId) => {
                       const role = roles.find((r) => r.id === rId);
                       const sess = sessions.find((s) => s.roleId === rId);
                       const part = task.participants.find((p) => p.type === 'agent_role' && p.id === rId);
                       const responsibility = sess?.responsibility || part?.responsibility;
-                      const isSelected = selectedRoleId === rId;
+                      const isRecipient = validRecipientIds.includes(rId);
                       const dotCls =
                         sess?.recoveryError || sess?.status === 'error'
                           ? 'bg-danger'
@@ -768,9 +1087,10 @@ export function TaskPanel({
                         <button
                           key={rId}
                           type="button"
-                          onClick={() => setSelectedRoleId(rId)}
+                          aria-pressed={isRecipient}
+                          onClick={() => toggleRecipient(rId)}
                           className={`inline-flex items-center gap-1.5 rounded-btn px-2 py-0.5 text-xs border transition-colors ${
-                            isSelected
+                            isRecipient
                               ? 'bg-brand-subtle border-divider text-content-primary font-medium'
                               : 'bg-surface-bg border-divider/70 text-content-secondary hover:text-content-primary'
                           }`}
@@ -783,7 +1103,7 @@ export function TaskPanel({
                           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
                           <AgentIcon roleId={rId} runtimeKind={role?.runtimeKind} className="w-3.5 h-3.5 shrink-0" />
                           <span className="truncate max-w-[120px]">
-                            {resolveRoleDisplayName(rId, role?.name ?? sess?.roleName ?? rId, roles)}
+                            @{resolveRoleDisplayName(rId, role?.name ?? sess?.roleName ?? rId, roles)}
                           </span>
                           {responsibility ? (
                             <span className="text-[10px] font-mono text-content-tertiary">
@@ -822,10 +1142,65 @@ export function TaskPanel({
                     ) : null}
                   </div>
 
+                  {/* Pre-send recipient visibility banner */}
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-content-secondary">
+                    <span className="min-w-0 truncate">
+                      {validRecipientIds.length === 0
+                        ? '发送前确认：仅留记录（不会唤醒任何成员）'
+                        : `发送前确认：将定向投递给 ${validRecipientIds
+                            .map((id) => {
+                              const r = roles.find((item) => item.id === id);
+                              return `@${resolveRoleDisplayName(id, r?.name ?? id, roles)}`;
+                            })
+                            .join('、')}`}
+                    </span>
+                    {validRecipientIds.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRecipientIds([])}
+                        className="text-content-tertiary hover:text-content-primary shrink-0"
+                      >
+                        改为仅记录
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {/* Quoted messages preview */}
+                  {quotedMessages.length > 0 ? (
+                    <div className="flex flex-col gap-1 rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-content-tertiary">
+                        <span>引用同任务消息（{quotedMessages.length}）</span>
+                        <button
+                          type="button"
+                          onClick={() => setQuotedMessageIds([])}
+                          className="hover:text-content-primary"
+                        >
+                          清空引用
+                        </button>
+                      </div>
+                      {quotedMessages.map((q) => (
+                        <div key={q.id} className="flex items-center justify-between gap-2 text-xs min-w-0">
+                          <span className="truncate text-content-secondary">
+                            <span className="font-medium text-content-primary">{q.authorName}</span>
+                            ：{formatQuoteSnippet(q.content)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="移除引用"
+                            onClick={() => toggleQuoteMessage(q.id)}
+                            className="text-content-tertiary hover:text-content-primary shrink-0"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+
                   {controlError && <div role="alert" className="text-xs text-danger">{controlError}</div>}
 
                   {/* Native session recovery failure decision banner (D2) */}
-                  {!turnId && selected?.recoveryError ? (
+                  {!runningTurnId && selected?.recoveryError ? (
                     <div
                       role="alert"
                       className="rounded-md border border-divider bg-danger-light/60 px-3 py-2 flex flex-col gap-1.5 text-xs"
@@ -859,25 +1234,83 @@ export function TaskPanel({
                         </button>
                       </div>
                     </div>
-                  ) : !turnId && selected?.status === 'error' ? (
+                  ) : !runningTurnId && selected?.status === 'error' ? (
                     <div role="alert" className="text-xs text-danger">
                       {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 异常：{selected.statusDetail || '执行失败，请重试'}
                     </div>
                   ) : null}
 
-                  {!turnId && selected?.status !== 'error' && selected?.statusDetail && (
+                  {!activeRunningSession && selected?.status !== 'error' && selected?.statusDetail && (
                     <div className="text-xs text-content-secondary">
                       {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} · {selected.statusDetail}
                     </div>
                   )}
-                  {turnId && (
-                    <div className="flex justify-between text-xs text-content-secondary">
-                      <span>{starting ? '正在启动 Codex…' : 'Codex 执行中 · Enter 追加指令'}</span>
-                      <button type="button" disabled={stopping} onClick={() => void interrupt()}>
-                        {stopping ? '中断中…' : '停止 (Esc)'}
-                      </button>
+
+                  {/* Active member progress, stop control, and steer vs queue selector */}
+                  {activeRunningSession ? (
+                    <div className="flex flex-col gap-1.5 rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-content-primary min-w-0 truncate">
+                          <span className="w-1.5 h-1.5 rounded-full bg-info shrink-0" />
+                          <span className="truncate">
+                            {resolveRoleDisplayName(
+                              activeRunningSession.roleId,
+                              activeRunningSession.roleName,
+                              roles,
+                            )}{' '}
+                            {starting ? '启动中…' : activeRunningSession.statusDetail || '执行中…'}
+                          </span>
+                        </span>
+                        {runningTurnId ? (
+                          <button
+                            type="button"
+                            disabled={stopping}
+                            onClick={() => void interrupt()}
+                            className="rounded-btn border border-divider bg-surface-bg px-2 py-0.5 text-[11px] text-content-primary hover:text-danger shrink-0 disabled:opacity-40"
+                          >
+                            {stopping ? '中断中…' : '停止 (Esc)'}
+                          </button>
+                        ) : null}
+                      </div>
+
+                      {validRecipientIds.length > 0 ? (
+                        canSteerRunning ? (
+                          <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                            <span className="text-content-tertiary">执行中发送方式：</span>
+                            <button
+                              type="button"
+                              aria-pressed={busyDeliveryChoice === 'auto'}
+                              onClick={() => setBusyDeliveryChoice('auto')}
+                              className={`rounded-btn px-2 py-0.5 border ${
+                                busyDeliveryChoice === 'auto'
+                                  ? 'bg-brand-subtle border-divider text-content-primary font-medium'
+                                  : 'bg-surface-bg border-divider text-content-secondary hover:text-content-primary'
+                              }`}
+                            >
+                              优先追加（当前回合）
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={busyDeliveryChoice === 'queue'}
+                              onClick={() => setBusyDeliveryChoice('queue')}
+                              className={`rounded-btn px-2 py-0.5 border ${
+                                busyDeliveryChoice === 'queue'
+                                  ? 'bg-brand-subtle border-divider text-content-primary font-medium'
+                                  : 'bg-surface-bg border-divider text-content-secondary hover:text-content-primary'
+                              }`}
+                            >
+                              排队等待
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-content-secondary">
+                            当前阶段或收件人不支持追加，发送后将明确进入排队依次投递。
+                          </div>
+                        )
+                      ) : null}
                     </div>
-                  )}
+                  ) : null}
+
                   <textarea
                     ref={inputRef}
                     rows={2}
@@ -889,13 +1322,22 @@ export function TaskPanel({
                         void handleSubmit();
                       }
                     }}
-                    placeholder={`发送给 ${selectedRole?.name ?? selectedRoleId}…（Enter 发送，Shift+Enter 换行）`}
+                    placeholder={
+                      validRecipientIds.length === 0
+                        ? '输入频道备注（仅留记录，不唤醒成员）…（Enter 发送，Shift+Enter 换行）'
+                        : `发送给 ${validRecipientIds
+                            .map((id) => {
+                              const r = roles.find((item) => item.id === id);
+                              return `@${resolveRoleDisplayName(id, r?.name ?? id, roles)}`;
+                            })
+                            .join('、')}…（Enter 发送，Shift+Enter 换行）`
+                    }
                     className="w-full resize-none bg-transparent text-sm text-content-primary placeholder:text-content-tertiary focus:outline-none"
                   />
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                       <CompactSelect
-                        ariaLabel="选择 Agent"
+                        ariaLabel="配置成员会话"
                         variant="pill"
                         placement="top"
                         accent
@@ -903,7 +1345,7 @@ export function TaskPanel({
                         icon={<AgentIcon roleId={selectedRoleId} runtimeKind={selectedRole?.runtimeKind} />}
                         value={selectedRoleId}
                         displayLabel={selectedRole?.name ?? selectedRoleId}
-                        title="切换当前对话成员"
+                        title="切换模型与会话配置成员"
                         options={taskMemberRoleIds.map((rId) => {
                           const r = roles.find((item) => item.id === rId);
                           const s = sessions.find((item) => item.roleId === rId);
@@ -934,10 +1376,19 @@ export function TaskPanel({
                     </div>
                     <button
                       type="button"
-                      disabled={!input.trim() || sending || starting || (!!turnId && stopping)}
+                      aria-label="发送消息"
+                      disabled={!input.trim() || sending}
                       onClick={() => void handleSubmit()}
                       className="w-8 h-8 rounded-btn bg-brand text-white flex items-center justify-center hover:opacity-90 disabled:opacity-40 shrink-0"
-                      title="发送"
+                      title={
+                        validRecipientIds.length === 0
+                          ? '保存仅记录备注'
+                          : canSteerRunning && busyDeliveryChoice === 'auto'
+                            ? '追加到当前回合'
+                            : activeRunningSession
+                              ? '排队发送'
+                              : '发送给选中成员'
+                      }
                     >
                       <ArrowUp className="w-4 h-4" />
                     </button>

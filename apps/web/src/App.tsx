@@ -6,9 +6,11 @@ import type {
   AgentRoleModelsResponse,
   AgentSession,
   ChannelBridgeInfo,
+  ChannelDeliveryMode,
   ChannelMessage,
   GitLabProviderConfigView,
   QuestEvent,
+  ReconcileDeliveryAction,
   Task,
   TaskLink,
 } from '@quest/protocol';
@@ -245,6 +247,17 @@ export function App() {
         const list = prev[ev.message.taskId] ?? [];
         if (list.some((m) => m.id === ev.message.id)) return prev;
         return { ...prev, [ev.message.taskId]: [...list, ev.message] };
+      });
+      return;
+    }
+    if (ev.type === 'message.updated') {
+      setMessagesByTask((prev) => {
+        const list = prev[ev.message.taskId] ?? [];
+        const idx = list.findIndex((m) => m.id === ev.message.id);
+        if (idx === -1) return { ...prev, [ev.message.taskId]: [...list, ev.message] };
+        const next = [...list];
+        next[idx] = ev.message;
+        return { ...prev, [ev.message.taskId]: next };
       });
       return;
     }
@@ -623,9 +636,18 @@ export function App() {
                   if (!clientRef.current) throw Error('Not connected');
                   await clientRef.current.interrupt(activeTask.id, roleId, turnId);
                 }}
-                onSendMessage={async (content, targetRoleId, steerTurnId) => {
+                onSendMessage={async (input: {
+                  content: string;
+                  targetRoleIds: string[];
+                  quoteMessageIds?: string[];
+                  deliveryMode?: ChannelDeliveryMode;
+                }) => {
                   if (!clientRef.current) return;
-                  await clientRef.current.sendMessage(activeTask.id, { content, targetRoleId, steerTurnId });
+                  await clientRef.current.sendMessage(activeTask.id, input);
+                }}
+                onReconcileDelivery={async (deliveryId: string, action: ReconcileDeliveryAction) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.reconcileDelivery(activeTask.id, deliveryId, { action });
                 }}
                 onResolveApproval={async (messageId, approved) => {
                   if (!clientRef.current) return;

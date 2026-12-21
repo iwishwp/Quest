@@ -5,8 +5,18 @@ import path from 'node:path';
 import test from 'node:test';
 import { loadWatchlist, runGitleaksOnDir, scanEntriesWithWatchlist } from './scanners.mjs';
 
+function wrapForWindows(dir, scriptPath, baseName) {
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, `${baseName}.cmd`);
+    fs.writeFileSync(cmdPath, `@"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  return scriptPath;
+}
+
 function createFakeGitleaks(dir, mode) {
-  const scriptPath = path.join(dir, `fake-gitleaks-${mode}.mjs`);
+  const baseName = `fake-gitleaks-${mode}`;
+  const scriptPath = path.join(dir, `${baseName}.mjs`);
   const content = `#!/usr/bin/env node
 import fs from 'node:fs';
 const args = process.argv.slice(2);
@@ -36,7 +46,7 @@ if (mode === 'leak') {
 process.exit(1);
 `;
   fs.writeFileSync(scriptPath, content, { mode: 0o755 });
-  return scriptPath;
+  return wrapForWindows(dir, scriptPath, baseName);
 }
 
 test('watchlist fails closed when file is missing or invalid JSON', () => {
@@ -161,10 +171,10 @@ test('gitleaks runner handles pass, leak (redacted), missing binary, and executi
     assert.deepEqual(errRes.reasonCodes, ['GITLEAKS_EXEC_ERROR']);
 
     // Verify --ignore-gitleaks-allow is always passed to gitleaks.
-    const argsCaptureBin = path.join(tempDir, 'capture-args-gitleaks.mjs');
+    const argsCaptureScript = path.join(tempDir, 'capture-args-gitleaks.mjs');
     const argsOut = path.join(tempDir, 'captured-args.json');
     fs.writeFileSync(
-      argsCaptureBin,
+      argsCaptureScript,
       `#!/usr/bin/env node
 import fs from 'node:fs';
 fs.writeFileSync(${JSON.stringify(argsOut)}, JSON.stringify(process.argv.slice(2)), 'utf8');
@@ -172,6 +182,7 @@ process.exit(0);
 `,
       { mode: 0o755 },
     );
+    const argsCaptureBin = wrapForWindows(tempDir, argsCaptureScript, 'capture-args-gitleaks');
     const capRes = runGitleaksOnDir(scanDir, { gitleaksBin: argsCaptureBin });
     assert.equal(capRes.status, 'pass');
     const capturedArgs = JSON.parse(fs.readFileSync(argsOut, 'utf8'));

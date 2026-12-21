@@ -69,6 +69,11 @@ if (reportPath) {
 process.exit(findings.length > 0 ? 2 : 0);
 `;
   fs.writeFileSync(binPath, script, { mode: 0o755 });
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, 'fake-gitleaks.cmd');
+    fs.writeFileSync(cmdPath, `@"${process.execPath}" "${binPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
   return binPath;
 }
 

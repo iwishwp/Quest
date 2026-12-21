@@ -1,5 +1,7 @@
 import { QuestClient, type ConnectionState } from '@quest/client';
 import type {
+  AgentGroup,
+  AgentGroupMember,
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
@@ -22,15 +24,34 @@ import {
   Settings,
   Sun,
   User,
+  Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AgentIcon } from './components/AgentIcon';
-import { CompactSelect } from './components/CompactSelect';
-import { ModelConfigControls } from './components/ModelConfigControls';
+import { AgentGroupsModal } from './components/AgentGroupsModal';
+import { MemberListEditor } from './components/MemberListEditor';
 import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
-import { TaskPanel } from './components/TaskPanel';
+import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
+
+const ACTIVE_TASK_STORAGE_KEY = 'quest.activeTaskId';
+
+function readStoredActiveTaskId(): string | null {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_TASK_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActiveTaskId(taskId: string | null): void {
+  try {
+    if (taskId) window.sessionStorage.setItem(ACTIVE_TASK_STORAGE_KEY, taskId);
+    else window.sessionStorage.removeItem(ACTIVE_TASK_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
@@ -39,6 +60,7 @@ export function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [links, setLinks] = useState<TaskLink[]>([]);
   const [roles, setRoles] = useState<AgentRole[]>([]);
+  const [agentGroups, setAgentGroups] = useState<AgentGroup[]>([]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [bridges, setBridges] = useState<ChannelBridgeInfo[]>([]);
   const [gitlabConfig, setGitlabConfig] = useState<GitLabProviderConfigView>({
@@ -48,16 +70,18 @@ export function App() {
     roleBots: [],
   });
   const [showSettings, setShowSettings] = useState(false);
+  const [showGroupsModal, setShowGroupsModal] = useState(false);
   const [messagesByTask, setMessagesByTask] = useState<Record<string, ChannelMessage[]>>({});
-  const [streamingByTask, setStreamingByTask] = useState<Record<string, { messageId: string; text: string }>>({});
+  const [streamingByTask, setStreamingByTask] = useState<
+    Record<string, Record<string, MemberStreamingEntry>>
+  >({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [newTags, setNewTags] = useState<string[]>(['需求']);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
-  const [newRoleId, setNewRoleId] = useState('role-demo-bot');
-  const [newModel, setNewModel] = useState('');
-  const [newReasoningEffort, setNewReasoningEffort] = useState('');
+  const [newMembers, setNewMembers] = useState<AgentGroupMember[]>([{ roleId: 'role-demo-bot' }]);
+  const [newTaskError, setNewTaskError] = useState('');
   const [modelsByRole, setModelsByRole] = useState<Record<string, AgentRoleModelsResponse>>({});
   const [loadingModelsByRole, setLoadingModelsByRole] = useState<Record<string, boolean>>({});
   const [modelErrorByRole, setModelErrorByRole] = useState<Record<string, string>>({});
@@ -112,16 +136,36 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    if (!clientReady) return;
+    writeStoredActiveTaskId(activeTaskId);
+  }, [activeTaskId, clientReady]);
+
   const applyEvent = useCallback((ev: QuestEvent) => {
     if (ev.type === 'snapshot') {
       setTasks(ev.snapshot.tasks);
       setLinks(ev.snapshot.links);
       setRoles(ev.snapshot.roles);
+      setAgentGroups(ev.snapshot.agentGroups ?? []);
       setSessions(ev.snapshot.sessions);
       setBridges(ev.snapshot.bridges);
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
+      return;
+    }
+    if (ev.type === 'agent_group.upserted') {
+      setAgentGroups((prev) => {
+        const idx = prev.findIndex((g) => g.id === ev.group.id);
+        if (idx === -1) return [ev.group, ...prev];
+        const next = [...prev];
+        next[idx] = ev.group;
+        return next;
+      });
+      return;
+    }
+    if (ev.type === 'agent_group.deleted') {
+      setAgentGroups((prev) => prev.filter((g) => g.id !== ev.groupId));
       return;
     }
     if (ev.type === 'task.upserted') {
@@ -148,21 +192,33 @@ export function App() {
       });
       if (ev.session.status !== 'working') {
         setStreamingByTask((prev) => {
-          if (!(ev.session.taskId in prev)) return prev;
-          const next = { ...prev };
-          delete next[ev.session.taskId];
-          return next;
+          const taskMap = prev[ev.session.taskId];
+          if (!taskMap || !(ev.session.roleId in taskMap)) return prev;
+          const nextTaskMap = { ...taskMap };
+          delete nextTaskMap[ev.session.roleId];
+          return { ...prev, [ev.session.taskId]: nextTaskMap };
         });
       }
       return;
     }
     if (ev.type === 'message.delta') {
+      const roleKey = ev.roleId ?? '_default';
       setStreamingByTask((prev) => {
-        const existing = prev[ev.taskId];
-        const text = existing && existing.messageId === ev.messageId ? existing.text + ev.delta : ev.delta;
+        const taskMap = prev[ev.taskId] ?? {};
+        const existing = taskMap[roleKey];
+        const text =
+          existing && existing.messageId === ev.messageId ? existing.text + ev.delta : ev.delta;
         return {
           ...prev,
-          [ev.taskId]: { messageId: ev.messageId, text },
+          [ev.taskId]: {
+            ...taskMap,
+            [roleKey]: {
+              messageId: ev.messageId,
+              roleId: ev.roleId ?? '',
+              authorName: ev.authorName ?? 'Agent',
+              text,
+            },
+          },
         };
       });
       return;
@@ -170,9 +226,19 @@ export function App() {
     if (ev.type === 'message.appended') {
       if (ev.message.kind === 'agent' || ev.message.kind === 'system') {
         setStreamingByTask((prev) => {
-          const next = { ...prev };
-          delete next[ev.message.taskId];
-          return next;
+          const taskMap = prev[ev.message.taskId];
+          if (!taskMap) return prev;
+          if (ev.message.kind === 'agent' && ev.message.authorId in taskMap) {
+            const nextTaskMap = { ...taskMap };
+            delete nextTaskMap[ev.message.authorId];
+            return { ...prev, [ev.message.taskId]: nextTaskMap };
+          }
+          if (ev.message.kind === 'system') {
+            const next = { ...prev };
+            delete next[ev.message.taskId];
+            return next;
+          }
+          return prev;
         });
       }
       setMessagesByTask((prev) => {
@@ -217,10 +283,15 @@ export function App() {
         setTasks(snap.tasks);
         setLinks(snap.links);
         setRoles(snap.roles);
+        setAgentGroups(snap.agentGroups ?? []);
         setSessions(snap.sessions);
         setBridges(snap.bridges);
         setGitlabConfig(snap.gitlabConfig);
         setMessagesByTask(snap.messagesByTask);
+        const restoredTaskId = readStoredActiveTaskId();
+        if (restoredTaskId && snap.tasks.some((t) => t.id === restoredTaskId)) {
+          setActiveTaskId(restoredTaskId);
+        }
         setClientReady(true);
         setErrorBanner(null);
         client.connect();
@@ -240,31 +311,33 @@ export function App() {
   }, [applyEvent]);
 
   useEffect(() => {
-    if (clientReady && showNewModal && newRoleId) {
-      void loadRoleModels(newRoleId);
+    if (clientReady && showNewModal) {
+      for (const m of newMembers) {
+        if (m.roleId) void loadRoleModels(m.roleId);
+      }
     }
-  }, [clientReady, showNewModal, newRoleId, loadRoleModels]);
+  }, [clientReady, showNewModal, newMembers, loadRoleModels]);
 
   const handleCreateTask = async () => {
-    if (!clientRef.current || !newTitle.trim()) return;
-    const created = await clientRef.current.createTask({
-      tags: newTags,
-      title: newTitle.trim(),
-      description: newDesc.trim(),
-      roleId: newRoleId,
-      ...(newModel ? { model: newModel } : {}),
-      ...(newReasoningEffort ? { reasoningEffort: newReasoningEffort } : {}),
-    });
-    setNewTitle('');
-    setNewDesc('');
-    setNewTags(['需求']);
-    setNewModel('');
-    setNewReasoningEffort('');
-    setShowNewModal(false);
-    setActiveTaskId(created.id);
+    if (!clientRef.current || !newTitle.trim() || newMembers.length === 0) return;
+    setNewTaskError('');
+    try {
+      const created = await clientRef.current.createTask({
+        tags: newTags,
+        title: newTitle.trim(),
+        description: newDesc.trim(),
+        members: newMembers,
+      });
+      setNewTitle('');
+      setNewDesc('');
+      setNewTags(['需求']);
+      setNewMembers([{ roleId: 'role-demo-bot' }]);
+      setShowNewModal(false);
+      setActiveTaskId(created.id);
+    } catch (err) {
+      setNewTaskError(err instanceof Error ? err.message : String(err));
+    }
   };
-
-  const newRole = roles.find((r) => r.id === newRoleId);
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
 
@@ -360,6 +433,15 @@ export function App() {
                 <span>GitLab 工作台</span>
                 <span className="ml-auto text-[10px] font-mono">M3</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowGroupsModal(true)}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm text-content-secondary hover:text-content-primary"
+              >
+                <Users className="w-4 h-4" />
+                <span>协作组预设</span>
+                <span className="ml-auto text-[10px] font-mono text-content-tertiary">{agentGroups.length}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowSettings(true)}
@@ -479,17 +561,27 @@ export function App() {
                 allTasks={tasks}
                 links={links}
                 roles={roles}
+                agentGroups={agentGroups}
                 sessions={sessions.filter((s) => s.taskId === activeTask.id)}
                 modelsByRole={modelsByRole}
                 loadingModelsByRole={loadingModelsByRole}
                 modelErrorByRole={modelErrorByRole}
                 onLoadRoleModels={loadRoleModels}
+                onOpenManageGroups={() => setShowGroupsModal(true)}
                 onUpdateSessionConfig={async (roleId, config) => {
                   if (!clientRef.current) return;
                   await clientRef.current.updateSessionConfig(activeTask.id, { roleId, ...config });
                 }}
+                onAddTaskMember={async (member) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.addTaskMember(activeTask.id, member);
+                }}
+                onReopenSession={async (roleId) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.reopenSession(activeTask.id, roleId);
+                }}
                 messages={messagesByTask[activeTask.id] ?? []}
-                streamingText={streamingByTask[activeTask.id]?.text ?? ''}
+                streamingByRole={streamingByTask[activeTask.id] ?? {}}
                 onCollapse={() => setActiveTaskId(null)}
                 onSelectTask={(id) => setActiveTaskId(id)}
                 onSpawnDownstream={async (input) => {
@@ -553,11 +645,49 @@ export function App() {
         />
       ) : null}
 
+      {/* AgentGroup Presets Modal */}
+      {showGroupsModal ? (
+        <AgentGroupsModal
+          roles={roles}
+          groups={agentGroups}
+          modelsByRole={modelsByRole}
+          loadingModelsByRole={loadingModelsByRole}
+          modelErrorByRole={modelErrorByRole}
+          onLoadRoleModels={loadRoleModels}
+          onCreateGroup={async (input) => {
+            if (!clientRef.current) throw new Error('Not connected');
+            return clientRef.current.createAgentGroup(input);
+          }}
+          onUpdateGroup={async (groupId, input) => {
+            if (!clientRef.current) throw new Error('Not connected');
+            return clientRef.current.updateAgentGroup(groupId, input);
+          }}
+          onDeleteGroup={async (groupId) => {
+            if (!clientRef.current) throw new Error('Not connected');
+            await clientRef.current.deleteAgentGroup(groupId);
+          }}
+          onClose={() => setShowGroupsModal(false)}
+        />
+      ) : null}
+
       {/* New Task Modal */}
       {showNewModal ? (
-        <div className="fixed inset-0 bg-content-primary/20 flex items-center justify-center p-4 z-50">
-          <div className="w-full max-w-md bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-3.5">
+        <div
+          className="fixed inset-0 bg-content-primary/20 flex items-center justify-center p-4 z-40"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowNewModal(false);
+          }}
+        >
+          <div className="w-full max-w-xl max-h-[88vh] bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-3.5 overflow-y-auto">
             <h3 className="text-base font-medium text-content-primary">新建任务</h3>
+            {newTaskError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger"
+              >
+                {newTaskError}
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">标签（可多选或自定义）</label>
               <TagPicker tags={newTags} onChange={setNewTags} />
@@ -582,44 +712,19 @@ export function App() {
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label className="text-xs text-content-secondary">选择 Agent</label>
-              <CompactSelect
-                ariaLabel="新任务 Agent"
-                variant="field"
-                placement="bottom"
-                menuMinWidth="w-full"
-                icon={<AgentIcon roleId={newRoleId} runtimeKind={newRole?.runtimeKind} />}
-                value={newRoleId}
-                displayLabel={newRole?.name ?? newRoleId}
-                options={roles.map((r) => ({
-                  value: r.id,
-                  label: r.name,
-                  icon: <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} />,
-                }))}
-                onChange={(nextRoleId) => {
-                  setNewRoleId(nextRoleId);
-                  setNewModel('');
-                  setNewReasoningEffort('');
-                }}
+              <label className="text-xs text-content-secondary">协作 Agent 成员（同 Task 每种 BaseAgent 最多一位）</label>
+              <MemberListEditor
+                roles={roles}
+                members={newMembers}
+                onChange={setNewMembers}
+                modelsByRole={modelsByRole}
+                loadingModelsByRole={loadingModelsByRole}
+                modelErrorByRole={modelErrorByRole}
+                onLoadRoleModels={loadRoleModels}
+                agentGroups={agentGroups}
+                onOpenManageGroups={() => setShowGroupsModal(true)}
               />
             </div>
-            <ModelConfigControls
-              variant="field"
-              placement="bottom"
-              modelAriaLabel="新任务模型"
-              effortAriaLabel="新任务思考档位"
-              catalog={modelsByRole[newRoleId]}
-              loading={loadingModelsByRole[newRoleId]}
-              error={modelErrorByRole[newRoleId]}
-              modelValue={newModel}
-              effortValue={newReasoningEffort}
-              onModelChange={(nextModelId, resetEffort) => {
-                setNewModel(nextModelId);
-                if (resetEffort) setNewReasoningEffort('');
-              }}
-              onEffortChange={setNewReasoningEffort}
-              onRetry={() => void loadRoleModels(newRoleId, true)}
-            />
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
@@ -630,7 +735,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                disabled={!newTitle.trim()}
+                disabled={!newTitle.trim() || newMembers.length === 0}
                 onClick={() => void handleCreateTask()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >

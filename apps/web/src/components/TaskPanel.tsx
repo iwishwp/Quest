@@ -1,4 +1,7 @@
 import type {
+  AddTaskMemberInput,
+  AgentGroup,
+  AgentGroupMember,
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
@@ -7,6 +10,7 @@ import type {
   FileTreeNode,
   Task,
   TaskLink,
+  TaskParticipant,
 } from '@quest/protocol';
 import {
   AlertCircle,
@@ -19,6 +23,8 @@ import {
   FolderTree,
   GitBranchPlus,
   MessageSquare,
+  Plus,
+  RotateCcw,
   Scale,
   X,
 } from 'lucide-react';
@@ -27,6 +33,7 @@ import { AgentIcon } from './AgentIcon';
 import { CompactSelect } from './CompactSelect';
 import { ConsensusCard } from './ConsensusCard';
 import { FilePreviewPane } from './FilePreviewPane';
+import { MemberListEditor } from './MemberListEditor';
 import { ModelConfigControls } from './ModelConfigControls';
 import { TagPicker } from './TagPicker';
 import {
@@ -35,31 +42,40 @@ import {
   resolveRoleDisplayName,
 } from '../utils/agentDisplay';
 
+export interface MemberStreamingEntry {
+  messageId: string;
+  roleId: string;
+  authorName: string;
+  text: string;
+}
+
 interface TaskPanelProps {
   task: Task;
   allTasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
+  agentGroups: AgentGroup[];
   sessions: AgentSession[];
   modelsByRole: Record<string, AgentRoleModelsResponse>;
   loadingModelsByRole: Record<string, boolean>;
   modelErrorByRole: Record<string, string>;
   onLoadRoleModels: (roleId: string, refresh?: boolean) => Promise<void>;
+  onOpenManageGroups: () => void;
   onUpdateSessionConfig: (
     roleId: string,
-    config: { model?: string; reasoningEffort?: string },
+    config: { model?: string; reasoningEffort?: string; responsibility?: string },
   ) => Promise<void>;
+  onAddTaskMember: (member: AddTaskMemberInput) => Promise<void>;
+  onReopenSession: (roleId: string) => Promise<void>;
   messages: ChannelMessage[];
-  streamingText: string;
+  streamingByRole: Record<string, MemberStreamingEntry>;
   onCollapse: () => void;
   onSelectTask: (taskId: string) => void;
   onSpawnDownstream: (input: {
     title: string;
     description?: string;
     tags: string[];
-    roleId: string;
-    model?: string;
-    reasoningEffort?: string;
+    members: AgentGroupMember[];
     createWorktree: boolean;
   }) => Promise<void>;
   onStartConsensus: (topic: string, roleIds: string[]) => Promise<void>;
@@ -87,13 +103,45 @@ function formatControlError(error: unknown): string {
   return raw;
 }
 
-function pickInitialRoleId(sessions: AgentSession[], roles: AgentRole[]): string {
+function readStoredSelectedRole(taskId: string): string | null {
+  try {
+    return window.sessionStorage.getItem(`quest.selectedRole.${taskId}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSelectedRole(taskId: string, roleId: string): void {
+  try {
+    window.sessionStorage.setItem(`quest.selectedRole.${taskId}`, roleId);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function pickInitialRoleId(
+  taskId: string,
+  sessions: AgentSession[],
+  roles: AgentRole[],
+  participants: TaskParticipant[],
+): string {
+  const stored = readStoredSelectedRole(taskId);
+  if (stored && roles.some((r) => r.id === stored)) {
+    const inTask =
+      sessions.some((s) => s.roleId === stored) ||
+      participants.some((p) => p.type === 'agent_role' && p.id === stored);
+    if (inTask || sessions.length === 0) return stored;
+  }
   const active = sessions.find((s) => Boolean(s.activeTurnId) || s.status === 'working');
   if (active) return active.roleId;
   if (sessions.length > 0) {
     const latest = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0];
     return latest.roleId;
   }
+  const agentParticipant = participants.find(
+    (p) => p.type === 'agent_role' && roles.some((r) => r.id === p.id),
+  );
+  if (agentParticipant) return agentParticipant.id;
   return roles[0]?.id ?? 'role-demo-bot';
 }
 
@@ -102,14 +150,18 @@ export function TaskPanel({
   allTasks,
   links,
   roles,
+  agentGroups,
   sessions,
   modelsByRole,
   loadingModelsByRole,
   modelErrorByRole,
   onLoadRoleModels,
+  onOpenManageGroups,
   onUpdateSessionConfig,
+  onAddTaskMember,
+  onReopenSession,
   messages,
-  streamingText,
+  streamingByRole,
   onCollapse,
   onSelectTask,
   onSpawnDownstream,
@@ -125,7 +177,9 @@ export function TaskPanel({
 }: TaskPanelProps) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
-  const [selectedRoleId, setSelectedRoleId] = useState<string>(() => pickInitialRoleId(sessions, roles));
+  const [selectedRoleId, setSelectedRoleId] = useState<string>(() =>
+    pickInitialRoleId(task.id, sessions, roles, task.participants),
+  );
   const [leftView, setLeftView] = useState<'chat' | 'files'>('chat');
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'chat' | 'desc' | 'progress'>('chat');
@@ -133,14 +187,15 @@ export function TaskPanel({
   const [spawnTitle, setSpawnTitle] = useState('');
   const [spawnDesc, setSpawnDesc] = useState('');
   const [spawnTags, setSpawnTags] = useState<string[]>(['开发']);
-  const [spawnRoleId, setSpawnRoleId] = useState('role-agy-coder');
-  const [spawnModel, setSpawnModel] = useState('');
-  const [spawnReasoningEffort, setSpawnReasoningEffort] = useState('');
+  const [spawnMembers, setSpawnMembers] = useState<AgentGroupMember[]>([{ roleId: 'role-agy-coder' }]);
   const [spawnWorktree, setSpawnWorktree] = useState(false);
+  const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [reopening, setReopening] = useState(false);
   const [controlError, setControlError] = useState('');
   const [stopping, setStopping] = useState(false);
-  const selected = sessions.find(s => s.roleId === selectedRoleId);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const selected = sessions.find((s) => s.roleId === selectedRoleId);
   const turnId = selected?.activeTurnId;
   const starting = turnId?.startsWith('starting-');
 
@@ -152,20 +207,44 @@ export function TaskPanel({
     setStopping(false);
     setControlError('');
     if (selectedRoleId) {
+      writeStoredSelectedRole(task.id, selectedRoleId);
       void onLoadRoleModels(selectedRoleId);
     }
-  }, [selectedRoleId, onLoadRoleModels]);
+  }, [task.id, selectedRoleId, onLoadRoleModels]);
 
   useEffect(() => {
-    if (showSpawnModal && spawnRoleId) {
-      void onLoadRoleModels(spawnRoleId);
+    if (showSpawnModal) {
+      for (const m of spawnMembers) {
+        if (m.roleId) void onLoadRoleModels(m.roleId);
+      }
     }
-  }, [showSpawnModal, spawnRoleId, onLoadRoleModels]);
+  }, [showSpawnModal, spawnMembers, onLoadRoleModels]);
+
+  // Build ordered list of Task members (union of sessions and agent_role participants)
+  const taskMemberRoleIds: string[] = [];
+  for (const s of sessions) {
+    if (!taskMemberRoleIds.includes(s.roleId)) taskMemberRoleIds.push(s.roleId);
+  }
+  for (const p of task.participants) {
+    if (p.type === 'agent_role' && roles.some((r) => r.id === p.id) && !taskMemberRoleIds.includes(p.id)) {
+      taskMemberRoleIds.push(p.id);
+    }
+  }
+  if (taskMemberRoleIds.length === 0 && selectedRoleId) {
+    taskMemberRoleIds.push(selectedRoleId);
+  }
+  const usedBaseAgents = new Set(
+    taskMemberRoleIds
+      .map((id) => roles.find((r) => r.id === id)?.runtimeKind)
+      .filter((k): k is AgentRole['runtimeKind'] => Boolean(k)),
+  );
+  const addableRoles = roles.filter(
+    (r) => !taskMemberRoleIds.includes(r.id) && !usedBaseAgents.has(r.runtimeKind),
+  );
 
   const selectedRole = roles.find((r) => r.id === selectedRoleId);
   const selectedModelValue = selected?.model ?? '';
   const selectedEffortValue = selected?.reasoningEffort ?? '';
-  const spawnRole = roles.find((r) => r.id === spawnRoleId);
 
   const handleModelChange = async (nextModel: string, resetEffort: boolean) => {
     setControlError('');
@@ -176,6 +255,30 @@ export function TaskPanel({
       });
     } catch (error) {
       setControlError(formatControlError(error));
+    }
+  };
+
+  const handleAddMember = async (role: AgentRole) => {
+    setControlError('');
+    try {
+      await onAddTaskMember({ roleId: role.id });
+      setSelectedRoleId(role.id);
+      setShowAddMember(false);
+    } catch (error) {
+      setControlError(formatControlError(error));
+    }
+  };
+
+  const handleReopenSession = async () => {
+    if (reopening) return;
+    setReopening(true);
+    setControlError('');
+    try {
+      await onReopenSession(selectedRoleId);
+    } catch (error) {
+      setControlError(formatControlError(error));
+    } finally {
+      setReopening(false);
     }
   };
 
@@ -203,7 +306,7 @@ export function TaskPanel({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streamingText]);
+  }, [messages.length, streamingByRole]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -243,22 +346,19 @@ export function TaskPanel({
   };
 
   const handleSpawn = async () => {
-    if (!spawnTitle.trim() || busyAction) return;
+    if (!spawnTitle.trim() || spawnMembers.length === 0 || busyAction) return;
     setBusyAction(true);
     try {
       await onSpawnDownstream({
         title: spawnTitle.trim(),
         description: spawnDesc.trim() || undefined,
         tags: spawnTags,
-        roleId: spawnRoleId,
-        ...(spawnModel ? { model: spawnModel } : {}),
-        ...(spawnReasoningEffort ? { reasoningEffort: spawnReasoningEffort } : {}),
+        members: spawnMembers,
         createWorktree: spawnWorktree,
       });
       setSpawnTitle('');
       setSpawnDesc('');
-      setSpawnModel('');
-      setSpawnReasoningEffort('');
+      setSpawnMembers([{ roleId: 'role-agy-coder' }]);
       setShowSpawnModal(false);
     } finally {
       setBusyAction(false);
@@ -365,11 +465,12 @@ export function TaskPanel({
             if (e.target === e.currentTarget) setShowSpawnModal(false);
           }}
         >
-          <div className="w-full max-w-md bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-3.5">
+          <div className="w-full max-w-xl max-h-[88vh] overflow-y-auto bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-3.5">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-medium text-content-primary">派生下游任务</h3>
               <button
                 type="button"
+                aria-label="关闭派生下游任务"
                 onClick={() => setShowSpawnModal(false)}
                 className="text-content-secondary hover:text-content-primary p-1"
               >
@@ -403,44 +504,19 @@ export function TaskPanel({
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label className="text-xs text-content-secondary">选择 Agent</label>
-              <CompactSelect
-                ariaLabel="派生任务 Agent"
-                variant="field"
-                placement="bottom"
-                menuMinWidth="w-full"
-                icon={<AgentIcon roleId={spawnRoleId} runtimeKind={spawnRole?.runtimeKind} />}
-                value={spawnRoleId}
-                displayLabel={spawnRole?.name ?? spawnRoleId}
-                options={roles.map((r) => ({
-                  value: r.id,
-                  label: r.name,
-                  icon: <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} />,
-                }))}
-                onChange={(nextRoleId) => {
-                  setSpawnRoleId(nextRoleId);
-                  setSpawnModel('');
-                  setSpawnReasoningEffort('');
-                }}
+              <label className="text-xs text-content-secondary">协作 Agent 成员（同 Task 每种 BaseAgent 最多一位）</label>
+              <MemberListEditor
+                roles={roles}
+                members={spawnMembers}
+                onChange={setSpawnMembers}
+                modelsByRole={modelsByRole}
+                loadingModelsByRole={loadingModelsByRole}
+                modelErrorByRole={modelErrorByRole}
+                onLoadRoleModels={onLoadRoleModels}
+                agentGroups={agentGroups}
+                onOpenManageGroups={onOpenManageGroups}
               />
             </div>
-            <ModelConfigControls
-              variant="field"
-              placement="bottom"
-              modelAriaLabel="派生任务模型"
-              effortAriaLabel="派生任务思考档位"
-              catalog={modelsByRole[spawnRoleId]}
-              loading={loadingModelsByRole[spawnRoleId]}
-              error={modelErrorByRole[spawnRoleId]}
-              modelValue={spawnModel}
-              effortValue={spawnReasoningEffort}
-              onModelChange={(nextModelId, resetEffort) => {
-                setSpawnModel(nextModelId);
-                if (resetEffort) setSpawnReasoningEffort('');
-              }}
-              onEffortChange={setSpawnReasoningEffort}
-              onRetry={() => void onLoadRoleModels(spawnRoleId, true)}
-            />
             <label className="flex items-center gap-2 text-xs text-content-secondary">
               <input
                 type="checkbox"
@@ -627,14 +703,26 @@ export function TaskPanel({
                     );
                   })}
 
-                  {streamingText ? (
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-xs font-medium text-content-secondary">Bot 正在回复…</span>
+                  {Object.values(streamingByRole).map((entry) => (
+                    <div key={entry.messageId} className="flex flex-col gap-1.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-content-secondary">
+                        <AgentIcon
+                          roleId={entry.roleId}
+                          runtimeKind={roles.find((r) => r.id === entry.roleId)?.runtimeKind}
+                          className="w-3.5 h-3.5 text-content-secondary"
+                        />
+                        <span>
+                          {entry.roleId
+                            ? resolveRoleDisplayName(entry.roleId, entry.authorName, roles)
+                            : entry.authorName}{' '}
+                          正在回复…
+                        </span>
+                      </div>
                       <div className="font-serif text-[15px] leading-relaxed text-content-primary whitespace-pre-wrap">
-                        {streamingText}
+                        {entry.text}
                       </div>
                     </div>
-                  ) : null}
+                  ))}
                   <div ref={endRef} />
                 </div>
               </div>
@@ -642,12 +730,123 @@ export function TaskPanel({
               {/* Composer */}
               <div className="shrink-0 px-4 md:px-10 pb-4 pt-2">
                 <div className="max-w-[720px] mx-auto bg-surface-well border border-divider rounded-card p-3 flex flex-col gap-2.5 focus-within:border-content-primary/30">
-                  {controlError && <div role="alert" className="text-xs text-red-600">{controlError}</div>}
-                  {!turnId && selected?.status === 'error' && (
-                    <div role="alert" className="text-xs text-red-600">
+                  {/* Member strip: switch between independent Task member sessions or add a BaseAgent */}
+                  <div className="flex items-center gap-1.5 flex-wrap pb-1.5 border-b border-divider/70">
+                    <span className="text-[11px] text-content-tertiary shrink-0">对话成员：</span>
+                    {taskMemberRoleIds.map((rId) => {
+                      const role = roles.find((r) => r.id === rId);
+                      const sess = sessions.find((s) => s.roleId === rId);
+                      const part = task.participants.find((p) => p.type === 'agent_role' && p.id === rId);
+                      const responsibility = sess?.responsibility || part?.responsibility;
+                      const isSelected = selectedRoleId === rId;
+                      const dotCls =
+                        sess?.recoveryError || sess?.status === 'error'
+                          ? 'bg-danger'
+                          : sess?.status === 'working'
+                            ? 'bg-info'
+                            : sess?.status === 'blocked'
+                              ? 'bg-accent'
+                              : 'bg-success';
+                      return (
+                        <button
+                          key={rId}
+                          type="button"
+                          onClick={() => setSelectedRoleId(rId)}
+                          className={`inline-flex items-center gap-1.5 rounded-btn px-2 py-0.5 text-xs border transition-colors ${
+                            isSelected
+                              ? 'bg-brand-subtle border-divider text-content-primary font-medium'
+                              : 'bg-surface-bg border-divider/70 text-content-secondary hover:text-content-primary'
+                          }`}
+                          title={
+                            sess?.recoveryError
+                              ? `原生会话恢复失败：${sess.recoveryError}`
+                              : sess?.statusDetail || role?.name || rId
+                          }
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
+                          <AgentIcon roleId={rId} runtimeKind={role?.runtimeKind} className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate max-w-[120px]">
+                            {resolveRoleDisplayName(rId, role?.name ?? sess?.roleName ?? rId, roles)}
+                          </span>
+                          {responsibility ? (
+                            <span className="text-[10px] font-mono text-content-tertiary">
+                              {responsibility}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                    {addableRoles.length > 0 ? (
+                      <div className="relative inline-flex items-center gap-1 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddMember((v) => !v)}
+                          className="inline-flex items-center gap-0.5 rounded-btn border border-divider bg-surface-bg px-2 py-0.5 text-[11px] text-content-secondary hover:text-content-primary"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>添加成员</span>
+                        </button>
+                        {showAddMember ? (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {addableRoles.map((r) => (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => void handleAddMember(r)}
+                                className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-card px-2 py-0.5 text-[11px] text-content-primary hover:bg-surface-subtle"
+                              >
+                                <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} className="w-3 h-3" />
+                                <span>{r.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {controlError && <div role="alert" className="text-xs text-danger">{controlError}</div>}
+
+                  {/* Native session recovery failure decision banner (D2) */}
+                  {!turnId && selected?.recoveryError ? (
+                    <div
+                      role="alert"
+                      className="rounded-md border border-divider bg-danger-light/60 px-3 py-2 flex flex-col gap-1.5 text-xs"
+                    >
+                      <div className="text-danger font-medium">
+                        {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 原生会话恢复失败（Quest 频道历史已保留）
+                      </div>
+                      <div className="text-content-secondary break-words">
+                        原因：{selected.recoveryError}
+                      </div>
+                      <div className="flex items-center gap-2 pt-0.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setControlError('');
+                            inputRef.current?.focus();
+                          }}
+                          className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-[11px] text-content-primary hover:bg-surface-subtle"
+                        >
+                          保留原会话并重试
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reopening}
+                          onClick={() => void handleReopenSession()}
+                          className="inline-flex items-center gap-1 rounded-btn bg-content-primary text-surface-bg px-2.5 py-1 text-[11px] font-medium hover:opacity-90 disabled:opacity-40"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{reopening ? '正在重开…' : '确认重开新会话'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : !turnId && selected?.status === 'error' ? (
+                    <div role="alert" className="text-xs text-danger">
                       {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 异常：{selected.statusDetail || '执行失败，请重试'}
                     </div>
-                  )}
+                  ) : null}
+
                   {!turnId && selected?.status !== 'error' && selected?.statusDetail && (
                     <div className="text-xs text-content-secondary">
                       {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} · {selected.statusDetail}
@@ -662,6 +861,7 @@ export function TaskPanel({
                     </div>
                   )}
                   <textarea
+                    ref={inputRef}
                     rows={2}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
@@ -671,7 +871,7 @@ export function TaskPanel({
                         void handleSubmit();
                       }
                     }}
-                    placeholder="向本组人或 AI 发消息…（Enter 发送，Shift+Enter 换行）"
+                    placeholder={`发送给 ${selectedRole?.name ?? selectedRoleId}…（Enter 发送，Shift+Enter 换行）`}
                     className="w-full resize-none bg-transparent text-sm text-content-primary placeholder:text-content-tertiary focus:outline-none"
                   />
                   <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -685,12 +885,17 @@ export function TaskPanel({
                         icon={<AgentIcon roleId={selectedRoleId} runtimeKind={selectedRole?.runtimeKind} />}
                         value={selectedRoleId}
                         displayLabel={selectedRole?.name ?? selectedRoleId}
-                        title="切换 Agent"
-                        options={roles.map((r) => ({
-                          value: r.id,
-                          label: r.name,
-                          icon: <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} />,
-                        }))}
+                        title="切换当前对话成员"
+                        options={taskMemberRoleIds.map((rId) => {
+                          const r = roles.find((item) => item.id === rId);
+                          const s = sessions.find((item) => item.roleId === rId);
+                          return {
+                            value: rId,
+                            label: r?.name ?? rId,
+                            badge: s?.responsibility,
+                            icon: <AgentIcon roleId={rId} runtimeKind={r?.runtimeKind} />,
+                          };
+                        })}
                         onChange={(nextRoleId) => setSelectedRoleId(nextRoleId)}
                       />
 

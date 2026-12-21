@@ -7,11 +7,11 @@
 - **Phase 0 已完成**。建立[工程原则](principles.md)、[完成标准](definition-of-done.md)、分层指令与轻量 Spec。
 - **Phase 1 已交付第一版**。需求澄清、审查与产品验收三个 Skill 已进入仓库。
 - **Phase 2 已完成首轮实验**。跨厂商审查发现了自测遗漏的缺陷。证据和未验证项见[最终复盘](../retrospectives/phase-2-codex.md)。
-- **Phase 3 进行中**。本地 Git 守卫与 UI 规范已交付第一版。首次发布仍暂停，M3 可继续本地开发。
+- **Phase 3 进行中**。本地 Git 守卫与 UI 规范已交付第一版。首次发布仍暂停，M3 已开始本地开发。
 
 ## Phase 3 进度
 
-以下进度以本地 main 的 `bbcaec0` 为准。
+已交付项核对至本地 main 的 `bbcaec0`。
 
 | 工作 | 状态 | 证据与剩余工作 |
 |---|---|---|
@@ -19,7 +19,7 @@
 | [Git 守卫与自动日志](git-guards.md) | 已合入，未启用 | `eb33a78` 已通过临时仓库拦截、脱敏和日志关联验证。配置仓库外词表后再显式启用，核对真实开发记录 |
 | 私有 GitHub 与 PR 流程 | 暂停 | 尚未配置远端。发布前核实私有可见性、权限、默认分支保护和 PR 必需检查 |
 | [UI 规范](ui-design.md)与 [Quest UI Skill](../../.agents/skills/quest-ui/SKILL.md) | 已合入 | `bbcaec0` 已通过语义颜色检查和回归测试。Linux 浏览器中用临时界面验证组件复用与明暗主题，实验改动已撤销 |
-| 支撑 M3 开发 | 下一步 | 在隔离环境验证[成员、会话与定向消息](../specs/task-channel.md)。Windows、macOS 实机验收和三平台 CI 仍待补齐 |
+| 支撑 M3 开发 | 进行中，待验收 | 在隔离环境验证[成员、会话与定向消息](../specs/task-channel.md)。Windows、macOS 实机验收和三平台 CI 仍待补齐 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

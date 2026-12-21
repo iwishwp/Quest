@@ -35,6 +35,7 @@ export interface AgentCallbacks {
   onProcess(summary: string): void;
   onApprovalRequest(req: Omit<ApprovalRequest, 'status'>): Promise<boolean>;
   onExternalSessionId(externalSessionId: string): void;
+  onExit?(): void;
 }
 
 export interface LiveAgentHandle {

@@ -156,6 +156,7 @@ class CodexHandle implements LiveAgentHandle {
   private fail(error: Error) {
     if (this.closed) return;
     this.closed = true;
+    this.cb.onExit?.();
     for (const p of this.pending.values()) p.reject(error);
     this.pending.clear();
     const active = this.active;

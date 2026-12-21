@@ -38,12 +38,14 @@ function createScriptedRuntime(
     channelTools?: AgentChannelToolContext;
     callbacks: AgentCallbacks;
   }) => Promise<string>,
+  channelToolsMode: 'mcp' | 'controlled_adapter' | 'none' = 'controlled_adapter',
 ): AgentRuntime {
   return {
     kind,
     async start(task, role, callbacks, _threadId, _modelConfig, channelTools): Promise<LiveAgentHandle> {
       callbacks.onStatus('idle', `${role.name} 就绪`);
       return {
+        channelToolsMode,
         async sendTurn(prompt: string): Promise<string> {
           callbacks.onStatus('working', `${role.name} 执行中`);
           try {
@@ -699,10 +701,14 @@ rl.on('line', (line) => {
     store,
     runtimes: {
       codex: new CodexRuntime(),
-      acp: createScriptedRuntime('acp', async ({ prompt }) => {
-        agyPrompts.push(prompt);
-        return 'Antigravity 收到真实 Codex MCP 交接';
-      }),
+      acp: createScriptedRuntime(
+        'acp',
+        async ({ prompt }) => {
+          agyPrompts.push(prompt);
+          return 'Antigravity 收到真实 Codex MCP 交接';
+        },
+        'none',
+      ),
     },
   });
 
@@ -779,6 +785,16 @@ rl.on('line', (line) => {
   const t = line.trim();
   if (!t) return;
   const msg = JSON.parse(t);
+  if (msg.type === 'get_commands') {
+    send({
+      id: msg.id,
+      type: 'response',
+      command: 'get_commands',
+      success: true,
+      data: { commands: [{ name: 'quest_channel_tools', source: 'extension' }] },
+    });
+    return;
+  }
   if (msg.type === 'quest_tool_result' && pending.has(msg.id)) {
     const fn = pending.get(msg.id);
     pending.delete(msg.id);
@@ -857,6 +873,110 @@ rl.on('line', (line) => {
     await waitFor(() => agyReceived.length >= 1, 5000);
     const msgs = store.getTaskMessages(task.id);
     assert.ok(msgs.some((m) => m.content.includes('pi_adapter_ok owner=role-agy-coder triggered=true')));
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.3 review B1 Pi unnegotiated: plain Pi RPC defaults to none, prompts manual handling, and rejects unnegotiated tool calls', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest m33 pi plain '));
+  const fakePlainPiPath = path.join(tmpDir, 'fake-pi-plain.mjs');
+  fs.writeFileSync(
+    fakePlainPiPath,
+    `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let receivedToolResult = false;
+
+rl.on('line', (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.type === 'get_commands') {
+    // Matches native pi 1.5.0 --mode rpc: no quest_channel_tools extension registered
+    send({ id: msg.id, type: 'response', command: 'get_commands', success: true, data: { commands: [] } });
+    return;
+  }
+  if (msg.type === 'quest_tool_result') {
+    receivedToolResult = true;
+    return;
+  }
+  if (msg.type === 'prompt') {
+    const promptText = String(msg.message ?? '');
+    // Attempt an unauthorized/unnegotiated tool call; Daemon/PiRpcHandle must ignore it
+    send({
+      type: 'quest_tool_call',
+      id: 99,
+      tool: 'quest_send_message',
+      arguments: {
+        content: 'SHOULD_NEVER_SEND',
+        targetRoleIds: ['role-agy-coder'],
+        idempotencyKey: 'unauth-pi-1',
+      },
+    });
+    setTimeout(() => {
+      const hasHonestNotice = promptText.includes('当前运行时未接入 Quest 频道工具');
+      send({
+        type: 'text_delta',
+        delta: 'plain_pi_ok honest=' + hasHonestNotice + ' leakedResult=' + receivedToolResult,
+      });
+      send({ type: 'turn_end' });
+    }, 80);
+  }
+});
+`,
+    'utf8',
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-pi-reviewer',
+    name: 'Pi',
+    runtimeKind: 'pi-rpc',
+    command: process.execPath,
+    args: [fakePlainPiPath],
+    modelVendor: 'Pi',
+  });
+
+  const agyReceived: string[] = [];
+  const daemon = await startDaemonServer({
+    port: 0,
+    store,
+    runtimes: {
+      'pi-rpc': new PiRpcAgentRuntime(),
+      acp: createScriptedRuntime('acp', async ({ prompt }) => {
+        agyReceived.push(prompt);
+        return 'should not wake';
+      }),
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'Pi 未协商默认 none 验收',
+      description: '验证普通 Pi RPC 不开放工具且提示人工处理',
+      cwd: tmpDir,
+      members: [
+        { roleId: 'role-pi-reviewer', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+    await client.updateTaskCollaboration(task.id, { autoHandoffEnabled: true, maxAutoHandoffs: 3 });
+
+    await client.sendMessage(task.id, { content: '测试未协商 Pi', targetRoleIds: ['role-pi-reviewer'] });
+    await waitFor(
+      () => store.getTaskMessages(task.id).some((m) => m.content.includes('plain_pi_ok')),
+      4000,
+    );
+    const msgs = store.getTaskMessages(task.id);
+    assert.ok(msgs.some((m) => m.content.includes('plain_pi_ok honest=true leakedResult=false')));
+    assert.ok(!msgs.some((m) => m.content.includes('SHOULD_NEVER_SEND')));
+    assert.equal(agyReceived.length, 0);
   } finally {
     await daemon.close();
     store.close();
@@ -1010,9 +1130,10 @@ test('M3.3 review M1: local MCP server launches from external cwd with spaces an
   }
 });
 
-test('M3.3 review M2: startup failure and handle replacement revoke old tokens; sessionId mismatch rejected', async () => {
+test('M3.3 review M2: startup failure, immediate handle death (before next message), handle replacement, and stale-exit safety', async () => {
   const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
   const issuedTokens: string[] = [];
+  const exitCallbacks: Array<(() => void) | undefined> = [];
   let startAttempt = 0;
   let alive = true;
 
@@ -1021,13 +1142,19 @@ test('M3.3 review M2: startup failure and handle replacement revoke old tokens; 
     async start(_task, _role, callbacks, _threadId, _modelConfig, channelTools) {
       startAttempt += 1;
       if (channelTools) issuedTokens.push(channelTools.toolToken);
+      exitCallbacks.push(callbacks.onExit);
       if (startAttempt === 1) {
         throw new Error('simulated_startup_failure');
+      }
+      const attemptAliveRef = { alive: true };
+      if (startAttempt === 2) {
+        // Bind attempt 2's liveness to outer `alive` flag
+        Object.defineProperty(attemptAliveRef, 'alive', { get: () => alive });
       }
       callbacks.onStatus('idle', '就绪');
       return {
         channelToolsMode: 'mcp',
-        isAlive: () => alive,
+        isAlive: () => attemptAliveRef.alive,
         async sendTurn() {
           return `ok-attempt-${startAttempt}`;
         },
@@ -1048,7 +1175,7 @@ test('M3.3 review M2: startup failure and handle replacement revoke old tokens; 
     const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
     const task = await client.createTask({
       title: 'M2 凭据生命周期回归',
-      description: '验证启动失败撤销、句柄替换撤销与 sessionId 校验',
+      description: '验证启动失败撤销、句柄死亡立即撤销与旧句柄晚到退出不误伤新授权',
       members: [{ roleId: 'role-codex', responsibility: '开发' }],
     });
 
@@ -1068,20 +1195,33 @@ test('M3.3 review M2: startup failure and handle replacement revoke old tokens; 
     });
     assert.equal(res1Before.status, 200);
 
-    // Mark handle dead -> Attempt 3 replaces handle -> token #1 MUST be revoked, token #2 works
+    // Mark handle dead -> IMMEDIATELY BEFORE sending any next message, token #1 MUST return 401 on BOTH read and write!
     alive = false;
+    const res1DeadRead = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
+      headers: { Authorization: `Bearer ${issuedTokens[1]}` },
+    });
+    assert.equal(res1DeadRead.status, 401, 'dead handle token must immediately return 401 on read before next message');
+
+    const res1DeadWrite = await fetch(`${daemon.baseUrl}/api/agent-tools/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${issuedTokens[1]}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ content: 'dead-write', idempotencyKey: 'dead-1' }),
+    });
+    assert.equal(res1DeadWrite.status, 401, 'dead handle token must immediately return 401 on write before next message');
+
+    // Attempt 3 replaces dead handle -> token #2 works
     await client.sendMessage(task.id, { content: 'third-replace', targetRoleIds: ['role-codex'] });
     await waitFor(() => issuedTokens.length === 3 && store.getTaskMessages(task.id).some((m) => m.content === 'ok-attempt-3'));
 
-    const res1After = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
-      headers: { Authorization: `Bearer ${issuedTokens[1]}` },
-    });
-    assert.equal(res1After.status, 401, 'old handle token must be revoked after handle replacement');
-
-    const res2 = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
+    // Late onExit callback from stale handle #2 MUST NOT revoke new handle #3's token!
+    exitCallbacks[1]?.();
+    const res2AfterStaleExit = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
       headers: { Authorization: `Bearer ${issuedTokens[2]}` },
     });
-    assert.equal(res2.status, 200);
+    assert.equal(res2AfterStaleExit.status, 200, 'late exit from stale handle must not revoke new handle token');
   } finally {
     await daemon.close();
     store.close();

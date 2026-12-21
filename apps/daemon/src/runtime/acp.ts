@@ -259,6 +259,7 @@ class AcpProcessHandle implements LiveAgentHandle {
   private fail(err: Error, status: 'done' | 'error' = 'error'): void {
     if (this.closed) return;
     this.closed = true;
+    this.callbacks.onExit?.();
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(err);

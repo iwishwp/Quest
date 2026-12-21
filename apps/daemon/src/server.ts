@@ -374,7 +374,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     { fingerprint: string; promise: Promise<ChannelToolSendMessageResponse> }
   >();
   let boundBaseUrl = `http://${host}:${requestedPort}`;
-  const toolTokens = new Map<string, { taskId: string; roleId: string; sessionId: string }>();
+  const toolTokens = new Map<
+    string,
+    { taskId: string; roleId: string; sessionId: string; handleRef?: LiveAgentHandle }
+  >();
   const sessionToolTokenByKey = new Map<string, string>();
 
   const resolveScopedRouteIdempotent = <T>(
@@ -832,6 +835,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     let handle: LiveAgentHandle;
     try {
       handle = await runtime.start(task, role, {
+        onExit: () => {
+          revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+        },
         onStatus: (status, detail, turnId) => {
           const run = activeTaskRun.get(taskId);
           const pending = run && run.roleId === role.id && role.runtimeKind === 'codex' ? run : undefined;
@@ -958,8 +964,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       });
     }
 
+    const effectiveToolsMode = handle.channelToolsMode ?? 'none';
+    if (effectiveToolsMode === 'none') {
+      // Do not leave an active credential open for runtimes without channel tool support.
+      revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+    } else {
+      const grantEntry = toolTokens.get(channelTools.toolToken);
+      if (grantEntry) {
+        grantEntry.handleRef = handle;
+      }
+    }
+
     const wrappedHandle: LiveAgentHandle = {
-      channelToolsMode: handle.channelToolsMode ?? 'none',
+      channelToolsMode: effectiveToolsMode,
       interrupt: handle.interrupt?.bind(handle),
       steer: handle.steer?.bind(handle),
       setModelConfig: handle.setModelConfig?.bind(handle),
@@ -1199,6 +1216,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const grant = presented ? toolTokens.get(presented) : undefined;
         if (!grant) {
           sendJson(res, 401, { error: 'unauthorized_tool_token: 无效或已失效的成员工具凭证' });
+          return;
+        }
+        if (grant.handleRef && grant.handleRef.isAlive && !grant.handleRef.isAlive()) {
+          revokeSpecificToolToken(presented, grant.taskId, grant.roleId);
+          sendJson(res, 401, { error: 'unauthorized_tool_token: 成员运行时句柄已退出，凭证已失效' });
           return;
         }
         try {

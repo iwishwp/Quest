@@ -74,6 +74,55 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   return (raw ? JSON.parse(raw) : {}) as T;
 }
 
+function formatModelDiscoveryError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (raw.startsWith('ACP_TIMEOUT:')) {
+    return 'ACP_TIMEOUT: ACP 响应超时，请重试或检查本地 CLI 状态';
+  }
+  if (raw.startsWith('ACP_BINARY_NOT_FOUND:')) {
+    return 'ACP_BINARY_NOT_FOUND: 未找到 ACP 可执行文件，请检查 CLI 安装与 PATH 配置';
+  }
+  if (raw.startsWith('ACP_PERMISSION_DENIED:')) {
+    return 'ACP_PERMISSION_DENIED: 无法执行 ACP 命令，请检查可执行权限';
+  }
+  if (raw.startsWith('ACP_AUTH_REQUIRED:')) {
+    return 'ACP_AUTH_REQUIRED: ACP 认证未完成或已失效，请先在终端完成 CLI 登录';
+  }
+  if (raw.startsWith('ACP_ENV_ERROR:')) {
+    return 'ACP_ENV_ERROR: ACP 本地运行环境初始化失败，请检查 CLI 配置目录权限';
+  }
+  if (raw.startsWith('ACP_PROCESS_EXITED:')) {
+    return 'ACP_PROCESS_EXITED: ACP 进程异常退出，请重试或在终端检查 CLI 状态';
+  }
+  if (raw.startsWith('ACP_SPAWN_ERROR:') || raw.startsWith('ACP_IO_ERROR:') || raw.startsWith('ACP_DISCONNECTED:')) {
+    return 'ACP_UNAVAILABLE: ACP 服务连接失败，请重试或检查本地 CLI 状态';
+  }
+  const lower = raw.toLowerCase();
+  if (code === 'ENOENT' || lower.includes('enoent')) {
+    return 'MODEL_DISCOVERY_BINARY_NOT_FOUND: 未找到 Agent 可执行文件，请检查 CLI 安装与 PATH 配置';
+  }
+  if (lower.includes('timeout')) {
+    return 'MODEL_DISCOVERY_TIMEOUT: 模型列表查询超时，请重试或检查本地 CLI 状态';
+  }
+  if (
+    lower.includes('unauthenticated') ||
+    lower.includes('unauthorized') ||
+    lower.includes('login') ||
+    lower.includes('auth')
+  ) {
+    return 'MODEL_DISCOVERY_AUTH_REQUIRED: Agent 认证未完成或已失效，请先在终端完成 CLI 登录';
+  }
+  if (
+    lower.includes('read-only file system') ||
+    lower.includes('permission denied') ||
+    lower.includes('eacces')
+  ) {
+    return 'MODEL_DISCOVERY_ENV_ERROR: Agent 运行环境初始化失败，请检查本地配置目录权限';
+  }
+  return 'MODEL_DISCOVERY_FAILED: 获取模型列表失败，请重试或在终端检查 CLI 状态';
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -401,8 +450,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         const refresh = url.searchParams.get('refresh') === '1';
-        const catalog = await getRoleModels(role, refresh);
-        sendJson(res, 200, catalog);
+        try {
+          const catalog = await getRoleModels(role, refresh);
+          sendJson(res, 200, catalog);
+        } catch (err) {
+          sendJson(res, 500, { error: formatModelDiscoveryError(err) });
+        }
         return;
       }
 

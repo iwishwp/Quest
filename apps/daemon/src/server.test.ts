@@ -1106,3 +1106,93 @@ test('Concurrent refresh=1 model discovery ignores late stale non-empty and empt
     store.close();
   }
 });
+
+test('Model discovery sanitizes structured JSON-RPC errors from ACP and Codex without leaking private markers', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-rpc-redact-'));
+  const fakeAcp = path.join(tmpRoot, 'acp-rpc-err.mjs');
+  const fakeCodex = path.join(tmpRoot, 'codex-rpc-err.mjs');
+
+  fs.writeFileSync(
+    fakeAcp,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32603, message: 'login TEST_PRIVATE_MARKER_ACP' },
+    }) + '\\n');
+  }
+});
+`,
+  );
+
+  fs.writeFileSync(
+    fakeCodex,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'model/list') {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      error: { message: 'ACP_TIMEOUT: TEST_PRIVATE_MARKER_CODEX' },
+    }) + '\\n');
+  }
+});
+`,
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-acp-rpc-err',
+    name: 'ACP RPC Err',
+    runtimeKind: 'acp',
+    command: process.execPath,
+    args: [fakeAcp],
+  });
+  store.upsertRole({
+    id: 'role-codex-rpc-err',
+    name: 'Codex RPC Err',
+    runtimeKind: 'codex',
+    command: process.execPath,
+    args: [fakeCodex],
+  });
+
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store });
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    await assert.rejects(
+      () => client.getRoleModels('role-acp-rpc-err'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /MODEL_DISCOVERY_AUTH_REQUIRED/);
+        assert.doesNotMatch(msg, /TEST_PRIVATE_MARKER_ACP/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () => client.getRoleModels('role-codex-rpc-err'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /ACP_TIMEOUT|MODEL_DISCOVERY_FAILED/);
+        assert.doesNotMatch(msg, /TEST_PRIVATE_MARKER_CODEX/);
+        return true;
+      },
+    );
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

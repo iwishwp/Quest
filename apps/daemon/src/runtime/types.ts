@@ -5,6 +5,19 @@ export interface AgentModelConfig {
   reasoningEffort?: string;
 }
 
+/**
+ * Thrown by a runtime ONLY when it deterministically proves BEFORE dispatching
+ * over the wire that a steer request could not be sent (e.g. turn already ended).
+ */
+export class SteerNotDispatchedError extends Error {
+  readonly code = 'STEER_NOT_DISPATCHED' as const;
+
+  constructor(message = '回合已结束') {
+    super(message);
+    this.name = 'SteerNotDispatchedError';
+  }
+}
+
 export interface AgentCallbacks {
   onStatus(status: AgentSessionStatus, detail?: string, turnId?: string): void;
   onDelta(text: string): void;

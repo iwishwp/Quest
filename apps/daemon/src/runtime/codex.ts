@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
 import type { AgentCallbacks, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import { SteerNotDispatchedError } from './types.js';
 
 interface CodexModelEntry {
   id: string;
@@ -255,7 +256,7 @@ class CodexHandle implements LiveAgentHandle {
   }
 
   async steer(turnId: string, text: string) {
-    if (!turnId || this.active?.id !== turnId) throw Error('回合已结束');
+    if (!turnId || this.active?.id !== turnId) throw new SteerNotDispatchedError('回合已结束');
     await this.rpc('turn/steer', { threadId: this.threadId, expectedTurnId: turnId, input: input(text) });
   }
 

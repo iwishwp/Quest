@@ -803,9 +803,9 @@ test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reco
         },
         async steer(_turnId: string, prompt: string) {
           log.push(['steer', prompt]);
-          if (steerMode === 'timeout') throw new Error('Response timed out');
+          if (steerMode === 'timeout') throw new Error('Response timed out: unsupported acknowledgement format');
           if (steerMode === 'ended') throw new Error('回合已结束');
-          if (steerMode === 'secret_err') throw new Error('PRIVATE_STEER_SECRET_456 unknown failure');
+          if (steerMode === 'secret_err') throw new Error('PRIVATE_STEER_SECRET_456 not supported in unknown state');
           if (steerMode === 'hang') {
             await new Promise<void>((resolve) => {
               releaseHungSteer = resolve;

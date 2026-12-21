@@ -42,7 +42,7 @@ import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { MockAgentRuntime } from './runtime/mock.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
-import type { AgentRuntime, LiveAgentHandle } from './runtime/types.js';
+import { SteerNotDispatchedError, type AgentRuntime, type LiveAgentHandle } from './runtime/types.js';
 import { QuestStore } from './store.js';
 import {
   archiveTaskWorktree,
@@ -214,17 +214,17 @@ function formatSessionRecoveryError(err: unknown): string {
 }
 
 function isDefiniteSteerNotDeliveredError(err: unknown): boolean {
-  const raw = err instanceof Error ? err.message : String(err);
-  const lower = raw.toLowerCase();
-  return (
-    raw.includes('回合已结束') ||
-    lower.includes('no_active_turn') ||
-    lower.includes('turn_not_active') ||
-    lower.includes('turn_inactive') ||
-    lower.includes('steer_not_supported') ||
-    lower.includes('not supported') ||
-    lower.includes('unsupported')
-  );
+  if (err instanceof SteerNotDispatchedError) return true;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'STEER_NOT_DISPATCHED'
+  ) {
+    return true;
+  }
+  const raw = (err instanceof Error ? err.message : String(err)).trim();
+  return raw === '回合已结束' || raw === 'no_active_turn';
 }
 
 function formatExecutionError(err: unknown, context: 'turn' | 'steer' = 'turn'): string {

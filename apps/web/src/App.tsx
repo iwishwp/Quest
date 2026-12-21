@@ -579,7 +579,7 @@ export function App() {
                 onReopenSession={async (roleId, expectedExternalSessionId) => {
                   if (!clientRef.current) return;
                   await clientRef.current.reopenSession(activeTask.id, roleId, {
-                    ...(expectedExternalSessionId ? { expectedExternalSessionId } : {}),
+                    expectedExternalSessionId,
                   });
                 }}
                 onRetrySessionResume={async (roleId) => {

@@ -347,7 +347,7 @@ export interface UpdateSessionConfigInput {
 }
 
 export interface ReopenSessionInput {
-  expectedExternalSessionId?: string;
+  expectedExternalSessionId: string;
 }
 
 export interface ResolveApprovalInput {

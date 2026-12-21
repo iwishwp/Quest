@@ -135,7 +135,7 @@ export class QuestClient {
   async reopenSession(
     taskId: string,
     roleId: string,
-    input: ReopenSessionInput = {},
+    input: ReopenSessionInput,
   ): Promise<AgentSession> {
     return this.request<AgentSession>(
       'POST',

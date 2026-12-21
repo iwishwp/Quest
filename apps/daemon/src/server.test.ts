@@ -1530,7 +1530,10 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
     assert.equal(agyTurnCount, 0, 'agy must not enter sendTurn while Task A Codex is running');
 
     // B2: Reopen on actively running Codex session must be rejected (409) and NOT stop it
-    await assert.rejects(() => client.reopenSession(taskA.id, 'role-codex'), /409/);
+    await assert.rejects(
+      () => client.reopenSession(taskA.id, 'role-codex', { expectedExternalSessionId: 'ext-codex-secret-1' }),
+      /409/,
+    );
 
     // B1: Different Task B is NOT locked by Task A
     await client.sendMessage(taskB.id, { content: 'parallel task B', targetRoleId: 'role-agy-coder' });
@@ -1566,8 +1569,14 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
       () => client.updateSessionConfig(taskA.id, { roleId: 'role-codex-2', model: 'x' }),
       /role_not_in_task/,
     );
-    await assert.rejects(() => client.reopenSession(taskA.id, 'role-codex-2'), /role_not_in_task/);
-    await assert.rejects(() => client.reopenSession(taskA.id, 'role-codex'), /session_not_in_recovery_error/);
+    await assert.rejects(
+      () => client.reopenSession(taskA.id, 'role-codex-2', { expectedExternalSessionId: 'any' }),
+      /role_not_in_task/,
+    );
+    await assert.rejects(
+      () => client.reopenSession(taskA.id, 'role-codex', { expectedExternalSessionId: 'ext-codex-secret-1' }),
+      /session_not_in_recovery_error/,
+    );
 
     // M2 + M1: ACP & Codex resume failures redact raw errors and native IDs; retry-resume actually retries original ID!
     // Force fresh handles to be dropped by creating a new task or using externalSessionId directly on fresh tasks
@@ -1639,6 +1648,140 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
     assert.equal(resumed.externalSessionId, 'ext-codex-priv-id-123');
     assert.equal(resumed.recoveryError, undefined);
     assert.equal(resumed.status, 'idle');
+
+    // B2 edge 1: reopen MUST require matching expectedExternalSessionId (missing / empty / stale -> rejected without side effects)
+    const rawReopenMissing = await fetch(
+      `${daemon.baseUrl}/api/tasks/${taskC.id}/sessions/role-agy-coder/reopen`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(rawReopenMissing.status, 400);
+
+    const rawReopenEmpty = await fetch(
+      `${daemon.baseUrl}/api/tasks/${taskC.id}/sessions/role-agy-coder/reopen`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedExternalSessionId: '   ' }),
+      },
+    );
+    assert.equal(rawReopenEmpty.status, 400);
+
+    await assert.rejects(
+      () => client.reopenSession(taskC.id, 'role-agy-coder', { expectedExternalSessionId: 'ext-old-id' }),
+      /stale_reopen_request/,
+    );
+
+    // Verify ZERO side effects from missing/empty/stale reopen attempts
+    const agyStillFailed = (await client.getSnapshot()).sessions.find(
+      (s) => s.taskId === taskC.id && s.roleId === 'role-agy-coder',
+    );
+    assert.equal(agyStillFailed?.externalSessionId, 'ext-acp-priv-id-456');
+    assert.ok(agyStillFailed?.recoveryError);
+
+    // Exact expectedExternalSessionId succeeds
+    const agyReopened = await client.reopenSession(taskC.id, 'role-agy-coder', {
+      expectedExternalSessionId: 'ext-acp-priv-id-456',
+    });
+    assert.equal(agyReopened.externalSessionId, undefined);
+    assert.equal(agyReopened.recoveryError, undefined);
+
+    // B2 edge 2: Task creation normalizes & validates members / agentGroupId / roleId / participants consistently with zero half-baked tasks
+    const taskCountBefore = store.getTasks().length;
+    const sessionCountBefore = store.getSessions().length;
+    const defaultGroupId = (await client.listAgentGroups())[0].id;
+
+    // Conflict: members=[role-codex] + participants=[alias codex2]
+    await assert.rejects(
+      () =>
+        client.createTask({
+          title: 'Conflict Members Participants',
+          description: 'must reject',
+          members: [{ roleId: 'role-codex' }],
+          participants: [{ type: 'agent_role', id: 'role-codex-2', name: 'Codex Alt' }],
+        }),
+      /conflicting_task_members/,
+    );
+
+    // Conflict: agentGroupId + conflicting participants
+    await assert.rejects(
+      () =>
+        client.createTask({
+          title: 'Conflict Group Participants',
+          description: 'must reject',
+          agentGroupId: defaultGroupId,
+          participants: [{ type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot' }],
+        }),
+      /conflicting_task_members/,
+    );
+
+    // Conflict: legacy roleId + conflicting participants
+    await assert.rejects(
+      () =>
+        client.createTask({
+          title: 'Conflict RoleId Participants',
+          description: 'must reject',
+          roleId: 'role-codex',
+          participants: [{ type: 'agent_role', id: 'role-codex-2', name: 'Codex Alt' }],
+        }),
+      /conflicting_task_members/,
+    );
+
+    // Conflict: participants-only with duplicate BaseAgent
+    await assert.rejects(
+      () =>
+        client.createTask({
+          title: 'Duplicate BaseAgent Participants',
+          description: 'must reject',
+          participants: [
+            { type: 'agent_role', id: 'role-codex', name: 'Codex' },
+            { type: 'agent_role', id: 'role-codex-2', name: 'Codex Alt' },
+          ],
+        }),
+      /duplicate_base_agent/,
+    );
+
+    // Confirm ZERO half-baked tasks or sessions were created
+    assert.equal(store.getTasks().length, taskCountBefore);
+    assert.equal(store.getSessions().length, sessionCountBefore);
+
+    // Valid: members + custom human participant -> preserves human & 1-to-1 sessions
+    const taskWithHuman = await client.createTask({
+      title: 'Valid Custom Human',
+      description: 'ok',
+      members: [{ roleId: 'role-codex', responsibility: '开发' }],
+      participants: [{ type: 'human', id: 'human-alice', name: 'Alice' }],
+    });
+    assert.ok(taskWithHuman.participants.some((p) => p.type === 'human' && p.id === 'human-alice'));
+    assert.deepEqual(
+      taskWithHuman.participants.filter((p) => p.type === 'agent_role').map((p) => p.id),
+      ['role-codex'],
+    );
+    assert.deepEqual(
+      store.getTaskSessions(taskWithHuman.id).map((s) => s.roleId),
+      ['role-codex'],
+    );
+
+    // Valid: legacy participants-only (human + valid agent_role) -> 1-to-1 sessions
+    const taskLegacyParticipants = await client.createTask({
+      title: 'Valid Legacy Participants',
+      description: 'ok',
+      participants: [
+        { type: 'human', id: 'human-bob', name: 'Bob' },
+        { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
+      ],
+    });
+    assert.deepEqual(
+      taskLegacyParticipants.participants.filter((p) => p.type === 'agent_role').map((p) => p.id),
+      ['role-agy-coder'],
+    );
+    assert.deepEqual(
+      store.getTaskSessions(taskLegacyParticipants.id).map((s) => s.roleId),
+      ['role-agy-coder'],
+    );
   } finally {
     await daemon.close();
     store.close();

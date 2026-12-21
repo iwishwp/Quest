@@ -326,6 +326,87 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return resolved;
   };
 
+  const resolveTaskMembersAndParticipants = (
+    input: {
+      members?: AgentGroupMember[];
+      agentGroupId?: string;
+      roleId?: string;
+      model?: string;
+      reasoningEffort?: string;
+      participants?: TaskParticipant[];
+    },
+    fallbackRoleId: string,
+  ): {
+    resolvedMembers: Array<{ role: AgentRole; member: AgentGroupMember }>;
+    participants: TaskParticipant[];
+  } => {
+    const rawParticipants = Array.isArray(input.participants) ? input.participants : undefined;
+    const humanParticipants: TaskParticipant[] = rawParticipants
+      ? rawParticipants.filter((p) => p.type === 'human')
+      : [];
+    const effectiveHumans: TaskParticipant[] =
+      humanParticipants.length > 0 ? humanParticipants : [{ type: 'human', id: 'human-a', name: '你' }];
+    const agentParticipants = rawParticipants
+      ? rawParticipants.filter((p) => p.type === 'agent_role')
+      : [];
+
+    const hasExplicitMemberSpec =
+      (Array.isArray(input.members) && input.members.length > 0) ||
+      Boolean(input.agentGroupId) ||
+      Boolean(input.roleId);
+
+    // Always validate agent participants if provided
+    const validatedParticipantMembers =
+      agentParticipants.length > 0
+        ? validateMembers(
+            agentParticipants.map((p) => ({
+              roleId: p.id,
+              ...(p.responsibility?.trim() ? { responsibility: p.responsibility.trim() } : {}),
+            })),
+          )
+        : [];
+
+    let resolvedMembers: Array<{ role: AgentRole; member: AgentGroupMember }>;
+    if (hasExplicitMemberSpec) {
+      resolvedMembers = resolveTaskMembersInput(input, fallbackRoleId);
+      if (validatedParticipantMembers.length > 0) {
+        const expectedRoleIds = new Set(resolvedMembers.map((r) => r.role.id));
+        const participantRoleIds = new Set(validatedParticipantMembers.map((r) => r.role.id));
+        if (
+          expectedRoleIds.size !== participantRoleIds.size ||
+          [...participantRoleIds].some((id) => !expectedRoleIds.has(id))
+        ) {
+          throw new HttpError(
+            400,
+            'conflicting_task_members: participants 中的 Agent 成员与 members/agentGroupId/roleId 不一致',
+          );
+        }
+      }
+    } else if (validatedParticipantMembers.length > 0) {
+      resolvedMembers = validatedParticipantMembers;
+    } else {
+      resolvedMembers = resolveTaskMembersInput(input, fallbackRoleId);
+    }
+
+    const participants: TaskParticipant[] = [
+      ...effectiveHumans,
+      ...resolvedMembers.map(({ role, member }) => {
+        const orig = agentParticipants.find((p) => p.id === role.id);
+        const resp = member.responsibility ?? orig?.responsibility;
+        const badge = resp ?? orig?.badge;
+        return {
+          type: 'agent_role' as const,
+          id: role.id,
+          name: role.name,
+          ...(resp ? { responsibility: resp } : {}),
+          ...(badge ? { badge } : {}),
+        };
+      }),
+    ];
+
+    return { resolvedMembers, participants };
+  };
+
   const resolveTaskMembersInput = (
     input: {
       members?: AgentGroupMember[];
@@ -348,7 +429,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
     const roleId = input.roleId ?? fallbackRoleId;
     const role = store.getRole(roleId);
-    if (!role) return [];
+    if (!role) {
+      if (input.roleId) {
+        throw new HttpError(400, `unknown_role: ${input.roleId}`);
+      }
+      return [];
+    }
     return [
       {
         role,
@@ -769,16 +855,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        const resolvedMembers = resolveTaskMembersInput(body, 'role-demo-bot');
-        const participants: TaskParticipant[] = body.participants ?? [
-          { type: 'human', id: 'human-a', name: '你' },
-          ...resolvedMembers.map(({ role, member }) => ({
-            type: 'agent_role' as const,
-            id: role.id,
-            name: role.name,
-            ...(member.responsibility ? { responsibility: member.responsibility, badge: member.responsibility } : {}),
-          })),
-        ];
+        const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(body, 'role-demo-bot');
 
         const { task, event } = store.createTask({
           tags: body.tags ?? [],
@@ -830,16 +907,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        const resolvedMembers = resolveTaskMembersInput(body, 'role-agy-coder');
-        const participants: TaskParticipant[] = [
-          { type: 'human', id: 'human-a', name: '你' },
-          ...resolvedMembers.map(({ role, member }) => ({
-            type: 'agent_role' as const,
-            id: role.id,
-            name: role.name,
-            ...(member.responsibility ? { responsibility: member.responsibility, badge: member.responsibility } : {}),
-          })),
-        ];
+        const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(body, 'role-agy-coder');
 
         const { task, event: taskEv } = store.createTask({
           tags: body.tags ?? ['开发'],
@@ -944,7 +1012,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         const role = assertTaskMember(taskId, roleId);
-        const body = await readJsonBody<ReopenSessionInput>(req);
+        const body = await readJsonBody<Partial<ReopenSessionInput>>(req);
+        const expectedExternalSessionId =
+          typeof body.expectedExternalSessionId === 'string'
+            ? body.expectedExternalSessionId.trim()
+            : '';
+        if (!expectedExternalSessionId) {
+          sendJson(res, 400, {
+            error: 'expected_external_session_id_required: 必须提供 expectedExternalSessionId 以确认重开目标会话',
+          });
+          return;
+        }
         const session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
         if (!session) {
           sendJson(res, 404, { error: 'session_not_found' });
@@ -963,10 +1041,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 409, { error: 'session_not_in_recovery_error: 仅允许对恢复失败的原生会话执行重开' });
           return;
         }
-        if (
-          body.expectedExternalSessionId &&
-          session.externalSessionId !== body.expectedExternalSessionId
-        ) {
+        if (session.externalSessionId !== expectedExternalSessionId) {
           sendJson(res, 409, { error: 'stale_reopen_request: 会话上下文已变化，已忽略过期重开请求' });
           return;
         }

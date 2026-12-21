@@ -66,7 +66,7 @@ interface TaskPanelProps {
     config: { model?: string; reasoningEffort?: string; responsibility?: string },
   ) => Promise<void>;
   onAddTaskMember: (member: AddTaskMemberInput) => Promise<void>;
-  onReopenSession: (roleId: string, expectedExternalSessionId?: string) => Promise<void>;
+  onReopenSession: (roleId: string, expectedExternalSessionId: string) => Promise<void>;
   onRetrySessionResume: (roleId: string) => Promise<void>;
   messages: ChannelMessage[];
   streamingByRole: Record<string, MemberStreamingEntry>;
@@ -273,11 +273,11 @@ export function TaskPanel({
   };
 
   const handleReopenSession = async () => {
-    if (reopening || retryingResume) return;
+    if (reopening || retryingResume || !selected?.externalSessionId) return;
     setReopening(true);
     setControlError('');
     try {
-      await onReopenSession(selectedRoleId, selected?.externalSessionId);
+      await onReopenSession(selectedRoleId, selected.externalSessionId);
     } catch (error) {
       setControlError(formatControlError(error));
     } finally {
@@ -850,7 +850,7 @@ export function TaskPanel({
                         </button>
                         <button
                           type="button"
-                          disabled={reopening || retryingResume}
+                          disabled={reopening || retryingResume || !selected?.externalSessionId}
                           onClick={() => void handleReopenSession()}
                           className="inline-flex items-center gap-1 rounded-btn bg-content-primary text-surface-bg px-2.5 py-1 text-[11px] font-medium hover:opacity-90 disabled:opacity-40"
                         >

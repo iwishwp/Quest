@@ -15,11 +15,30 @@ import type {
   QuestEventPayload,
   Snapshot,
   Task,
+  TaskCollaborationConfig,
   TaskLink,
   TaskLinkRelation,
   TaskParticipant,
   TaskStatus,
 } from '@quest/protocol';
+
+export const DEFAULT_MAX_AUTO_HANDOFFS = 5;
+
+export function normalizeTaskCollaboration(
+  raw?: Partial<TaskCollaborationConfig>,
+): TaskCollaborationConfig {
+  const maxRaw = typeof raw?.maxAutoHandoffs === 'number' ? Math.trunc(raw.maxAutoHandoffs) : DEFAULT_MAX_AUTO_HANDOFFS;
+  const maxAutoHandoffs = Number.isFinite(maxRaw) && maxRaw >= 1 ? Math.min(maxRaw, 100) : DEFAULT_MAX_AUTO_HANDOFFS;
+  const countRaw = typeof raw?.autoHandoffCount === 'number' ? Math.trunc(raw.autoHandoffCount) : 0;
+  const autoHandoffCount = Number.isFinite(countRaw) && countRaw >= 0 ? countRaw : 0;
+  return {
+    autoHandoffEnabled: Boolean(raw?.autoHandoffEnabled),
+    maxAutoHandoffs,
+    autoHandoffCount,
+    paused: Boolean(raw?.paused),
+    ...(raw?.pauseReason?.trim() ? { pauseReason: raw.pauseReason.trim() } : {}),
+  };
+}
 
 export interface StoreOptions {
   dbPath: string;
@@ -670,6 +689,7 @@ export class QuestStore {
         ...parsed,
         tags: Array.isArray(parsed.tags) ? parsed.tags : [],
         participants: parsed.participants ?? [],
+        collaboration: normalizeTaskCollaboration(parsed.collaboration),
       };
     });
   }
@@ -682,6 +702,7 @@ export class QuestStore {
       ...parsed,
       tags: Array.isArray(parsed.tags) ? parsed.tags : [],
       participants: parsed.participants ?? [],
+      collaboration: normalizeTaskCollaboration(parsed.collaboration),
     };
   }
 
@@ -838,6 +859,7 @@ export class QuestStore {
         taskId: id,
         label: a.label.includes('继承') ? a.label : `${a.label} (继承)`,
       })),
+      collaboration: normalizeTaskCollaboration(),
       createdAt: now,
       updatedAt: now,
     };

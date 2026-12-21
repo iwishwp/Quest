@@ -26,7 +26,9 @@ import type {
   TaskLink,
   UpdateAgentGroupInput,
   UpdateSessionConfigInput,
+  UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
+  UpdateTaskStepsInput,
   WorkItemRef,
 } from '@quest/protocol';
 
@@ -199,6 +201,21 @@ export class QuestClient {
 
   async updateTaskStatus(taskId: string, input: UpdateTaskStatusInput): Promise<Task> {
     return this.request<Task>('PATCH', `/api/tasks/${encodeURIComponent(taskId)}/status`, input);
+  }
+
+  async updateTaskSteps(taskId: string, input: UpdateTaskStepsInput): Promise<Task> {
+    return this.request<Task>('PATCH', `/api/tasks/${encodeURIComponent(taskId)}/steps`, input);
+  }
+
+  async updateTaskCollaboration(
+    taskId: string,
+    input: UpdateTaskCollaborationInput,
+  ): Promise<Task> {
+    return this.request<Task>(
+      'PATCH',
+      `/api/tasks/${encodeURIComponent(taskId)}/collaboration`,
+      input,
+    );
   }
 
   async createWorktree(taskId: string, input: CreateWorktreeInput = {}): Promise<Task> {

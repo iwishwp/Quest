@@ -121,7 +121,17 @@ export interface TaskStep {
   id: string;
   title: string;
   status: 'pending' | 'in_progress' | 'done' | 'blocked';
+  ownerRoleId?: string;
+  collaboratorRoleIds?: string[];
   updatedAt: number;
+}
+
+export interface TaskCollaborationConfig {
+  autoHandoffEnabled: boolean;
+  maxAutoHandoffs: number;
+  autoHandoffCount: number;
+  paused: boolean;
+  pauseReason?: string;
 }
 
 export interface Artifact {
@@ -149,6 +159,7 @@ export interface Task {
   worktree?: WorktreeRef;
   steps: TaskStep[];
   artifacts: Artifact[];
+  collaboration?: TaskCollaborationConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -387,7 +398,7 @@ export interface SendMessageInput {
   steerTurnId?: string;
 }
 
-export type ReconcileDeliveryAction = 'retry' | 'confirm_delivered' | 'cancel';
+export type ReconcileDeliveryAction = 'retry' | 'confirm_delivered' | 'cancel' | 'trigger';
 
 export interface ReconcileDeliveryInput {
   clientMsgId: string;
@@ -442,4 +453,114 @@ export interface ApproveMergeMrInput {
 
 export interface UpdateTaskStatusInput {
   status: TaskStatus;
+}
+
+export interface TaskStepPatchItem {
+  id?: string;
+  title: string;
+  status?: TaskStep['status'];
+  ownerRoleId?: string | null;
+  collaboratorRoleIds?: string[];
+}
+
+export interface UpdateTaskStepsInput {
+  steps: TaskStepPatchItem[];
+}
+
+export interface UpdateTaskCollaborationInput {
+  autoHandoffEnabled?: boolean;
+  maxAutoHandoffs?: number;
+  paused?: boolean;
+  pauseReason?: string;
+  resetCount?: boolean;
+}
+
+export interface ChannelToolStepOwnerInfo {
+  stepId: string;
+  title: string;
+  status: TaskStep['status'];
+  owner: { roleId: string; name: string; responsibility?: string } | null;
+  collaborators: Array<{ roleId: string; name: string; responsibility?: string }>;
+  needsHumanHandling: boolean;
+  guidance?: string;
+}
+
+export interface ChannelToolContextResponse {
+  task: {
+    id: string;
+    code: string;
+    title: string;
+    description: string;
+    status: TaskStatus;
+  };
+  caller: {
+    roleId: string;
+    roleName: string;
+    responsibility?: string;
+  };
+  members: Array<{
+    roleId: string;
+    name: string;
+    runtimeKind: AgentRuntimeKind;
+    responsibility?: string;
+    status: AgentSessionStatus;
+  }>;
+  steps: ChannelToolStepOwnerInfo[];
+  collaboration: TaskCollaborationConfig;
+  artifacts: Array<{
+    id: string;
+    kind: Artifact['kind'];
+    label: string;
+    path?: string;
+    url?: string;
+  }>;
+}
+
+export interface ChannelToolReadMessagesResponse {
+  taskId: string;
+  messages: Array<{
+    id: string;
+    authorId: string;
+    authorName: string;
+    kind: ChannelMessageKind;
+    content: string;
+    targetRoleIds?: string[];
+    quotes?: ChannelMessageQuote[];
+    deliveries?: Array<{
+      id: string;
+      roleId: string;
+      roleName: string;
+      status: ChannelDeliveryStatus;
+      statusDetail?: string;
+    }>;
+    createdAt: number;
+  }>;
+  hasMore: boolean;
+}
+
+export interface ChannelToolSendMessageInput {
+  content: string;
+  targetRoleIds?: string[];
+  quoteMessageIds?: string[];
+  idempotencyKey: string;
+}
+
+export type ChannelToolHandoffReason =
+  | 'record_only'
+  | 'queued'
+  | 'auto_handoff_disabled'
+  | 'auto_handoff_paused'
+  | 'auto_handoff_quota_exceeded'
+  | 'partial_quota_exceeded';
+
+export interface ChannelToolSendMessageResponse {
+  messageId: string;
+  taskId: string;
+  senderRoleId: string;
+  deliveries: ChannelMessageDelivery[];
+  autoWakeTriggered: boolean;
+  remainingAutoHandoffs: number;
+  reason: ChannelToolHandoffReason;
+  notice?: string;
+  deduplicated?: boolean;
 }

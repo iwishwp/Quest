@@ -1405,6 +1405,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         } finally {
           if (activeTaskRun.get(taskId)?.startupId === startupId) {
             activeTaskRun.delete(taskId);
+            drainTaskQueue(taskId);
           }
         }
         return;

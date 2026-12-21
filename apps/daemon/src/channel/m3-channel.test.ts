@@ -965,3 +965,145 @@ test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reco
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('M3.2 review M1: retry-resume automatically drains queued messages on lock release (both success and failure) with strict mutex', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  let releaseResume: (() => void) | null = null;
+  let resumeShouldFail = false;
+  let agyTurns = 0;
+  let resumeActive = false;
+  let overlapDetected = false;
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start(_t, _r, cb, threadId) {
+          if (threadId === 'ext-hold-resume') {
+            resumeActive = true;
+            await new Promise<void>((resolve) => {
+              releaseResume = resolve;
+            });
+            resumeActive = false;
+            if (resumeShouldFail) {
+              throw new Error('thread not found');
+            }
+          }
+          cb.onExternalSessionId(threadId ?? 'ext-m1');
+          cb.onStatus('idle');
+          return {
+            isAlive: () => true,
+            async sendTurn() {
+              cb.onStatus('idle');
+              return 'codex-ok';
+            },
+            stop() {},
+          };
+        },
+      },
+      acp: {
+        kind: 'acp',
+        async start(_t, _r, cb) {
+          cb.onExternalSessionId('ext-agy-m1');
+          cb.onStatus('idle');
+          return {
+            isAlive: () => true,
+            async sendTurn() {
+              if (resumeActive) overlapDetected = true;
+              agyTurns += 1;
+              cb.onStatus('idle');
+              return `agy-ok-${agyTurns}`;
+            },
+            stop() {},
+          };
+        },
+      },
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'M1 Drain After Retry Resume',
+      description: 'Verify queue drains automatically after retry-resume lock releases',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+
+    // Put Codex into recoveryError state
+    const codexSess = store.getTaskSessions(task.id).find((s) => s.roleId === 'role-codex')!;
+    codexSess.status = 'error';
+    codexSess.externalSessionId = 'ext-hold-resume';
+    codexSess.recoveryError = 'SESSION_RESUME_FAILED: failed';
+    store.upsertSession(codexSess);
+
+    // Case 1: retry-resume SUCCEEDS -> queued message for Antigravity drains automatically without any extra send!
+    resumeShouldFail = false;
+    const retryOkPromise = client.retrySessionResume(task.id, 'role-codex');
+    await waitFor(() => Boolean(releaseResume));
+
+    const queued1 = await client.sendMessage(task.id, {
+      content: 'WAIT_QUEUE_AFTER_SUCCESS',
+      targetRoleIds: ['role-agy-coder'],
+    });
+    assert.equal(queued1.deliveries?.[0].status, 'queued');
+    assert.equal(agyTurns, 0, 'Antigravity must wait while retry-resume holds per-task lock');
+
+    releaseResume!();
+    releaseResume = null;
+    await retryOkPromise;
+
+    await waitFor(() => store.getMessage(queued1.id)?.deliveries?.[0].status === 'delivered');
+    assert.equal(agyTurns, 1);
+    assert.equal(overlapDetected, false, 'no overlap between retry-resume and queued turn');
+
+    // Case 2: retry-resume FAILS (502) -> lock still releases and queued message for Antigravity drains automatically!
+    const codexSess2 = store.getTaskSessions(task.id).find((s) => s.roleId === 'role-codex')!;
+    codexSess2.status = 'error';
+    codexSess2.externalSessionId = 'ext-hold-resume';
+    codexSess2.recoveryError = 'SESSION_RESUME_FAILED: failed again';
+    store.upsertSession(codexSess2);
+
+    // Drop live handle by using a fresh task or forcing fail on resume
+    const task2 = await client.createTask({
+      title: 'M1 Drain After Failed Retry Resume',
+      description: 'Verify queue drains after failed retry-resume',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+    const t2Codex = store.getTaskSessions(task2.id).find((s) => s.roleId === 'role-codex')!;
+    t2Codex.status = 'error';
+    t2Codex.externalSessionId = 'ext-hold-resume';
+    t2Codex.recoveryError = 'SESSION_RESUME_FAILED: failed';
+    store.upsertSession(t2Codex);
+
+    resumeShouldFail = true;
+    const retryFailPromise = client.retrySessionResume(task2.id, 'role-codex');
+    await waitFor(() => Boolean(releaseResume));
+
+    const queued2 = await client.sendMessage(task2.id, {
+      content: 'WAIT_QUEUE_AFTER_FAILURE',
+      targetRoleIds: ['role-agy-coder'],
+    });
+    assert.equal(queued2.deliveries?.[0].status, 'queued');
+    assert.equal(agyTurns, 1);
+
+    releaseResume!();
+    releaseResume = null;
+    await assert.rejects(() => retryFailPromise, /502/);
+
+    await waitFor(() => store.getMessage(queued2.id)?.deliveries?.[0].status === 'delivered');
+    assert.equal(agyTurns, 2);
+    assert.equal(overlapDetected, false);
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

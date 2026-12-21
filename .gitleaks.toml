@@ -1,0 +1,18 @@
+title = "Quest Gitleaks baseline"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+  [[rules.allowlists]]
+  description = "Confirmed UI test false positive in 1934d4b scripts/check-ui-consistency.test.mjs line 60"
+  condition = "AND"
+  paths = [
+    '''(?:^|.*/)scripts/check-ui-consistency\.test\.mjs$''',
+  ]
+  regexTarget = "line"
+  regexes = [
+    '''^\s*\{\s*token:\s*'border-zinc-800',\s*kind:\s*'raw-tailwind-palette'\s*\},\s*$''',
+  ]

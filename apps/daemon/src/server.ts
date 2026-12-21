@@ -725,6 +725,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return current;
     };
     const attemptingResume = Boolean(session.externalSessionId);
+    let handleStarted = false;
     let handle: LiveAgentHandle;
     try {
       handle = await runtime.start(task, role, {
@@ -750,10 +751,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               pendingApprovals.delete(id);
             }
           }
+          const safeDetail =
+            status === 'error'
+              ? !handleStarted && attemptingResume
+                ? formatSessionRecoveryError(detail ?? '')
+                : formatExecutionError(detail ?? '', 'turn')
+              : detail;
           updateSession((current) => {
             current.activeTurnId = nextActiveTurnId;
             current.status = status;
-            current.statusDetail = detail;
+            current.statusDetail = safeDetail;
           });
         },
         onExternalSessionId: (extId) => {
@@ -826,6 +833,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         model: session.model,
         reasoningEffort: session.reasoningEffort,
       });
+      handleStarted = true;
     } catch (err) {
       if (attemptingResume) {
         const safeReason = formatSessionRecoveryError(err);

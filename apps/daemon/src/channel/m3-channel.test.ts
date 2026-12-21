@@ -1160,3 +1160,70 @@ test('M3.2 review M1: retry-resume automatically drains queued messages on lock 
     store.close();
   }
 });
+
+test('M3.2 review M2: real AcpAgentRuntime onStatus(error, raw) + throw redacts PRIVATE_SAMPLE_123 across session, events, snapshot, and channel', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m2-acp-'));
+  const fakeAcpScript = path.join(tmpRoot, 'fake-acp-error.mjs');
+  fs.writeFileSync(
+    fakeAcpScript,
+    `
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }));
+  } else if (method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { sessionId: 'fake-acp-sess-1' } }));
+  } else if (method === 'session/prompt') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: 'PRIVATE_SAMPLE_123' } }));
+  }
+}
+`,
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    ...store.getRole('role-agy-coder')!,
+    command: process.execPath,
+    args: [fakeAcpScript],
+  });
+
+  // Use the real AcpAgentRuntime (do NOT override runtimes.acp)
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'M2 Real ACP Error Redaction',
+      description: 'Verify onStatus(error) redacts before persisting/broadcasting',
+      members: [{ roleId: 'role-agy-coder', responsibility: '开发' }],
+    });
+
+    const sent = await client.sendMessage(task.id, {
+      content: 'trigger real acp rpc error',
+      targetRoleIds: ['role-agy-coder'],
+    });
+    await waitFor(() => store.getMessage(sent.id)?.deliveries?.[0].status === 'failed');
+
+    const sessions = store.getTaskSessions(task.id);
+    const snapshot = store.getSnapshot();
+    const events = store.getEventsAfter(0);
+    const msg = store.getMessage(sent.id);
+
+    assert.equal(sessions[0]?.status, 'error');
+    assert.match(sessions[0]?.statusDetail ?? '', /EXECUTION_FAILED/);
+    assert.doesNotMatch(JSON.stringify(sessions), /PRIVATE_SAMPLE_123/);
+    assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE_SAMPLE_123/);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_SAMPLE_123/);
+    assert.doesNotMatch(JSON.stringify(msg), /PRIVATE_SAMPLE_123/);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

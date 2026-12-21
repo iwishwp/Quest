@@ -1,7 +1,8 @@
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import readline from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ControlledChannelToolAdapter,
   redactChannelToolError,
@@ -113,9 +114,16 @@ export function resolveMcpServerCommand(opts: {
   const currentFile = fileURLToPath(import.meta.url);
   const ext = path.extname(currentFile);
   const entryPath = path.join(path.dirname(currentFile), `mcp-entry${ext}`);
-  const args = ext === '.ts' ? ['--import', 'tsx', entryPath] : [entryPath];
+  let args: string[];
+  if (ext === '.ts') {
+    const req = createRequire(import.meta.url);
+    const tsxLoaderUrl = pathToFileURL(req.resolve('tsx')).href;
+    args = ['--import', tsxLoaderUrl, entryPath];
+  } else {
+    args = [entryPath];
+  }
   return {
-    name: 'quest-channel',
+    name: 'quest_channel',
     command: process.execPath,
     args,
     env: {

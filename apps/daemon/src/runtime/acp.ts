@@ -28,7 +28,7 @@ interface AcpSessionNewResult {
   configOptions?: AcpConfigOption[];
 }
 
-function parseAcpModels(result: AcpSessionNewResult): AgentModelOption[] {
+export function parseAcpModels(result: AcpSessionNewResult): AgentModelOption[] {
   const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
   const modelOpt = configOptions.find((c) => c.category === 'model' || c.id === 'model');
   const effortOpt = configOptions.find((c) => c.category === 'thought_level' || c.id === 'thought_level');
@@ -150,18 +150,21 @@ export class AcpAgentRuntime implements AgentRuntime {
   }
 }
 
+const ACP_RPC_TIMEOUT_MS = 30_000;
+
 class AcpProcessHandle implements LiveAgentHandle {
   private nextId = 1;
   private sessionId: string | null = null;
   private turnBuffer = '';
   private closed = false;
   private busy = false;
+  private stderrTail = '';
   private configOptions: AcpConfigOption[] = [];
   private desiredConfig: AgentModelConfig;
   private configDirty = false;
   private readonly pending = new Map<
     number,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void }
+    { resolve: (val: unknown) => void; reject: (err: Error) => void; timer?: ReturnType<typeof setTimeout> }
   >();
 
   constructor(
@@ -174,7 +177,13 @@ class AcpProcessHandle implements LiveAgentHandle {
       model: modelConfig?.model || undefined,
       reasoningEffort: modelConfig?.reasoningEffort || undefined,
     };
-    child.stderr.resume();
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const next = this.stderrTail + String(chunk);
+      this.stderrTail = next.length > 1024 ? next.slice(-1024) : next;
+    });
+    child.on('error', (error) => this.fail(new Error(`ACP 启动失败：${error.message}`)));
+    child.stdin.on('error', (error) => this.fail(new Error(`ACP 输入流异常：${error.message}`)));
+
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
       const trimmed = line.trim();
@@ -187,13 +196,37 @@ class AcpProcessHandle implements LiveAgentHandle {
       }
     });
 
-    child.on('exit', (code, signal) => {
-      this.closed = true;
-      const err = new Error(`ACP process exited (code=${code}, signal=${signal})`);
-      for (const [, p] of this.pending) p.reject(err);
-      this.pending.clear();
-      this.callbacks.onStatus(code === 0 ? 'done' : 'error', err.message);
+    child.once('exit', (code, signal) => {
+      const detail = this.stderrTail.trim().split('\n').slice(-3).join(' | ');
+      const reason = code !== null ? `code=${code}` : `signal=${signal ?? 'unknown'}`;
+      const msg = detail ? `ACP process exited (${reason}): ${detail}` : `ACP process exited (${reason})`;
+      this.fail(new Error(msg), code === 0 ? 'done' : 'error');
     });
+  }
+
+  private fail(err: Error, status: 'done' | 'error' = 'error'): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+    this.callbacks.onStatus(status, err.message);
+    this.terminateChild();
+  }
+
+  private terminateChild(): void {
+    if (this.child.stdin.writable) {
+      this.child.stdin.end();
+    }
+    const child = this.child;
+    if (child.exitCode === null && !child.signalCode) {
+      child.kill('SIGTERM');
+    }
+    setTimeout(() => {
+      if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+    }, 1500).unref();
   }
 
   isAlive(): boolean {
@@ -303,10 +336,14 @@ class AcpProcessHandle implements LiveAgentHandle {
     this.turnBuffer = '';
     this.callbacks.onStatus('working', '思考与执行中…');
     try {
-      await this.rpc('session/prompt', {
-        sessionId: this.sessionId,
-        prompt: [{ type: 'text', text: prompt }],
-      });
+      await this.rpc(
+        'session/prompt',
+        {
+          sessionId: this.sessionId,
+          prompt: [{ type: 'text', text: prompt }],
+        },
+        0,
+      );
       this.callbacks.onStatus('idle');
       return this.turnBuffer.trim() || '已完成本轮执行。';
     } catch (err) {
@@ -320,16 +357,32 @@ class AcpProcessHandle implements LiveAgentHandle {
   stop(): void {
     if (this.closed) return;
     this.closed = true;
-    this.child.kill('SIGTERM');
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error('ACP handle stopped'));
+    }
+    this.pending.clear();
+    this.terminateChild();
   }
 
-  private rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private rpc(method: string, params: Record<string, unknown>, timeoutMs = ACP_RPC_TIMEOUT_MS): Promise<unknown> {
+    if (this.closed || !this.child.stdin.writable) {
+      return Promise.reject(new Error('ACP disconnected'));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              this.fail(new Error(`ACP timeout: ${method}`));
+            }, timeoutMs)
+          : undefined;
+      this.pending.set(id, { resolve, reject, timer });
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
       this.child.stdin.write(payload, (err) => {
         if (err) {
+          if (timer) clearTimeout(timer);
           this.pending.delete(id);
           reject(err);
         }
@@ -347,6 +400,7 @@ class AcpProcessHandle implements LiveAgentHandle {
     if (msg.id !== undefined && msg.method === undefined) {
       const waiter = this.pending.get(Number(msg.id));
       if (!waiter) return;
+      clearTimeout(waiter.timer);
       this.pending.delete(Number(msg.id));
       if (msg.error) {
         waiter.reject(new Error(`ACP RPC error ${msg.error.code}: ${msg.error.message}`));

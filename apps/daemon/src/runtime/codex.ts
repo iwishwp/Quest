@@ -131,9 +131,10 @@ class CodexHandle implements LiveAgentHandle {
       this.fail(Error(detail ? `Codex App Server exited (${reason}): ${detail}` : `Codex App Server exited (${reason})`));
     });
     createInterface({ input: child.stdout }).on('line', line => {
-      if (!line.trim()) return;
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith('{')) return;
       try {
-        this.receive(JSON.parse(line));
+        this.receive(JSON.parse(trimmed));
       } catch (error) {
         this.fail(Error(String(error)));
       }

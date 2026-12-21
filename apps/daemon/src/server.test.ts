@@ -766,3 +766,161 @@ test('One-shot user_version migrations normalize b2b04ba/77a8f60/c41632f default
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Model discovery distinguishes unsupported, empty without poisoning cache, ACP error with stderr, and task isolation', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-model-discovery-'));
+  const fakeAcpScript = path.join(tmpRoot, 'fake-acp.mjs');
+  const stateFile = path.join(tmpRoot, 'acp-mode.txt');
+  fs.writeFileSync(stateFile, 'empty');
+  fs.writeFileSync(
+    fakeAcpScript,
+    `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const mode = fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8').trim();
+if (mode === 'crash') {
+  process.stderr.write('fake acp fatal stderr detail\\n');
+  process.exit(2);
+}
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/new') {
+    if (mode === 'empty') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-empty', configOptions: [], models: { availableModels: [] } } }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 's-ok',
+        models: {
+          currentModelId: 'model-a-high',
+          availableModels: [
+            { modelId: 'model-a-low', name: 'Model A (Low)' },
+            { modelId: 'model-a-high', name: 'Model A (High)' },
+            { modelId: 'model-b', name: 'Model B' },
+          ],
+        },
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: 'model-a',
+            options: [
+              { value: 'model-a', name: 'Model A' },
+              { value: 'model-b', name: 'Model B' },
+            ],
+          },
+          {
+            id: 'thought_level',
+            category: 'thought_level',
+            currentValue: 'high',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+            ],
+          },
+        ],
+      },
+    }) + '\\n');
+  }
+});
+`,
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-acp-test',
+    name: 'Fake ACP',
+    runtimeKind: 'acp',
+    command: process.execPath,
+    args: [fakeAcpScript],
+  });
+  store.upsertRole({
+    id: 'role-acp-missing',
+    name: 'Missing ACP',
+    runtimeKind: 'acp',
+    command: path.join(tmpRoot, 'nonexistent-acp-bin'),
+    args: [],
+  });
+
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store });
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // 1. Unsupported runtime (mock / pi-rpc) reports supported: false
+    const mockCatalog = await client.getRoleModels('role-demo-bot');
+    assert.equal(mockCatalog.supported, false);
+    assert.deepEqual(mockCatalog.models, []);
+
+    const piCatalog = await client.getRoleModels('role-pi-reviewer');
+    assert.equal(piCatalog.supported, false);
+    assert.deepEqual(piCatalog.models, []);
+
+    // 2. Empty result from supported ACP runtime reports supported: true, models: []
+    const emptyCatalog = await client.getRoleModels('role-acp-test');
+    assert.equal(emptyCatalog.supported, true);
+    assert.deepEqual(emptyCatalog.models, []);
+
+    // 3. Empty result is NOT cached for 5 minutes: once models become available, next call loads them without refresh=1
+    fs.writeFileSync(stateFile, 'ok');
+    const loadedCatalog = await client.getRoleModels('role-acp-test');
+    assert.equal(loadedCatalog.supported, true);
+    assert.equal(loadedCatalog.models.length, 2);
+    assert.equal(loadedCatalog.defaultModelId, 'model-a');
+    assert.deepEqual(
+      loadedCatalog.models[0].supportedReasoningEfforts?.map((e) => e.id),
+      ['low', 'high'],
+    );
+    assert.deepEqual(loadedCatalog.models[1].supportedReasoningEfforts, []);
+
+    // 4. Crash surfaces stderr detail on refresh=1, and missing binary returns 500 without crashing daemon
+    fs.writeFileSync(stateFile, 'crash');
+    await assert.rejects(
+      () => client.getRoleModels('role-acp-test', true),
+      /fake acp fatal stderr detail/,
+    );
+    await assert.rejects(
+      () => client.getRoleModels('role-acp-missing'),
+      /500/,
+    );
+
+    // 5. Task A vs Task B session model/effort isolation
+    const taskA = await client.createTask({
+      title: 'Model Iso A',
+      description: 'A',
+      roleId: 'role-acp-test',
+      model: 'model-a',
+      reasoningEffort: 'low',
+    });
+    const taskB = await client.createTask({
+      title: 'Model Iso B',
+      description: 'B',
+      roleId: 'role-acp-test',
+      model: 'model-b',
+    });
+    await client.updateSessionConfig(taskA.id, {
+      roleId: 'role-acp-test',
+      model: 'model-a',
+      reasoningEffort: 'high',
+    });
+    const snap = await client.getSnapshot();
+    const sessA = snap.sessions.find((s) => s.taskId === taskA.id && s.roleId === 'role-acp-test');
+    const sessB = snap.sessions.find((s) => s.taskId === taskB.id && s.roleId === 'role-acp-test');
+    assert.equal(sessA?.model, 'model-a');
+    assert.equal(sessA?.reasoningEffort, 'high');
+    assert.equal(sessB?.model, 'model-b');
+    assert.equal(sessB?.reasoningEffort, undefined);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

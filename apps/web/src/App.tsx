@@ -12,8 +12,6 @@ import type {
 } from '@quest/protocol';
 import {
   Blocks,
-  Brain,
-  Cpu,
   GitPullRequest,
   Kanban,
   MessageSquare,
@@ -28,6 +26,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentIcon } from './components/AgentIcon';
 import { CompactSelect } from './components/CompactSelect';
+import { ModelConfigControls } from './components/ModelConfigControls';
 import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
@@ -62,15 +61,22 @@ export function App() {
   const [modelsByRole, setModelsByRole] = useState<Record<string, AgentRoleModelsResponse>>({});
   const [loadingModelsByRole, setLoadingModelsByRole] = useState<Record<string, boolean>>({});
   const [modelErrorByRole, setModelErrorByRole] = useState<Record<string, string>>({});
+  const [clientReady, setClientReady] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const clientRef = useRef<QuestClient | null>(null);
   const modelsLoadedRef = useRef<Set<string>>(new Set());
+  const modelsInFlightRef = useRef<Set<string>>(new Set());
+  const modelsReqSeqRef = useRef<Record<string, number>>({});
 
   const loadRoleModels = useCallback(async (roleId: string, refresh = false) => {
     if (!roleId || !clientRef.current) return;
-    if (!refresh && modelsLoadedRef.current.has(roleId)) return;
-    modelsLoadedRef.current.add(roleId);
+    if (!refresh && (modelsLoadedRef.current.has(roleId) || modelsInFlightRef.current.has(roleId))) {
+      return;
+    }
+    const seq = (modelsReqSeqRef.current[roleId] ?? 0) + 1;
+    modelsReqSeqRef.current[roleId] = seq;
+    modelsInFlightRef.current.add(roleId);
     setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: true }));
     setModelErrorByRole((prev) => {
       if (!(roleId in prev)) return prev;
@@ -80,15 +86,25 @@ export function App() {
     });
     try {
       const catalog = await clientRef.current.getRoleModels(roleId, refresh);
+      if (modelsReqSeqRef.current[roleId] !== seq) return;
       setModelsByRole((prev) => ({ ...prev, [roleId]: catalog }));
+      if (!catalog.supported || catalog.models.length > 0) {
+        modelsLoadedRef.current.add(roleId);
+      } else {
+        modelsLoadedRef.current.delete(roleId);
+      }
     } catch (err) {
+      if (modelsReqSeqRef.current[roleId] !== seq) return;
       modelsLoadedRef.current.delete(roleId);
       setModelErrorByRole((prev) => ({
         ...prev,
         [roleId]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: false }));
+      if (modelsReqSeqRef.current[roleId] === seq) {
+        modelsInFlightRef.current.delete(roleId);
+        setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: false }));
+      }
     }
   }, []);
 
@@ -205,6 +221,7 @@ export function App() {
         setBridges(snap.bridges);
         setGitlabConfig(snap.gitlabConfig);
         setMessagesByTask(snap.messagesByTask);
+        setClientReady(true);
         setErrorBanner(null);
         client.connect();
       } catch (err) {
@@ -223,10 +240,10 @@ export function App() {
   }, [applyEvent]);
 
   useEffect(() => {
-    if (showNewModal && newRoleId) {
+    if (clientReady && showNewModal && newRoleId) {
       void loadRoleModels(newRoleId);
     }
-  }, [showNewModal, newRoleId, loadRoleModels]);
+  }, [clientReady, showNewModal, newRoleId, loadRoleModels]);
 
   const handleCreateTask = async () => {
     if (!clientRef.current || !newTitle.trim()) return;
@@ -248,16 +265,6 @@ export function App() {
   };
 
   const newRole = roles.find((r) => r.id === newRoleId);
-  const newRoleCatalog = modelsByRole[newRoleId];
-  const newRoleModels = newRoleCatalog?.models ?? [];
-  const defaultNewModel = newRoleModels.find((m) => m.isDefault) ?? newRoleModels[0];
-  const effectiveNewModel =
-    newRoleModels.find((m) => m.id === newModel) ?? defaultNewModel;
-  const newRoleEfforts = effectiveNewModel?.supportedReasoningEfforts ?? [];
-  const effectiveNewEffort =
-    newRoleEfforts.find((ef) => ef.id === newReasoningEffort) ??
-    newRoleEfforts.find((ef) => ef.id === effectiveNewModel?.defaultReasoningEffort) ??
-    newRoleEfforts[0];
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
 
@@ -596,78 +603,23 @@ export function App() {
                 }}
               />
             </div>
-            {loadingModelsByRole[newRoleId] && newRoleModels.length === 0 ? (
-              <div className="text-xs text-content-tertiary">正在加载模型列表…</div>
-            ) : newRoleModels.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs text-content-secondary">模型</label>
-                  <CompactSelect
-                    ariaLabel="新任务模型"
-                    variant="field"
-                    placement="bottom"
-                    menuMinWidth="w-full"
-                    icon={<Cpu className="w-3.5 h-3.5" />}
-                    value={newModel}
-                    displayLabel={effectiveNewModel?.displayName ?? '默认'}
-                    options={[
-                      {
-                        value: '',
-                        label: '跟随默认',
-                        badge: defaultNewModel?.displayName,
-                      },
-                      ...newRoleModels.map((m) => ({
-                        value: m.id,
-                        label: m.displayName,
-                        badge: m.isDefault ? '默认' : undefined,
-                      })),
-                    ]}
-                    onChange={(nextModelId) => {
-                      setNewModel(nextModelId);
-                      const nextModelObj =
-                        newRoleModels.find((m) => m.id === nextModelId) ??
-                        newRoleModels.find((m) => m.isDefault) ??
-                        newRoleModels[0];
-                      const supported = nextModelObj?.supportedReasoningEfforts ?? [];
-                      if (newReasoningEffort && !supported.some((ef) => ef.id === newReasoningEffort)) {
-                        setNewReasoningEffort('');
-                      }
-                    }}
-                  />
-                </div>
-                {newRoleEfforts.length > 0 ? (
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-content-secondary">思考档位</label>
-                    <CompactSelect
-                      ariaLabel="新任务思考档位"
-                      variant="field"
-                      placement="bottom"
-                      menuMinWidth="w-full"
-                      icon={<Brain className="w-3.5 h-3.5" />}
-                      value={newReasoningEffort}
-                      displayLabel={effectiveNewEffort?.label ?? '默认'}
-                      options={[
-                        {
-                          value: '',
-                          label: '跟随默认',
-                          badge: newRoleEfforts.find((ef) => ef.id === effectiveNewModel?.defaultReasoningEffort)?.label,
-                        },
-                        ...newRoleEfforts.map((ef) => ({
-                          value: ef.id,
-                          label: ef.label,
-                          description: ef.description,
-                        })),
-                      ]}
-                      onChange={(nextEffort) => setNewReasoningEffort(nextEffort)}
-                    />
-                  </div>
-                ) : null}
-              </div>
-            ) : modelErrorByRole[newRoleId] ? (
-              <div className="text-[11px] text-content-tertiary">
-                模型列表加载失败，将使用默认模型（{modelErrorByRole[newRoleId]}）
-              </div>
-            ) : null}
+            <ModelConfigControls
+              variant="field"
+              placement="bottom"
+              modelAriaLabel="新任务模型"
+              effortAriaLabel="新任务思考档位"
+              catalog={modelsByRole[newRoleId]}
+              loading={loadingModelsByRole[newRoleId]}
+              error={modelErrorByRole[newRoleId]}
+              modelValue={newModel}
+              effortValue={newReasoningEffort}
+              onModelChange={(nextModelId, resetEffort) => {
+                setNewModel(nextModelId);
+                if (resetEffort) setNewReasoningEffort('');
+              }}
+              onEffortChange={setNewReasoningEffort}
+              onRetry={() => void loadRoleModels(newRoleId, true)}
+            />
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"

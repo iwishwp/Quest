@@ -555,6 +555,12 @@ export class QuestStore {
     return row ? (JSON.parse(row.json) as AgentRole) : undefined;
   }
 
+  upsertRole(role: AgentRole): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO roles (id, json) VALUES (?, ?)')
+      .run(role.id, JSON.stringify(role));
+  }
+
   getTasks(): Task[] {
     const rows = this.db.prepare('SELECT json FROM tasks ORDER BY updated_at DESC').all() as { json: string }[];
     return rows.map((r) => {

@@ -127,25 +127,32 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const getRoleModels = async (role: AgentRole, refresh = false): Promise<AgentRoleModelsResponse> => {
     const runtime = runtimes[role.runtimeKind];
     if (!runtime?.listModels) {
-      return { roleId: role.id, runtimeKind: role.runtimeKind, models: [] };
+      return { roleId: role.id, runtimeKind: role.runtimeKind, supported: false, models: [] };
     }
     const cached = roleModelsCache.get(role.id);
     let models: AgentModelOption[];
     if (!refresh && cached && Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS) {
       models = cached.models;
     } else {
-      let pending = roleModelsInFlight.get(role.id);
+      let pending = refresh ? undefined : roleModelsInFlight.get(role.id);
       if (!pending) {
-        pending = runtime
+        const request = runtime
           .listModels(role, process.cwd())
           .then((list) => {
-            roleModelsCache.set(role.id, { models: list, fetchedAt: Date.now() });
+            if (list.length > 0) {
+              roleModelsCache.set(role.id, { models: list, fetchedAt: Date.now() });
+            } else {
+              roleModelsCache.delete(role.id);
+            }
             return list;
           })
           .finally(() => {
-            roleModelsInFlight.delete(role.id);
+            if (roleModelsInFlight.get(role.id) === request) {
+              roleModelsInFlight.delete(role.id);
+            }
           });
-        roleModelsInFlight.set(role.id, pending);
+        roleModelsInFlight.set(role.id, request);
+        pending = request;
       }
       models = await pending;
     }
@@ -153,6 +160,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return {
       roleId: role.id,
       runtimeKind: role.runtimeKind,
+      supported: true,
       models,
       defaultModelId: defaultModel?.id,
       defaultReasoningEffort: defaultModel?.defaultReasoningEffort,

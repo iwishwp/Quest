@@ -12,12 +12,10 @@ import {
   AlertCircle,
   Archive,
   ArrowUp,
-  Brain,
   Check,
   CheckCircle2,
   ChevronRight,
   Circle,
-  Cpu,
   FolderTree,
   GitBranchPlus,
   MessageSquare,
@@ -29,6 +27,7 @@ import { AgentIcon } from './AgentIcon';
 import { CompactSelect } from './CompactSelect';
 import { ConsensusCard } from './ConsensusCard';
 import { FilePreviewPane } from './FilePreviewPane';
+import { ModelConfigControls } from './ModelConfigControls';
 import { TagPicker } from './TagPicker';
 import {
   filterParticipantBadge,
@@ -164,46 +163,16 @@ export function TaskPanel({
   }, [showSpawnModal, spawnRoleId, onLoadRoleModels]);
 
   const selectedRole = roles.find((r) => r.id === selectedRoleId);
-  const roleCatalog = modelsByRole[selectedRoleId];
-  const roleModels = roleCatalog?.models ?? [];
   const selectedModelValue = selected?.model ?? '';
   const selectedEffortValue = selected?.reasoningEffort ?? '';
-  const defaultRoleModel = roleModels.find((m) => m.isDefault) ?? roleModels[0];
-  const effectiveModel =
-    roleModels.find((m) => m.id === selectedModelValue) ?? defaultRoleModel;
-  const roleEfforts = effectiveModel?.supportedReasoningEfforts ?? [];
-  const effectiveEffort =
-    roleEfforts.find((ef) => ef.id === selectedEffortValue) ??
-    roleEfforts.find((ef) => ef.id === effectiveModel?.defaultReasoningEffort) ??
-    roleEfforts[0];
-
   const spawnRole = roles.find((r) => r.id === spawnRoleId);
-  const spawnCatalog = modelsByRole[spawnRoleId];
-  const spawnModels = spawnCatalog?.models ?? [];
-  const defaultSpawnModel = spawnModels.find((m) => m.isDefault) ?? spawnModels[0];
-  const effectiveSpawnModel =
-    spawnModels.find((m) => m.id === spawnModel) ?? defaultSpawnModel;
-  const spawnEfforts = effectiveSpawnModel?.supportedReasoningEfforts ?? [];
-  const effectiveSpawnEffort =
-    spawnEfforts.find((ef) => ef.id === spawnReasoningEffort) ??
-    spawnEfforts.find((ef) => ef.id === effectiveSpawnModel?.defaultReasoningEffort) ??
-    spawnEfforts[0];
 
-  const handleModelChange = async (nextModel: string) => {
+  const handleModelChange = async (nextModel: string, resetEffort: boolean) => {
     setControlError('');
-    const nextModelObj =
-      roleModels.find((m) => m.id === nextModel) ??
-      roleModels.find((m) => m.isDefault) ??
-      roleModels[0];
-    const supported = nextModelObj?.supportedReasoningEfforts ?? [];
-    const nextEffort =
-      selectedEffortValue && !supported.some((ef) => ef.id === selectedEffortValue)
-        ? ''
-        : selectedEffortValue;
     try {
       await onUpdateSessionConfig(selectedRoleId, {
         model: nextModel,
-        ...(nextEffort !== selectedEffortValue ? { reasoningEffort: nextEffort } : {}),
+        ...(resetEffort ? { reasoningEffort: '' } : {}),
       });
     } catch (error) {
       setControlError(formatControlError(error));
@@ -455,76 +424,23 @@ export function TaskPanel({
                 }}
               />
             </div>
-            {spawnModels.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs text-content-secondary">模型</label>
-                  <CompactSelect
-                    ariaLabel="派生任务模型"
-                    variant="field"
-                    placement="bottom"
-                    menuMinWidth="w-full"
-                    icon={<Cpu className="w-3.5 h-3.5" />}
-                    value={spawnModel}
-                    displayLabel={
-                      spawnModel
-                        ? (effectiveSpawnModel?.displayName ?? spawnModel)
-                        : (effectiveSpawnModel?.displayName ?? '默认')
-                    }
-                    options={[
-                      {
-                        value: '',
-                        label: '跟随默认',
-                        badge: defaultSpawnModel?.displayName,
-                      },
-                      ...spawnModels.map((m) => ({
-                        value: m.id,
-                        label: m.displayName,
-                        badge: m.isDefault ? '默认' : undefined,
-                      })),
-                    ]}
-                    onChange={(nextModelId) => {
-                      setSpawnModel(nextModelId);
-                      const nextObj =
-                        spawnModels.find((m) => m.id === nextModelId) ??
-                        spawnModels.find((m) => m.isDefault) ??
-                        spawnModels[0];
-                      const supported = nextObj?.supportedReasoningEfforts ?? [];
-                      if (spawnReasoningEffort && !supported.some((ef) => ef.id === spawnReasoningEffort)) {
-                        setSpawnReasoningEffort('');
-                      }
-                    }}
-                  />
-                </div>
-                {spawnEfforts.length > 0 ? (
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-content-secondary">思考档位</label>
-                    <CompactSelect
-                      ariaLabel="派生任务思考档位"
-                      variant="field"
-                      placement="bottom"
-                      menuMinWidth="w-full"
-                      icon={<Brain className="w-3.5 h-3.5" />}
-                      value={spawnReasoningEffort}
-                      displayLabel={effectiveSpawnEffort?.label ?? '默认'}
-                      options={[
-                        {
-                          value: '',
-                          label: '跟随默认',
-                          badge: spawnEfforts.find((ef) => ef.id === effectiveSpawnModel?.defaultReasoningEffort)?.label,
-                        },
-                        ...spawnEfforts.map((ef) => ({
-                          value: ef.id,
-                          label: ef.label,
-                          description: ef.description,
-                        })),
-                      ]}
-                      onChange={(nextEffort) => setSpawnReasoningEffort(nextEffort)}
-                    />
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
+            <ModelConfigControls
+              variant="field"
+              placement="bottom"
+              modelAriaLabel="派生任务模型"
+              effortAriaLabel="派生任务思考档位"
+              catalog={modelsByRole[spawnRoleId]}
+              loading={loadingModelsByRole[spawnRoleId]}
+              error={modelErrorByRole[spawnRoleId]}
+              modelValue={spawnModel}
+              effortValue={spawnReasoningEffort}
+              onModelChange={(nextModelId, resetEffort) => {
+                setSpawnModel(nextModelId);
+                if (resetEffort) setSpawnReasoningEffort('');
+              }}
+              onEffortChange={setSpawnReasoningEffort}
+              onRetry={() => void onLoadRoleModels(spawnRoleId, true)}
+            />
             <label className="flex items-center gap-2 text-xs text-content-secondary">
               <input
                 type="checkbox"
@@ -778,70 +694,20 @@ export function TaskPanel({
                         onChange={(nextRoleId) => setSelectedRoleId(nextRoleId)}
                       />
 
-                      {loadingModelsByRole[selectedRoleId] && roleModels.length === 0 ? (
-                        <span className="text-[11px] text-content-tertiary px-1.5">加载模型…</span>
-                      ) : roleModels.length > 0 ? (
-                        <>
-                          <span className="w-px h-3.5 bg-divider/90 mx-0.5 hidden sm:inline-block" />
-                          <CompactSelect
-                            ariaLabel="模型"
-                            variant="pill"
-                            placement="top"
-                            menuMinWidth="min-w-[220px]"
-                            icon={<Cpu className="w-3.5 h-3.5" />}
-                            value={selectedModelValue}
-                            displayLabel={effectiveModel?.displayName ?? '默认模型'}
-                            title={selectedModelValue ? `当前模型：${effectiveModel?.displayName ?? selectedModelValue}` : `默认模型：${effectiveModel?.displayName ?? '自动'}`}
-                            options={[
-                              {
-                                value: '',
-                                label: '跟随默认',
-                                badge: defaultRoleModel?.displayName,
-                              },
-                              ...roleModels.map((m) => ({
-                                value: m.id,
-                                label: m.displayName,
-                                badge: m.isDefault ? '默认' : undefined,
-                              })),
-                            ]}
-                            onChange={(nextModel) => void handleModelChange(nextModel)}
-                          />
-                          {roleEfforts.length > 0 ? (
-                            <CompactSelect
-                              ariaLabel="思考档位"
-                              variant="pill"
-                              placement="top"
-                              menuMinWidth="min-w-[200px]"
-                              icon={<Brain className="w-3.5 h-3.5" />}
-                              value={selectedEffortValue}
-                              displayLabel={effectiveEffort?.label ?? '默认'}
-                              title={selectedEffortValue ? `思考档位：${effectiveEffort?.label ?? selectedEffortValue}` : `默认思考档位：${effectiveEffort?.label ?? '自动'}`}
-                              options={[
-                                {
-                                  value: '',
-                                  label: '跟随默认',
-                                  badge: roleEfforts.find((ef) => ef.id === effectiveModel?.defaultReasoningEffort)?.label,
-                                },
-                                ...roleEfforts.map((ef) => ({
-                                  value: ef.id,
-                                  label: ef.label,
-                                  description: ef.description,
-                                })),
-                              ]}
-                              onChange={(nextEffort) => void handleEffortChange(nextEffort)}
-                            />
-                          ) : null}
-                        </>
-                      ) : modelErrorByRole[selectedRoleId] ? (
-                        <button
-                          type="button"
-                          onClick={() => void onLoadRoleModels(selectedRoleId, true)}
-                          className="text-[11px] text-content-tertiary hover:text-content-primary underline px-1.5"
-                          title={modelErrorByRole[selectedRoleId]}
-                        >
-                          重试加载模型
-                        </button>
-                      ) : null}
+                      <ModelConfigControls
+                        variant="pill"
+                        placement="top"
+                        modelAriaLabel="模型"
+                        effortAriaLabel="思考档位"
+                        catalog={modelsByRole[selectedRoleId]}
+                        loading={loadingModelsByRole[selectedRoleId]}
+                        error={modelErrorByRole[selectedRoleId]}
+                        modelValue={selectedModelValue}
+                        effortValue={selectedEffortValue}
+                        onModelChange={(nextModel, resetEffort) => void handleModelChange(nextModel, resetEffort)}
+                        onEffortChange={(nextEffort) => void handleEffortChange(nextEffort)}
+                        onRetry={() => void onLoadRoleModels(selectedRoleId, true)}
+                      />
                     </div>
                     <button
                       type="button"

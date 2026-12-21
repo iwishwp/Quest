@@ -59,6 +59,7 @@ export interface AgentModelOption {
 export interface AgentRoleModelsResponse {
   roleId: string;
   runtimeKind: AgentRuntimeKind;
+  supported: boolean;
   models: AgentModelOption[];
   defaultModelId?: string;
   defaultReasoningEffort?: string;

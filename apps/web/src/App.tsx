@@ -576,9 +576,15 @@ export function App() {
                   if (!clientRef.current) return;
                   await clientRef.current.addTaskMember(activeTask.id, member);
                 }}
-                onReopenSession={async (roleId) => {
+                onReopenSession={async (roleId, expectedExternalSessionId) => {
                   if (!clientRef.current) return;
-                  await clientRef.current.reopenSession(activeTask.id, roleId);
+                  await clientRef.current.reopenSession(activeTask.id, roleId, {
+                    ...(expectedExternalSessionId ? { expectedExternalSessionId } : {}),
+                  });
+                }}
+                onRetrySessionResume={async (roleId) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.retrySessionResume(activeTask.id, roleId);
                 }}
                 messages={messagesByTask[activeTask.id] ?? []}
                 streamingByRole={streamingByTask[activeTask.id] ?? {}}

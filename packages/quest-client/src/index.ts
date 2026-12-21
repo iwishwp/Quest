@@ -14,6 +14,7 @@ import type {
   GitLabProviderConfigView,
   PostReviewCommentInput,
   QuestEvent,
+  ReopenSessionInput,
   ResolveApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
@@ -131,10 +132,22 @@ export class QuestClient {
     );
   }
 
-  async reopenSession(taskId: string, roleId: string): Promise<AgentSession> {
+  async reopenSession(
+    taskId: string,
+    roleId: string,
+    input: ReopenSessionInput = {},
+  ): Promise<AgentSession> {
     return this.request<AgentSession>(
       'POST',
       `/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(roleId)}/reopen`,
+      input,
+    );
+  }
+
+  async retrySessionResume(taskId: string, roleId: string): Promise<AgentSession> {
+    return this.request<AgentSession>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(roleId)}/retry-resume`,
     );
   }
 

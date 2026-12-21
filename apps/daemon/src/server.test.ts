@@ -395,7 +395,8 @@ test('Codex AgentSession lifecycle: interrupt, idle handle recovery, startup fai
     const failedSession = store.getTaskSessions(taskA.id).find((s) => s.roleId === 'role-codex');
     assert.equal(failedSession?.status, 'error');
     assert.equal(failedSession?.activeTurnId, undefined);
-    assert.ok(store.getTaskMessages(taskA.id).some((m) => m.kind === 'system' && m.content.includes('simulated codex startup failure')));
+    assert.match(failedSession?.recoveryError ?? '', /SESSION_RESUME_FAILED/);
+    assert.ok(store.getTaskMessages(taskA.id).some((m) => m.kind === 'system' && m.content.includes('SESSION_RESUME_FAILED')));
 
     // 4. Reconnect with afterSeq > currentSeq must return a full snapshot
     const futureSeq = store.getCurrentSeq() + 500;
@@ -1350,16 +1351,25 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
     }
     assert.equal(failedSession?.status, 'error');
     assert.equal(failedSession?.externalSessionId, 'ext-broken-thread');
-    assert.match(failedSession?.recoveryError ?? '', /thread not found/);
+    assert.match(failedSession?.recoveryError ?? '', /SESSION_RESUME_NOT_FOUND/);
+    assert.doesNotMatch(failedSession?.recoveryError ?? '', /ext-broken-thread/);
 
     const msgsAfterFail = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
     assert.ok(msgsAfterFail.some((m) => m.kind === 'system' && m.content.includes('原生会话恢复失败')));
 
     // User explicitly decides to reopen fresh session -> clears externalSessionId & recoveryError, preserves channel history
-    const reopened = await client.reopenSession(taskA.id, 'role-codex');
+    const reopened = await client.reopenSession(taskA.id, 'role-codex', {
+      expectedExternalSessionId: 'ext-broken-thread',
+    });
     assert.equal(reopened.externalSessionId, undefined);
     assert.equal(reopened.recoveryError, undefined);
     assert.equal(reopened.status, 'idle');
+
+    // Duplicate reopen after clearing recoveryError must be rejected (409)
+    await assert.rejects(
+      () => client.reopenSession(taskA.id, 'role-codex', { expectedExternalSessionId: 'ext-broken-thread' }),
+      /409/,
+    );
 
     // Sending next message succeeds on a fresh native session
     await client.sendMessage(taskA.id, {
@@ -1376,5 +1386,262 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
   } finally {
     await daemon.close();
     store.close();
+  }
+});
+
+test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 retry-resume, M2 error redaction (ACP/Codex), M3 preset deletion persistence', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m3-regressions-'));
+  const dbPath = path.join(tmpRoot, 'quest.sqlite');
+
+  // M3: Deleting the last AgentGroup preset persists across SQLite reopen
+  {
+    const store1 = new QuestStore({ dbPath, seedDemo: false });
+    const initial = store1.getAgentGroups();
+    assert.equal(initial.length, 1);
+    store1.deleteAgentGroup(initial[0].id);
+    assert.equal(store1.getAgentGroups().length, 0);
+    store1.close();
+
+    const store2 = new QuestStore({ dbPath, seedDemo: false });
+    assert.equal(store2.getAgentGroups().length, 0, 'deleted default preset must not re-seed on reopen');
+    store2.close();
+  }
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-codex-2',
+    name: 'Codex Alt',
+    runtimeKind: 'codex',
+    command: 'codex',
+    args: ['app-server'],
+  });
+
+  let releaseCodexTurn: (() => void) | null = null;
+  let codexResumeShouldFail = false;
+  let codexStartCount = 0;
+  let agyTurnCount = 0;
+  let agyResumeShouldFail = false;
+
+  const controlledCodex = {
+    kind: 'codex' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: {
+        onStatus: (s: 'idle' | 'working' | 'blocked' | 'done' | 'error', d?: string) => void;
+        onDelta: (t: string) => void;
+        onExternalSessionId: (id: string) => void;
+      },
+      threadId?: string,
+    ) {
+      codexStartCount += 1;
+      if (threadId && codexResumeShouldFail) {
+        throw new Error('login PRIVATE_MARKER_CODEX_RESUME');
+      }
+      const extId = threadId ?? `ext-codex-secret-${codexStartCount}`;
+      cb.onExternalSessionId(extId);
+      cb.onStatus('idle');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          cb.onStatus('working', 'running');
+          if (prompt === 'HOLD_TURN') {
+            await new Promise<void>((resolve) => {
+              releaseCodexTurn = resolve;
+            });
+          }
+          cb.onStatus('idle');
+          return `codex:${prompt}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const controlledAcp = {
+    kind: 'acp' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: {
+        onStatus: (s: 'idle' | 'working' | 'blocked' | 'done' | 'error', d?: string) => void;
+        onDelta: (t: string) => void;
+        onExternalSessionId: (id: string) => void;
+      },
+      threadId?: string,
+    ) {
+      if (threadId && agyResumeShouldFail) {
+        throw new Error('login PRIVATE_MARKER_ACP_RESUME');
+      }
+      const extId = threadId ?? 'ext-acp-secret-1';
+      cb.onExternalSessionId(extId);
+      cb.onStatus('idle');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          agyTurnCount += 1;
+          cb.onStatus('idle');
+          return `agy:${prompt}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { codex: controlledCodex, acp: controlledAcp },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    const taskA = await client.createTask({
+      title: 'Serial Lock Task A',
+      description: 'Two members',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+    const taskB = await client.createTask({
+      title: 'Independent Task B',
+      description: 'Other task',
+      members: [{ roleId: 'role-agy-coder', responsibility: '开发' }],
+    });
+
+    // B1: Start a long-running turn on Task A Codex -> second send on Task A (agy or codex) returns 409, Task B still runs!
+    await client.sendMessage(taskA.id, { content: 'HOLD_TURN', targetRoleId: 'role-codex' });
+    for (let i = 0; i < 30 && !releaseCodexTurn; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(releaseCodexTurn, 'Codex turn should be active');
+
+    await assert.rejects(
+      () => client.sendMessage(taskA.id, { content: 'concurrent agy', targetRoleId: 'role-agy-coder' }),
+      /409/,
+    );
+    await assert.rejects(
+      () => client.sendMessage(taskA.id, { content: 'duplicate codex', targetRoleId: 'role-codex' }),
+      /409/,
+    );
+    assert.equal(agyTurnCount, 0, 'agy must not enter sendTurn while Task A Codex is running');
+
+    // B2: Reopen on actively running Codex session must be rejected (409) and NOT stop it
+    await assert.rejects(() => client.reopenSession(taskA.id, 'role-codex'), /409/);
+
+    // B1: Different Task B is NOT locked by Task A
+    await client.sendMessage(taskB.id, { content: 'parallel task B', targetRoleId: 'role-agy-coder' });
+    for (let i = 0; i < 30 && agyTurnCount < 1; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(agyTurnCount, 1, 'Task B should run independently of Task A');
+
+    // Release Task A Codex turn -> lock releases -> Task A agy can now run
+    releaseCodexTurn!();
+    releaseCodexTurn = null;
+    for (let i = 0; i < 30; i++) {
+      const msgs = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
+      if (msgs.some((m) => m.kind === 'agent' && m.content === 'codex:HOLD_TURN')) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await client.sendMessage(taskA.id, { content: 'after release', targetRoleId: 'role-agy-coder' });
+    for (let i = 0; i < 30 && agyTurnCount < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(agyTurnCount, 2);
+
+    // B2: Non-member & unknown roles rejected across message / config / reopen; healthy session cannot reopen
+    await assert.rejects(
+      () => client.sendMessage(taskA.id, { content: 'hi', targetRoleId: 'role-codex-2' }),
+      /role_not_in_task/,
+    );
+    await assert.rejects(
+      () => client.sendMessage(taskA.id, { content: 'hi', targetRoleId: 'role-nonexistent' }),
+      /role_not_found/,
+    );
+    await assert.rejects(
+      () => client.updateSessionConfig(taskA.id, { roleId: 'role-codex-2', model: 'x' }),
+      /role_not_in_task/,
+    );
+    await assert.rejects(() => client.reopenSession(taskA.id, 'role-codex-2'), /role_not_in_task/);
+    await assert.rejects(() => client.reopenSession(taskA.id, 'role-codex'), /session_not_in_recovery_error/);
+
+    // M2 + M1: ACP & Codex resume failures redact raw errors and native IDs; retry-resume actually retries original ID!
+    // Force fresh handles to be dropped by creating a new task or using externalSessionId directly on fresh tasks
+    const taskC = await client.createTask({
+      title: 'Resume Redaction & Retry Task',
+      description: 'Test M1 and M2',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+    const snapC = await client.getSnapshot();
+    const sessCCodex = snapC.sessions.find((s) => s.taskId === taskC.id && s.roleId === 'role-codex')!;
+    const sessCAgy = snapC.sessions.find((s) => s.taskId === taskC.id && s.roleId === 'role-agy-coder')!;
+    sessCCodex.externalSessionId = 'ext-codex-priv-id-123';
+    sessCAgy.externalSessionId = 'ext-acp-priv-id-456';
+    store.upsertSession(sessCCodex);
+    store.upsertSession(sessCAgy);
+
+    codexResumeShouldFail = true;
+    agyResumeShouldFail = true;
+
+    const startsBeforeCodexFail = codexStartCount;
+    await client.sendMessage(taskC.id, { content: 'trigger codex fail', targetRoleId: 'role-codex' });
+    let cCodex = (await client.getSnapshot()).sessions.find((s) => s.taskId === taskC.id && s.roleId === 'role-codex')!;
+    for (let i = 0; i < 30 && !cCodex.recoveryError; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      cCodex = (await client.getSnapshot()).sessions.find((s) => s.taskId === taskC.id && s.roleId === 'role-codex')!;
+    }
+    assert.equal(codexStartCount, startsBeforeCodexFail + 1);
+    assert.match(cCodex.recoveryError ?? '', /SESSION_RESUME_AUTH_REQUIRED/);
+    assert.doesNotMatch(cCodex.recoveryError ?? '', /PRIVATE_MARKER_CODEX_RESUME/);
+    assert.doesNotMatch(cCodex.recoveryError ?? '', /ext-codex-priv-id-123/);
+    assert.doesNotMatch(cCodex.statusDetail ?? '', /PRIVATE_MARKER_CODEX_RESUME/);
+
+    await client.sendMessage(taskC.id, { content: 'trigger acp fail', targetRoleId: 'role-agy-coder' });
+    let cAgy = (await client.getSnapshot()).sessions.find((s) => s.taskId === taskC.id && s.roleId === 'role-agy-coder')!;
+    for (let i = 0; i < 30 && !cAgy.recoveryError; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      cAgy = (await client.getSnapshot()).sessions.find((s) => s.taskId === taskC.id && s.roleId === 'role-agy-coder')!;
+    }
+    assert.match(cAgy.recoveryError ?? '', /SESSION_RESUME_AUTH_REQUIRED/);
+    assert.doesNotMatch(cAgy.recoveryError ?? '', /PRIVATE_MARKER_ACP_RESUME/);
+    assert.doesNotMatch(cAgy.recoveryError ?? '', /ext-acp-priv-id-456/);
+
+    const msgsC = (await client.getSnapshot()).messagesByTask[taskC.id] ?? [];
+    for (const m of msgsC) {
+      assert.doesNotMatch(m.content, /PRIVATE_MARKER_/);
+      assert.doesNotMatch(m.content, /ext-codex-priv-id-123/);
+      assert.doesNotMatch(m.content, /ext-acp-priv-id-456/);
+    }
+
+    // M1: Retry resume while still failing increments start count and returns safe 502
+    await assert.rejects(
+      () => client.retrySessionResume(taskC.id, 'role-codex'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /SESSION_RESUME_AUTH_REQUIRED/);
+        assert.doesNotMatch(msg, /PRIVATE_MARKER_CODEX_RESUME/);
+        return true;
+      },
+    );
+    assert.equal(codexStartCount, startsBeforeCodexFail + 2, 'retrySessionResume must actually invoke runtime.start');
+
+    // M1: Fix auth -> retrySessionResume succeeds on original externalSessionId without auto-replaying message
+    codexResumeShouldFail = false;
+    const resumed = await client.retrySessionResume(taskC.id, 'role-codex');
+    assert.equal(codexStartCount, startsBeforeCodexFail + 3);
+    assert.equal(resumed.externalSessionId, 'ext-codex-priv-id-123');
+    assert.equal(resumed.recoveryError, undefined);
+    assert.equal(resumed.status, 'idle');
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

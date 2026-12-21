@@ -66,7 +66,8 @@ interface TaskPanelProps {
     config: { model?: string; reasoningEffort?: string; responsibility?: string },
   ) => Promise<void>;
   onAddTaskMember: (member: AddTaskMemberInput) => Promise<void>;
-  onReopenSession: (roleId: string) => Promise<void>;
+  onReopenSession: (roleId: string, expectedExternalSessionId?: string) => Promise<void>;
+  onRetrySessionResume: (roleId: string) => Promise<void>;
   messages: ChannelMessage[];
   streamingByRole: Record<string, MemberStreamingEntry>;
   onCollapse: () => void;
@@ -160,6 +161,7 @@ export function TaskPanel({
   onUpdateSessionConfig,
   onAddTaskMember,
   onReopenSession,
+  onRetrySessionResume,
   messages,
   streamingByRole,
   onCollapse,
@@ -192,6 +194,7 @@ export function TaskPanel({
   const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [reopening, setReopening] = useState(false);
+  const [retryingResume, setRetryingResume] = useState(false);
   const [controlError, setControlError] = useState('');
   const [stopping, setStopping] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -270,15 +273,29 @@ export function TaskPanel({
   };
 
   const handleReopenSession = async () => {
-    if (reopening) return;
+    if (reopening || retryingResume) return;
     setReopening(true);
     setControlError('');
     try {
-      await onReopenSession(selectedRoleId);
+      await onReopenSession(selectedRoleId, selected?.externalSessionId);
     } catch (error) {
       setControlError(formatControlError(error));
     } finally {
       setReopening(false);
+    }
+  };
+
+  const handleRetryResume = async () => {
+    if (retryingResume || reopening) return;
+    setRetryingResume(true);
+    setControlError('');
+    try {
+      await onRetrySessionResume(selectedRoleId);
+      inputRef.current?.focus();
+    } catch (error) {
+      setControlError(formatControlError(error));
+    } finally {
+      setRetryingResume(false);
     }
   };
 
@@ -817,22 +834,23 @@ export function TaskPanel({
                         {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 原生会话恢复失败（Quest 频道历史已保留）
                       </div>
                       <div className="text-content-secondary break-words">
-                        原因：{selected.recoveryError}
+                        {selected.recoveryError}
+                      </div>
+                      <div className="text-[11px] text-content-tertiary">
+                        之前未送达的消息不会自动重发；恢复成功或重开后可按需重新发送。
                       </div>
                       <div className="flex items-center gap-2 pt-0.5 flex-wrap">
                         <button
                           type="button"
-                          onClick={() => {
-                            setControlError('');
-                            inputRef.current?.focus();
-                          }}
-                          className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-[11px] text-content-primary hover:bg-surface-subtle"
+                          disabled={retryingResume || reopening}
+                          onClick={() => void handleRetryResume()}
+                          className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-[11px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
                         >
-                          保留原会话并重试
+                          {retryingResume ? '正在重试恢复…' : '保留原会话并重试'}
                         </button>
                         <button
                           type="button"
-                          disabled={reopening}
+                          disabled={reopening || retryingResume}
                           onClick={() => void handleReopenSession()}
                           className="inline-flex items-center gap-1 rounded-btn bg-content-primary text-surface-bg px-2.5 py-1 text-[11px] font-medium hover:opacity-90 disabled:opacity-40"
                         >

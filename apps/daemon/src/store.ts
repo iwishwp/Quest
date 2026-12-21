@@ -262,23 +262,31 @@ export class QuestStore {
     };
     this.db.prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)').run(codex.id, JSON.stringify(codex));
 
-    const groupCount = (this.db.prepare('SELECT COUNT(*) as c FROM agent_groups').get() as { c: number }).c;
-    if (groupCount === 0) {
-      const now = Date.now();
-      const defaultGroup: AgentGroup = {
-        id: 'group-dev-review',
-        name: '双 Agent 协作（开发 + 审查）',
-        description: 'Antigravity 负责实现，Codex 负责独立审查',
-        members: [
-          { roleId: 'role-agy-coder', responsibility: '开发' },
-          { roleId: 'role-codex', responsibility: '审查' },
-        ],
-        createdAt: now,
-        updatedAt: now,
-      };
+    const groupsSeededRow = this.db
+      .prepare("SELECT value FROM meta WHERE key = 'agent_groups_seeded'")
+      .get() as { value: string } | undefined;
+    if (!groupsSeededRow) {
+      const groupCount = (this.db.prepare('SELECT COUNT(*) as c FROM agent_groups').get() as { c: number }).c;
+      if (groupCount === 0) {
+        const now = Date.now();
+        const defaultGroup: AgentGroup = {
+          id: 'group-dev-review',
+          name: '双 Agent 协作（开发 + 审查）',
+          description: 'Antigravity 负责实现，Codex 负责独立审查',
+          members: [
+            { roleId: 'role-agy-coder', responsibility: '开发' },
+            { roleId: 'role-codex', responsibility: '审查' },
+          ],
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.db
+          .prepare('INSERT OR IGNORE INTO agent_groups (id, json, updated_at) VALUES (?, ?, ?)')
+          .run(defaultGroup.id, JSON.stringify(defaultGroup), now);
+      }
       this.db
-        .prepare('INSERT OR IGNORE INTO agent_groups (id, json, updated_at) VALUES (?, ?, ?)')
-        .run(defaultGroup.id, JSON.stringify(defaultGroup), now);
+        .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('agent_groups_seeded', '1')")
+        .run();
     }
 
     const schemaVersion = this.getSchemaVersion();

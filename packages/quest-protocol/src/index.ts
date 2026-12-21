@@ -346,6 +346,10 @@ export interface UpdateSessionConfigInput {
   responsibility?: string;
 }
 
+export interface ReopenSessionInput {
+  expectedExternalSessionId?: string;
+}
+
 export interface ResolveApprovalInput {
   clientMsgId: string;
   approved: boolean;

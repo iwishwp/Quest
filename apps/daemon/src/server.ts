@@ -18,6 +18,7 @@ import type {
   CreateWorktreeInput,
   PostReviewCommentInput,
   QuestEvent,
+  ReopenSessionInput,
   ResolveApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
@@ -137,6 +138,55 @@ class HttpError extends Error {
   }
 }
 
+class SessionResumeError extends Error {
+  constructor(readonly safeMessage: string) {
+    super(safeMessage);
+  }
+}
+
+function formatSessionRecoveryError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  const lower = raw.toLowerCase();
+  if (raw.startsWith('ACP_BINARY_NOT_FOUND:') || code === 'ENOENT' || lower.includes('enoent')) {
+    return 'SESSION_RESUME_BINARY_NOT_FOUND: 未找到 Agent 可执行文件，请检查 CLI 安装与 PATH 配置';
+  }
+  if (raw.startsWith('ACP_TIMEOUT:') || lower.includes('timeout')) {
+    return 'SESSION_RESUME_TIMEOUT: 原生会话恢复超时，请重试恢复或确认重开新会话';
+  }
+  if (
+    raw.startsWith('ACP_AUTH_REQUIRED:') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('unauthorized') ||
+    lower.includes('login') ||
+    lower.includes('auth')
+  ) {
+    return 'SESSION_RESUME_AUTH_REQUIRED: 原生会话恢复失败：Agent 认证未完成或已失效，请先在终端完成登录';
+  }
+  if (
+    raw.startsWith('ACP_ENV_ERROR:') ||
+    lower.includes('read-only file system') ||
+    lower.includes('permission denied') ||
+    lower.includes('eacces')
+  ) {
+    return 'SESSION_RESUME_ENV_ERROR: 原生会话恢复失败：本地运行环境或目录权限异常';
+  }
+  if (raw.includes('不支持恢复') || lower.includes('unsupported')) {
+    return 'SESSION_RESUME_UNSUPPORTED: 当前运行时不支持恢复历史原生会话，请确认重开新会话';
+  }
+  if (
+    lower.includes('not found') ||
+    lower.includes('missing') ||
+    lower.includes('no such') ||
+    lower.includes('expired') ||
+    lower.includes('unknown thread') ||
+    lower.includes('unknown session')
+  ) {
+    return 'SESSION_RESUME_NOT_FOUND: 原生会话上下文已不存在或失效，请确认重开新会话';
+  }
+  return 'SESSION_RESUME_FAILED: 原生会话恢复失败，你可以重试恢复或确认重开新会话';
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -171,7 +221,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       gitlabConfig: gitlabCreds.getPublicView(store.getRoles()),
     });
 
-  const busyCodex = new Map<string, { startupId: string; cancelled: boolean }>();
+  const activeTaskRun = new Map<
+    string,
+    { roleId: string; roleName: string; runtimeKind: AgentRole['runtimeKind']; startupId: string; cancelled: boolean }
+  >();
   for (const session of store.getSessions()) {
     if (session.runtimeKind === 'codex' && session.activeTurnId) {
       session.activeTurnId = undefined;
@@ -324,11 +377,51 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return task.cwd ?? process.cwd();
   };
 
+  const getTaskMemberRoles = (taskId: string): AgentRole[] => {
+    const task = store.getTask(taskId);
+    const seen = new Set<string>();
+    const roles: AgentRole[] = [];
+    for (const s of store.getTaskSessions(taskId)) {
+      if (seen.has(s.roleId)) continue;
+      const r = store.getRole(s.roleId);
+      if (r) {
+        seen.add(r.id);
+        roles.push(r);
+      }
+    }
+    if (task) {
+      for (const p of task.participants) {
+        if (p.type !== 'agent_role' || seen.has(p.id)) continue;
+        const r = store.getRole(p.id);
+        if (r) {
+          seen.add(r.id);
+          roles.push(r);
+        }
+      }
+    }
+    return roles;
+  };
+
+  const assertTaskMember = (taskId: string, roleId: string): AgentRole => {
+    const role = store.getRole(roleId);
+    if (!role) {
+      throw new HttpError(404, 'role_not_found');
+    }
+    const existingRoles = getTaskMemberRoles(taskId);
+    if (existingRoles.length === 0) {
+      // Legacy task with zero bound members: allow first valid role
+      return role;
+    }
+    if (!existingRoles.some((r) => r.id === role.id)) {
+      throw new HttpError(400, `role_not_in_task: ${role.name} 不是当前任务成员，请先添加到任务中`);
+    }
+    return role;
+  };
+
   const ensureAgentHandle = async (taskId: string, roleId: string): Promise<{ session: AgentSession; handle: LiveAgentHandle }> => {
     const task = store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
-    const role = store.getRole(roleId) ?? store.getRole('role-demo-bot') ?? store.getRoles()[0];
-    if (!role) throw new Error('No AgentRole configured');
+    if (!task) throw new HttpError(404, 'task_not_found');
+    const role = assertTaskMember(taskId, roleId);
 
     const key = `${taskId}:${role.id}`;
     const existingSessions = store.getTaskSessions(taskId);
@@ -346,7 +439,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(session));
     }
 
-    const startup = busyCodex.get(key);
+    const activeRun = activeTaskRun.get(taskId);
+    const startup = activeRun && activeRun.roleId === role.id && role.runtimeKind === 'codex' ? activeRun : undefined;
     if (startup) {
       session.activeTurnId = startup.startupId;
       session.status = 'working';
@@ -383,7 +477,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     try {
       handle = await runtime.start(task, role, {
         onStatus: (status, detail, turnId) => {
-          const pending = busyCodex.get(key);
+          const run = activeTaskRun.get(taskId);
+          const pending = run && run.roleId === role.id && role.runtimeKind === 'codex' ? run : undefined;
           const nextActiveTurnId = turnId ?? (status === 'working' ? pending?.startupId : undefined);
           if (turnId && pending?.cancelled) {
             void liveHandles.get(key)?.interrupt?.(turnId).catch(error => {
@@ -480,17 +575,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         reasoningEffort: session.reasoningEffort,
       });
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
       if (attemptingResume) {
+        const safeReason = formatSessionRecoveryError(err);
         updateSession((current) => {
           current.activeTurnId = undefined;
           current.status = 'error';
-          current.recoveryError = reason;
-          current.statusDetail = `原生会话恢复失败：${reason}`;
+          current.recoveryError = safeReason;
+          current.statusDetail = safeReason;
         });
-        throw new Error(
-          `${role.name} 原生会话恢复失败（原上下文标识 ${session.externalSessionId}，Quest 频道历史已保留）：${reason}。你可以重试恢复，或在面板中确认「重开新会话」。`,
-        );
+        throw new SessionResumeError(safeReason);
       }
       throw err;
     }
@@ -810,10 +903,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         const body = await readJsonBody<AddTaskMemberInput>(req);
-        const existingSessions = store.getTaskSessions(taskId);
-        const existingRoles = existingSessions
-          .map((s) => store.getRole(s.roleId))
-          .filter((r): r is AgentRole => Boolean(r));
+        const existingRoles = getTaskMemberRoles(taskId);
         const [{ role, member }] = validateMembers([body], existingRoles);
 
         const hasParticipant = task.participants.some((p) => p.type === 'agent_role' && p.id === role.id);
@@ -853,28 +943,38 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 404, { error: 'task_not_found' });
           return;
         }
-        const role = store.getRole(roleId);
-        if (!role) {
-          sendJson(res, 404, { error: 'role_not_found' });
+        const role = assertTaskMember(taskId, roleId);
+        const body = await readJsonBody<ReopenSessionInput>(req);
+        const session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+        if (!session) {
+          sendJson(res, 404, { error: 'session_not_found' });
           return;
         }
+        const activeRun = activeTaskRun.get(taskId);
+        if (
+          (activeRun && activeRun.roleId === role.id) ||
+          Boolean(session.activeTurnId) ||
+          session.status === 'working'
+        ) {
+          sendJson(res, 409, { error: 'session_busy: 当前会话正在执行，禁止重开' });
+          return;
+        }
+        if (!session.recoveryError || !session.externalSessionId) {
+          sendJson(res, 409, { error: 'session_not_in_recovery_error: 仅允许对恢复失败的原生会话执行重开' });
+          return;
+        }
+        if (
+          body.expectedExternalSessionId &&
+          session.externalSessionId !== body.expectedExternalSessionId
+        ) {
+          sendJson(res, 409, { error: 'stale_reopen_request: 会话上下文已变化，已忽略过期重开请求' });
+          return;
+        }
+
         const key = `${taskId}:${role.id}`;
         liveHandles.get(key)?.stop();
         liveHandles.delete(key);
-        busyCodex.delete(key);
 
-        let session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
-        if (!session) {
-          session = {
-            id: `sess-${randomUUID().slice(0, 8)}`,
-            taskId,
-            roleId: role.id,
-            roleName: role.name,
-            runtimeKind: role.runtimeKind,
-            status: 'idle',
-            updatedAt: Date.now(),
-          };
-        }
         session.externalSessionId = undefined;
         session.recoveryError = undefined;
         session.activeTurnId = undefined;
@@ -889,11 +989,79 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           authorId: 'system',
           authorName: 'Quest Daemon',
           kind: 'system',
-          content: `已确认重开 ${role.name} 的原生会话。原有 Quest 频道历史已保留，下一条发送给 ${role.name} 的消息将开启新的原生上下文。`,
+          content: `已确认重开 ${role.name} 的原生会话。原有 Quest 频道历史已保留，之前的未送达消息不会自动重发，请按需发送新消息。`,
           createdAt: Date.now(),
         };
         broadcast(store.appendMessage(sysMsg));
         sendJson(res, 200, session);
+        return;
+      }
+
+      const retryResumeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/sessions\/([^/]+)\/retry-resume$/);
+      if (req.method === 'POST' && retryResumeMatch) {
+        const taskId = decodeURIComponent(retryResumeMatch[1]);
+        const roleId = decodeURIComponent(retryResumeMatch[2]);
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        const role = assertTaskMember(taskId, roleId);
+        const session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+        if (!session) {
+          sendJson(res, 404, { error: 'session_not_found' });
+          return;
+        }
+        const running = activeTaskRun.get(taskId);
+        if (running || Boolean(session.activeTurnId) || session.status === 'working') {
+          sendJson(res, 409, {
+            error: running
+              ? `task_busy: 当前任务已有 ${running.roleName} 正在执行，请稍后再重试恢复`
+              : 'session_busy: 当前会话正在执行',
+          });
+          return;
+        }
+        if (!session.recoveryError || !session.externalSessionId) {
+          sendJson(res, 409, { error: 'session_not_in_recovery_error: 当前会话未处于恢复失败状态' });
+          return;
+        }
+
+        const startupId = 'resuming-' + randomUUID();
+        activeTaskRun.set(taskId, {
+          roleId: role.id,
+          roleName: role.name,
+          runtimeKind: role.runtimeKind,
+          startupId,
+          cancelled: false,
+        });
+        try {
+          const { session: resumed } = await ensureAgentHandle(taskId, role.id);
+          resumed.activeTurnId = undefined;
+          resumed.recoveryError = undefined;
+          resumed.status = 'idle';
+          resumed.statusDetail = '原生会话已恢复';
+          broadcast(store.upsertSession(resumed));
+
+          const sysMsg: ChannelMessage = {
+            id: `msg-${randomUUID().slice(0, 8)}`,
+            taskId,
+            channelId: `ch-${taskId}`,
+            authorId: 'system',
+            authorName: 'Quest Daemon',
+            kind: 'system',
+            content: `${role.name} 原生会话已恢复。之前未送达的消息不会自动重发，请按需继续发送。`,
+            createdAt: Date.now(),
+          };
+          broadcast(store.appendMessage(sysMsg));
+          sendJson(res, 200, resumed);
+        } catch (err) {
+          const safeMsg = err instanceof SessionResumeError ? err.safeMessage : formatSessionRecoveryError(err);
+          sendJson(res, 502, { error: safeMsg });
+        } finally {
+          if (activeTaskRun.get(taskId)?.startupId === startupId) {
+            activeTaskRun.delete(taskId);
+          }
+        }
         return;
       }
 
@@ -1027,18 +1195,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'roleId is required' });
           return;
         }
-        const role = store.getRole(body.roleId);
-        if (!role) {
-          sendJson(res, 404, { error: 'role_not_found' });
-          return;
-        }
+        const role = assertTaskMember(taskId, body.roleId);
         let session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
         if (!session) {
-          const existingRoles = store
-            .getTaskSessions(taskId)
-            .map((s) => store.getRole(s.roleId))
-            .filter((r): r is AgentRole => Boolean(r));
-          validateMembers([{ roleId: role.id }], existingRoles);
           session = {
             id: `sess-${randomUUID().slice(0, 8)}`,
             taskId,
@@ -1098,7 +1257,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const taskId = decodeURIComponent(interruptMatch[1]);
         const { roleId, turnId } = await readJsonBody<{ roleId: string; turnId: string }>(req);
         const key = `${taskId}:${roleId}`;
-        const startup = busyCodex.get(key);
+        const run = activeTaskRun.get(taskId);
+        const startup = run && run.roleId === roleId ? run : undefined;
         const handle = liveHandles.get(key);
         if (startup && startup.startupId === turnId) {
           startup.cancelled = true;
@@ -1140,44 +1300,66 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        const existingSession = store.getTaskSessions(taskId)[0];
-        const targetRoleId = body.targetRoleId ?? existingSession?.roleId ?? 'role-demo-bot';
-        const key = `${taskId}:${targetRoleId}`;
-        const isCodex = store.getRole(targetRoleId)?.runtimeKind === 'codex';
-        if (body.model !== undefined || body.reasoningEffort !== undefined) {
-          const targetRole = store.getRole(targetRoleId);
-          if (targetRole) {
-            let targetSession = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
-            if (!targetSession) {
-              targetSession = {
-                id: `sess-${randomUUID().slice(0, 8)}`,
-                taskId,
-                roleId: targetRole.id,
-                roleName: targetRole.name,
-                runtimeKind: targetRole.runtimeKind,
-                status: 'idle',
-                updatedAt: Date.now(),
-              };
-            }
-            if (body.model !== undefined) targetSession.model = body.model.trim() || undefined;
-            if (body.reasoningEffort !== undefined) {
-              targetSession.reasoningEffort = body.reasoningEffort.trim() || undefined;
-            }
-            broadcast(store.upsertSession(targetSession));
-          }
-        }
+        const existingMemberRoles = getTaskMemberRoles(taskId);
+        const targetRoleId =
+          body.targetRoleId ?? existingMemberRoles[0]?.id ?? 'role-demo-bot';
+        const targetRole = assertTaskMember(taskId, targetRoleId);
+        const key = `${taskId}:${targetRole.id}`;
+        const isCodex = targetRole.runtimeKind === 'codex';
+
         if (body.steerTurnId) {
+          const currentRun = activeTaskRun.get(taskId);
           const handle = liveHandles.get(key);
-          if (!handle?.steer) return sendJson(res, 409, { error: 'no_active_turn' });
+          if (!handle?.steer || (currentRun && currentRun.roleId !== targetRole.id)) {
+            return sendJson(res, 409, { error: 'no_active_turn' });
+          }
           try {
             await handle.steer(body.steerTurnId, body.content.trim());
           } catch (error) {
             return sendJson(res, 409, { error: String(error) });
           }
-        } else if (isCodex) {
-          if (busyCodex.has(key)) return sendJson(res, 409, { error: 'Codex 正忙，请稍后重试' });
-          busyCodex.set(key, { startupId: 'starting-' + randomUUID(), cancelled: false });
+        } else {
+          const running = activeTaskRun.get(taskId);
+          if (running) {
+            const msg =
+              running.roleId === targetRole.id
+                ? `${running.roleName} 正在执行当前回合，请等待完成或停止后再发送`
+                : `当前任务已有 ${running.roleName} 正在执行，同一任务暂不支持并发运行，请等待完成或停止后再向 ${targetRole.name} 发送`;
+            return sendJson(res, 409, { error: msg });
+          }
         }
+
+        if (body.model !== undefined || body.reasoningEffort !== undefined) {
+          let targetSession = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
+          if (!targetSession) {
+            targetSession = {
+              id: `sess-${randomUUID().slice(0, 8)}`,
+              taskId,
+              roleId: targetRole.id,
+              roleName: targetRole.name,
+              runtimeKind: targetRole.runtimeKind,
+              status: 'idle',
+              updatedAt: Date.now(),
+            };
+          }
+          if (body.model !== undefined) targetSession.model = body.model.trim() || undefined;
+          if (body.reasoningEffort !== undefined) {
+            targetSession.reasoningEffort = body.reasoningEffort.trim() || undefined;
+          }
+          broadcast(store.upsertSession(targetSession));
+        }
+
+        const startupId = 'starting-' + randomUUID();
+        if (!body.steerTurnId) {
+          activeTaskRun.set(taskId, {
+            roleId: targetRole.id,
+            roleName: targetRole.name,
+            runtimeKind: targetRole.runtimeKind,
+            startupId,
+            cancelled: false,
+          });
+        }
+
         const userMsg: ChannelMessage = {
           id: `msg-${randomUUID().slice(0, 8)}`,
           taskId,
@@ -1200,9 +1382,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         if (body.steerTurnId) return sendJson(res, 201, userMsg);
         void (async () => {
           try {
-            const { session, handle } = await ensureAgentHandle(taskId, targetRoleId);
+            const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
             const role = store.getRole(session.roleId);
-            const cancelled = busyCodex.get(key)?.cancelled;
+            const run = activeTaskRun.get(taskId);
+            const cancelled = Boolean(run && run.startupId === startupId && run.cancelled);
             if (cancelled) {
               const latest = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? session;
               latest.status = 'idle';
@@ -1223,17 +1406,22 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             };
             broadcast(store.appendMessage(agentMsg));
           } catch (err) {
-            if (isCodex) {
+            if (isCodex || err instanceof SessionResumeError) {
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
-              const failed = store.getTaskSessions(taskId).find(s => s.roleId === targetRoleId);
-              if (failed?.activeTurnId) {
+              const failed = store.getTaskSessions(taskId).find(s => s.roleId === targetRole.id);
+              if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
                 failed.activeTurnId = undefined;
                 failed.status = 'error';
-                failed.statusDetail = String(err);
+                failed.statusDetail =
+                  err instanceof SessionResumeError ? err.safeMessage : String(err);
                 broadcast(store.upsertSession(failed));
               }
             }
+            const content =
+              err instanceof SessionResumeError
+                ? `${targetRole.name} 原生会话恢复失败（Quest 频道历史已保留）：${err.safeMessage}。之前的消息未送达，可在面板选择「重试恢复」或「确认重开新会话」。`
+                : `Agent 执行失败：${err instanceof Error ? err.message : String(err)}`;
             const errMsg: ChannelMessage = {
               id: `msg-${randomUUID().slice(0, 8)}`,
               taskId,
@@ -1241,12 +1429,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               authorId: 'system',
               authorName: 'Quest Daemon',
               kind: 'system',
-              content: `Agent 执行失败：${err instanceof Error ? err.message : String(err)}`,
+              content,
               createdAt: Date.now(),
             };
             broadcast(store.appendMessage(errMsg));
           } finally {
-            if (isCodex) busyCodex.delete(key);
+            if (activeTaskRun.get(taskId)?.startupId === startupId) {
+              activeTaskRun.delete(taskId);
+            }
           }
         })();
 

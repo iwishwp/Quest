@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
+import type { McpServerCommandSpec } from '../channel/mcp-server.js';
 import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
 import { SteerNotDispatchedError } from './types.js';
 
@@ -66,20 +67,10 @@ export class CodexRuntime implements AgentRuntime {
   ) {
     const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
     if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
-    const child = spawn(role.command, role.args, {
-      cwd,
-      stdio: 'pipe',
-      env: {
-        ...process.env,
-        ...(channelTools
-          ? {
-              QUEST_DAEMON_URL: channelTools.daemonBaseUrl,
-              QUEST_TOOL_TOKEN: channelTools.toolToken,
-            }
-          : {}),
-      },
-    });
-    const handle = new CodexHandle(child, callbacks, modelConfig);
+    // Never inject QUEST_TOOL_TOKEN into the main Codex process environment;
+    // register the local MCP server via thread/start and thread/resume config instead.
+    const child = spawn(role.command, role.args, { cwd, stdio: 'pipe' });
+    const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer);
     try {
       await handle.connect(cwd, threadId);
       return handle;
@@ -109,6 +100,7 @@ export class CodexRuntime implements AgentRuntime {
 }
 
 class CodexHandle implements LiveAgentHandle {
+  readonly channelToolsMode: 'mcp' | 'none';
   private seq = 0;
   private threadId = '';
   private model?: string;
@@ -130,7 +122,9 @@ class CodexHandle implements LiveAgentHandle {
     private child: ChildProcessWithoutNullStreams,
     private cb: AgentCallbacks,
     modelConfig?: AgentModelConfig,
+    private readonly mcpServer?: McpServerCommandSpec,
   ) {
+    this.channelToolsMode = mcpServer ? 'mcp' : 'none';
     this.model = modelConfig?.model || undefined;
     this.reasoningEffort = modelConfig?.reasoningEffort || undefined;
     child.stderr.on('data', (chunk: Buffer | string) => {
@@ -229,9 +223,24 @@ class CodexHandle implements LiveAgentHandle {
   async connect(cwd: string, threadId?: string) {
     await this.rpc('initialize', { clientInfo: { name: 'quest', version: '0.1.0' } });
     this.write({ method: 'initialized' });
+    const mcpConfig = this.mcpServer
+      ? {
+          mcp_servers: {
+            [this.mcpServer.name]: {
+              command: this.mcpServer.command,
+              args: this.mcpServer.args,
+              env: this.mcpServer.env,
+            },
+          },
+        }
+      : undefined;
     const result = await this.rpc(threadId ? 'thread/resume' : 'thread/start', {
-      cwd, threadId, approvalPolicy: 'on-request', sandbox: 'workspace-write',
+      cwd,
+      threadId,
+      approvalPolicy: 'on-request',
+      sandbox: 'workspace-write',
       model: this.model || process.env.QUEST_CODEX_MODEL || undefined,
+      ...(mcpConfig ? { config: mcpConfig } : {}),
     });
     if (!result.thread?.id) throw Error('Missing Codex thread ID');
     this.threadId = result.thread.id;

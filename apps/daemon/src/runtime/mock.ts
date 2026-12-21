@@ -7,6 +7,7 @@ export class MockAgentRuntime implements AgentRuntime {
   async start(_task: Task, role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
     callbacks.onStatus('idle', `${role.name} 就绪`);
     return {
+      channelToolsMode: 'none',
       async sendTurn(prompt: string): Promise<string> {
         callbacks.onStatus('working', '正在分析指令…');
         callbacks.onProcess('读取任务上下文并检查工作区状态');

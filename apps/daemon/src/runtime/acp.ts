@@ -134,17 +134,13 @@ export class AcpAgentRuntime implements AgentRuntime {
     channelTools?: AgentChannelToolContext,
   ): Promise<LiveAgentHandle> {
     const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
+    // Never inject QUEST_TOOL_TOKEN into the main ACP process environment;
+    // pass it strictly inside the local MCP server entry in session/new, session/load, and session/resume.
     const child = spawn(role.command, role.args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
-        ...(channelTools
-          ? {
-              QUEST_DAEMON_URL: channelTools.daemonBaseUrl,
-              QUEST_TOOL_TOKEN: channelTools.toolToken,
-            }
-          : {}),
         ...(role.providerBot
           ? {
               GIT_AUTHOR_NAME: role.providerBot.gitName,
@@ -202,6 +198,7 @@ export class AcpAgentRuntime implements AgentRuntime {
 const ACP_RPC_TIMEOUT_MS = 30_000;
 
 class AcpProcessHandle implements LiveAgentHandle {
+  readonly channelToolsMode: 'mcp' | 'none';
   private nextId = 1;
   private sessionId: string | null = null;
   private turnBuffer = '';
@@ -229,6 +226,7 @@ class AcpProcessHandle implements LiveAgentHandle {
       env: Array<{ name: string; value: string }>;
     }> = [],
   ) {
+    this.channelToolsMode = this.mcpServers.length > 0 ? 'mcp' : 'none';
     this.desiredConfig = {
       model: modelConfig?.model || undefined,
       reasoningEffort: modelConfig?.reasoningEffort || undefined,

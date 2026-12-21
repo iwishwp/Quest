@@ -7,6 +7,8 @@ export interface AgentModelConfig {
   reasoningEffort?: string;
 }
 
+export type ChannelToolsMode = 'mcp' | 'controlled_adapter' | 'none';
+
 export interface AgentChannelToolContext {
   daemonBaseUrl: string;
   toolToken: string;
@@ -36,6 +38,7 @@ export interface AgentCallbacks {
 }
 
 export interface LiveAgentHandle {
+  readonly channelToolsMode?: ChannelToolsMode;
   sendTurn(prompt: string): Promise<string>;
   interrupt?(turnId: string): Promise<void>;
   steer?(turnId: string, prompt: string): Promise<void>;

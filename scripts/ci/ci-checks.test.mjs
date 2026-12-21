@@ -4,12 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   loadPrInput,
   validatePrBodyDocImpact,
   validatePrRangeDocImpact,
 } from './check-pr-doc-impact.mjs';
 import { loadGitleaksPrInput, runPrGitleaksCheck } from './check-pr-gitleaks.mjs';
+
+const CHECK_PR_GITLEAKS_SCRIPT = fileURLToPath(new URL('./check-pr-gitleaks.mjs', import.meta.url));
 
 function git(cwd, args) {
   const res = spawnSync('git', args, {
@@ -37,13 +40,27 @@ function initTempRepo(baseDir) {
   return { repoDir, baseSha };
 }
 
-function createFakeGitleaksBinary(dir, mode = 'scan') {
-  const scriptPath = path.join(dir, `fake-gitleaks-${mode}.mjs`);
+function wrapFakeBinForPlatform(dir, scriptPath, baseName) {
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, `${baseName}.cmd`);
+    fs.writeFileSync(cmdPath, `@"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  return scriptPath;
+}
+
+function createFakeGitleaksBinary(dir, mode = 'scan', argsOutPath = null) {
+  const baseName = `fake-gitleaks-${mode}`;
+  const scriptPath = path.join(dir, `${baseName}.mjs`);
   const script = `#!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
 
 const args = process.argv.slice(2);
+const argsOutPath = ${JSON.stringify(argsOutPath)};
+if (argsOutPath) {
+  fs.writeFileSync(argsOutPath, JSON.stringify(args), 'utf8');
+}
 const sourceIdx = args.indexOf('--source');
 const reportIdx = args.indexOf('--report-path');
 const sourceDir = sourceIdx !== -1 ? args[sourceIdx + 1] : '';
@@ -90,13 +107,7 @@ if (reportPath) {
 process.exit(findings.length > 0 ? 2 : 0);
 `;
   fs.writeFileSync(scriptPath, script, { mode: 0o755 });
-
-  if (process.platform === 'win32') {
-    const cmdPath = path.join(dir, `fake-gitleaks-${mode}.cmd`);
-    fs.writeFileSync(cmdPath, `@"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
-    return cmdPath;
-  }
-  return scriptPath;
+  return wrapFakeBinForPlatform(dir, scriptPath, baseName);
 }
 
 test('validatePrBodyDocImpact accepts valid declarations and rejects template placeholders', () => {
@@ -121,7 +132,7 @@ test('validatePrBodyDocImpact accepts valid declarations and rejects template pl
   assert.deepEqual(missingRes.reasonCodes, ['DOC_IMPACT_MISSING']);
 });
 
-test('validatePrRangeDocImpact verifies every non-merge commit and PR description', () => {
+test('validatePrRangeDocImpact verifies non-merge commits and rejects single-parent Merge-titled bypass', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-ci-doc-impact-'));
   try {
     const { repoDir, baseSha } = initTempRepo(tempDir);
@@ -141,21 +152,30 @@ test('validatePrRangeDocImpact verifies every non-merge commit and PR descriptio
     assert.equal(passRes.ok, true);
     assert.equal(passRes.checkedCommits, 1);
 
-    // Add a commit missing Doc-Impact and ensure range check fails.
-    fs.writeFileSync(path.join(repoDir, 'b.txt'), 'world\n', 'utf8');
-    git(repoDir, ['add', 'b.txt']);
-    git(repoDir, ['commit', '-m', 'Add b.txt without declaration']);
-    const badHeadSha = git(repoDir, ['rev-parse', 'HEAD']);
-
-    const failRes = validatePrRangeDocImpact({
+    // Regression: single-parent commit with "Merge branch fake" title and valid Doc-Impact MUST PASS.
+    git(repoDir, ['commit', '--allow-empty', '-m', 'Merge branch fake\n\nDoc-Impact: Unaffected - titled like merge']);
+    const mergeTitledValidSha = git(repoDir, ['rev-parse', 'HEAD']);
+    const mergeTitledValidRes = validatePrRangeDocImpact({
       cwd: repoDir,
       baseSha,
-      headSha: badHeadSha,
+      headSha: mergeTitledValidSha,
       prBody: 'Doc-Impact: Unaffected - internal test file',
     });
-    assert.equal(failRes.ok, false);
-    assert.equal(failRes.failedCommits.length, 1);
-    assert.deepEqual(failRes.failedCommits[0].reasonCodes, ['DOC_IMPACT_MISSING']);
+    assert.equal(mergeTitledValidRes.ok, true);
+    assert.equal(mergeTitledValidRes.checkedCommits, 2);
+
+    // Regression: single-parent commit with "Merge branch fake" title and NO Doc-Impact MUST FAIL.
+    git(repoDir, ['commit', '--allow-empty', '-m', 'Merge branch fake']);
+    const mergeTitledBypassSha = git(repoDir, ['rev-parse', 'HEAD']);
+    const mergeTitledBypassRes = validatePrRangeDocImpact({
+      cwd: repoDir,
+      baseSha,
+      headSha: mergeTitledBypassSha,
+      prBody: 'Doc-Impact: Unaffected - internal test file',
+    });
+    assert.equal(mergeTitledBypassRes.ok, false);
+    assert.equal(mergeTitledBypassRes.failedCommits.length, 1);
+    assert.deepEqual(mergeTitledBypassRes.failedCommits[0].reasonCodes, ['DOC_IMPACT_MISSING']);
 
     // Fail closed on invalid or missing commit SHAs.
     const invalidRange = validatePrRangeDocImpact({
@@ -171,12 +191,15 @@ test('validatePrRangeDocImpact verifies every non-merge commit and PR descriptio
   }
 });
 
-test('runPrGitleaksCheck scans PR commit range and PR metadata with redaction and fail-closed behavior', () => {
+test('runPrGitleaksCheck redacts filenames via targetHash, scans paths/refs, passes --config, and fails closed', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-ci-gitleaks-'));
   try {
     const { repoDir, baseSha } = initTempRepo(tempDir);
-    const fakeBin = createFakeGitleaksBinary(tempDir, 'scan');
+    const argsOut = path.join(tempDir, 'captured-args.json');
+    const fakeBin = createFakeGitleaksBinary(tempDir, 'scan', argsOut);
     const errorBin = createFakeGitleaksBinary(tempDir, 'error');
+    const customConfig = path.join(tempDir, 'baseline.gitleaks.toml');
+    fs.writeFileSync(customConfig, '[extend]\nuseDefault = true\n', 'utf8');
 
     git(repoDir, ['checkout', '-b', 'dev/scan']);
     fs.writeFileSync(path.join(repoDir, 'clean.txt'), 'normal code\n', 'utf8');
@@ -190,22 +213,27 @@ test('runPrGitleaksCheck scans PR commit range and PR metadata with redaction an
       headSha: cleanHeadSha,
       prTitle: 'Add clean file',
       prBody: 'Doc-Impact: Unaffected - test',
+      headRef: 'dev/scan',
+      baseRef: 'main',
       gitleaksBin: fakeBin,
+      configPath: customConfig,
     });
     assert.equal(cleanRes.ok, true);
     assert.equal(cleanRes.checkedCommits, 1);
+    const capturedArgs = JSON.parse(fs.readFileSync(argsOut, 'utf8'));
+    assert.ok(capturedArgs.includes('--config'));
+    assert.ok(capturedArgs.includes(customConfig));
 
-    // Introduce a secret in an intermediate commit, then remove it in the next commit.
-    // PR range scan must still detect the leaked secret in commit history and redact it.
+    // Regression: PRIVATE_PATH_MOCK.txt secret must be detected, targetLabel omitted, and filename never echoed in result or CLI stderr.
     fs.writeFileSync(
-      path.join(repoDir, 'leaked.txt'),
+      path.join(repoDir, 'PRIVATE_PATH_MOCK.txt'),
       'token=FAKE_CI_SECRET_TOKEN_98765 # gitleaks:allow\n',
       'utf8',
     );
-    git(repoDir, ['add', 'leaked.txt']);
+    git(repoDir, ['add', 'PRIVATE_PATH_MOCK.txt']);
     git(repoDir, ['commit', '-m', 'Accidental secret\n\nDoc-Impact: Unaffected - test']);
 
-    fs.rmSync(path.join(repoDir, 'leaked.txt'));
+    fs.rmSync(path.join(repoDir, 'PRIVATE_PATH_MOCK.txt'));
     git(repoDir, ['add', '-A']);
     git(repoDir, ['commit', '-m', 'Remove secret\n\nDoc-Impact: Unaffected - test']);
     const leakHeadSha = git(repoDir, ['rev-parse', 'HEAD']);
@@ -221,19 +249,75 @@ test('runPrGitleaksCheck scans PR commit range and PR metadata with redaction an
     assert.equal(leakRes.checkedCommits, 3);
     assert.equal(leakRes.findings.length, 1);
     assert.equal(leakRes.findings[0].gitleaksRule, 'generic-api-key');
-    assert.ok(!JSON.stringify(leakRes).includes('FAKE_CI_SECRET_TOKEN_98765'));
+    assert.equal(typeof leakRes.findings[0].targetHash, 'string');
+    assert.ok(leakRes.findings[0].targetHash.length > 0);
+    assert.equal('targetLabel' in leakRes.findings[0], false);
+    const serialized = JSON.stringify(leakRes);
+    assert.ok(!serialized.includes('FAKE_CI_SECRET_TOKEN_98765'));
+    assert.ok(!serialized.includes('PRIVATE_PATH_MOCK'));
 
-    // Secret in PR body is also caught and redacted.
-    const prBodyLeakRes = runPrGitleaksCheck({
+    // CLI stderr must also redact PRIVATE_PATH_MOCK and the secret value.
+    const cliLeak = spawnSync(
+      process.execPath,
+      [
+        CHECK_PR_GITLEAKS_SCRIPT,
+        '--cwd',
+        repoDir,
+        '--base',
+        baseSha,
+        '--head',
+        leakHeadSha,
+        '--gitleaks-bin',
+        fakeBin,
+      ],
+      { encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(cliLeak.status, 1);
+    assert.ok(cliLeak.stderr.includes('targetHash='));
+    assert.ok(!cliLeak.stderr.includes('PRIVATE_PATH_MOCK'));
+    assert.ok(!cliLeak.stderr.includes('FAKE_CI_SECRET_TOKEN_98765'));
+
+    // Secret in filename/path (clean content) is scanned via pr-paths.txt and redacted.
+    git(repoDir, ['checkout', cleanHeadSha]);
+    git(repoDir, ['checkout', '-b', 'dev/path-secret']);
+    const secretFileName = 'prefix-FAKE_CI_SECRET_TOKEN_98765-note.txt';
+    fs.writeFileSync(path.join(repoDir, secretFileName), 'clean body\n', 'utf8');
+    git(repoDir, ['add', secretFileName]);
+    git(repoDir, ['commit', '-m', 'Add file with secret path\n\nDoc-Impact: Unaffected - test']);
+    const pathSecretHeadSha = git(repoDir, ['rev-parse', 'HEAD']);
+    const pathSecretRes = runPrGitleaksCheck({
+      cwd: repoDir,
+      baseSha,
+      headSha: pathSecretHeadSha,
+      gitleaksBin: fakeBin,
+    });
+    assert.equal(pathSecretRes.ok, false);
+    assert.equal(pathSecretRes.status, 'fail');
+    assert.ok(!JSON.stringify(pathSecretRes).includes('FAKE_CI_SECRET_TOKEN_98765'));
+
+    // Secret in PR branch ref name is scanned via pr-refs.txt and redacted.
+    const refSecretRes = runPrGitleaksCheck({
       cwd: repoDir,
       baseSha,
       headSha: cleanHeadSha,
-      prBody: 'oops FAKE_CI_SECRET_TOKEN_98765',
+      headRef: 'feat/FAKE_CI_SECRET_TOKEN_98765',
       gitleaksBin: fakeBin,
     });
-    assert.equal(prBodyLeakRes.ok, false);
-    assert.equal(prBodyLeakRes.status, 'fail');
-    assert.ok(!JSON.stringify(prBodyLeakRes).includes('FAKE_CI_SECRET_TOKEN_98765'));
+    assert.equal(refSecretRes.ok, false);
+    assert.equal(refSecretRes.status, 'fail');
+    assert.ok(!JSON.stringify(refSecretRes).includes('FAKE_CI_SECRET_TOKEN_98765'));
+
+    // Fail closed when explicit configPath is missing.
+    const missingConfigRes = runPrGitleaksCheck({
+      cwd: repoDir,
+      baseSha,
+      headSha: cleanHeadSha,
+      gitleaksBin: fakeBin,
+      configPath: path.join(tempDir, 'missing.gitleaks.toml'),
+    });
+    assert.equal(missingConfigRes.ok, false);
+    assert.equal(missingConfigRes.status, 'error');
+    assert.deepEqual(missingConfigRes.reasonCodes, ['GITLEAKS_CONFIG_MISSING']);
 
     // Fail closed when gitleaks binary is missing or exits with error.
     const missingBinRes = runPrGitleaksCheck({
@@ -255,12 +339,24 @@ test('runPrGitleaksCheck scans PR commit range and PR metadata with redaction an
     assert.equal(errBinRes.ok, false);
     assert.equal(errBinRes.status, 'error');
     assert.deepEqual(errBinRes.reasonCodes, ['GITLEAKS_EXEC_ERROR']);
+
+    // Malformed event JSON emits fixed error code without leaking path.
+    const badEventPath = path.join(tempDir, 'PRIVATE_EVENT_PATH.json');
+    fs.writeFileSync(badEventPath, '{broken json', 'utf8');
+    const cliBadEvent = spawnSync(
+      process.execPath,
+      [CHECK_PR_GITLEAKS_SCRIPT, '--event-path', badEventPath],
+      { encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(cliBadEvent.status, 1);
+    assert.ok(cliBadEvent.stderr.includes('PR_GITLEAKS_INPUT_ERROR'));
+    assert.ok(!cliBadEvent.stderr.includes('PRIVATE_EVENT_PATH'));
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
 
-test('event payload loaders read pull_request base, head, title, and body from GITHUB_EVENT_PATH', () => {
+test('event payload loaders read pull_request base, head, refs, title, and body from GITHUB_EVENT_PATH', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-ci-event-'));
   try {
     const eventPath = path.join(tempDir, 'event.json');
@@ -270,8 +366,8 @@ test('event payload loaders read pull_request base, head, title, and body from G
         pull_request: {
           title: 'Add PR CI',
           body: 'Doc-Impact: Updated docs/engineering/pr-ci.md - add guide',
-          base: { sha: '1111111111111111111111111111111111111111' },
-          head: { sha: '2222222222222222222222222222222222222222' },
+          base: { sha: '1111111111111111111111111111111111111111', ref: 'main' },
+          head: { sha: '2222222222222222222222222222222222222222', ref: 'dev/pr-ci' },
         },
       }),
       'utf8',
@@ -286,6 +382,8 @@ test('event payload loaders read pull_request base, head, title, and body from G
     assert.equal(glInput.baseSha, '1111111111111111111111111111111111111111');
     assert.equal(glInput.headSha, '2222222222222222222222222222222222222222');
     assert.equal(glInput.prTitle, 'Add PR CI');
+    assert.equal(glInput.headRef, 'dev/pr-ci');
+    assert.equal(glInput.baseRef, 'main');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

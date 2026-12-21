@@ -22,12 +22,13 @@ export function stripGitComments(rawMessage) {
   return kept.join('\n').trim();
 }
 
-export function validateDocImpactMessage(rawMessage) {
+export function validateDocImpactMessage(rawMessage, options = {}) {
   const startedAt = Date.now();
+  const allowMergeSkip = options.allowMergeSkip !== false;
   const message = stripGitComments(rawMessage);
   const firstLine = message.split('\n')[0]?.trim() ?? '';
 
-  if (MERGE_PREFIX.test(firstLine)) {
+  if (allowMergeSkip && MERGE_PREFIX.test(firstLine)) {
     return {
       rule: RULES.DOC_IMPACT,
       status: 'skip',

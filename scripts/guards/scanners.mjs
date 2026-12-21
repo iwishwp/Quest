@@ -248,6 +248,22 @@ export function scanEntriesWithWatchlist(entries, options = {}) {
 export function runGitleaksOnDir(targetDir, options = {}) {
   const startedAt = Date.now();
   const binary = options.gitleaksBin ?? resolveGitleaksBinary(options.env);
+  const configPath = typeof options.configPath === 'string' && options.configPath.trim()
+    ? options.configPath.trim()
+    : null;
+
+  if (configPath && !fs.existsSync(configPath)) {
+    return {
+      rule: RULES.GITLEAKS,
+      status: 'error',
+      durationMs: Date.now() - startedAt,
+      reasonCodes: ['GITLEAKS_CONFIG_MISSING'],
+      findings: [],
+      dedupeKeys: [],
+      message: 'Configured Gitleaks baseline config file is missing.',
+    };
+  }
+
   const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-gitleaks-report-'));
   const reportPath = path.join(reportDir, 'report.json');
 
@@ -269,6 +285,9 @@ export function runGitleaksOnDir(targetDir, options = {}) {
       '--report-path',
       reportPath,
     ];
+    if (configPath) {
+      args.push('--config', configPath);
+    }
 
     const result = spawnSync(binary, args, {
       encoding: 'utf8',

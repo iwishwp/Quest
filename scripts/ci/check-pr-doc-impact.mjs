@@ -15,7 +15,7 @@ export function stripHtmlComments(text) {
 
 export function validatePrBodyDocImpact(rawBody) {
   const cleaned = stripHtmlComments(rawBody);
-  const result = validateDocImpactMessage(cleaned);
+  const result = validateDocImpactMessage(cleaned, { allowMergeSkip: false });
   if (result.status !== 'pass') {
     return result;
   }
@@ -100,13 +100,14 @@ export function validatePrRangeDocImpact({ cwd = process.cwd(), baseSha, headSha
       continue;
     }
 
-    const res = validateDocImpactMessage(msgRes.stdout);
+    // Commits from `rev-list --no-merges` are single-parent commits and must never be skipped by title.
+    const res = validateDocImpactMessage(msgRes.stdout, { allowMergeSkip: false });
     commitResults.push({
       sha: sha.slice(0, 8),
       status: res.status,
       reasonCodes: res.reasonCodes,
     });
-    if (res.status !== 'pass' && res.status !== 'skip') {
+    if (res.status !== 'pass') {
       for (const code of res.reasonCodes) {
         failedReasons.add(code);
       }
@@ -120,7 +121,7 @@ export function validatePrRangeDocImpact({ cwd = process.cwd(), baseSha, headSha
     }
   }
 
-  const failedCommits = commitResults.filter((c) => c.status !== 'pass' && c.status !== 'skip');
+  const failedCommits = commitResults.filter((c) => c.status !== 'pass');
   const ok = failedCommits.length === 0 && prBodyResult.status === 'pass';
 
   return {
@@ -190,7 +191,13 @@ export function loadPrInput(argv = process.argv.slice(2), env = process.env) {
 }
 
 function main() {
-  const input = loadPrInput();
+  let input;
+  try {
+    input = loadPrInput();
+  } catch {
+    console.error('[doc-impact] FAIL: status=error reasons=PR_DOC_IMPACT_INPUT_ERROR');
+    process.exit(1);
+  }
   const result = validatePrRangeDocImpact(input);
 
   if (!result.ok) {

@@ -119,6 +119,11 @@ function warnStateFailure(reasonCode) {
   );
 }
 
+function resolveRepoGitleaksConfig(cwd) {
+  const candidate = path.join(cwd, '.gitleaks.toml');
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
 export function runPreCommit(options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
@@ -134,7 +139,8 @@ export function runPreCommit(options = {}) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-precommit-'));
   try {
     const entries = exportStagedEntries(cwd, tempDir);
-    const gitleaksResult = runGitleaksOnDir(tempDir, { env });
+    const configPath = resolveRepoGitleaksConfig(cwd);
+    const gitleaksResult = runGitleaksOnDir(tempDir, { env, configPath });
     const watchlistResult = scanEntriesWithWatchlist(entries, { env });
 
     const actions = [
@@ -194,7 +200,8 @@ export function runCommitMsg(msgFilePath, options = {}) {
     // M4: Security scanners inspect the raw commit message (including # lines preserved by `git commit -m`).
     fs.writeFileSync(path.join(tempDir, 'commit-msg.txt'), rawMessage, 'utf8');
 
-    const gitleaksResult = runGitleaksOnDir(tempDir, { env });
+    const configPath = resolveRepoGitleaksConfig(cwd);
+    const gitleaksResult = runGitleaksOnDir(tempDir, { env, configPath });
     const watchlistResult = scanEntriesWithWatchlist(
       [
         {
@@ -279,7 +286,8 @@ export function runPrePush(remoteName, stdinText, options = {}) {
     const pushObjects = collectPushObjects(cwd, updates);
     const entries = exportPushRangeEntries(cwd, pushObjects, tempDir);
 
-    const gitleaksResult = runGitleaksOnDir(tempDir, { env });
+    const configPath = resolveRepoGitleaksConfig(cwd);
+    const gitleaksResult = runGitleaksOnDir(tempDir, { env, configPath });
     const watchlistResult = scanEntriesWithWatchlist(entries, { env });
 
     actions.push(recordAndEvaluate(gitleaksResult, ctx));

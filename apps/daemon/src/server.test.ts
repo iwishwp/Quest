@@ -1043,6 +1043,32 @@ if (mode === 'hang') {
 test('Concurrent refresh=1 model discovery ignores late stale non-empty and empty responses', async () => {
   const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
   const resolvers: Array<(models: Array<{ id: string; displayName: string; isDefault?: boolean }>) => void> = [];
+  const resolvedFlags: boolean[] = [];
+  const resolveAt = (
+    idx: number,
+    models: Array<{ id: string; displayName: string; isDefault?: boolean }>,
+  ) => {
+    if (resolvedFlags[idx]) return;
+    resolvedFlags[idx] = true;
+    resolvers[idx]?.(models);
+  };
+  const waitForResolvers = async (expectedCount: number, timeoutMs = 2000) => {
+    const start = Date.now();
+    while (resolvers.length < expectedCount) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`Timed out waiting for ${expectedCount} listModels calls (got ${resolvers.length})`);
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  const withTimeout = <T>(promise: Promise<T>, label: string, timeoutMs = 3000): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs).unref(),
+      ),
+    ]);
+
   const controlledRuntime = {
     kind: 'acp' as const,
     async start() {
@@ -1051,6 +1077,7 @@ test('Concurrent refresh=1 model discovery ignores late stale non-empty and empt
     listModels() {
       return new Promise<Array<{ id: string; displayName: string; isDefault?: boolean }>>((resolve) => {
         resolvers.push(resolve);
+        resolvedFlags.push(false);
       });
     },
   };
@@ -1064,47 +1091,52 @@ test('Concurrent refresh=1 model discovery ignores late stale non-empty and empt
   try {
     const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
 
-    // Case A: late non-empty Old response arrives after newer New response
+    // Case A: late non-empty Old response arrives after newer New response.
+    // Ensure req1 enters listModels first so resolvers[0] deterministically maps to req1 and resolvers[1] to req2.
     const req1 = client.getRoleModels('role-agy-coder', true);
+    await waitForResolvers(1);
     const req2 = client.getRoleModels('role-agy-coder', true);
-    for (let i = 0; i < 20 && resolvers.length < 2; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForResolvers(2);
     assert.equal(resolvers.length, 2);
-    // Resolve second (newer) request first with New
-    resolvers[1]([{ id: 'model-new', displayName: 'New Model', isDefault: true }]);
-    const res2 = await req2;
+
+    // Resolve second (newer) request first with New while req1 is still in flight
+    resolveAt(1, [{ id: 'model-new', displayName: 'New Model', isDefault: true }]);
+    const res2 = await withTimeout(req2, 'req2');
     assert.equal(res2.models[0].id, 'model-new');
 
     // Resolve first (older) request later with Old
-    resolvers[0]([{ id: 'model-old', displayName: 'Old Model', isDefault: true }]);
-    await req1;
+    resolveAt(0, [{ id: 'model-old', displayName: 'Old Model', isDefault: true }]);
+    await withTimeout(req1, 'req1');
 
     // Normal cached API call must still return New, not Old
-    const cachedAfterNonEmpty = await client.getRoleModels('role-agy-coder');
+    const cachedAfterNonEmpty = await withTimeout(client.getRoleModels('role-agy-coder'), 'cachedAfterNonEmpty');
     assert.equal(cachedAfterNonEmpty.models.length, 1);
     assert.equal(cachedAfterNonEmpty.models[0].id, 'model-new');
     assert.equal(resolvers.length, 2, 'should have served from cache');
 
     // Case B: late empty [] response arrives after newer Fresh response
     const req3 = client.getRoleModels('role-agy-coder', true);
+    await waitForResolvers(3);
     const req4 = client.getRoleModels('role-agy-coder', true);
-    for (let i = 0; i < 20 && resolvers.length < 4; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitForResolvers(4);
     assert.equal(resolvers.length, 4);
-    resolvers[3]([{ id: 'model-fresh', displayName: 'Fresh Model', isDefault: true }]);
-    await req4;
+
+    resolveAt(3, [{ id: 'model-fresh', displayName: 'Fresh Model', isDefault: true }]);
+    await withTimeout(req4, 'req4');
     // Older request resolves late with empty []
-    resolvers[2]([]);
-    await req3;
+    resolveAt(2, []);
+    await withTimeout(req3, 'req3');
 
     // Normal cached API call must still return Fresh (cache not deleted by stale empty response)
-    const cachedAfterEmpty = await client.getRoleModels('role-agy-coder');
+    const cachedAfterEmpty = await withTimeout(client.getRoleModels('role-agy-coder'), 'cachedAfterEmpty');
     assert.equal(cachedAfterEmpty.models.length, 1);
     assert.equal(cachedAfterEmpty.models[0].id, 'model-fresh');
     assert.equal(resolvers.length, 4, 'should still have served from cache');
   } finally {
+    // Unblock any pending listModels promises so daemon.close() never hangs on assertion failure
+    for (let i = 0; i < resolvers.length; i++) {
+      resolveAt(i, []);
+    }
     await daemon.close();
     store.close();
   }

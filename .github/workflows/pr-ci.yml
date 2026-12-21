@@ -80,8 +80,18 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Validate Doc-Impact in PR body and commits
-        run: node scripts/ci/check-pr-doc-impact.mjs
+      - name: Switch to trusted base.sha and validate Doc-Impact
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_SHA="$(node -e "const e = JSON.parse(require('node:fs').readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')); process.stdout.write(String(e.pull_request?.base?.sha || ''));")"
+          HEAD_SHA="$(node -e "const e = JSON.parse(require('node:fs').readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')); process.stdout.write(String(e.pull_request?.head?.sha || ''));")"
+          test -n "${BASE_SHA}" && test -n "${HEAD_SHA}"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          git checkout --detach "${BASE_SHA}"
+          test -f scripts/ci/check-pr-doc-impact.mjs
+          node scripts/ci/check-pr-doc-impact.mjs
 
   gitleaks:
     name: Gitleaks (PR Range)
@@ -116,11 +126,21 @@ jobs:
           tar -xzf "${archive}" -C "${install_dir}" gitleaks
           chmod +x "${install_dir}/gitleaks"
 
-      - name: Scan PR commit range with generic Gitleaks rules
+      - name: Switch to trusted base.sha and scan PR commit range
         shell: bash
         env:
           QUEST_GITLEAKS_BIN: ${{ runner.temp }}/gitleaks/gitleaks
-        run: node scripts/ci/check-pr-gitleaks.mjs
+        run: |
+          set -euo pipefail
+          BASE_SHA="$(node -e "const e = JSON.parse(require('node:fs').readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')); process.stdout.write(String(e.pull_request?.base?.sha || ''));")"
+          HEAD_SHA="$(node -e "const e = JSON.parse(require('node:fs').readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')); process.stdout.write(String(e.pull_request?.head?.sha || ''));")"
+          test -n "${BASE_SHA}" && test -n "${HEAD_SHA}"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          git checkout --detach "${BASE_SHA}"
+          test -f scripts/ci/check-pr-gitleaks.mjs
+          test -f .gitleaks.toml
+          node scripts/ci/check-pr-gitleaks.mjs --config .gitleaks.toml
 
   pr-gate:
     name: PR Gate

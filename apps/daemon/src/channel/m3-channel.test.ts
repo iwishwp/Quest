@@ -371,7 +371,8 @@ test('M3.2: multi-recipient per-recipient delivery status, strict serial FIFO qu
     });
     const checkedPartial = store.getMessage(partialFailMsg.id);
     assert.equal(checkedPartial?.deliveries?.[0].status, 'failed');
-    assert.match(checkedPartial?.deliveries?.[0].statusDetail ?? '', /simulated_codex_turn_error/);
+    assert.match(checkedPartial?.deliveries?.[0].statusDetail ?? '', /EXECUTION_FAILED/);
+    assert.doesNotMatch(checkedPartial?.deliveries?.[0].statusDetail ?? '', /simulated_codex_turn_error/);
     assert.equal(checkedPartial?.deliveries?.[1].status, 'delivered');
 
     ws.close();
@@ -763,5 +764,204 @@ test('M3.2 review B1: scoped idempotency rejects cross-task, cross-op, semantic 
   } finally {
     await daemon.close();
     store.close();
+  }
+});
+
+test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reconcile without blind replay, definite steer miss -> queue, and full error redaction', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-b2-m2-'));
+  const dbPath = path.join(tmpRoot, 'quest.sqlite');
+
+  const log: Array<[string, string]> = [];
+  let releaseTurn: (() => void) | null = null;
+  let steerMode: 'timeout' | 'ended' | 'hang' | 'secret_err' = 'timeout';
+  let releaseHungSteer: (() => void) | null = null;
+
+  const makeRuntime = () => ({
+    kind: 'codex' as const,
+    async start(
+      _t: unknown,
+      _r: unknown,
+      cb: { onStatus: (s: 'idle' | 'working', d?: string, t?: string) => void; onExternalSessionId: (id: string) => void },
+    ) {
+      cb.onExternalSessionId('ext-b2-m2');
+      cb.onStatus('idle');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          log.push(['turn', prompt]);
+          cb.onStatus('working', 'running', 'turn-b2');
+          if (prompt.includes('HOLD_TURN')) {
+            await new Promise<void>((resolve) => {
+              releaseTurn = resolve;
+            });
+          }
+          cb.onStatus('idle');
+          if (prompt.includes('TRIGGER_CRASH')) {
+            throw new Error('PRIVATE_SAMPLE_123 secret internal details');
+          }
+          return 'NORMAL_REPLY_PRESERVED_OK';
+        },
+        async steer(_turnId: string, prompt: string) {
+          log.push(['steer', prompt]);
+          if (steerMode === 'timeout') throw new Error('Response timed out');
+          if (steerMode === 'ended') throw new Error('回合已结束');
+          if (steerMode === 'secret_err') throw new Error('PRIVATE_STEER_SECRET_456 unknown failure');
+          if (steerMode === 'hang') {
+            await new Promise<void>((resolve) => {
+              releaseHungSteer = resolve;
+            });
+          }
+        },
+        stop() {},
+      };
+    },
+  });
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store: store1,
+    runtimes: { codex: makeRuntime() },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const wsEvents: QuestEvent[] = [];
+    const ws = new WebSocket(`${daemon1.wsUrl}?token=${daemon1.token}&afterSeq=0`);
+    await new Promise<void>((resolve) => ws.once('open', resolve));
+    ws.on('message', (d) => wsEvents.push(JSON.parse(String(d)) as QuestEvent));
+
+    const task = await client.createTask({
+      title: 'B2 M2 Task',
+      description: 'Verify steer persistence, ambiguous ack, and redaction',
+      members: [{ roleId: 'role-codex' }],
+    });
+
+    // 1. Hold turn active
+    await client.sendMessage(task.id, { content: 'HOLD_TURN', targetRoleIds: ['role-codex'] });
+    await waitFor(() => Boolean(releaseTurn));
+
+    // 2. B2: Implicit auto steer times out -> pending_reconcile, NEVER falls back to sendTurn!
+    steerMode = 'timeout';
+    const autoTimeoutMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-b2-auto-timeout',
+      content: 'REPEAT_MARK_AUTO',
+      targetRoleIds: ['role-codex'],
+    });
+    assert.equal(autoTimeoutMsg.deliveries?.[0].status, 'pending_reconcile');
+    assert.match(autoTimeoutMsg.deliveries?.[0].statusDetail ?? '', /STEER_TIMEOUT/);
+
+    // 3. B2 + M2: Explicit steer throws unknown private error -> pending_reconcile AND redacted!
+    steerMode = 'secret_err';
+    const explicitSecretMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-b2-explicit-secret',
+      content: 'REPEAT_MARK_EXPLICIT',
+      targetRoleIds: ['role-codex'],
+      deliveryMode: 'steer',
+    });
+    assert.equal(explicitSecretMsg.deliveries?.[0].status, 'pending_reconcile');
+    assert.doesNotMatch(JSON.stringify(explicitSecretMsg), /PRIVATE_STEER_SECRET_456/);
+
+    // 4. B2: Definite turn-ended error in auto mode -> safely falls back to queued -> runs once after turn finishes
+    steerMode = 'ended';
+    const endedFallbackMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-b2-ended-fallback',
+      content: 'ENDED_FALLBACK_OK',
+      targetRoleIds: ['role-codex'],
+    });
+    assert.equal(endedFallbackMsg.deliveries?.[0].status, 'queued');
+
+    // Release active turn -> ONLY ENDED_FALLBACK_OK runs as sendTurn; REPEAT_MARK_* NEVER run as sendTurn!
+    releaseTurn!();
+    releaseTurn = null;
+    await waitFor(() => store1.getMessage(endedFallbackMsg.id)?.deliveries?.[0].status === 'delivered');
+
+    assert.deepEqual(
+      log.filter((x) => x[1].includes('REPEAT_MARK_AUTO')).map((x) => x[0]),
+      ['steer'],
+      'ambiguous auto steer must never replay via sendTurn',
+    );
+    assert.deepEqual(
+      log.filter((x) => x[1].includes('REPEAT_MARK_EXPLICIT')).map((x) => x[0]),
+      ['steer'],
+      'ambiguous explicit steer must never replay via sendTurn',
+    );
+    assert.deepEqual(
+      log.filter((x) => x[1].includes('ENDED_FALLBACK_OK')).map((x) => x[0]),
+      ['steer', 'turn'],
+      'definite turn-ended rejection in auto mode safely falls back to queued turn',
+    );
+
+    // Normal agent reply text is preserved untouched
+    const snapAfterNormal = await client.getSnapshot();
+    assert.ok(
+      (snapAfterNormal.messagesByTask[task.id] ?? []).some(
+        (m) => m.kind === 'agent' && m.content === 'NORMAL_REPLY_PRESERVED_OK',
+      ),
+    );
+
+    // 5. M2: sendTurn throws PRIVATE_SAMPLE_123 -> redacted across delivery, session, channel, events, and snapshot!
+    const crashMsg = await client.sendMessage(task.id, {
+      content: 'TRIGGER_CRASH',
+      targetRoleIds: ['role-codex'],
+    });
+    await waitFor(() => store1.getMessage(crashMsg.id)?.deliveries?.[0].status === 'failed');
+
+    const snapAfterCrash = await client.getSnapshot();
+    const rawSnap = JSON.stringify(snapAfterCrash);
+    const rawEvents = JSON.stringify(wsEvents);
+    assert.doesNotMatch(rawSnap, /PRIVATE_SAMPLE_123/);
+    assert.doesNotMatch(rawSnap, /PRIVATE_STEER_SECRET_456/);
+    assert.doesNotMatch(rawEvents, /PRIVATE_SAMPLE_123/);
+    assert.doesNotMatch(rawEvents, /PRIVATE_STEER_SECRET_456/);
+
+    // 6. B2: Persist-before-steer across daemon restart while steer is mid-flight
+    await client.sendMessage(task.id, { content: 'HOLD_TURN', targetRoleIds: ['role-codex'] });
+    await waitFor(() => Boolean(releaseTurn));
+    steerMode = 'hang';
+    const hungPromise = client
+      .sendMessage(task.id, {
+        clientMsgId: 'idem-b2-hang-restart',
+        content: 'HUNG_STEER_BEFORE_RESTART',
+        targetRoleIds: ['role-codex'],
+      })
+      .catch(() => null);
+    await waitFor(() => Boolean(releaseHungSteer));
+
+    // Verify message & delivering steer record are ALREADY persisted in SQLite before steer returns!
+    const persistedBeforeRestart = store1
+      .getTaskMessages(task.id)
+      .find((m) => m.content === 'HUNG_STEER_BEFORE_RESTART');
+    assert.ok(persistedBeforeRestart, 'steer message must be persisted before handle.steer completes');
+    assert.equal(persistedBeforeRestart.deliveries?.[0].status, 'delivering');
+
+    ws.close();
+    releaseHungSteer!();
+    releaseTurn!();
+    await hungPromise;
+    // Reset to delivering manually to simulate hard kill mid-steer, then restart daemon #2
+    store1.updateDelivery(persistedBeforeRestart.deliveries![0].id, (d) => {
+      d.status = 'delivering';
+    });
+    await daemon1.close();
+    store1.close();
+
+    const store2 = new QuestStore({ dbPath, seedDemo: false });
+    const daemon2 = await startDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      store: store2,
+      runtimes: { codex: makeRuntime() },
+    });
+    try {
+      const afterRestart = store2.getMessage(persistedBeforeRestart.id);
+      assert.equal(afterRestart?.deliveries?.[0].status, 'pending_reconcile');
+    } finally {
+      await daemon2.close();
+      store2.close();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

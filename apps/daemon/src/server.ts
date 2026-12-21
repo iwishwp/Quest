@@ -213,6 +213,72 @@ function formatSessionRecoveryError(err: unknown): string {
   return 'SESSION_RESUME_FAILED: 原生会话恢复失败，你可以重试恢复或确认重开新会话';
 }
 
+function isDefiniteSteerNotDeliveredError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes('回合已结束') ||
+    lower.includes('no_active_turn') ||
+    lower.includes('turn_not_active') ||
+    lower.includes('turn_inactive') ||
+    lower.includes('steer_not_supported') ||
+    lower.includes('not supported') ||
+    lower.includes('unsupported')
+  );
+}
+
+function formatExecutionError(err: unknown, context: 'turn' | 'steer' = 'turn'): string {
+  if (err instanceof SessionResumeError) return err.safeMessage;
+  const raw = err instanceof Error ? err.message : String(err);
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  const lower = raw.toLowerCase();
+
+  if (context === 'steer' && isDefiniteSteerNotDeliveredError(err)) {
+    return 'TURN_NOT_ACTIVE: 当前回合已结束或不支持追加';
+  }
+  if (raw.startsWith('ACP_BINARY_NOT_FOUND:') || code === 'ENOENT' || lower.includes('enoent')) {
+    return 'EXECUTION_BINARY_NOT_FOUND: 未找到 Agent 可执行文件，请检查 CLI 安装与 PATH 配置';
+  }
+  if (raw.startsWith('ACP_TIMEOUT:') || lower.includes('timeout') || lower.includes('timed out')) {
+    return context === 'steer'
+      ? 'STEER_TIMEOUT: 追加指令响应超时，结果待确认，未自动重放'
+      : 'EXECUTION_TIMEOUT: Agent 执行超时，请重试或检查本地运行时状态';
+  }
+  if (
+    raw.startsWith('ACP_AUTH_REQUIRED:') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('unauthorized') ||
+    lower.includes('login') ||
+    lower.includes('auth')
+  ) {
+    return 'EXECUTION_AUTH_REQUIRED: Agent 认证未完成或已失效，请先在终端完成登录';
+  }
+  if (
+    raw.startsWith('ACP_ENV_ERROR:') ||
+    lower.includes('read-only file system') ||
+    lower.includes('permission denied') ||
+    lower.includes('eacces')
+  ) {
+    return 'EXECUTION_ENV_ERROR: Agent 本地运行环境或目录权限异常，请检查工作目录与配置';
+  }
+  if (
+    raw.startsWith('ACP_PROCESS_EXITED:') ||
+    raw.startsWith('ACP_DISCONNECTED:') ||
+    lower.includes('exited') ||
+    lower.includes('disconnected') ||
+    lower.includes('closed') ||
+    lower.includes('broken pipe') ||
+    code === 'EPIPE'
+  ) {
+    return context === 'steer'
+      ? 'STEER_DISCONNECTED: 追加指令时连接中断，结果待确认，未自动重放'
+      : 'EXECUTION_PROCESS_EXITED: Agent 进程异常退出，请重试或在终端检查 CLI 状态';
+  }
+  return context === 'steer'
+    ? 'STEER_OUTCOME_UNKNOWN: 追加指令结果不确定，已转待确认，未自动重放'
+    : 'EXECUTION_FAILED: Agent 执行失败，请重试或检查本地运行时状态';
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -608,7 +674,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               const latest = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
               if (latest?.activeTurnId === turnId) {
                 updateSession((current) => {
-                  current.statusDetail = String(error);
+                  current.statusDetail = formatExecutionError(error, 'turn');
                 });
               }
             });
@@ -850,6 +916,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (completedUpdate) broadcast(completedUpdate.event);
           } catch (err) {
+            const safeReason = formatExecutionError(err, 'turn');
             if (isCodex || err instanceof SessionResumeError) {
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
@@ -857,17 +924,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
                 failed.activeTurnId = undefined;
                 failed.status = 'error';
-                failed.statusDetail =
-                  err instanceof SessionResumeError ? err.safeMessage : String(err);
+                failed.statusDetail = safeReason;
                 broadcast(store.upsertSession(failed));
               }
             }
-            const safeReason =
-              err instanceof SessionResumeError
-                ? err.safeMessage
-                : err instanceof Error
-                  ? err.message
-                  : String(err);
             const failedDelivery = store.updateDelivery(delivery.id, (d) => {
               d.status = 'failed';
               d.statusDetail = safeReason;
@@ -877,7 +937,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const content =
               err instanceof SessionResumeError
                 ? `${targetRole.name} 原生会话恢复失败（Quest 频道历史已保留）：${err.safeMessage}。之前的消息未送达，可在面板选择「重试恢复」或「确认重开新会话」。`
-                : `Agent 执行失败：${err instanceof Error ? err.message : String(err)}`;
+                : `Agent 执行失败：${safeReason}`;
             const errMsg: ChannelMessage = {
               id: `msg-${randomUUID().slice(0, 8)}`,
               taskId,
@@ -1554,7 +1614,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             await handle.interrupt(active);
             return sendJson(res, 200, { accepted: true });
           } catch (error) {
-            return sendJson(res, 409, { error: String(error) });
+            return sendJson(res, 409, { error: formatExecutionError(error, 'turn') });
           }
         }
         if (!turnId || !handle?.interrupt) return sendJson(res, 409, { error: 'no_active_turn' });
@@ -1562,7 +1622,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           await handle.interrupt(turnId);
           return sendJson(res, 200, { accepted: true });
         } catch (error) {
-          return sendJson(res, 409, { error: String(error) });
+          return sendJson(res, 409, { error: formatExecutionError(error, 'turn') });
         }
       }
 
@@ -1782,51 +1842,106 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 },
                 sessions: store.getTaskSessions(taskId),
                 roles: store.getRoles(),
-                messageContent: body.content.trim(),
+                messageContent: trimmedContent,
                 quotes,
                 isSteer: true,
               });
 
+              // Persist message, delivering steer record, and idempotency BEFORE calling handle.steer
+              // so crashes or local bookkeeping errors never lose evidence or allow blind replay.
+              const steerDelivery: ChannelMessageDelivery = {
+                id: `dlv-${randomUUID().slice(0, 8)}`,
+                messageId: msgId,
+                taskId,
+                roleId: singleRole.id,
+                roleName: singleRole.name,
+                status: 'delivering',
+                requestedMode,
+                deliveryMethod: 'steer',
+                turnId: activeTurnId,
+                statusDetail: '正在追加到当前回合',
+                createdAt: now,
+                updatedAt: now,
+              };
+              const steerMsg: ChannelMessage = {
+                id: msgId,
+                taskId,
+                channelId: `ch-${taskId}`,
+                clientMsgId: body.clientMsgId,
+                authorId: 'human',
+                authorName: '你',
+                kind: 'user',
+                content: trimmedContent,
+                targetRoleIds: [singleRole.id],
+                ...(quotes.length > 0 ? { quotes } : {}),
+                deliveryMode: requestedMode,
+                deliveries: [steerDelivery],
+                createdAt: now,
+              };
+              broadcast(store.appendMessageWithDeliveries(steerMsg));
+              store.saveIdempotent(body.clientMsgId, steerMsg, requestFingerprint);
+
+              let steerDispatched = false;
               try {
                 await handle.steer(activeTurnId, steerPrompt);
-                const delivery: ChannelMessageDelivery = {
-                  id: `dlv-${randomUUID().slice(0, 8)}`,
-                  messageId: msgId,
-                  taskId,
-                  roleId: singleRole.id,
-                  roleName: singleRole.name,
-                  status: 'delivered',
-                  requestedMode,
-                  deliveryMethod: 'steer',
-                  turnId: activeTurnId,
-                  statusDetail: '已追加到当前回合',
-                  createdAt: now,
-                  updatedAt: now,
-                  deliveredAt: now,
-                };
-                const steeredMsg: ChannelMessage = {
-                  id: msgId,
-                  taskId,
-                  channelId: `ch-${taskId}`,
-                  clientMsgId: body.clientMsgId,
-                  authorId: 'human',
-                  authorName: '你',
-                  kind: 'user',
-                  content: body.content.trim(),
-                  targetRoleIds: [singleRole.id],
-                  ...(quotes.length > 0 ? { quotes } : {}),
-                  deliveryMode: requestedMode,
-                  deliveries: [delivery],
-                  createdAt: now,
-                };
-                broadcast(store.appendMessageWithDeliveries(steeredMsg));
-                store.saveIdempotent(body.clientMsgId, steeredMsg, requestFingerprint);
-                return steeredMsg;
-              } catch (err) {
-                if (requestedMode === 'steer' || body.steerTurnId) {
-                  throw new HttpError(409, String(err));
+                steerDispatched = true;
+                const deliveredUpdate = store.updateDelivery(steerDelivery.id, (d) => {
+                  d.status = 'delivered';
+                  d.deliveryMethod = 'steer';
+                  d.turnId = activeTurnId;
+                  d.deliveredAt = Date.now();
+                  d.statusDetail = '已追加到当前回合';
+                });
+                if (deliveredUpdate) {
+                  broadcast(deliveredUpdate.event);
+                  return deliveredUpdate.message;
                 }
-                steerFallbackDetail = '当前回合无法追加，已自动排队';
+                return store.getMessage(msgId) ?? steerMsg;
+              } catch (err) {
+                if (!steerDispatched && isDefiniteSteerNotDeliveredError(err)) {
+                  if (requestedMode === 'auto' && !body.steerTurnId) {
+                    const queuedUpdate = store.updateDelivery(
+                      steerDelivery.id,
+                      (d) => {
+                        d.status = 'queued';
+                        d.deliveryMethod = undefined;
+                        d.turnId = undefined;
+                        d.statusDetail = '当前回合已结束，已自动排队';
+                      },
+                      { bumpQueueOrder: true },
+                    );
+                    if (queuedUpdate) broadcast(queuedUpdate.event);
+                    drainTaskQueue(taskId);
+                    return queuedUpdate?.message ?? store.getMessage(msgId) ?? steerMsg;
+                  }
+                  const safeErr = formatExecutionError(err, 'steer');
+                  const failedUpdate = store.updateDelivery(steerDelivery.id, (d) => {
+                    d.status = 'failed';
+                    d.statusDetail = safeErr;
+                  });
+                  if (failedUpdate) broadcast(failedUpdate.event);
+                  throw new HttpError(409, safeErr);
+                }
+
+                // Ambiguous steer outcome (timeout, disconnect, unknown error, or post-steer bookkeeping failure):
+                // NEVER fall back to queued/sendTurn! Mark pending_reconcile with safe message.
+                const safeReason = steerDispatched
+                  ? 'STEER_BOOKKEEPING_ERROR: 追加指令已发出但本地状态记录异常，已转待确认，未自动重放'
+                  : formatExecutionError(err, 'steer');
+                try {
+                  const reconcileUpdate = store.updateDelivery(steerDelivery.id, (d) => {
+                    d.status = 'pending_reconcile';
+                    d.deliveryMethod = 'steer';
+                    d.statusDetail = safeReason;
+                  });
+                  if (reconcileUpdate) {
+                    broadcast(reconcileUpdate.event);
+                    return reconcileUpdate.message;
+                  }
+                } catch {
+                  // Already persisted as delivering; restart reconciliation will surface pending_reconcile.
+                }
+                return store.getMessage(msgId) ?? steerMsg;
               }
             } else if (requestedMode === 'steer' || body.steerTurnId) {
               throw new HttpError(

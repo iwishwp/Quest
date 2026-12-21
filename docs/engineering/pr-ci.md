@@ -16,21 +16,28 @@ Quest 通过精简中文 PR 模板与最小权限 `pull_request` 工作流，在
 
 ## CI 自动检查什么
 
-工作流定义在 [.github/workflows/pr-ci.yml](../../.github/workflows/pr-ci.yml)，仅监听 `pull_request`（不使用 `pull_request_target`），权限固定为 `contents: read` 且不引用任何 `secrets`，官方 Action 均固定为核实后的完整 Commit SHA。
+工作流定义在 [.github/workflows/pr-ci.yml](../../.github/workflows/pr-ci.yml)，仅监听 `pull_request`（含 `edited`，修改 PR 正文会自动重跑；不使用 `pull_request_target`），权限固定为 `contents: read` 且不引用任何 `secrets`，官方 Action 均固定为核实后的完整 Commit SHA。
 
 | 检查项 | 覆盖范围 | 说明 |
 |---|---|---|
 | `Verify (ubuntu / macos / windows)` | Node 22 三平台矩阵 | 依次执行 `npm ci`、`build`、`typecheck`、`test`、`check:ui`、`test:ui-check`、`test:guards`、`test:ci` |
-| `Doc-Impact` | PR 描述 + `base..head` 非合并提交 | 复用 `scripts/guards/doc-impact.mjs`，阻断缺失、无理由 `Unaffected` 或未替换的模板占位符 |
-| `Gitleaks (PR Range)` | `base..head` 全部提交与 PR 标题/描述 | 下载固定版本并校验 SHA-256 的官方 Gitleaks，仅用通用内置规则在隔离临时目录扫描（忽略 `.gitleaks.toml` / `.gitleaksignore` / `gitleaks:allow`），输出脱敏、无私有词表 |
-| `PR Gate` | 汇总门禁 | `if: always()` 汇总上述三项结果，作为分支保护唯一稳定的必需检查名 |
+| `Doc-Impact` | PR 描述 + `base..head` 非合并提交 | 全量获取历史并校验 `base`/`head` 后切换到 `base.sha` 运行基线脚本；普通单父提交即使标题形如 `Merge branch ...` 也不得跳过，缺失、无理由 `Unaffected` 或模板占位符均阻断 |
+| `Gitleaks (PR Range)` | `base..head` 全部提交、路径、分支名与 PR 标题/描述 | 切换到 `base.sha` 并显式传入基线 `.gitleaks.toml`，使用校验 SHA-256 的官方 Gitleaks v8.30.1 在隔离临时目录执行通用规则扫描（忽略 `gitleaks:allow`），输出使用 `targetHash` 脱敏且无私有词表；基线缺失时不回退 PR 代码 |
+| `PR Gate` | 汇总门禁 | `if: always()` 汇总上述三项结果，作为 `main` 规则集唯一稳定的必需检查名 |
 
-## 分支保护建议（配置远端后）
+## 远端规则集与安全边界
 
-配置 GitHub 远端后，建议对默认分支开启规则：
+- **`main` 规则集**：禁止删除与强推，要求通过 PR 合并、解决所有讨论并通过 GitHub Actions 的 **`PR Gate`**（首次创建分支免检查，批准数 0）。
+- **可信基线与工作流复核**：`Doc-Impact` 与 `Gitleaks` 在运行期切到 `base.sha`，确保 PR 无法篡改自己的检查脚本或 `.gitleaks.toml`（首轮底座由本地审计引导）。但 GitHub Actions 在 `pull_request` 上按 PR 分支加载工作流定义，因此 **`.github/workflows/*` 自身变更仍必须经过独立复核**。
 
-1. 要求通过 PR 合并，禁止直接推送默认分支。
-2. 将必需状态检查设置为单个稳定的 **`PR Gate`**（无需逐个绑定矩阵子任务名）。
+## 私有 GitHub App `quest-reviewer` 最小配置建议
+
+如需为独立审查接入独立汇报身份，可配置**私有** GitHub App `quest-reviewer`（以下仅为配置建议，不会由仓库脚本自动注册）：
+
+- **可见性与安装**：App 保持私有，仅安装到 Quest 仓库。
+- **最小权限**：`Checks: Read & write`、`Pull requests: Read-only`、`Metadata: Read-only`（默认读）。
+- **关闭项**：不启用 Webhooks，不授予 `Contents` 写权限。
+- **凭据与职责**：私钥及凭据仅留在仓库外，不进入仓库或 CI Secrets；独立审查结果绑定准确的 `head SHA`，最终合并由人类完成。
 
 ## 本地复现命令
 
@@ -50,11 +57,12 @@ npm run test:ci
 PR_BODY="Doc-Impact: Unaffected - 本地复验" \
   node scripts/ci/check-pr-doc-impact.mjs --base <base> --head <head>
 
-node scripts/ci/check-pr-gitleaks.mjs --base <base> --head <head>
+node scripts/ci/check-pr-gitleaks.mjs \
+  --base <base> --head <head> --config .gitleaks.toml
 ```
 
 ## 边界与限制
 
 - **无私有词表**：CI 仅做通用 Gitleaks 密钥扫描；仓库外私有词表仍由[本地 Git 守卫](git-guards.md)负责。
 - **不替代产品验收**：CI 不包含真实 CLI Runtime 调用或浏览器实机验收，相关结果仍须按[交付检查](definition-of-done.md)如实记录。
-- **平台覆盖**：工作流包含 Ubuntu / macOS / Windows 矩阵，推送到 GitHub 前需在远端首次实跑确认三平台表现。
+- **平台覆盖**：工作流包含 Ubuntu / macOS / Windows 矩阵，推送到 GitHub 后需在远端首次实跑确认三平台表现。

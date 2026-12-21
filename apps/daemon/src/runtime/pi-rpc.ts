@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
 import type { AgentRole, Task } from '@quest/protocol';
-import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './types.js';
+import type { AgentCallbacks, AgentChannelToolContext, AgentRuntime, LiveAgentHandle } from './types.js';
 
 interface PiRpcEvent {
   type?: string;
@@ -23,7 +23,14 @@ interface PiRpcEvent {
 export class PiRpcAgentRuntime implements AgentRuntime {
   readonly kind = 'pi-rpc' as const;
 
-  async start(task: Task, role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+  async start(
+    task: Task,
+    role: AgentRole,
+    callbacks: AgentCallbacks,
+    _threadId?: string,
+    _modelConfig?: unknown,
+    channelTools?: AgentChannelToolContext,
+  ): Promise<LiveAgentHandle> {
     const cwd =
       task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')
         ? task.worktree.path
@@ -34,6 +41,12 @@ export class PiRpcAgentRuntime implements AgentRuntime {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
+        ...(channelTools
+          ? {
+              QUEST_DAEMON_URL: channelTools.daemonBaseUrl,
+              QUEST_TOOL_TOKEN: channelTools.toolToken,
+            }
+          : {}),
         ...(role.providerBot
           ? {
               GIT_AUTHOR_NAME: role.providerBot.gitName,

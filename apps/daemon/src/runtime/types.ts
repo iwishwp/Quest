@@ -1,8 +1,17 @@
 import type { AgentModelOption, AgentRole, AgentSessionStatus, ApprovalRequest, Task } from '@quest/protocol';
+import type { McpServerCommandSpec } from '../channel/mcp-server.js';
+import type { ChannelToolClient } from '../channel/tool-adapter.js';
 
 export interface AgentModelConfig {
   model?: string;
   reasoningEffort?: string;
+}
+
+export interface AgentChannelToolContext {
+  daemonBaseUrl: string;
+  toolToken: string;
+  mcpServer: McpServerCommandSpec;
+  adapter: ChannelToolClient;
 }
 
 /**
@@ -43,6 +52,7 @@ export interface AgentRuntime {
     callbacks: AgentCallbacks,
     threadId?: string,
     modelConfig?: AgentModelConfig,
+    channelTools?: AgentChannelToolContext,
   ): Promise<LiveAgentHandle>;
   listModels?(role: AgentRole, cwd?: string): Promise<AgentModelOption[]>;
 }

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
-import type { AgentCallbacks, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
 import { SteerNotDispatchedError } from './types.js';
 
 interface CodexModelEntry {
@@ -62,10 +62,23 @@ export class CodexRuntime implements AgentRuntime {
     callbacks: AgentCallbacks,
     threadId?: string,
     modelConfig?: AgentModelConfig,
+    channelTools?: AgentChannelToolContext,
   ) {
     const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
     if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
-    const child = spawn(role.command, role.args, { cwd, stdio: 'pipe' });
+    const child = spawn(role.command, role.args, {
+      cwd,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        ...(channelTools
+          ? {
+              QUEST_DAEMON_URL: channelTools.daemonBaseUrl,
+              QUEST_TOOL_TOKEN: channelTools.toolToken,
+            }
+          : {}),
+      },
+    });
     const handle = new CodexHandle(child, callbacks, modelConfig);
     try {
       await handle.connect(cwd, threadId);

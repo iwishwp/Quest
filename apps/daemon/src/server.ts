@@ -138,18 +138,52 @@ function computeIdempotencyFingerprint(payload: unknown): string {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
+function arraysEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
 function isLegacyMessageCompatible(
   cached: unknown,
-  expected: { op: 'send_message' | 'reconcile_delivery'; taskId: string; content?: string; deliveryId?: string },
+  expected: {
+    op: 'send_message' | 'reconcile_delivery';
+    clientMsgId: string;
+    taskId: string;
+    content?: string;
+    targetRoleIds?: string[];
+    quoteMessageIds?: string[];
+    deliveryMode?: ChannelDeliveryMode;
+    deliveryId?: string;
+  },
 ): cached is ChannelMessage {
   if (!cached || typeof cached !== 'object') return false;
   const candidate = cached as Partial<ChannelMessage>;
   if (typeof candidate.id !== 'string' || typeof candidate.taskId !== 'string') return false;
   if (candidate.taskId !== expected.taskId) return false;
   if (expected.op === 'send_message') {
-    return candidate.kind === 'user' && candidate.content === expected.content;
+    if (candidate.kind !== 'user' || candidate.content !== expected.content) return false;
+    const expectedTargets = expected.targetRoleIds ?? [];
+    if (Array.isArray(candidate.targetRoleIds)) {
+      if (!arraysEqual(candidate.targetRoleIds, expectedTargets)) return false;
+    } else if (Array.isArray(candidate.deliveries)) {
+      if (!arraysEqual(candidate.deliveries.map((d) => d.roleId), expectedTargets)) return false;
+    }
+    const expectedQuotes = expected.quoteMessageIds ?? [];
+    if (Array.isArray(candidate.quotes)) {
+      if (!arraysEqual(candidate.quotes.map((q) => q.messageId), expectedQuotes)) return false;
+    } else if (expectedQuotes.length > 0) {
+      return false;
+    }
+    if (
+      candidate.deliveryMode !== undefined &&
+      expected.deliveryMode !== undefined &&
+      candidate.deliveryMode !== expected.deliveryMode
+    ) {
+      return false;
+    }
+    return true;
   }
   if (expected.op === 'reconcile_delivery') {
+    if (candidate.clientMsgId === expected.clientMsgId) return false;
     return Array.isArray(candidate.deliveries) && candidate.deliveries.some((d) => d.id === expected.deliveryId);
   }
   return false;
@@ -326,6 +360,35 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   >();
   const drainingTasks = new Set<string>();
   const inFlightIdempotency = new Map<string, { fingerprint: string; promise: Promise<ChannelMessage> }>();
+
+  const resolveScopedRouteIdempotent = <T>(
+    clientMsgId: string,
+    op: string,
+    scopeId?: string,
+  ): { hit: true; response: T; fingerprint: string } | { hit: false; fingerprint: string } => {
+    const fingerprint = computeIdempotencyFingerprint({ op, scopeId: scopeId ?? null });
+    if (inFlightIdempotency.has(clientMsgId)) {
+      throw new HttpError(409, 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用');
+    }
+    const entry = store.getIdempotentEntry<T>(clientMsgId);
+    if (!entry) return { hit: false, fingerprint };
+    if (entry.fingerprint) {
+      if (entry.fingerprint !== fingerprint) {
+        throw new HttpError(409, 'idempotency_conflict: clientMsgId 已被其他任务或操作占用');
+      }
+      return { hit: true, response: entry.response, fingerprint };
+    }
+    if (entry.response && typeof entry.response === 'object') {
+      const rec = entry.response as Record<string, unknown>;
+      if (rec.kind === 'user' || Array.isArray(rec.deliveries) || Array.isArray(rec.targetRoleIds)) {
+        throw new HttpError(409, 'idempotency_conflict: clientMsgId 已被消息记录占用');
+      }
+      if (scopeId && typeof rec.taskId === 'string' && rec.taskId !== scopeId) {
+        throw new HttpError(409, 'idempotency_conflict: clientMsgId 已被其他任务占用');
+      }
+    }
+    return { hit: true, response: entry.response, fingerprint };
+  };
 
   for (const session of store.getSessions()) {
     if (session.activeTurnId || session.status === 'working') {
@@ -1043,9 +1106,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'name and clientMsgId are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent<AgentGroup>(body.clientMsgId, 'agent_group.create');
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
         if (!Array.isArray(body.members) || body.members.length === 0) {
@@ -1063,7 +1126,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           updatedAt: now,
         };
         broadcast(store.upsertAgentGroup(group));
-        store.saveIdempotent(body.clientMsgId, group);
+        store.saveIdempotent(body.clientMsgId, group, idem.fingerprint);
         sendJson(res, 201, group);
         return;
       }
@@ -1117,9 +1180,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'title and clientMsgId are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'task.create');
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
 
@@ -1150,7 +1213,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           broadcast(store.upsertSession(session));
         }
 
-        store.saveIdempotent(body.clientMsgId, task);
+        store.saveIdempotent(body.clientMsgId, task, idem.fingerprint);
         sendJson(res, 201, task);
         return;
       }
@@ -1169,9 +1232,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'title and clientMsgId are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'task.spawn', fromTaskId);
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
 
@@ -1225,7 +1288,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
 
         const result = { task, link };
-        store.saveIdempotent(body.clientMsgId, result);
+        store.saveIdempotent(body.clientMsgId, result, idem.fingerprint);
         sendJson(res, 201, result);
         return;
       }
@@ -1729,8 +1792,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             ? cachedEntry.fingerprint === requestFingerprint
             : isLegacyMessageCompatible(cachedEntry.response, {
                 op: 'send_message',
+                clientMsgId: body.clientMsgId,
                 taskId,
                 content: trimmedContent,
+                targetRoleIds: recipientRoles.map((r) => r.id),
+                quoteMessageIds: normalizedQuoteIds,
+                deliveryMode: requestedMode,
               });
           if (!matches) {
             sendJson(res, 409, {
@@ -2050,6 +2117,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             ? cachedEntry.fingerprint === reconcileFingerprint
             : isLegacyMessageCompatible(cachedEntry.response, {
                 op: 'reconcile_delivery',
+                clientMsgId: body.clientMsgId,
                 taskId,
                 deliveryId,
               });
@@ -2161,9 +2229,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'topic and clientMsgId are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'task.consensus', taskId);
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
 
@@ -2193,7 +2261,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         };
         broadcast(store.appendMessage(msg));
         void bridgeRegistry.broadcastMessage(task, msg);
-        store.saveIdempotent(body.clientMsgId, msg);
+        store.saveIdempotent(body.clientMsgId, msg, idem.fingerprint);
         sendJson(res, 201, msg);
         return;
       }
@@ -2212,9 +2280,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'clientMsgId, roleId, and sourceBranch are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'gitlab.draft_mr', taskId);
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
         try {
@@ -2243,7 +2311,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           broadcast(store.appendMessage(procMsg));
 
           const result = { workItem };
-          store.saveIdempotent(body.clientMsgId, result);
+          store.saveIdempotent(body.clientMsgId, result, idem.fingerprint);
           sendJson(res, 201, result);
         } catch (err) {
           const status = err instanceof GitLabPermissionError ? 403 : 500;
@@ -2266,9 +2334,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'clientMsgId, roleId, mrIid, and body are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'gitlab.review_comment', taskId);
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
         try {
@@ -2290,7 +2358,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             createdAt: Date.now(),
           };
           broadcast(store.appendMessage(procMsg));
-          store.saveIdempotent(body.clientMsgId, note);
+          store.saveIdempotent(body.clientMsgId, note, idem.fingerprint);
           sendJson(res, 201, note);
         } catch (err) {
           const status = err instanceof GitLabPermissionError ? 403 : 500;
@@ -2313,16 +2381,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'clientMsgId and mrIid are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'gitlab.approve_merge', taskId);
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
         try {
           const merged = await gitlabService.approveAndMergeMergeRequest({ mrIid: body.mrIid });
           task.status = 'done';
           broadcast(store.upsertTask(task));
-          store.saveIdempotent(body.clientMsgId, merged);
+          store.saveIdempotent(body.clientMsgId, merged, idem.fingerprint);
           sendJson(res, 200, merged);
         } catch (err) {
           const status = err instanceof GitLabPermissionError ? 403 : 500;
@@ -2340,9 +2408,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'clientMsgId and approved are required' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
-        if (cached) {
-          sendJson(res, 200, cached);
+        const idem = resolveScopedRouteIdempotent(
+          body.clientMsgId,
+          'task.resolve_approval',
+          `${taskId}:${messageId}`,
+        );
+        if (idem.hit) {
+          sendJson(res, 200, idem.response);
           return;
         }
         const updated = store.updateApproval(taskId, messageId, body.approved, body.note);
@@ -2367,7 +2439,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
         }
 
-        store.saveIdempotent(body.clientMsgId, updated.message);
+        store.saveIdempotent(body.clientMsgId, updated.message, idem.fingerprint);
         sendJson(res, 200, updated.message);
         return;
       }

@@ -687,6 +687,59 @@ test('M3.2 review B1: scoped idempotency rejects cross-task, cross-op, semantic 
       /409.*idempotency_conflict/,
     );
 
+    // 2b. Legacy no-fingerprint note (targetRoleIds: []) reused with same content but targetRoleIds: ['role-codex'] -> 409!
+    const legacyNoteWithTargets = {
+      id: 'msg-legacy-note-targets',
+      taskId: taskA.id,
+      channelId: `ch-${taskA.id}`,
+      clientMsgId: 'idem-legacy-note-targets',
+      authorId: 'human',
+      authorName: '你',
+      kind: 'user' as const,
+      content: 'LEGACY_NOTE_TEXT',
+      targetRoleIds: [] as string[],
+      deliveries: [],
+      createdAt: Date.now(),
+    };
+    store.appendMessage(legacyNoteWithTargets);
+    store.saveIdempotent('idem-legacy-note-targets', legacyNoteWithTargets); // no fingerprint
+
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskA.id, {
+          clientMsgId: 'idem-legacy-note-targets',
+          content: 'LEGACY_NOTE_TEXT',
+          targetRoleIds: ['role-codex'],
+        }),
+      /409.*idempotency_conflict/,
+    );
+    // Same legacy note retried with matching targetRoleIds: [] -> 200
+    const legacyNoteRetry = await client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-legacy-note-targets',
+      content: 'LEGACY_NOTE_TEXT',
+      targetRoleIds: [],
+    });
+    assert.equal(legacyNoteRetry.id, 'msg-legacy-note-targets');
+
+    // 2c. Reverse cross-route reuse: Task A note clientMsgId reused on Task B POST /spawn or POST /tasks -> 409 (never leaks Task A note!)
+    await assert.rejects(
+      () =>
+        client.spawnDownstreamTask(taskB.id, {
+          clientMsgId: 'idem-b1-note',
+          title: 'Child From Reused Note Id',
+        }),
+      /409.*idempotency_conflict/,
+    );
+    await assert.rejects(
+      () =>
+        client.createTask({
+          clientMsgId: 'idem-b1-note',
+          title: 'New Task From Reused Note Id',
+          description: 'must conflict',
+        }),
+      /409.*idempotency_conflict/,
+    );
+
     // 3. In-flight concurrency dedup vs conflict + cross-op reuse (send vs reconcile)
     await client.sendMessage(taskA.id, {
       clientMsgId: 'idem-b1-turn',

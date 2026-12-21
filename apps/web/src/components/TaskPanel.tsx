@@ -14,6 +14,8 @@ import type {
   Task,
   TaskLink,
   TaskParticipant,
+  UpdateTaskCollaborationInput,
+  UpdateTaskStepsInput,
 } from '@quest/protocol';
 import {
   AlertCircle,
@@ -97,6 +99,8 @@ interface TaskPanelProps {
     deliveryMode?: ChannelDeliveryMode;
   }) => Promise<void>;
   onReconcileDelivery: (deliveryId: string, action: ReconcileDeliveryAction) => Promise<void>;
+  onUpdateTaskSteps: (input: UpdateTaskStepsInput) => Promise<void>;
+  onUpdateTaskCollaboration: (input: UpdateTaskCollaborationInput) => Promise<void>;
   onResolveApproval: (messageId: string, approved: boolean) => Promise<void>;
 }
 
@@ -246,6 +250,8 @@ export function TaskPanel({
   onInterrupt,
   onSendMessage,
   onReconcileDelivery,
+  onUpdateTaskSteps,
+  onUpdateTaskCollaboration,
   onResolveApproval,
 }: TaskPanelProps) {
   const [input, setInput] = useState('');
@@ -278,6 +284,10 @@ export function TaskPanel({
   const [retryingResume, setRetryingResume] = useState(false);
   const [controlError, setControlError] = useState('');
   const [stopping, setStopping] = useState(false);
+  const [savingCollab, setSavingCollab] = useState(false);
+  const [savingSteps, setSavingSteps] = useState(false);
+  const [newStepTitle, setNewStepTitle] = useState('');
+  const [newStepOwnerId, setNewStepOwnerId] = useState('');
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const selected = sessions.find((s) => s.roleId === selectedRoleId);
   const activeRunningSession = sessions.find(
@@ -392,6 +402,88 @@ export function TaskPanel({
       setControlError(formatControlError(error));
     } finally {
       setReconcilingId(null);
+    }
+  };
+
+  const collab = task.collaboration ?? {
+    autoHandoffEnabled: false,
+    maxAutoHandoffs: 5,
+    autoHandoffCount: 0,
+    paused: false,
+  };
+
+  const handleUpdateCollaboration = async (patch: UpdateTaskCollaborationInput) => {
+    if (savingCollab) return;
+    setSavingCollab(true);
+    setControlError('');
+    try {
+      await onUpdateTaskCollaboration(patch);
+    } catch (error) {
+      setControlError(formatControlError(error));
+    } finally {
+      setSavingCollab(false);
+    }
+  };
+
+  const handleStepOwnerChange = async (stepId: string, ownerRoleId: string) => {
+    if (savingSteps) return;
+    setSavingSteps(true);
+    setControlError('');
+    try {
+      await onUpdateTaskSteps({
+        steps: task.steps.map((s) =>
+          s.id === stepId
+            ? {
+                id: s.id,
+                title: s.title,
+                status: s.status,
+                ownerRoleId: ownerRoleId || null,
+                collaboratorRoleIds: s.collaboratorRoleIds,
+              }
+            : {
+                id: s.id,
+                title: s.title,
+                status: s.status,
+                ownerRoleId: s.ownerRoleId ?? null,
+                collaboratorRoleIds: s.collaboratorRoleIds,
+              },
+        ),
+      });
+    } catch (error) {
+      setControlError(formatControlError(error));
+    } finally {
+      setSavingSteps(false);
+    }
+  };
+
+  const handleAddStep = async () => {
+    const title = newStepTitle.trim();
+    if (!title || savingSteps) return;
+    setSavingSteps(true);
+    setControlError('');
+    try {
+      await onUpdateTaskSteps({
+        steps: [
+          ...task.steps.map((s) => ({
+            id: s.id,
+            title: s.title,
+            status: s.status,
+            ownerRoleId: s.ownerRoleId ?? null,
+            collaboratorRoleIds: s.collaboratorRoleIds,
+          })),
+          {
+            title,
+            status: 'pending',
+            ownerRoleId: newStepOwnerId || null,
+          },
+        ],
+      });
+      setNewStepTitle('');
+      setNewStepOwnerId('');
+    } catch (error) {
+      setControlError(formatControlError(error));
+    } finally {
+      setSavingSteps(false);
     }
   };
 
@@ -992,6 +1084,7 @@ export function TaskPanel({
                       );
                     }
 
+                    const agentDeliveries = m.deliveries ?? [];
                     return (
                       <div key={m.id} className="flex flex-col gap-1.5">
                         <div className="flex items-center justify-between gap-2">
@@ -1023,9 +1116,113 @@ export function TaskPanel({
                             <span>{isQuoted ? '已引用' : '引用'}</span>
                           </button>
                         </div>
+                        {m.quotes && m.quotes.length > 0 ? (
+                          <div className="flex flex-col gap-1 max-w-[90%]">
+                            {m.quotes.map((q) => (
+                              <div
+                                key={`${m.id}-q-${q.messageId}`}
+                                className="rounded-md border border-divider bg-surface-subtle px-2.5 py-1 text-[11px] text-content-secondary"
+                              >
+                                <span className="font-medium text-content-primary">引用 {q.authorName}：</span>
+                                <span className="break-words">{q.excerpt}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
                         <div className="font-serif text-[15px] leading-relaxed text-content-primary whitespace-pre-wrap break-words">
                           {m.content}
                         </div>
+                        {agentDeliveries.length > 0 ? (
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {agentDeliveries.map((d) => {
+                                const meta = deliveryStatusMeta(d);
+                                const roleName = resolveRoleDisplayName(d.roleId, d.roleName, roles);
+                                const busyReconcile = reconcilingId === d.id;
+                                return (
+                                  <div
+                                    key={d.id}
+                                    className="inline-flex items-center gap-1 flex-wrap"
+                                    title={d.statusDetail || `${roleName} · ${meta.label}`}
+                                  >
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] ${meta.badgeCls}`}
+                                    >
+                                      <span>@{roleName}</span>
+                                      <span>·</span>
+                                      <span>{d.status === 'recorded' ? '待人工触发' : meta.label}</span>
+                                    </span>
+                                    {d.status === 'recorded' ? (
+                                      <button
+                                        type="button"
+                                        disabled={busyReconcile}
+                                        onClick={() => void handleReconcile(d.id, 'trigger')}
+                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                                      >
+                                        手动投递
+                                      </button>
+                                    ) : d.status === 'pending_reconcile' ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={busyReconcile}
+                                          onClick={() => void handleReconcile(d.id, 'retry')}
+                                          className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                                        >
+                                          重新投递
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busyReconcile}
+                                          onClick={() => void handleReconcile(d.id, 'confirm_delivered')}
+                                          className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-content-primary disabled:opacity-40"
+                                        >
+                                          确认已完成
+                                        </button>
+                                      </>
+                                    ) : d.status === 'failed' ? (
+                                      <button
+                                        type="button"
+                                        disabled={busyReconcile}
+                                        onClick={() => void handleReconcile(d.id, 'retry')}
+                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                                      >
+                                        重试
+                                      </button>
+                                    ) : d.status === 'queued' ? (
+                                      <button
+                                        type="button"
+                                        disabled={busyReconcile}
+                                        onClick={() => void handleReconcile(d.id, 'cancel')}
+                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-danger disabled:opacity-40"
+                                      >
+                                        取消排队
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {agentDeliveries
+                              .filter(
+                                (d) =>
+                                  (d.status === 'recorded' ||
+                                    d.status === 'failed' ||
+                                    d.status === 'pending_reconcile') &&
+                                  d.statusDetail,
+                              )
+                              .map((d) => (
+                                <div
+                                  key={`${d.id}-agent-detail`}
+                                  className={`text-[11px] ${
+                                    d.status === 'failed' ? 'text-danger' : 'text-accent'
+                                  }`}
+                                >
+                                  @{resolveRoleDisplayName(d.roleId, d.roleName, roles)}：{d.statusDetail}
+                                </div>
+                              ))}
+                          </div>
+                        ) : null}
                       </div>
                     );
                   })}
@@ -1468,6 +1665,85 @@ export function TaskPanel({
               </div>
             </div>
 
+            {/* Auto-Collaboration & Handoff Quota Controls (M3.3) */}
+            <div className="border-t border-divider pt-2.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-content-tertiary">自动协作与交接额度</span>
+                <span className="text-[11px] font-mono text-content-secondary">
+                  {collab.autoHandoffCount} / {collab.maxAutoHandoffs}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  aria-pressed={collab.autoHandoffEnabled}
+                  disabled={savingCollab}
+                  onClick={() =>
+                    void handleUpdateCollaboration({
+                      autoHandoffEnabled: !collab.autoHandoffEnabled,
+                    })
+                  }
+                  className={`rounded-btn border px-2.5 py-1 text-xs transition-colors disabled:opacity-40 ${
+                    collab.autoHandoffEnabled
+                      ? 'bg-brand-subtle border-divider text-content-primary font-medium'
+                      : 'bg-surface-bg border-divider text-content-secondary hover:text-content-primary'
+                  }`}
+                >
+                  {collab.autoHandoffEnabled ? '自动协作：已开启' : '自动协作：已关闭'}
+                </button>
+                {collab.autoHandoffEnabled ? (
+                  <button
+                    type="button"
+                    disabled={savingCollab}
+                    onClick={() =>
+                      void handleUpdateCollaboration({
+                        paused: !collab.paused,
+                      })
+                    }
+                    className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary disabled:opacity-40"
+                  >
+                    {collab.paused ? '恢复交接' : '暂停交接'}
+                  </button>
+                ) : null}
+                <CompactSelect
+                  ariaLabel="自动交接次数上限"
+                  variant="pill"
+                  menuMinWidth="min-w-[110px]"
+                  value={String(collab.maxAutoHandoffs)}
+                  displayLabel={`上限 ${collab.maxAutoHandoffs}`}
+                  options={[1, 2, 3, 5, 10, 20].map((n) => ({
+                    value: String(n),
+                    label: `上限 ${n} 次`,
+                  }))}
+                  onChange={(val) =>
+                    void handleUpdateCollaboration({ maxAutoHandoffs: Number(val) })
+                  }
+                />
+                {collab.autoHandoffCount > 0 ? (
+                  <button
+                    type="button"
+                    disabled={savingCollab}
+                    onClick={() => void handleUpdateCollaboration({ resetCount: true })}
+                    className="rounded-btn border border-divider bg-surface-bg px-2 py-1 text-[11px] text-content-secondary hover:text-content-primary disabled:opacity-40"
+                  >
+                    重置计数
+                  </button>
+                ) : null}
+              </div>
+              {collab.autoHandoffEnabled && collab.paused ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5 text-[11px] text-accent"
+                >
+                  {collab.pauseReason || '自动协作已暂停'}；Agent 定向消息将仅留记录，等待人工触发或恢复。
+                </div>
+              ) : !collab.autoHandoffEnabled ? (
+                <div className="text-[11px] text-content-tertiary">
+                  默认关闭：Agent 发起的 @ 交接仅留记录，需人工点击「手动投递」或开启自动协作。
+                </div>
+              ) : null}
+            </div>
+
             {/* Worktree Controls */}
             <div className="border-t border-divider pt-2.5 flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -1561,32 +1837,90 @@ export function TaskPanel({
             <div className="w-full h-1.5 rounded-md bg-surface-selected overflow-hidden">
               <div className="h-full bg-content-primary transition-all duration-200" style={{ width: `${pct}%` }} />
             </div>
-            <div className="flex flex-col gap-1">
-              {task.steps.map((step) => (
-                <div
-                  key={step.id}
-                  className={`flex items-center gap-2 px-2 py-1.5 rounded-btn text-xs ${
-                    step.status === 'blocked' ? 'bg-surface-subtle' : ''
-                  }`}
-                >
-                  {step.status === 'done' ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" />
-                  ) : step.status === 'blocked' ? (
-                    <AlertCircle className="w-3.5 h-3.5 text-accent shrink-0" />
-                  ) : (
-                    <Circle className="w-3.5 h-3.5 text-content-tertiary shrink-0" />
-                  )}
-                  <span
-                    className={
-                      step.status === 'done'
-                        ? 'text-content-secondary'
-                        : 'text-content-primary font-medium'
-                    }
+            <div className="flex flex-col gap-1.5">
+              {task.steps.map((step) => {
+                const ownerRole = step.ownerRoleId
+                  ? roles.find((r) => r.id === step.ownerRoleId)
+                  : undefined;
+                return (
+                  <div
+                    key={step.id}
+                    className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-btn text-xs ${
+                      step.status === 'blocked' ? 'bg-surface-subtle' : ''
+                    }`}
                   >
-                    {step.title}
-                  </span>
-                </div>
-              ))}
+                    <div className="flex items-center gap-2 min-w-0">
+                      {step.status === 'done' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" />
+                      ) : step.status === 'blocked' ? (
+                        <AlertCircle className="w-3.5 h-3.5 text-accent shrink-0" />
+                      ) : (
+                        <Circle className="w-3.5 h-3.5 text-content-tertiary shrink-0" />
+                      )}
+                      <span
+                        className={`truncate ${
+                          step.status === 'done'
+                            ? 'text-content-secondary'
+                            : 'text-content-primary font-medium'
+                        }`}
+                        title={step.title}
+                      >
+                        {step.title}
+                      </span>
+                    </div>
+                    <div className="shrink-0">
+                      <CompactSelect
+                        ariaLabel={`步骤 ${step.title} 负责人`}
+                        variant="pill"
+                        menuMinWidth="min-w-[150px]"
+                        value={step.ownerRoleId ?? ''}
+                        displayLabel={
+                          ownerRole
+                            ? resolveRoleDisplayName(ownerRole.id, ownerRole.name, roles)
+                            : '未指定（人工）'
+                        }
+                        options={[
+                          { value: '', label: '未指定（人工处理）' },
+                          ...taskMemberRoleIds.map((rId) => {
+                            const r = roles.find((item) => item.id === rId);
+                            const s = sessions.find((item) => item.roleId === rId);
+                            return {
+                              value: rId,
+                              label: resolveRoleDisplayName(rId, r?.name ?? rId, roles),
+                              badge: s?.responsibility,
+                            };
+                          }),
+                        ]}
+                        onChange={(nextOwner) => void handleStepOwnerChange(step.id, nextOwner)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Add Step with optional owner */}
+            <div className="flex items-center gap-1.5 pt-1">
+              <input
+                value={newStepTitle}
+                onChange={(e) => setNewStepTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleAddStep();
+                  }
+                }}
+                placeholder="新增步骤（如：独立审查）…"
+                className="flex-1 min-w-0 rounded-md border border-divider bg-surface-bg px-2 py-1 text-xs text-content-primary placeholder:text-content-tertiary focus:outline-none focus:ring-1 focus:ring-content-primary/20"
+              />
+              <button
+                type="button"
+                disabled={!newStepTitle.trim() || savingSteps}
+                onClick={() => void handleAddStep()}
+                className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-primary hover:bg-surface-subtle disabled:opacity-40 shrink-0"
+              >
+                添加
+              </button>
             </div>
 
             {task.artifacts.length > 0 ? (

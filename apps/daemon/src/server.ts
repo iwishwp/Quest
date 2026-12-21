@@ -123,6 +123,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
   const roleModelsCache = new Map<string, { models: AgentModelOption[]; fetchedAt: number }>();
   const roleModelsInFlight = new Map<string, Promise<AgentModelOption[]>>();
+  const roleModelsReqSeq = new Map<string, number>();
 
   const getRoleModels = async (role: AgentRole, refresh = false): Promise<AgentRoleModelsResponse> => {
     const runtime = runtimes[role.runtimeKind];
@@ -136,13 +137,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     } else {
       let pending = refresh ? undefined : roleModelsInFlight.get(role.id);
       if (!pending) {
+        const reqSeq = (roleModelsReqSeq.get(role.id) ?? 0) + 1;
+        roleModelsReqSeq.set(role.id, reqSeq);
         const request = runtime
           .listModels(role, process.cwd())
           .then((list) => {
-            if (list.length > 0) {
-              roleModelsCache.set(role.id, { models: list, fetchedAt: Date.now() });
-            } else {
-              roleModelsCache.delete(role.id);
+            if (roleModelsReqSeq.get(role.id) === reqSeq) {
+              if (list.length > 0) {
+                roleModelsCache.set(role.id, { models: list, fetchedAt: Date.now() });
+              } else {
+                roleModelsCache.delete(role.id);
+              }
             }
             return list;
           })

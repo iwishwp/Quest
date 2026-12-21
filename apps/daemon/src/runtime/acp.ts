@@ -87,12 +87,43 @@ interface JsonRpcRequest {
   error?: { code: number; message: string; data?: unknown };
 }
 
+export interface AcpRuntimeOptions {
+  rpcTimeoutMs?: number;
+}
+
+function classifyAcpExit(code: number | null, signal: NodeJS.Signals | null, stderrTail: string): string {
+  const lower = stderrTail.toLowerCase();
+  if (lower.includes('unauthenticated') || lower.includes('login') || lower.includes('unauthorized') || lower.includes('auth')) {
+    return 'ACP_AUTH_REQUIRED: ACP 认证未完成或已失效，请先在终端完成 CLI 登录';
+  }
+  if (lower.includes('read-only file system') || lower.includes('permission denied') || lower.includes('eacces')) {
+    return 'ACP_ENV_ERROR: ACP 本地运行环境初始化失败，请检查 CLI 配置目录权限';
+  }
+  const reason = code !== null ? `code=${code}` : `signal=${signal ?? 'unknown'}`;
+  return `ACP_PROCESS_EXITED: ACP 进程异常退出（${reason}），请重试或在终端检查 CLI 状态`;
+}
+
+function classifySpawnError(error: NodeJS.ErrnoException): string {
+  if (error.code === 'ENOENT') {
+    return 'ACP_BINARY_NOT_FOUND: 未找到 ACP 可执行文件，请检查 CLI 安装与 PATH 配置';
+  }
+  if (error.code === 'EACCES') {
+    return 'ACP_PERMISSION_DENIED: 无法执行 ACP 命令，请检查可执行权限';
+  }
+  return `ACP_SPAWN_ERROR: ACP 启动失败（${error.code ?? 'unknown'}），请检查本地 CLI 配置`;
+}
+
 /**
  * Agent Client Protocol (ACP) JSON-RPC 2.0 over stdio runtime.
  * Directly drives native ACP servers such as `agy acp --stdio`.
  */
 export class AcpAgentRuntime implements AgentRuntime {
   readonly kind = 'acp' as const;
+  private readonly rpcTimeoutMs: number;
+
+  constructor(opts: AcpRuntimeOptions = {}) {
+    this.rpcTimeoutMs = opts.rpcTimeoutMs ?? ACP_RPC_TIMEOUT_MS;
+  }
 
   async start(
     task: Task,
@@ -118,7 +149,7 @@ export class AcpAgentRuntime implements AgentRuntime {
       },
     });
 
-    const handle = new AcpProcessHandle(child, cwd, callbacks, modelConfig);
+    const handle = new AcpProcessHandle(child, cwd, callbacks, modelConfig, this.rpcTimeoutMs);
     try {
       await handle.initialize();
       return handle;
@@ -141,7 +172,7 @@ export class AcpAgentRuntime implements AgentRuntime {
       onApprovalRequest: async () => false,
       onExternalSessionId: () => {},
     };
-    const handle = new AcpProcessHandle(child, workdir, noopCb);
+    const handle = new AcpProcessHandle(child, workdir, noopCb, undefined, this.rpcTimeoutMs);
     try {
       return await handle.fetchModels();
     } finally {
@@ -172,6 +203,7 @@ class AcpProcessHandle implements LiveAgentHandle {
     private readonly cwd: string,
     private readonly callbacks: AgentCallbacks,
     modelConfig?: AgentModelConfig,
+    private readonly defaultRpcTimeoutMs = ACP_RPC_TIMEOUT_MS,
   ) {
     this.desiredConfig = {
       model: modelConfig?.model || undefined,
@@ -181,8 +213,8 @@ class AcpProcessHandle implements LiveAgentHandle {
       const next = this.stderrTail + String(chunk);
       this.stderrTail = next.length > 1024 ? next.slice(-1024) : next;
     });
-    child.on('error', (error) => this.fail(new Error(`ACP 启动失败：${error.message}`)));
-    child.stdin.on('error', (error) => this.fail(new Error(`ACP 输入流异常：${error.message}`)));
+    child.on('error', (error) => this.fail(new Error(classifySpawnError(error as NodeJS.ErrnoException))));
+    child.stdin.on('error', () => this.fail(new Error('ACP_IO_ERROR: ACP 输入流异常中断，请重试')));
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
@@ -197,9 +229,7 @@ class AcpProcessHandle implements LiveAgentHandle {
     });
 
     child.once('exit', (code, signal) => {
-      const detail = this.stderrTail.trim().split('\n').slice(-3).join(' | ');
-      const reason = code !== null ? `code=${code}` : `signal=${signal ?? 'unknown'}`;
-      const msg = detail ? `ACP process exited (${reason}): ${detail}` : `ACP process exited (${reason})`;
+      const msg = classifyAcpExit(code, signal, this.stderrTail);
       this.fail(new Error(msg), code === 0 ? 'done' : 'error');
     });
   }
@@ -365,17 +395,27 @@ class AcpProcessHandle implements LiveAgentHandle {
     this.terminateChild();
   }
 
-  private rpc(method: string, params: Record<string, unknown>, timeoutMs = ACP_RPC_TIMEOUT_MS): Promise<unknown> {
+  private rpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = this.defaultRpcTimeoutMs,
+  ): Promise<unknown> {
     if (this.closed || !this.child.stdin.writable) {
-      return Promise.reject(new Error('ACP disconnected'));
+      return Promise.reject(new Error('ACP_DISCONNECTED: ACP 连接已断开'));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
-              this.pending.delete(id);
-              this.fail(new Error(`ACP timeout: ${method}`));
+              const timeoutErr = new Error(`ACP_TIMEOUT: ACP 响应超时（${method}），请重试或检查本地 CLI 状态`);
+              if (this.closed) {
+                this.pending.delete(id);
+                reject(timeoutErr);
+              } else {
+                // Leave `id` in `this.pending` so `fail()` rejects this caller alongside any other in-flight RPCs.
+                this.fail(timeoutErr);
+              }
             }, timeoutMs)
           : undefined;
       this.pending.set(id, { resolve, reject, timer });

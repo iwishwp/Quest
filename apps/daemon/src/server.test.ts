@@ -10,6 +10,7 @@ import { WebSocket } from 'ws';
 import { QuestClient } from '@quest/client';
 import type { QuestEvent } from '@quest/protocol';
 import type { AgentRuntime, LiveAgentHandle } from './runtime/types.js';
+import { AcpAgentRuntime } from './runtime/acp.js';
 import { startDaemonServer } from './server.js';
 import { QuestStore } from './store.js';
 
@@ -779,7 +780,7 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 const mode = fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8').trim();
 if (mode === 'crash') {
-  process.stderr.write('fake acp fatal stderr detail\\n');
+  process.stderr.write('SECRET_TOKEN_LEAK_GUARD_9999 internal path /private/creds\\n');
   process.exit(2);
 }
 const rl = readline.createInterface({ input: process.stdin });
@@ -881,15 +882,21 @@ rl.on('line', (line) => {
     );
     assert.deepEqual(loadedCatalog.models[1].supportedReasoningEfforts, []);
 
-    // 4. Crash surfaces stderr detail on refresh=1, and missing binary returns 500 without crashing daemon
+    // 4. Crash surfaces safe reason code WITHOUT leaking raw stderr, and missing binary returns 500 without crashing daemon
     fs.writeFileSync(stateFile, 'crash');
     await assert.rejects(
       () => client.getRoleModels('role-acp-test', true),
-      /fake acp fatal stderr detail/,
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /ACP_PROCESS_EXITED/);
+        assert.doesNotMatch(msg, /SECRET_TOKEN_LEAK_GUARD_9999/);
+        assert.doesNotMatch(msg, /\/private\/creds/);
+        return true;
+      },
     );
     await assert.rejects(
       () => client.getRoleModels('role-acp-missing'),
-      /500/,
+      /ACP_BINARY_NOT_FOUND/,
     );
 
     // 5. Task A vs Task B session model/effort isolation
@@ -922,5 +929,180 @@ rl.on('line', (line) => {
     await daemon.close();
     store.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ACP RPC timeout rejects caller and allows retry without killing long-running session/prompt', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-acp-timeout-'));
+  const script = path.join(tmpRoot, 'acp-timeout.mjs');
+  const modeFile = path.join(tmpRoot, 'mode.txt');
+  fs.writeFileSync(modeFile, 'hang');
+  fs.writeFileSync(
+    script,
+    `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+if (mode === 'hang') {
+  process.stdin.resume();
+} else {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+    } else if (msg.method === 'session/new') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          sessionId: 'sess-slow-prompt',
+          models: { availableModels: [{ modelId: 'm1', name: 'Model 1' }], currentModelId: 'm1' },
+        },
+      }) + '\\n');
+    } else if (msg.method === 'session/prompt') {
+      // Respond AFTER rpcTimeoutMs (150ms) to verify long-running turns are not killed
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'long turn ok' } } },
+        }) + '\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+      }, 300);
+    }
+  });
+}
+`,
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-acp-timeout',
+    name: 'Timeout ACP',
+    runtimeKind: 'acp',
+    command: process.execPath,
+    args: [script],
+  });
+  const acpRuntime = new AcpAgentRuntime({ rpcTimeoutMs: 150 });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { acp: acpRuntime },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // 1. Hanging ACP rejects promptly with ACP_TIMEOUT instead of hanging forever
+    const t0 = Date.now();
+    await assert.rejects(
+      () => client.getRoleModels('role-acp-timeout'),
+      /ACP_TIMEOUT/,
+    );
+    assert.ok(Date.now() - t0 < 2000, 'timeout should reject promptly');
+
+    // 2. Subsequent normal request retries cleanly (in-flight cleared) and succeeds
+    fs.writeFileSync(modeFile, 'ok');
+    const catalog = await client.getRoleModels('role-acp-timeout');
+    assert.equal(catalog.supported, true);
+    assert.equal(catalog.models.length, 1);
+    assert.equal(catalog.models[0].id, 'm1');
+
+    // 3. Long-running session/prompt (> rpcTimeoutMs) completes without being killed
+    const task = await client.createTask({
+      title: 'Long Prompt Task',
+      description: 'Verify no false timeout on prompt',
+      roleId: 'role-acp-timeout',
+    });
+    const handle = await acpRuntime.start(task, store.getRole('role-acp-timeout')!, {
+      onStatus: () => {},
+      onDelta: () => {},
+      onProcess: () => {},
+      onApprovalRequest: async () => false,
+      onExternalSessionId: () => {},
+    });
+    try {
+      const reply = await handle.sendTurn('slow prompt');
+      assert.equal(reply, 'long turn ok');
+    } finally {
+      handle.stop();
+    }
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Concurrent refresh=1 model discovery ignores late stale non-empty and empty responses', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const resolvers: Array<(models: Array<{ id: string; displayName: string; isDefault?: boolean }>) => void> = [];
+  const controlledRuntime = {
+    kind: 'acp' as const,
+    async start() {
+      throw new Error('not used');
+    },
+    listModels() {
+      return new Promise<Array<{ id: string; displayName: string; isDefault?: boolean }>>((resolve) => {
+        resolvers.push(resolve);
+      });
+    },
+  };
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { acp: controlledRuntime },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // Case A: late non-empty Old response arrives after newer New response
+    const req1 = client.getRoleModels('role-agy-coder', true);
+    const req2 = client.getRoleModels('role-agy-coder', true);
+    for (let i = 0; i < 20 && resolvers.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(resolvers.length, 2);
+    // Resolve second (newer) request first with New
+    resolvers[1]([{ id: 'model-new', displayName: 'New Model', isDefault: true }]);
+    const res2 = await req2;
+    assert.equal(res2.models[0].id, 'model-new');
+
+    // Resolve first (older) request later with Old
+    resolvers[0]([{ id: 'model-old', displayName: 'Old Model', isDefault: true }]);
+    await req1;
+
+    // Normal cached API call must still return New, not Old
+    const cachedAfterNonEmpty = await client.getRoleModels('role-agy-coder');
+    assert.equal(cachedAfterNonEmpty.models.length, 1);
+    assert.equal(cachedAfterNonEmpty.models[0].id, 'model-new');
+    assert.equal(resolvers.length, 2, 'should have served from cache');
+
+    // Case B: late empty [] response arrives after newer Fresh response
+    const req3 = client.getRoleModels('role-agy-coder', true);
+    const req4 = client.getRoleModels('role-agy-coder', true);
+    for (let i = 0; i < 20 && resolvers.length < 4; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(resolvers.length, 4);
+    resolvers[3]([{ id: 'model-fresh', displayName: 'Fresh Model', isDefault: true }]);
+    await req4;
+    // Older request resolves late with empty []
+    resolvers[2]([]);
+    await req3;
+
+    // Normal cached API call must still return Fresh (cache not deleted by stale empty response)
+    const cachedAfterEmpty = await client.getRoleModels('role-agy-coder');
+    assert.equal(cachedAfterEmpty.models.length, 1);
+    assert.equal(cachedAfterEmpty.models[0].id, 'model-fresh');
+    assert.equal(resolvers.length, 4, 'should still have served from cache');
+  } finally {
+    await daemon.close();
+    store.close();
   }
 });

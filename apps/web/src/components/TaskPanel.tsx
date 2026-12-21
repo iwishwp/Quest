@@ -395,12 +395,12 @@ export function TaskPanel({
     }
   };
 
-  const handleReopenSession = async () => {
-    if (reopening || retryingResume || !selected?.externalSessionId) return;
+  const handleReopenSession = async (targetRoleId = selectedRoleId, targetExtId = selected?.externalSessionId) => {
+    if (reopening || retryingResume || !targetExtId) return;
     setReopening(true);
     setControlError('');
     try {
-      await onReopenSession(selectedRoleId, selected.externalSessionId);
+      await onReopenSession(targetRoleId, targetExtId);
     } catch (error) {
       setControlError(formatControlError(error));
     } finally {
@@ -408,12 +408,12 @@ export function TaskPanel({
     }
   };
 
-  const handleRetryResume = async () => {
+  const handleRetryResume = async (targetRoleId = selectedRoleId) => {
     if (retryingResume || reopening) return;
     setRetryingResume(true);
     setControlError('');
     try {
-      await onRetrySessionResume(selectedRoleId);
+      await onRetrySessionResume(targetRoleId);
       inputRef.current?.focus();
     } catch (error) {
       setControlError(formatControlError(error));
@@ -471,6 +471,10 @@ export function TaskPanel({
     .filter((t): t is Task => Boolean(t));
 
   const validRecipientIds = selectedRecipientIds.filter((id) => taskMemberRoleIds.includes(id));
+  const recoverySession =
+    (selected?.recoveryError ? selected : undefined) ??
+    sessions.find((s) => validRecipientIds.includes(s.roleId) && Boolean(s.recoveryError)) ??
+    sessions.find((s) => Boolean(s.recoveryError));
   const quotedMessages = quotedMessageIds
     .map((id) => messages.find((m) => m.id === id))
     .filter((m): m is ChannelMessage => Boolean(m));
@@ -1200,16 +1204,16 @@ export function TaskPanel({
                   {controlError && <div role="alert" className="text-xs text-danger">{controlError}</div>}
 
                   {/* Native session recovery failure decision banner (D2) */}
-                  {!runningTurnId && selected?.recoveryError ? (
+                  {!runningTurnId && recoverySession?.recoveryError ? (
                     <div
                       role="alert"
                       className="rounded-md border border-divider bg-danger-light/60 px-3 py-2 flex flex-col gap-1.5 text-xs"
                     >
                       <div className="text-danger font-medium">
-                        {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 原生会话恢复失败（Quest 频道历史已保留）
+                        {resolveRoleDisplayName(recoverySession.roleId, recoverySession.roleName, roles)} 原生会话恢复失败（Quest 频道历史已保留）
                       </div>
                       <div className="text-content-secondary break-words">
-                        {selected.recoveryError}
+                        {recoverySession.recoveryError}
                       </div>
                       <div className="text-[11px] text-content-tertiary">
                         之前未送达的消息不会自动重发；恢复成功或重开后可按需重新发送。
@@ -1218,15 +1222,20 @@ export function TaskPanel({
                         <button
                           type="button"
                           disabled={retryingResume || reopening}
-                          onClick={() => void handleRetryResume()}
+                          onClick={() => void handleRetryResume(recoverySession.roleId)}
                           className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-[11px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
                         >
                           {retryingResume ? '正在重试恢复…' : '保留原会话并重试'}
                         </button>
                         <button
                           type="button"
-                          disabled={reopening || retryingResume || !selected?.externalSessionId}
-                          onClick={() => void handleReopenSession()}
+                          disabled={reopening || retryingResume || !recoverySession.externalSessionId}
+                          onClick={() =>
+                            void handleReopenSession(
+                              recoverySession.roleId,
+                              recoverySession.externalSessionId,
+                            )
+                          }
                           className="inline-flex items-center gap-1 rounded-btn bg-content-primary text-surface-bg px-2.5 py-1 text-[11px] font-medium hover:opacity-90 disabled:opacity-40"
                         >
                           <RotateCcw className="w-3 h-3" />

@@ -31,12 +31,22 @@ export function normalizeTaskCollaboration(
   const maxAutoHandoffs = Number.isFinite(maxRaw) && maxRaw >= 1 ? Math.min(maxRaw, 100) : DEFAULT_MAX_AUTO_HANDOFFS;
   const countRaw = typeof raw?.autoHandoffCount === 'number' ? Math.trunc(raw.autoHandoffCount) : 0;
   const autoHandoffCount = Number.isFinite(countRaw) && countRaw >= 0 ? countRaw : 0;
+  const paused = Boolean(raw?.paused);
+  const pauseReason = raw?.pauseReason?.trim() || undefined;
+  const pauseSource: 'user' | 'quota' | undefined = paused
+    ? raw?.pauseSource === 'user' || raw?.pauseSource === 'quota'
+      ? raw.pauseSource
+      : autoHandoffCount >= maxAutoHandoffs || pauseReason?.includes('上限')
+        ? 'quota'
+        : 'user'
+    : undefined;
   return {
     autoHandoffEnabled: Boolean(raw?.autoHandoffEnabled),
     maxAutoHandoffs,
     autoHandoffCount,
-    paused: Boolean(raw?.paused),
-    ...(raw?.pauseReason?.trim() ? { pauseReason: raw.pauseReason.trim() } : {}),
+    paused,
+    ...(pauseSource ? { pauseSource } : {}),
+    ...(pauseReason ? { pauseReason } : {}),
   };
 }
 

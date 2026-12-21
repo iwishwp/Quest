@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { QuestClient } from '@quest/client';
 import type { AgentRole, Task } from '@quest/protocol';
+import { AcpAgentRuntime } from '../runtime/acp.js';
+import { CodexRuntime } from '../runtime/codex.js';
+import { PiRpcAgentRuntime } from '../runtime/pi-rpc.js';
 import type {
   AgentCallbacks,
   AgentChannelToolContext,
@@ -506,7 +513,10 @@ test('M3.3: auto-handoff default OFF -> manual trigger, ON with quota/pause, ide
     assert.equal(updatedTask.collaboration?.paused, true);
 
     // 4. Subsequent handoff while quota reached / paused is recorded without waking
-    const blockedRes = await codexTools.adapter.sendMessage({
+    // Note: old codexTools token from before Codex handle started was revoked on handle creation (M2)
+    await assert.rejects(() => codexTools.adapter.getTaskContext(), /unauthorized_tool_token/);
+    const freshCodexTools = daemon.issueAgentToolContext(task.id, 'role-codex');
+    const blockedRes = await freshCodexTools.adapter.sendMessage({
       content: '超额后的交接消息',
       targetRoleIds: ['role-agy-coder'],
       idempotencyKey: 'over-quota-1',
@@ -541,7 +551,7 @@ test('M3.3: auto-handoff default OFF -> manual trigger, ON with quota/pause, ide
     const userPausedTask = await client.updateTaskCollaboration(task.id, { paused: true });
     assert.equal(userPausedTask.collaboration?.paused, true);
 
-    const pausedRes = await codexTools.adapter.sendMessage({
+    const pausedRes = await freshCodexTools.adapter.sendMessage({
       content: '用户手动暂停时的交接',
       targetRoleIds: ['role-agy-coder'],
       idempotencyKey: 'user-paused-1',
@@ -549,6 +559,529 @@ test('M3.3: auto-handoff default OFF -> manual trigger, ON with quota/pause, ide
     assert.equal(pausedRes.autoWakeTriggered, false);
     assert.equal(pausedRes.reason, 'auto_handoff_paused');
     assert.equal(pausedRes.deliveries[0].status, 'recorded');
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M3.3 review B1 & M2: real CodexRuntime registers MCP on thread/start & thread/resume without leaking token to child env', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest m33 codex '));
+  const fakeCodexPath = path.join(tmpDir, 'fake-codex-mcp.mjs');
+  fs.writeFileSync(
+    fakeCodexPath,
+    `
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let threadId = '';
+let mcpSpec = null;
+
+function callMcp(spec, calls) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(spec.command, spec.args, {
+      cwd: process.cwd(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...spec.env },
+    });
+    const outRl = readline.createInterface({ input: child.stdout });
+    const pending = new Map();
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += String(c); });
+    outRl.on('line', (line) => {
+      const t = line.trim();
+      if (!t) return;
+      const msg = JSON.parse(t);
+      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+        const fn = pending.get(msg.id);
+        pending.delete(msg.id);
+        fn(msg);
+      }
+    });
+    let seq = 1;
+    const rpc = (method, params) => new Promise((res, rej) => {
+      const id = seq++;
+      const timer = setTimeout(() => rej(new Error('MCP timeout ' + method + ' stderr=' + stderr)), 5000);
+      pending.set(id, (m) => { clearTimeout(timer); res(m); });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }) + '\\n');
+    });
+    (async () => {
+      try {
+        await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+        const results = [];
+        for (const c of calls) {
+          results.push(await rpc('tools/call', c));
+        }
+        resolve(results);
+      } catch (err) {
+        reject(err);
+      } finally {
+        outRl.close();
+        child.kill('SIGTERM');
+      }
+    })();
+  });
+}
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+    if (process.env.QUEST_TOOL_TOKEN || process.env.QUEST_DAEMON_URL) {
+      send({ id: msg.id, error: { message: 'LEAKED_TOOL_TOKEN_IN_PROCESS_ENV' } });
+      return;
+    }
+    mcpSpec = msg.params?.config?.mcp_servers?.quest_channel ?? null;
+    if (!mcpSpec || !mcpSpec.command || !Array.isArray(mcpSpec.args) || !mcpSpec.env?.QUEST_TOOL_TOKEN) {
+      send({ id: msg.id, error: { message: 'MISSING_MCP_CONFIG_ON_' + msg.method } });
+      return;
+    }
+    threadId = msg.params?.threadId || 'thr-m33-1';
+    send({ id: msg.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    const turnId = 'turn-' + Date.now();
+    const promptText = msg.params?.input?.[0]?.text ?? '';
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+    (async () => {
+      try {
+        if (promptText.includes(mcpSpec.env.QUEST_TOOL_TOKEN)) {
+          throw new Error('TOKEN_LEAKED_IN_PROMPT');
+        }
+        const [stepsRes, sendRes] = await callMcp(mcpSpec, [
+          { name: 'quest_get_step_owners', arguments: { query: '独立审查' } },
+          {
+            name: 'quest_send_message',
+            arguments: {
+              content: 'Codex 通过真实 MCP 交接审查',
+              targetRoleIds: ['role-agy-coder'],
+              idempotencyKey: 'codex-wire-' + (promptText.includes('RESUME_CHECK') ? '2' : '1'),
+            },
+          },
+        ]);
+        const ownerId = stepsRes.result?.structuredContent?.steps?.[0]?.owner?.roleId ?? 'none';
+        const triggered = sendRes.result?.structuredContent?.autoWakeTriggered ?? false;
+        const reply = 'codex_mcp_ok owner=' + ownerId + ' triggered=' + triggered;
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, delta: reply } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      } catch (err) {
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: { message: String(err) } } } });
+      }
+    })();
+  }
+});
+`,
+    'utf8',
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-codex',
+    name: 'Codex',
+    runtimeKind: 'codex',
+    command: process.execPath,
+    args: [fakeCodexPath],
+    modelVendor: 'OpenAI',
+  });
+
+  const agyPrompts: string[] = [];
+  const daemon = await startDaemonServer({
+    port: 0,
+    store,
+    runtimes: {
+      codex: new CodexRuntime(),
+      acp: createScriptedRuntime('acp', async ({ prompt }) => {
+        agyPrompts.push(prompt);
+        return 'Antigravity 收到真实 Codex MCP 交接';
+      }),
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'Codex 真实 MCP 验收',
+      description: '外部目录含空格且无 node_modules',
+      cwd: tmpDir,
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+    await client.updateTaskSteps(task.id, {
+      steps: [{ title: '独立审查', status: 'pending', ownerRoleId: 'role-agy-coder' }],
+    });
+    await client.updateTaskCollaboration(task.id, { autoHandoffEnabled: true, maxAutoHandoffs: 5 });
+
+    // 1. thread/start path
+    await client.sendMessage(task.id, { content: '开始开发并交接', targetRoleIds: ['role-codex'] });
+    await waitFor(() => agyPrompts.length >= 1, 6000);
+    const msgs1 = store.getTaskMessages(task.id);
+    assert.ok(msgs1.some((m) => m.content.includes('codex_mcp_ok owner=role-agy-coder triggered=true')));
+
+    // Verify honest prompt: scripted runtime has channelToolsMode='none', so prompt does NOT claim tools are available
+    assert.ok(agyPrompts[0].includes('当前运行时未接入 Quest 频道工具'));
+
+    // 2. Restart daemon to force thread/resume path with a fresh MCP config
+    await daemon.close();
+    const daemon2 = await startDaemonServer({
+      port: 0,
+      store,
+      runtimes: {
+        codex: new CodexRuntime(),
+        acp: createScriptedRuntime('acp', async ({ prompt }) => {
+          agyPrompts.push(prompt);
+          return 'Antigravity 收到恢复后 Codex MCP 交接';
+        }),
+      },
+    });
+    try {
+      const client2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+      await client2.sendMessage(task.id, { content: 'RESUME_CHECK', targetRoleIds: ['role-codex'] });
+      await waitFor(() => agyPrompts.length >= 2, 6000);
+      const msgs2 = store.getTaskMessages(task.id);
+      assert.ok(
+        msgs2.filter((m) => m.content.includes('codex_mcp_ok owner=role-agy-coder triggered=true')).length >= 2,
+        'thread/resume must also register MCP server and succeed',
+      );
+    } finally {
+      await daemon2.close();
+    }
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.3 review B1 & M2: real PiRpcAgentRuntime invokes controlled adapter over RPC stdio without leaking token to env', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest m33 pi '));
+  const fakePiPath = path.join(tmpDir, 'fake-pi-rpc.mjs');
+  fs.writeFileSync(
+    fakePiPath,
+    `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let pending = new Map();
+
+rl.on('line', (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.type === 'quest_tool_result' && pending.has(msg.id)) {
+    const fn = pending.get(msg.id);
+    pending.delete(msg.id);
+    fn(msg);
+    return;
+  }
+  if (msg.type === 'prompt') {
+    if (process.env.QUEST_TOOL_TOKEN || process.env.QUEST_DAEMON_URL) {
+      send({ type: 'error', error: 'LEAKED_TOKEN_IN_PI_ENV' });
+      return;
+    }
+    const callTool = (id, tool, args) => new Promise((resolve) => {
+      pending.set(id, resolve);
+      send({ type: 'quest_tool_call', id, tool, arguments: args });
+    });
+    (async () => {
+      const stepsRes = await callTool(1, 'quest_get_step_owners', { query: '独立审查' });
+      const ownerId = stepsRes.result?.steps?.[0]?.owner?.roleId ?? 'none';
+      const sendRes = await callTool(2, 'quest_send_message', {
+        content: 'Pi 通过受控适配器发送交接',
+        targetRoleIds: [ownerId],
+        idempotencyKey: 'pi-wire-1',
+      });
+      send({
+        type: 'text_delta',
+        delta: 'pi_adapter_ok owner=' + ownerId + ' triggered=' + Boolean(sendRes.result?.autoWakeTriggered),
+      });
+      send({ type: 'turn_end' });
+    })();
+  }
+});
+`,
+    'utf8',
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    id: 'role-pi-reviewer',
+    name: 'Pi',
+    runtimeKind: 'pi-rpc',
+    command: process.execPath,
+    args: [fakePiPath],
+    modelVendor: 'Pi',
+  });
+
+  const agyReceived: string[] = [];
+  const daemon = await startDaemonServer({
+    port: 0,
+    store,
+    runtimes: {
+      'pi-rpc': new PiRpcAgentRuntime(),
+      acp: createScriptedRuntime('acp', async ({ prompt }) => {
+        agyReceived.push(prompt);
+        return 'Antigravity 收到 Pi 受控适配器交接';
+      }),
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'Pi 受控适配器验收',
+      description: '验证 Pi RPC 通过受控适配器查询负责人并交接',
+      cwd: tmpDir,
+      members: [
+        { roleId: 'role-pi-reviewer', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+    await client.updateTaskSteps(task.id, {
+      steps: [{ title: '独立审查', status: 'pending', ownerRoleId: 'role-agy-coder' }],
+    });
+    await client.updateTaskCollaboration(task.id, { autoHandoffEnabled: true, maxAutoHandoffs: 3 });
+
+    await client.sendMessage(task.id, { content: '请查询审查负责人并交接', targetRoleIds: ['role-pi-reviewer'] });
+    await waitFor(() => agyReceived.length >= 1, 5000);
+    const msgs = store.getTaskMessages(task.id);
+    assert.ok(msgs.some((m) => m.content.includes('pi_adapter_ok owner=role-agy-coder triggered=true')));
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.3 review B2: user pause or disable blocks already-queued auto-handoffs while human messages and last legal quota still run', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const releaseRef: { fn: (() => void) | null } = { fn: null };
+  let handoffQueuedResolve: (() => void) | null = null;
+  const handoffQueued = new Promise<void>((r) => { handoffQueuedResolve = r; });
+  const wokenRoles: string[] = [];
+
+  const daemon = await startDaemonServer({
+    port: 0,
+    store,
+    runtimes: {
+      codex: createScriptedRuntime('codex', async ({ prompt, channelTools }) => {
+        wokenRoles.push('role-codex');
+        await channelTools!.adapter.sendMessage({
+          content: `排队中的自动交接：${prompt}`,
+          targetRoleIds: ['role-agy-coder'],
+          idempotencyKey: `b2-handoff-${wokenRoles.length}`,
+        });
+        handoffQueuedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseRef.fn = resolve;
+        });
+        return 'Codex 回合结束';
+      }),
+      acp: createScriptedRuntime('acp', async () => {
+        wokenRoles.push('role-agy-coder');
+        return 'Antigravity 已启动';
+      }),
+      mock: createScriptedRuntime('mock', async () => {
+        wokenRoles.push('role-demo-bot');
+        return 'Demo Bot 人类消息正常执行';
+      }),
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'B2 排队暂停拦截验收',
+      description: '验证用户暂停或关闭阻止未开始自动交接',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+        { roleId: 'role-demo-bot', responsibility: '人类测试' },
+      ],
+    });
+    await client.updateTaskCollaboration(task.id, { autoHandoffEnabled: true, maxAutoHandoffs: 3 });
+
+    // Start Codex turn which queues an auto-handoff to Antigravity and waits
+    await client.sendMessage(task.id, { content: 'case-user-pause', targetRoleIds: ['role-codex'] });
+    await handoffQueued;
+
+    // While Codex is still running: user pauses collaboration AND sends a human message to Demo Bot
+    const pausedTask = await client.updateTaskCollaboration(task.id, { paused: true });
+    assert.equal(pausedTask.collaboration?.paused, true);
+    assert.equal(pausedTask.collaboration?.pauseSource, 'user');
+
+    await client.sendMessage(task.id, { content: '人类消息仍应执行', targetRoleIds: ['role-demo-bot'] });
+
+    // Now finish Codex turn
+    releaseRef.fn?.();
+    await waitFor(() => wokenRoles.includes('role-demo-bot'), 4000);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Antigravity MUST NOT have started; human message to Demo Bot MUST have run
+    assert.ok(!wokenRoles.includes('role-agy-coder'), 'user pause must block not-yet-started queued auto-handoff');
+    const handoffMsg = store.getTaskMessages(task.id).find((m) => m.content.includes('case-user-pause') && m.kind === 'agent');
+    assert.ok(handoffMsg);
+    assert.equal(handoffMsg.deliveries?.[0]?.status, 'recorded');
+
+    // Quota was refunded since the auto-handoff never started
+    const afterRefund = store.getTask(task.id)!;
+    assert.equal(afterRefund.collaboration?.autoHandoffCount, 0);
+
+    // Human can still manually trigger the blocked delivery even while paused
+    await client.reconcileDelivery(task.id, handoffMsg.deliveries![0].id, { action: 'trigger' });
+    await waitFor(() => wokenRoles.includes('role-agy-coder'), 4000);
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M3.3 review M1: local MCP server launches from external cwd with spaces and zero node_modules in source and built modes', async () => {
+  const extDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest m33 ext cwd '));
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startDaemonServer({ port: 0, store });
+
+  const runProbe = (command: string, args: string[], env: Record<string, string>) =>
+    new Promise<void>((resolve, reject) => {
+      const child = spawn(command, args, {
+        cwd: extDir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ...env },
+      });
+      let stderr = '';
+      child.stderr.on('data', (c) => { stderr += String(c); });
+      const rl = readline.createInterface({ input: child.stdout });
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new Error(`MCP probe timeout from external cwd. stderr=${stderr}`));
+      }, 5000);
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.id === 1) {
+          assert.equal(msg.result?.serverInfo?.name, 'quest-channel');
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+        } else if (msg.id === 2) {
+          assert.equal(msg.result?.tools?.length, 4);
+          clearTimeout(timer);
+          rl.close();
+          child.kill('SIGTERM');
+          resolve();
+        }
+      });
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\n',
+      );
+    });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'M1 外部目录启动测试',
+      description: '验证含空格无依赖外部目录',
+      cwd: extDir,
+      members: [{ roleId: 'role-codex', responsibility: '开发' }],
+    });
+    const ctx = daemon.issueAgentToolContext(task.id, 'role-codex');
+
+    // 1. Source mode (uses resolved absolute tsx loader URL)
+    await runProbe(ctx.mcpServer.command, ctx.mcpServer.args, ctx.mcpServer.env);
+
+    // 2. Built dist/channel/mcp-entry.js mode (if built)
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const distEntry = path.resolve(here, '../../dist/channel/mcp-entry.js');
+    if (fs.existsSync(distEntry)) {
+      await runProbe(process.execPath, [distEntry], ctx.mcpServer.env);
+    }
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(extDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.3 review M2: startup failure and handle replacement revoke old tokens; sessionId mismatch rejected', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const issuedTokens: string[] = [];
+  let startAttempt = 0;
+  let alive = true;
+
+  const flakyRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(_task, _role, callbacks, _threadId, _modelConfig, channelTools) {
+      startAttempt += 1;
+      if (channelTools) issuedTokens.push(channelTools.toolToken);
+      if (startAttempt === 1) {
+        throw new Error('simulated_startup_failure');
+      }
+      callbacks.onStatus('idle', '就绪');
+      return {
+        channelToolsMode: 'mcp',
+        isAlive: () => alive,
+        async sendTurn() {
+          return `ok-attempt-${startAttempt}`;
+        },
+        stop() {
+          callbacks.onStatus('done');
+        },
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    port: 0,
+    store,
+    runtimes: { codex: flakyRuntime },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'M2 凭据生命周期回归',
+      description: '验证启动失败撤销、句柄替换撤销与 sessionId 校验',
+      members: [{ roleId: 'role-codex', responsibility: '开发' }],
+    });
+
+    // Attempt 1 fails on startup -> token #0 MUST be revoked immediately
+    await client.sendMessage(task.id, { content: 'first-fail', targetRoleIds: ['role-codex'] });
+    await waitFor(() => issuedTokens.length === 1 && store.getTaskMessages(task.id).some((m) => m.kind === 'system'));
+    const res0 = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
+      headers: { Authorization: `Bearer ${issuedTokens[0]}` },
+    });
+    assert.equal(res0.status, 401, 'token from failed startup must be revoked immediately');
+
+    // Attempt 2 succeeds -> token #1 is valid
+    await client.sendMessage(task.id, { content: 'second-ok', targetRoleIds: ['role-codex'] });
+    await waitFor(() => issuedTokens.length === 2 && store.getTaskMessages(task.id).some((m) => m.content === 'ok-attempt-2'));
+    const res1Before = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
+      headers: { Authorization: `Bearer ${issuedTokens[1]}` },
+    });
+    assert.equal(res1Before.status, 200);
+
+    // Mark handle dead -> Attempt 3 replaces handle -> token #1 MUST be revoked, token #2 works
+    alive = false;
+    await client.sendMessage(task.id, { content: 'third-replace', targetRoleIds: ['role-codex'] });
+    await waitFor(() => issuedTokens.length === 3 && store.getTaskMessages(task.id).some((m) => m.content === 'ok-attempt-3'));
+
+    const res1After = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
+      headers: { Authorization: `Bearer ${issuedTokens[1]}` },
+    });
+    assert.equal(res1After.status, 401, 'old handle token must be revoked after handle replacement');
+
+    const res2 = await fetch(`${daemon.baseUrl}/api/agent-tools/context`, {
+      headers: { Authorization: `Bearer ${issuedTokens[2]}` },
+    });
+    assert.equal(res2.status, 200);
   } finally {
     await daemon.close();
     store.close();

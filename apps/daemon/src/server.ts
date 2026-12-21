@@ -686,27 +686,42 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return role;
   };
 
-  const issueAgentToolContext = (taskId: string, roleId: string): AgentChannelToolContext => {
+  const issueAgentToolContext = (
+    taskId: string,
+    roleId: string,
+    explicitSessionId?: string,
+  ): AgentChannelToolContext => {
     const task = store.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
     const role = assertTaskMember(taskId, roleId);
     const key = `${taskId}:${role.id}`;
     const existingSession = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
-    const sessionId = existingSession?.id ?? `sess-pending-${role.id}`;
-    let toolToken = sessionToolTokenByKey.get(key);
-    if (!toolToken || !toolTokens.has(toolToken)) {
-      toolToken = randomBytes(24).toString('hex');
-      sessionToolTokenByKey.set(key, toolToken);
-      toolTokens.set(toolToken, { taskId, roleId: role.id, sessionId });
-    } else {
-      toolTokens.set(toolToken, { taskId, roleId: role.id, sessionId });
+    const sessionId = explicitSessionId ?? existingSession?.id;
+    if (!sessionId) {
+      throw new HttpError(409, 'session_not_initialized: 成员会话尚未初始化');
     }
+    // Always rotate to a fresh per-handle token and revoke any previous token for this member.
+    const previous = sessionToolTokenByKey.get(key);
+    if (previous) {
+      toolTokens.delete(previous);
+    }
+    const toolToken = randomBytes(24).toString('hex');
+    sessionToolTokenByKey.set(key, toolToken);
+    toolTokens.set(toolToken, { taskId, roleId: role.id, sessionId });
     return {
       daemonBaseUrl: boundBaseUrl,
       toolToken,
       mcpServer: resolveMcpServerCommand({ daemonBaseUrl: boundBaseUrl, toolToken }),
       adapter: new ControlledChannelToolAdapter({ daemonBaseUrl: boundBaseUrl, toolToken }),
     };
+  };
+
+  const revokeSpecificToolToken = (toolToken: string, taskId: string, roleId: string): void => {
+    toolTokens.delete(toolToken);
+    const key = `${taskId}:${roleId}`;
+    if (sessionToolTokenByKey.get(key) === toolToken) {
+      sessionToolTokenByKey.delete(key);
+    }
   };
 
   const revokeAgentToolToken = (taskId: string, roleId: string): void => {
@@ -812,7 +827,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return current;
     };
     const attemptingResume = Boolean(session.externalSessionId);
-    const channelTools = issueAgentToolContext(taskId, role.id);
+    const channelTools = issueAgentToolContext(taskId, role.id, session.id);
     let handleStarted = false;
     let handle: LiveAgentHandle;
     try {
@@ -923,6 +938,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }, channelTools);
       handleStarted = true;
     } catch (err) {
+      revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
       if (attemptingResume) {
         const safeReason = formatSessionRecoveryError(err);
         updateSession((current) => {
@@ -943,6 +959,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
 
     const wrappedHandle: LiveAgentHandle = {
+      channelToolsMode: handle.channelToolsMode ?? 'none',
       interrupt: handle.interrupt?.bind(handle),
       steer: handle.steer?.bind(handle),
       setModelConfig: handle.setModelConfig?.bind(handle),
@@ -951,7 +968,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         activeStreamingMsgId = null;
         return handle.sendTurn(prompt);
       },
-      stop: () => handle.stop(),
+      stop: () => {
+        revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+        handle.stop();
+      },
     };
 
     liveHandles.set(key, wrappedHandle);
@@ -979,6 +999,31 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (failed) broadcast(failed.event);
             continue;
+          }
+
+          // Enforce user pause or disable on queued auto-handoffs that have not started yet.
+          // Quota auto-pause (pauseSource === 'quota') preserves the last legal queued delivery,
+          // and human / manual_trigger deliveries always proceed normally.
+          if (delivery.origin === 'auto_handoff') {
+            const collab = normalizeTaskCollaboration(task.collaboration);
+            const blockedByUserControl =
+              !collab.autoHandoffEnabled || (collab.paused && collab.pauseSource === 'user');
+            if (blockedByUserControl) {
+              const reasonDetail = !collab.autoHandoffEnabled
+                ? '自动协作已关闭，已阻止尚未开始的自动交接，可手动投递'
+                : '自动协作已由用户暂停，已阻止尚未开始的自动交接，可手动投递';
+              const blocked = store.updateDelivery(delivery.id, (d) => {
+                d.status = 'recorded';
+                d.statusDetail = reasonDetail;
+              });
+              if (blocked) broadcast(blocked.event);
+              if (collab.autoHandoffCount > 0) {
+                collab.autoHandoffCount -= 1;
+                task.collaboration = collab;
+                broadcast(store.upsertTask(task));
+              }
+              continue;
+            }
           }
 
           const startupId = 'starting-' + randomUUID();
@@ -1045,6 +1090,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               messageContent: sourceMsg.content,
               quotes: sourceMsg.quotes,
               isSteer: false,
+              channelToolsMode: handle.channelToolsMode ?? 'none',
             });
 
             const replyText = await handle.sendTurn(prompt);
@@ -1170,6 +1216,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
           const taskSessions = store.getTaskSessions(grant.taskId);
           const sessionByRole = new Map(taskSessions.map((s) => [s.roleId, s]));
+          const activeSession = sessionByRole.get(callerRole.id);
+          if (!activeSession || activeSession.id !== grant.sessionId) {
+            sendJson(res, 401, { error: 'unauthorized_tool_token: 会话凭证已过期或与当前成员会话不匹配' });
+            return;
+          }
           const participantByRole = new Map(
             task.participants.filter((p) => p.type === 'agent_role').map((p) => [p.id, p]),
           );
@@ -1454,6 +1505,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   taskId: task.id,
                   roleId: role.id,
                   roleName: role.name,
+                  origin: 'auto_handoff',
                   status: 'recorded',
                   requestedMode: 'queue',
                   statusDetail: '自动协作未开启，已保留消息，需人工触发投递',
@@ -1471,6 +1523,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   taskId: task.id,
                   roleId: role.id,
                   roleName: role.name,
+                  origin: 'auto_handoff',
                   status: 'recorded',
                   requestedMode: 'queue',
                   statusDetail: currentCollab.pauseReason
@@ -1482,6 +1535,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               } else if (currentCollab.autoHandoffCount >= currentCollab.maxAutoHandoffs) {
                 reason = 'auto_handoff_quota_exceeded';
                 currentCollab.paused = true;
+                currentCollab.pauseSource = 'quota';
                 currentCollab.pauseReason = `已达到自动交接次数上限（${currentCollab.autoHandoffCount}/${currentCollab.maxAutoHandoffs}）`;
                 latestTask.collaboration = currentCollab;
                 broadcast(store.upsertTask(latestTask));
@@ -1492,6 +1546,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   taskId: task.id,
                   roleId: role.id,
                   roleName: role.name,
+                  origin: 'auto_handoff',
                   status: 'recorded',
                   requestedMode: 'queue',
                   statusDetail: '已达自动交接上限，已暂停并等待人工触发',
@@ -1511,6 +1566,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                       taskId: task.id,
                       roleId: role.id,
                       roleName: role.name,
+                      origin: 'auto_handoff',
                       status: 'queued',
                       requestedMode: 'queue',
                       statusDetail: currentRun
@@ -1528,6 +1584,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                     taskId: task.id,
                     roleId: role.id,
                     roleName: role.name,
+                    origin: 'auto_handoff',
                     status: 'recorded',
                     requestedMode: 'queue',
                     statusDetail: '超出剩余自动交接额度，已保留消息，需人工触发',
@@ -1539,6 +1596,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 currentCollab.autoHandoffCount += wakeCount;
                 if (currentCollab.autoHandoffCount >= currentCollab.maxAutoHandoffs) {
                   currentCollab.paused = true;
+                  currentCollab.pauseSource = 'quota';
                   currentCollab.pauseReason = `已达到自动交接次数上限（${currentCollab.autoHandoffCount}/${currentCollab.maxAutoHandoffs}）`;
                   hitQuotaLimitNow = true;
                 }
@@ -2273,16 +2331,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           collab.paused = body.paused;
           if (body.paused) {
+            collab.pauseSource = 'user';
             collab.pauseReason = body.pauseReason?.trim() || '已由用户暂停';
           } else {
+            collab.pauseSource = undefined;
             collab.pauseReason = undefined;
           }
         } else if (
           (body.resetCount || body.maxAutoHandoffs !== undefined) &&
           collab.autoHandoffCount < collab.maxAutoHandoffs &&
-          collab.pauseReason?.includes('上限')
+          (collab.pauseSource === 'quota' || collab.pauseReason?.includes('上限'))
         ) {
           collab.paused = false;
+          collab.pauseSource = undefined;
           collab.pauseReason = undefined;
         }
 
@@ -2624,6 +2685,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 taskId,
                 roleId: singleRole.id,
                 roleName: singleRole.name,
+                origin: 'human',
                 status: 'delivering',
                 requestedMode,
                 deliveryMethod: 'steer',
@@ -2741,6 +2803,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               taskId,
               roleId: role.id,
               roleName: role.name,
+              origin: 'human',
               status: 'queued',
               requestedMode,
               statusDetail,
@@ -2859,6 +2922,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           const updated = store.updateDelivery(
             deliveryId,
             (d) => {
+              d.origin = 'manual_trigger';
               d.status = 'queued';
               d.turnId = undefined;
               d.responseMessageId = undefined;

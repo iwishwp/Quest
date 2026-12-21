@@ -131,6 +131,7 @@ export interface TaskCollaborationConfig {
   maxAutoHandoffs: number;
   autoHandoffCount: number;
   paused: boolean;
+  pauseSource?: 'user' | 'quota';
   pauseReason?: string;
 }
 
@@ -223,6 +224,7 @@ export interface ChannelMessageDelivery {
   taskId: string;
   roleId: string;
   roleName: string;
+  origin?: 'human' | 'auto_handoff' | 'manual_trigger';
   status: ChannelDeliveryStatus;
   requestedMode?: ChannelDeliveryMode;
   deliveryMethod?: ChannelDeliveryMethod;

@@ -93,7 +93,8 @@ export class QuestStore {
       CREATE TABLE IF NOT EXISTS idempotency (
         client_msg_id TEXT PRIMARY KEY,
         response_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        request_fingerprint TEXT
       );
       CREATE TABLE IF NOT EXISTS message_deliveries (
         id TEXT PRIMARY KEY,
@@ -113,6 +114,11 @@ export class QuestStore {
       CREATE INDEX IF NOT EXISTS idx_deliveries_task_status ON message_deliveries(task_id, status, seq_order);
       CREATE INDEX IF NOT EXISTS idx_deliveries_message ON message_deliveries(message_id);
     `);
+
+    const idemCols = this.db.prepare('PRAGMA table_info(idempotency)').all() as Array<{ name: string }>;
+    if (!idemCols.some((c) => c.name === 'request_fingerprint')) {
+      this.db.exec('ALTER TABLE idempotency ADD COLUMN request_fingerprint TEXT;');
+    }
   }
 
   private getSchemaVersion(): number {
@@ -593,10 +599,23 @@ export class QuestStore {
     return row ? (JSON.parse(row.response_json) as T) : null;
   }
 
-  saveIdempotent(clientMsgId: string, response: unknown): void {
+  getIdempotentEntry<T>(clientMsgId: string): { response: T; fingerprint?: string } | null {
+    const row = this.db
+      .prepare('SELECT response_json, request_fingerprint FROM idempotency WHERE client_msg_id = ?')
+      .get(clientMsgId) as { response_json: string; request_fingerprint: string | null } | undefined;
+    if (!row) return null;
+    return {
+      response: JSON.parse(row.response_json) as T,
+      ...(row.request_fingerprint ? { fingerprint: row.request_fingerprint } : {}),
+    };
+  }
+
+  saveIdempotent(clientMsgId: string, response: unknown, requestFingerprint?: string): void {
     this.db
-      .prepare('INSERT OR REPLACE INTO idempotency (client_msg_id, response_json, created_at) VALUES (?, ?, ?)')
-      .run(clientMsgId, JSON.stringify(response), Date.now());
+      .prepare(
+        'INSERT OR REPLACE INTO idempotency (client_msg_id, response_json, created_at, request_fingerprint) VALUES (?, ?, ?, ?)',
+      )
+      .run(clientMsgId, JSON.stringify(response), Date.now(), requestFingerprint ?? null);
   }
 
   getRoles(): AgentRole[] {

@@ -550,3 +550,218 @@ test('M3.2: Daemon restart reconciles delivering/queued into pending_reconcile w
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('M3.2 review B1: scoped idempotency rejects cross-task, cross-op, semantic mismatch, and legacy conflicts while preserving legitimate retries', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  let releaseSteer: (() => void) | null = null;
+  let releaseTurn: (() => void) | null = null;
+  let steerCalls = 0;
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start(_t, _r, cb) {
+          cb.onExternalSessionId('ext-b1');
+          cb.onStatus('idle');
+          return {
+            isAlive: () => true,
+            async sendTurn() {
+              cb.onStatus('working', 'running', 'turn-b1');
+              await new Promise<void>((resolve) => {
+                releaseTurn = resolve;
+              });
+              cb.onStatus('idle');
+              return 'done';
+            },
+            async steer() {
+              steerCalls += 1;
+              await new Promise<void>((resolve) => {
+                releaseSteer = resolve;
+              });
+            },
+            stop() {},
+          };
+        },
+      },
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const taskA = await client.createTask({
+      title: 'B1 Task A',
+      description: 'A',
+      members: [{ roleId: 'role-codex' }],
+    });
+    const taskB = await client.createTask({
+      title: 'B1 Task B',
+      description: 'B',
+      members: [{ roleId: 'role-codex' }],
+    });
+
+    // 1. Cross-task reuse of clientMsgId MUST fail 409 and never return Task A's message
+    const noteA = await client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-b1-note',
+      content: 'TASK_A_SECRET_NOTE',
+      targetRoleIds: [],
+    });
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskB.id, {
+          clientMsgId: 'idem-b1-note',
+          content: 'TASK_B_OTHER_NOTE',
+          targetRoleIds: [],
+        }),
+      /409.*idempotency_conflict/,
+    );
+    // Same task, different content or different recipients -> 409
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskA.id, {
+          clientMsgId: 'idem-b1-note',
+          content: 'MODIFIED_CONTENT',
+          targetRoleIds: [],
+        }),
+      /409.*idempotency_conflict/,
+    );
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskA.id, {
+          clientMsgId: 'idem-b1-note',
+          content: 'TASK_A_SECRET_NOTE',
+          targetRoleIds: ['role-codex'],
+        }),
+      /409.*idempotency_conflict/,
+    );
+    // Legitimate identical retry succeeds (200) and returns original message
+    const retryNoteA = await client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-b1-note',
+      content: 'TASK_A_SECRET_NOTE',
+      targetRoleIds: [],
+    });
+    assert.equal(retryNoteA.id, noteA.id);
+    assert.equal(retryNoteA.taskId, taskA.id);
+
+    // 2. Legacy pre-M3.2 idempotency row without request_fingerprint: compatible retry ok, cross-task/different content -> 409
+    const legacyMsg = {
+      id: 'msg-legacy-idem',
+      taskId: taskA.id,
+      channelId: `ch-${taskA.id}`,
+      authorId: 'human',
+      authorName: '你',
+      kind: 'user' as const,
+      content: 'LEGACY_CONTENT',
+      createdAt: Date.now(),
+    };
+    store.appendMessage(legacyMsg);
+    store.saveIdempotent('idem-legacy-row', legacyMsg); // no fingerprint
+
+    const legacyRetryOk = await client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-legacy-row',
+      content: 'LEGACY_CONTENT',
+      targetRoleIds: [],
+    });
+    assert.equal(legacyRetryOk.id, 'msg-legacy-idem');
+
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskB.id, {
+          clientMsgId: 'idem-legacy-row',
+          content: 'LEGACY_CONTENT',
+          targetRoleIds: [],
+        }),
+      /409.*idempotency_conflict/,
+    );
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskA.id, {
+          clientMsgId: 'idem-legacy-row',
+          content: 'DIFFERENT_CONTENT',
+          targetRoleIds: [],
+        }),
+      /409.*idempotency_conflict/,
+    );
+
+    // 3. In-flight concurrency dedup vs conflict + cross-op reuse (send vs reconcile)
+    await client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-b1-turn',
+      content: 'hold turn',
+      targetRoleIds: ['role-codex'],
+    });
+    await waitFor(() => Boolean(releaseTurn));
+
+    // Start an in-flight steer
+    const p1 = client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-b1-inflight',
+      content: 'STEER_SAME',
+      targetRoleIds: ['role-codex'],
+    });
+    await waitFor(() => Boolean(releaseSteer));
+
+    // Concurrent identical retry deduplicates; concurrent conflicting task/content fails 409 immediately
+    const pSame = client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-b1-inflight',
+      content: 'STEER_SAME',
+      targetRoleIds: ['role-codex'],
+    });
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskB.id, {
+          clientMsgId: 'idem-b1-inflight',
+          content: 'STEER_OTHER',
+          targetRoleIds: [],
+        }),
+      /409.*idempotency_conflict/,
+    );
+
+    releaseSteer!();
+    const [m1, mSame] = await Promise.all([p1, pSame]);
+    assert.equal(m1.id, mSame.id);
+    assert.equal(steerCalls, 1);
+
+    // Cross-op reuse: using send's clientMsgId on reconcile MUST fail 409
+    const queuedMsg = await client.sendMessage(taskA.id, {
+      clientMsgId: 'idem-b1-q',
+      content: 'queued item',
+      targetRoleIds: ['role-codex'],
+      deliveryMode: 'queue',
+    });
+    const dlvId = queuedMsg.deliveries![0].id;
+    await assert.rejects(
+      () =>
+        client.reconcileDelivery(taskA.id, dlvId, {
+          clientMsgId: 'idem-b1-note',
+          action: 'cancel',
+        }),
+      /409.*idempotency_conflict/,
+    );
+    // Reconcile once with its own clientMsgId, then reuse with different action -> 409, same action -> 200
+    const cancelled = await client.reconcileDelivery(taskA.id, dlvId, {
+      clientMsgId: 'idem-b1-reconcile',
+      action: 'cancel',
+    });
+    assert.equal(cancelled.deliveries?.[0].status, 'failed');
+    await assert.rejects(
+      () =>
+        client.reconcileDelivery(taskA.id, dlvId, {
+          clientMsgId: 'idem-b1-reconcile',
+          action: 'retry',
+        }),
+      /409.*idempotency_conflict/,
+    );
+    const retryCancel = await client.reconcileDelivery(taskA.id, dlvId, {
+      clientMsgId: 'idem-b1-reconcile',
+      action: 'cancel',
+    });
+    assert.equal(retryCancel.id, cancelled.id);
+
+    releaseTurn!();
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

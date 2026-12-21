@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -134,6 +134,27 @@ function formatModelDiscoveryError(err: unknown): string {
   return 'MODEL_DISCOVERY_FAILED: 获取模型列表失败，请重试或在终端检查 CLI 状态';
 }
 
+function computeIdempotencyFingerprint(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function isLegacyMessageCompatible(
+  cached: unknown,
+  expected: { op: 'send_message' | 'reconcile_delivery'; taskId: string; content?: string; deliveryId?: string },
+): cached is ChannelMessage {
+  if (!cached || typeof cached !== 'object') return false;
+  const candidate = cached as Partial<ChannelMessage>;
+  if (typeof candidate.id !== 'string' || typeof candidate.taskId !== 'string') return false;
+  if (candidate.taskId !== expected.taskId) return false;
+  if (expected.op === 'send_message') {
+    return candidate.kind === 'user' && candidate.content === expected.content;
+  }
+  if (expected.op === 'reconcile_delivery') {
+    return Array.isArray(candidate.deliveries) && candidate.deliveries.some((d) => d.id === expected.deliveryId);
+  }
+  return false;
+}
+
 class HttpError extends Error {
   constructor(
     readonly status: number,
@@ -238,7 +259,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   >();
   const drainingTasks = new Set<string>();
-  const inFlightIdempotency = new Map<string, Promise<ChannelMessage>>();
+  const inFlightIdempotency = new Map<string, { fingerprint: string; promise: Promise<ChannelMessage> }>();
 
   for (const session of store.getSessions()) {
     if (session.activeTurnId || session.status === 'working') {
@@ -1558,19 +1579,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 404, { error: 'task_not_found' });
           return;
         }
-        const cached = store.getIdempotent<ChannelMessage>(body.clientMsgId);
-        if (cached) {
-          const latest = store.getMessage(cached.id) ?? cached;
-          sendJson(res, 200, latest);
-          return;
-        }
-        const inflight = inFlightIdempotency.get(body.clientMsgId);
-        if (inflight) {
-          const resolved = await inflight;
-          const latest = store.getMessage(resolved.id) ?? resolved;
-          sendJson(res, 200, latest);
-          return;
-        }
 
         // Resolve structured recipients (M3.2) with backward compatibility for legacy targetRoleId.
         // Empty targetRoleIds (or omitting both targetRoleIds and targetRoleId) = record-only note, never wakes any agent.
@@ -1605,6 +1613,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
         // Resolve & validate same-task quoted messages (strict Task isolation)
         const quotes: ChannelMessageQuote[] = [];
+        const normalizedQuoteIds: string[] = [];
         if (body.quoteMessageIds !== undefined) {
           if (!Array.isArray(body.quoteMessageIds)) {
             sendJson(res, 400, { error: 'quoteMessageIds must be an array of message IDs' });
@@ -1621,6 +1630,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               sendJson(res, 400, { error: 'invalid_quote_message: 引用消息不存在或不属于当前任务' });
               return;
             }
+            normalizedQuoteIds.push(qId);
             quotes.push({
               messageId: quotedMsg.id,
               authorId: quotedMsg.authorId,
@@ -1639,6 +1649,52 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
+        const trimmedContent = body.content.trim();
+        const requestFingerprint = computeIdempotencyFingerprint({
+          op: 'task.send_message',
+          taskId,
+          content: trimmedContent,
+          targetRoleIds: recipientRoles.map((r) => r.id),
+          quoteMessageIds: normalizedQuoteIds,
+          deliveryMode: requestedMode,
+          steerTurnId: body.steerTurnId?.trim() || null,
+          model: body.model?.trim() || null,
+          reasoningEffort: body.reasoningEffort?.trim() || null,
+        });
+
+        const cachedEntry = store.getIdempotentEntry<ChannelMessage>(body.clientMsgId);
+        if (cachedEntry) {
+          const matches = cachedEntry.fingerprint
+            ? cachedEntry.fingerprint === requestFingerprint
+            : isLegacyMessageCompatible(cachedEntry.response, {
+                op: 'send_message',
+                taskId,
+                content: trimmedContent,
+              });
+          if (!matches) {
+            sendJson(res, 409, {
+              error: 'idempotency_conflict: clientMsgId 已被其他任务、操作或不同请求内容占用',
+            });
+            return;
+          }
+          const latest = store.getMessage(cachedEntry.response.id) ?? cachedEntry.response;
+          sendJson(res, 200, latest);
+          return;
+        }
+        const inflight = inFlightIdempotency.get(body.clientMsgId);
+        if (inflight) {
+          if (inflight.fingerprint !== requestFingerprint) {
+            sendJson(res, 409, {
+              error: 'idempotency_conflict: clientMsgId 正在被其他任务、操作或不同请求使用',
+            });
+            return;
+          }
+          const resolved = await inflight.promise;
+          const latest = store.getMessage(resolved.id) ?? resolved;
+          sendJson(res, 200, latest);
+          return;
+        }
+
         if (recipientRoles.length === 0) {
           if (body.steerTurnId || body.deliveryMode === 'steer') {
             sendJson(res, 400, { error: 'steer_requires_recipient: 追加指令必须指定收件人' });
@@ -1652,14 +1708,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             authorId: 'human',
             authorName: '你',
             kind: 'user',
-            content: body.content.trim(),
+            content: trimmedContent,
             targetRoleIds: [],
             ...(quotes.length > 0 ? { quotes } : {}),
             deliveries: [],
             createdAt: Date.now(),
           };
           broadcast(store.appendMessageWithDeliveries(noteMsg));
-          store.saveIdempotent(body.clientMsgId, noteMsg);
+          store.saveIdempotent(body.clientMsgId, noteMsg, requestFingerprint);
           sendJson(res, 201, noteMsg);
           return;
         }
@@ -1764,7 +1820,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   createdAt: now,
                 };
                 broadcast(store.appendMessageWithDeliveries(steeredMsg));
-                store.saveIdempotent(body.clientMsgId, steeredMsg);
+                store.saveIdempotent(body.clientMsgId, steeredMsg, requestFingerprint);
                 return steeredMsg;
               } catch (err) {
                 if (requestedMode === 'steer' || body.steerTurnId) {
@@ -1826,7 +1882,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           };
 
           broadcast(store.appendMessageWithDeliveries(userMsg));
-          store.saveIdempotent(body.clientMsgId, userMsg);
+          store.saveIdempotent(body.clientMsgId, userMsg, requestFingerprint);
 
           if (task.status === 'todo') {
             task.status = 'in_progress';
@@ -1837,7 +1893,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return userMsg;
         })();
 
-        inFlightIdempotency.set(body.clientMsgId, processMessagePromise);
+        inFlightIdempotency.set(body.clientMsgId, {
+          fingerprint: requestFingerprint,
+          promise: processMessagePromise,
+        });
         try {
           const userMsg = await processMessagePromise;
           sendJson(res, 201, userMsg);
@@ -1862,9 +1921,42 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'invalid_reconcile_action' });
           return;
         }
-        const cached = store.getIdempotent<ChannelMessage>(body.clientMsgId);
-        if (cached) {
-          const latest = store.getMessage(cached.id) ?? cached;
+        const reconcileFingerprint = computeIdempotencyFingerprint({
+          op: 'delivery.reconcile',
+          taskId,
+          deliveryId,
+          action: body.action,
+          note: body.note?.trim() || '',
+        });
+        const cachedEntry = store.getIdempotentEntry<ChannelMessage>(body.clientMsgId);
+        if (cachedEntry) {
+          const matches = cachedEntry.fingerprint
+            ? cachedEntry.fingerprint === reconcileFingerprint
+            : isLegacyMessageCompatible(cachedEntry.response, {
+                op: 'reconcile_delivery',
+                taskId,
+                deliveryId,
+              });
+          if (!matches) {
+            sendJson(res, 409, {
+              error: 'idempotency_conflict: clientMsgId 已被其他任务、操作或不同请求内容占用',
+            });
+            return;
+          }
+          const latest = store.getMessage(cachedEntry.response.id) ?? cachedEntry.response;
+          sendJson(res, 200, latest);
+          return;
+        }
+        const inflight = inFlightIdempotency.get(body.clientMsgId);
+        if (inflight) {
+          if (inflight.fingerprint !== reconcileFingerprint) {
+            sendJson(res, 409, {
+              error: 'idempotency_conflict: clientMsgId 正在被其他任务、操作或不同请求使用',
+            });
+            return;
+          }
+          const resolved = await inflight.promise;
+          const latest = store.getMessage(resolved.id) ?? resolved;
           sendJson(res, 200, latest);
           return;
         }
@@ -1894,7 +1986,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             return;
           }
           broadcast(updated.event);
-          store.saveIdempotent(body.clientMsgId, updated.message);
+          store.saveIdempotent(body.clientMsgId, updated.message, reconcileFingerprint);
           drainTaskQueue(taskId);
           sendJson(res, 200, updated.message);
           return;
@@ -1915,7 +2007,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             return;
           }
           broadcast(updated.event);
-          store.saveIdempotent(body.clientMsgId, updated.message);
+          store.saveIdempotent(body.clientMsgId, updated.message, reconcileFingerprint);
           sendJson(res, 200, updated.message);
           return;
         }
@@ -1934,7 +2026,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         broadcast(updated.event);
-        store.saveIdempotent(body.clientMsgId, updated.message);
+        store.saveIdempotent(body.clientMsgId, updated.message, reconcileFingerprint);
         sendJson(res, 200, updated.message);
         return;
       }

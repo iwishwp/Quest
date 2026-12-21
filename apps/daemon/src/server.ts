@@ -248,17 +248,7 @@ function formatSessionRecoveryError(err: unknown): string {
 }
 
 function isDefiniteSteerNotDeliveredError(err: unknown): boolean {
-  if (err instanceof SteerNotDispatchedError) return true;
-  if (
-    err &&
-    typeof err === 'object' &&
-    'code' in err &&
-    (err as { code?: unknown }).code === 'STEER_NOT_DISPATCHED'
-  ) {
-    return true;
-  }
-  const raw = (err instanceof Error ? err.message : String(err)).trim();
-  return raw === '回合已结束' || raw === 'no_active_turn';
+  return err instanceof SteerNotDispatchedError;
 }
 
 function formatExecutionError(err: unknown, context: 'turn' | 'steer' = 'turn'): string {

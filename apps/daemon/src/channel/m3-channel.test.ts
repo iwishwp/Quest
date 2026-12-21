@@ -6,6 +6,7 @@ import test from 'node:test';
 import { QuestClient } from '@quest/client';
 import type { QuestEvent } from '@quest/protocol';
 import WebSocket from 'ws';
+import { SteerNotDispatchedError } from '../runtime/types.js';
 import { startDaemonServer } from '../server.js';
 import { QuestStore } from '../store.js';
 
@@ -826,7 +827,7 @@ test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reco
 
   const log: Array<[string, string]> = [];
   let releaseTurn: (() => void) | null = null;
-  let steerMode: 'timeout' | 'ended' | 'hang' | 'secret_err' = 'timeout';
+  let steerMode: 'timeout' | 'ended' | 'plain_ended' | 'plain_no_active' | 'duck_typed' | 'hang' | 'secret_err' = 'timeout';
   let releaseHungSteer: (() => void) | null = null;
 
   const makeRuntime = () => ({
@@ -857,7 +858,10 @@ test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reco
         async steer(_turnId: string, prompt: string) {
           log.push(['steer', prompt]);
           if (steerMode === 'timeout') throw new Error('Response timed out: unsupported acknowledgement format');
-          if (steerMode === 'ended') throw new Error('回合已结束');
+          if (steerMode === 'ended') throw new SteerNotDispatchedError('回合已结束');
+          if (steerMode === 'plain_ended') throw new Error('回合已结束');
+          if (steerMode === 'plain_no_active') throw new Error('no_active_turn');
+          if (steerMode === 'duck_typed') throw Object.assign(new Error('回合已结束'), { code: 'STEER_NOT_DISPATCHED' });
           if (steerMode === 'secret_err') throw new Error('PRIVATE_STEER_SECRET_456 not supported in unknown state');
           if (steerMode === 'hang') {
             await new Promise<void>((resolve) => {
@@ -916,7 +920,32 @@ test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reco
     assert.equal(explicitSecretMsg.deliveries?.[0].status, 'pending_reconcile');
     assert.doesNotMatch(JSON.stringify(explicitSecretMsg), /PRIVATE_STEER_SECRET_456/);
 
-    // 4. B2: Definite turn-ended error in auto mode -> safely falls back to queued -> runs once after turn finishes
+    // 3b. B2: Plain errors with identical text ("回合已结束" / "no_active_turn") or duck-typed objects MUST NOT auto-queue!
+    steerMode = 'plain_ended';
+    const plainEndedMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-b2-plain-ended',
+      content: 'REPEAT_MARK_PLAIN_ENDED',
+      targetRoleIds: ['role-codex'],
+    });
+    assert.equal(plainEndedMsg.deliveries?.[0].status, 'pending_reconcile');
+
+    steerMode = 'plain_no_active';
+    const plainNoActiveMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-b2-plain-no-active',
+      content: 'REPEAT_MARK_PLAIN_NO_ACTIVE',
+      targetRoleIds: ['role-codex'],
+    });
+    assert.equal(plainNoActiveMsg.deliveries?.[0].status, 'pending_reconcile');
+
+    steerMode = 'duck_typed';
+    const duckTypedMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-b2-duck-typed',
+      content: 'REPEAT_MARK_DUCK_TYPED',
+      targetRoleIds: ['role-codex'],
+    });
+    assert.equal(duckTypedMsg.deliveries?.[0].status, 'pending_reconcile');
+
+    // 4. B2: Controlled local SteerNotDispatchedError in auto mode -> safely falls back to queued -> runs once after turn finishes
     steerMode = 'ended';
     const endedFallbackMsg = await client.sendMessage(task.id, {
       clientMsgId: 'idem-b2-ended-fallback',
@@ -939,6 +968,21 @@ test('M3.2 review B2 & M2: persist-before-steer, ambiguous steer -> pending_reco
       log.filter((x) => x[1].includes('REPEAT_MARK_EXPLICIT')).map((x) => x[0]),
       ['steer'],
       'ambiguous explicit steer must never replay via sendTurn',
+    );
+    assert.deepEqual(
+      log.filter((x) => x[1].includes('REPEAT_MARK_PLAIN_ENDED')).map((x) => x[0]),
+      ['steer'],
+      'plain Error("回合已结束") must never replay via sendTurn',
+    );
+    assert.deepEqual(
+      log.filter((x) => x[1].includes('REPEAT_MARK_PLAIN_NO_ACTIVE')).map((x) => x[0]),
+      ['steer'],
+      'plain Error("no_active_turn") must never replay via sendTurn',
+    );
+    assert.deepEqual(
+      log.filter((x) => x[1].includes('REPEAT_MARK_DUCK_TYPED')).map((x) => x[0]),
+      ['steer'],
+      'duck-typed error object must never replay via sendTurn',
     );
     assert.deepEqual(
       log.filter((x) => x[1].includes('ENDED_FALLBACK_OK')).map((x) => x[0]),
@@ -1221,6 +1265,98 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE_SAMPLE_123/);
     assert.doesNotMatch(JSON.stringify(events), /PRIVATE_SAMPLE_123/);
     assert.doesNotMatch(JSON.stringify(msg), /PRIVATE_SAMPLE_123/);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('M3.2 review B2 wire: real CodexRuntime + fake stdio subprocess returning RPC no_active_turn on turn/steer enters pending_reconcile with zero second wire send', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-b2-wire-'));
+  const wireLogFile = path.join(tmpRoot, 'wire.log');
+  const fakeCodexScript = path.join(tmpRoot, 'fake-codex-wire.mjs');
+  fs.writeFileSync(
+    fakeCodexScript,
+    `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+let turn = 0;
+const send = (m) => console.log(JSON.stringify(m));
+const endTurn = () =>
+  send({ method: 'turn/completed', params: { threadId: 't-wire', turn: { id: String(turn), status: 'completed' } } });
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method, params } = JSON.parse(line);
+  if (params?.input?.[0]?.text?.includes('UNIQUE_WIRE_STEER_MARK')) {
+    fs.appendFileSync(${JSON.stringify(wireLogFile)}, method + '\\n');
+  }
+  if (method === 'initialize') {
+    send({ id, result: {} });
+  } else if (method === 'thread/start') {
+    send({ id, result: { thread: { id: 't-wire' } } });
+  } else if (method === 'turn/start') {
+    turn += 1;
+    send({ id, result: { turn: { id: String(turn) } } });
+    send({ method: 'turn/started', params: { threadId: 't-wire', turn: { id: String(turn) } } });
+    if (turn > 1) endTurn();
+  } else if (method === 'turn/steer') {
+    send({ id, error: { code: -32603, message: 'no_active_turn' } });
+    endTurn();
+  }
+});
+`,
+  );
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  store.upsertRole({
+    ...store.getRole('role-codex')!,
+    command: process.execPath,
+    args: [fakeCodexScript],
+  });
+
+  // Use the real CodexRuntime (do NOT override runtimes.codex)
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const task = await client.createTask({
+      title: 'B2 Real Codex Wire Test',
+      description: 'Verify RPC no_active_turn after turn/steer never sends turn/start',
+      roleId: 'role-codex',
+      cwd: tmpRoot,
+    });
+
+    await client.sendMessage(task.id, {
+      content: 'start first turn',
+      targetRoleIds: ['role-codex'],
+    });
+    await waitFor(() => store.getTaskSessions(task.id)[0]?.activeTurnId === '1');
+
+    const steered = await client.sendMessage(task.id, {
+      content: 'UNIQUE_WIRE_STEER_MARK',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 250));
+
+    const wireMethods = fs
+      .readFileSync(wireLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+    assert.deepEqual(
+      wireMethods,
+      ['turn/steer'],
+      'RPC error after turn/steer must never send a second turn/start on the wire',
+    );
+    assert.equal(store.getMessage(steered.id)?.deliveries?.[0].status, 'pending_reconcile');
   } finally {
     await daemon.close();
     store.close();

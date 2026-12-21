@@ -301,7 +301,7 @@ test('Codex AgentSession lifecycle: interrupt, idle handle recovery, startup fai
           turnText = '';
           currentTurnId = `turn-${startCount}`;
           callbacks.onStatus('working', 'Codex 执行中', currentTurnId);
-          if (prompt === 'long-task') {
+          if (prompt.includes('long-task')) {
             turnText = 'partial-output';
             callbacks.onDelta(turnText);
             return await new Promise<string>((resolve) => {
@@ -503,7 +503,9 @@ test('Role model catalog, task creation with model/effort, and live session-conf
     await client.sendMessage(taskA.id, { content: 'turn1', targetRoleId: 'role-codex' });
     await new Promise((r) => setTimeout(r, 40));
     assert.ok(
-      store.getTaskMessages(taskA.id).some((m) => m.kind === 'agent' && m.content === 'turn1 [gpt-6.3-astra/high]'),
+      store.getTaskMessages(taskA.id).some(
+        (m) => m.kind === 'agent' && m.content.includes('turn1') && m.content.endsWith('[gpt-6.3-astra/high]'),
+      ),
     );
 
     // 3. Switch model & reasoningEffort in Task A live via PATCH session-config
@@ -1377,11 +1379,11 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
       targetRoleId: 'role-codex',
     });
     let recoveredMsgs = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
-    for (let i = 0; i < 20 && !recoveredMsgs.some((m) => m.kind === 'agent' && m.content.includes('echo:重开后的第一条消息')); i++) {
+    for (let i = 0; i < 20 && !recoveredMsgs.some((m) => m.kind === 'agent' && m.content.includes('重开后的第一条消息')); i++) {
       await new Promise((r) => setTimeout(r, 25));
       recoveredMsgs = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
     }
-    assert.ok(recoveredMsgs.some((m) => m.kind === 'agent' && m.content.includes('echo:重开后的第一条消息')));
+    assert.ok(recoveredMsgs.some((m) => m.kind === 'agent' && m.content.includes('重开后的第一条消息')));
     assert.ok(recoveredMsgs.some((m) => m.kind === 'user' && m.content === '尝试恢复上下文'));
   } finally {
     await daemon.close();
@@ -1445,7 +1447,7 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
         isAlive: () => true,
         async sendTurn(prompt: string) {
           cb.onStatus('working', 'running');
-          if (prompt === 'HOLD_TURN') {
+          if (prompt.includes('HOLD_TURN')) {
             await new Promise<void>((resolve) => {
               releaseCodexTurn = resolve;
             });
@@ -1512,19 +1514,17 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
       members: [{ roleId: 'role-agy-coder', responsibility: '开发' }],
     });
 
-    // B1: Start a long-running turn on Task A Codex -> second send on Task A (agy or codex) returns 409, Task B still runs!
+    // B1 (updated for M3.2): Start a long-running turn on Task A Codex -> second send on Task A queues serially (never runs in parallel!), explicit steer fails 409 when unsupported, Task B still runs!
     await client.sendMessage(taskA.id, { content: 'HOLD_TURN', targetRoleId: 'role-codex' });
     for (let i = 0; i < 30 && !releaseCodexTurn; i++) {
       await new Promise((r) => setTimeout(r, 15));
     }
     assert.ok(releaseCodexTurn, 'Codex turn should be active');
 
+    const queuedAgy = await client.sendMessage(taskA.id, { content: 'concurrent agy', targetRoleId: 'role-agy-coder' });
+    assert.equal(queuedAgy.deliveries?.[0]?.status, 'queued');
     await assert.rejects(
-      () => client.sendMessage(taskA.id, { content: 'concurrent agy', targetRoleId: 'role-agy-coder' }),
-      /409/,
-    );
-    await assert.rejects(
-      () => client.sendMessage(taskA.id, { content: 'duplicate codex', targetRoleId: 'role-codex' }),
+      () => client.sendMessage(taskA.id, { content: 'explicit steer unsupported', targetRoleId: 'role-codex', deliveryMode: 'steer' }),
       /409/,
     );
     assert.equal(agyTurnCount, 0, 'agy must not enter sendTurn while Task A Codex is running');
@@ -1542,19 +1542,16 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
     }
     assert.equal(agyTurnCount, 1, 'Task B should run independently of Task A');
 
-    // Release Task A Codex turn -> lock releases -> Task A agy can now run
+    // Release Task A Codex turn -> lock releases -> queued Task A agy automatically runs serially next!
     releaseCodexTurn!();
     releaseCodexTurn = null;
-    for (let i = 0; i < 30; i++) {
-      const msgs = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
-      if (msgs.some((m) => m.kind === 'agent' && m.content === 'codex:HOLD_TURN')) break;
+    for (let i = 0; i < 40 && agyTurnCount < 2; i++) {
       await new Promise((r) => setTimeout(r, 15));
     }
-    await client.sendMessage(taskA.id, { content: 'after release', targetRoleId: 'role-agy-coder' });
-    for (let i = 0; i < 30 && agyTurnCount < 2; i++) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    assert.equal(agyTurnCount, 2);
+    assert.equal(agyTurnCount, 2, 'queued Task A agy should run serially after Codex finishes');
+    const msgsAfterQueue = (await client.getSnapshot()).messagesByTask[taskA.id] ?? [];
+    assert.ok(msgsAfterQueue.some((m) => m.kind === 'agent' && m.content.includes('HOLD_TURN')));
+    assert.ok(msgsAfterQueue.some((m) => m.kind === 'agent' && m.content.includes('concurrent agy')));
 
     // B2: Non-member & unknown roles rejected across message / config / reopen; healthy session cannot reopen
     await assert.rejects(

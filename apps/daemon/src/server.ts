@@ -11,13 +11,17 @@ import type {
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
+  ChannelDeliveryMode,
   ChannelMessage,
+  ChannelMessageDelivery,
+  ChannelMessageQuote,
   CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
   PostReviewCommentInput,
   QuestEvent,
+  ReconcileDeliveryInput,
   ReopenSessionInput,
   ResolveApprovalInput,
   SaveGitLabConfigInput,
@@ -30,6 +34,7 @@ import type {
   UpdateTaskStatusInput,
 } from '@quest/protocol';
 import { ChannelBridgeRegistry } from './channel/bridge.js';
+import { buildDeliveryPrompt, buildQuoteExcerpt } from './channel/prompt.js';
 import { runCrossModelConsensus } from './consensus.js';
 import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
 import { GitLabCredentialStore } from './gitlab/credentials.js';
@@ -223,16 +228,27 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const activeTaskRun = new Map<
     string,
-    { roleId: string; roleName: string; runtimeKind: AgentRole['runtimeKind']; startupId: string; cancelled: boolean }
+    {
+      roleId: string;
+      roleName: string;
+      runtimeKind: AgentRole['runtimeKind'];
+      startupId: string;
+      deliveryId?: string;
+      cancelled: boolean;
+    }
   >();
+  const drainingTasks = new Set<string>();
+  const inFlightIdempotency = new Map<string, Promise<ChannelMessage>>();
+
   for (const session of store.getSessions()) {
-    if (session.runtimeKind === 'codex' && session.activeTurnId) {
+    if (session.activeTurnId || session.status === 'working') {
       session.activeTurnId = undefined;
       session.status = 'idle';
       session.statusDetail = '服务已重启';
       store.upsertSession(session);
     }
   }
+  store.reconcileInFlightOnStartup();
   const liveHandles = new Map<string, LiveAgentHandle>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const sockets = new Set<WebSocket>();
@@ -696,6 +712,177 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return { session, handle: wrappedHandle };
   };
 
+  const drainTaskQueue = (taskId: string): void => {
+    if (drainingTasks.has(taskId) || activeTaskRun.has(taskId)) return;
+    drainingTasks.add(taskId);
+
+    void (async () => {
+      try {
+        while (true) {
+          if (activeTaskRun.has(taskId)) break;
+          const delivery = store.getNextQueuedDelivery(taskId);
+          if (!delivery) break;
+
+          const task = store.getTask(taskId);
+          const sourceMsg = store.getMessage(delivery.messageId);
+          const targetRole = store.getRole(delivery.roleId);
+          if (!task || !sourceMsg || !targetRole) {
+            const failed = store.updateDelivery(delivery.id, (d) => {
+              d.status = 'failed';
+              d.statusDetail = '任务、消息或成员已不存在';
+            });
+            if (failed) broadcast(failed.event);
+            continue;
+          }
+
+          const startupId = 'starting-' + randomUUID();
+          const key = `${taskId}:${targetRole.id}`;
+          const isCodex = targetRole.runtimeKind === 'codex';
+          activeTaskRun.set(taskId, {
+            roleId: targetRole.id,
+            roleName: targetRole.name,
+            runtimeKind: targetRole.runtimeKind,
+            startupId,
+            deliveryId: delivery.id,
+            cancelled: false,
+          });
+
+          const deliveringUpdate = store.updateDelivery(delivery.id, (d) => {
+            d.status = 'delivering';
+            d.deliveryMethod = 'turn';
+            d.statusDetail = '正在投递给成员';
+          });
+          if (deliveringUpdate) broadcast(deliveringUpdate.event);
+
+          try {
+            const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
+            const role = store.getRole(session.roleId) ?? targetRole;
+            const run = activeTaskRun.get(taskId);
+            const cancelled = Boolean(run && run.startupId === startupId && run.cancelled);
+            if (cancelled) {
+              const latest = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? session;
+              latest.status = 'idle';
+              latest.activeTurnId = undefined;
+              latest.statusDetail = '已中断';
+              broadcast(store.upsertSession(latest));
+
+              const cancelAgentMsg: ChannelMessage = {
+                id: `msg-${randomUUID().slice(0, 8)}`,
+                taskId,
+                channelId: `ch-${taskId}`,
+                authorId: session.roleId,
+                authorName: role.name,
+                kind: 'agent',
+                content: '[已中断]',
+                createdAt: Date.now(),
+              };
+              broadcast(store.appendMessage(cancelAgentMsg));
+
+              const cancelDelivery = store.updateDelivery(delivery.id, (d) => {
+                d.status = 'failed';
+                d.statusDetail = '启动时已中断（未送达）';
+                d.responseMessageId = cancelAgentMsg.id;
+              });
+              if (cancelDelivery) broadcast(cancelDelivery.event);
+              continue;
+            }
+
+            const currentTask = store.getTask(taskId) ?? task;
+            const currentSessions = store.getTaskSessions(taskId);
+            const latestSession = currentSessions.find((s) => s.roleId === session.roleId) ?? session;
+            const { prompt, contextHash } = buildDeliveryPrompt({
+              task: currentTask,
+              recipientRole: role,
+              session: latestSession,
+              sessions: currentSessions,
+              roles: store.getRoles(),
+              messageContent: sourceMsg.content,
+              quotes: sourceMsg.quotes,
+              isSteer: false,
+            });
+
+            const replyText = await handle.sendTurn(prompt);
+
+            const afterSession = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? latestSession;
+            afterSession.contextInitialized = true;
+            afterSession.lastTaskContextHash = contextHash;
+            broadcast(store.upsertSession(afterSession));
+
+            const agentMsg: ChannelMessage = {
+              id: `msg-${randomUUID().slice(0, 8)}`,
+              taskId,
+              channelId: `ch-${taskId}`,
+              authorId: session.roleId,
+              authorName: role.name,
+              kind: 'agent',
+              content: replyText,
+              createdAt: Date.now(),
+            };
+            broadcast(store.appendMessage(agentMsg));
+
+            const completedUpdate = store.updateDelivery(delivery.id, (d) => {
+              d.status = 'delivered';
+              d.deliveryMethod = 'turn';
+              d.responseMessageId = agentMsg.id;
+              d.deliveredAt = Date.now();
+              d.statusDetail = replyText.includes('[已中断]') ? '已投递（回合已中断）' : '已投递';
+            });
+            if (completedUpdate) broadcast(completedUpdate.event);
+          } catch (err) {
+            if (isCodex || err instanceof SessionResumeError) {
+              liveHandles.get(key)?.stop();
+              liveHandles.delete(key);
+              const failed = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
+              if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
+                failed.activeTurnId = undefined;
+                failed.status = 'error';
+                failed.statusDetail =
+                  err instanceof SessionResumeError ? err.safeMessage : String(err);
+                broadcast(store.upsertSession(failed));
+              }
+            }
+            const safeReason =
+              err instanceof SessionResumeError
+                ? err.safeMessage
+                : err instanceof Error
+                  ? err.message
+                  : String(err);
+            const failedDelivery = store.updateDelivery(delivery.id, (d) => {
+              d.status = 'failed';
+              d.statusDetail = safeReason;
+            });
+            if (failedDelivery) broadcast(failedDelivery.event);
+
+            const content =
+              err instanceof SessionResumeError
+                ? `${targetRole.name} 原生会话恢复失败（Quest 频道历史已保留）：${err.safeMessage}。之前的消息未送达，可在面板选择「重试恢复」或「确认重开新会话」。`
+                : `Agent 执行失败：${err instanceof Error ? err.message : String(err)}`;
+            const errMsg: ChannelMessage = {
+              id: `msg-${randomUUID().slice(0, 8)}`,
+              taskId,
+              channelId: `ch-${taskId}`,
+              authorId: 'system',
+              authorName: 'Quest Daemon',
+              kind: 'system',
+              content,
+              createdAt: Date.now(),
+            };
+            broadcast(store.appendMessage(errMsg));
+          } finally {
+            if (activeTaskRun.get(taskId)?.startupId === startupId) {
+              activeTaskRun.delete(taskId);
+            }
+          }
+        }
+      } finally {
+        drainingTasks.delete(taskId);
+        if (!activeTaskRun.has(taskId) && store.getNextQueuedDelivery(taskId)) {
+          drainTaskQueue(taskId);
+        }
+      }
+    })();
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -1053,6 +1240,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         session.externalSessionId = undefined;
         session.recoveryError = undefined;
         session.activeTurnId = undefined;
+        session.contextInitialized = undefined;
+        session.lastTaskContextHash = undefined;
         session.status = 'idle';
         session.statusDetail = '已重开新会话';
         broadcast(store.upsertSession(session));
@@ -1369,153 +1558,384 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 404, { error: 'task_not_found' });
           return;
         }
-        const cached = store.getIdempotent(body.clientMsgId);
+        const cached = store.getIdempotent<ChannelMessage>(body.clientMsgId);
         if (cached) {
-          sendJson(res, 200, cached);
+          const latest = store.getMessage(cached.id) ?? cached;
+          sendJson(res, 200, latest);
+          return;
+        }
+        const inflight = inFlightIdempotency.get(body.clientMsgId);
+        if (inflight) {
+          const resolved = await inflight;
+          const latest = store.getMessage(resolved.id) ?? resolved;
+          sendJson(res, 200, latest);
           return;
         }
 
-        const existingMemberRoles = getTaskMemberRoles(taskId);
-        const targetRoleId =
-          body.targetRoleId ?? existingMemberRoles[0]?.id ?? 'role-demo-bot';
-        const targetRole = assertTaskMember(taskId, targetRoleId);
-        const key = `${taskId}:${targetRole.id}`;
-        const isCodex = targetRole.runtimeKind === 'codex';
-
-        if (body.steerTurnId) {
-          const currentRun = activeTaskRun.get(taskId);
-          const handle = liveHandles.get(key);
-          if (!handle?.steer || (currentRun && currentRun.roleId !== targetRole.id)) {
-            return sendJson(res, 409, { error: 'no_active_turn' });
+        // Resolve structured recipients (M3.2) with backward compatibility for legacy targetRoleId.
+        // Empty targetRoleIds (or omitting both targetRoleIds and targetRoleId) = record-only note, never wakes any agent.
+        let rawRecipientIds: string[] = [];
+        if (body.targetRoleIds !== undefined) {
+          if (!Array.isArray(body.targetRoleIds)) {
+            sendJson(res, 400, { error: 'targetRoleIds must be an array of role IDs' });
+            return;
           }
-          try {
-            await handle.steer(body.steerTurnId, body.content.trim());
-          } catch (error) {
-            return sendJson(res, 409, { error: String(error) });
-          }
-        } else {
-          const running = activeTaskRun.get(taskId);
-          if (running) {
-            const msg =
-              running.roleId === targetRole.id
-                ? `${running.roleName} 正在执行当前回合，请等待完成或停止后再发送`
-                : `当前任务已有 ${running.roleName} 正在执行，同一任务暂不支持并发运行，请等待完成或停止后再向 ${targetRole.name} 发送`;
-            return sendJson(res, 409, { error: msg });
-          }
-        }
-
-        if (body.model !== undefined || body.reasoningEffort !== undefined) {
-          let targetSession = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
-          if (!targetSession) {
-            targetSession = {
-              id: `sess-${randomUUID().slice(0, 8)}`,
-              taskId,
-              roleId: targetRole.id,
-              roleName: targetRole.name,
-              runtimeKind: targetRole.runtimeKind,
-              status: 'idle',
-              updatedAt: Date.now(),
-            };
-          }
-          if (body.model !== undefined) targetSession.model = body.model.trim() || undefined;
-          if (body.reasoningEffort !== undefined) {
-            targetSession.reasoningEffort = body.reasoningEffort.trim() || undefined;
-          }
-          broadcast(store.upsertSession(targetSession));
-        }
-
-        const startupId = 'starting-' + randomUUID();
-        if (!body.steerTurnId) {
-          activeTaskRun.set(taskId, {
-            roleId: targetRole.id,
-            roleName: targetRole.name,
-            runtimeKind: targetRole.runtimeKind,
-            startupId,
-            cancelled: false,
-          });
-        }
-
-        const userMsg: ChannelMessage = {
-          id: `msg-${randomUUID().slice(0, 8)}`,
-          taskId,
-          channelId: `ch-${taskId}`,
-          clientMsgId: body.clientMsgId,
-          authorId: 'human',
-          authorName: '你',
-          kind: 'user',
-          content: body.content.trim(),
-          createdAt: Date.now(),
-        };
-        broadcast(store.appendMessage(userMsg));
-        store.saveIdempotent(body.clientMsgId, userMsg);
-
-        if (task.status === 'todo') {
-          task.status = 'in_progress';
-          broadcast(store.upsertTask(task));
-        }
-
-        if (body.steerTurnId) return sendJson(res, 201, userMsg);
-        void (async () => {
-          try {
-            const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
-            const role = store.getRole(session.roleId);
-            const run = activeTaskRun.get(taskId);
-            const cancelled = Boolean(run && run.startupId === startupId && run.cancelled);
-            if (cancelled) {
-              const latest = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? session;
-              latest.status = 'idle';
-              latest.activeTurnId = undefined;
-              latest.statusDetail = '已中断';
-              broadcast(store.upsertSession(latest));
+          const deduped: string[] = [];
+          for (const rawId of body.targetRoleIds) {
+            if (typeof rawId !== 'string') {
+              sendJson(res, 400, { error: 'targetRoleIds entries must be strings' });
+              return;
             }
-            const replyText = cancelled ? '[已中断]' : await handle.sendTurn(userMsg.content);
-            const agentMsg: ChannelMessage = {
-              id: `msg-${randomUUID().slice(0, 8)}`,
-              taskId,
-              channelId: `ch-${taskId}`,
-              authorId: session.roleId,
-              authorName: role?.name ?? session.roleName,
-              kind: 'agent',
-              content: replyText,
-              createdAt: Date.now(),
-            };
-            broadcast(store.appendMessage(agentMsg));
-          } catch (err) {
-            if (isCodex || err instanceof SessionResumeError) {
-              liveHandles.get(key)?.stop();
-              liveHandles.delete(key);
-              const failed = store.getTaskSessions(taskId).find(s => s.roleId === targetRole.id);
-              if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
-                failed.activeTurnId = undefined;
-                failed.status = 'error';
-                failed.statusDetail =
-                  err instanceof SessionResumeError ? err.safeMessage : String(err);
-                broadcast(store.upsertSession(failed));
+            const trimmed = rawId.trim();
+            if (trimmed && !deduped.includes(trimmed)) deduped.push(trimmed);
+          }
+          if (body.targetRoleId?.trim()) {
+            const legacyId = body.targetRoleId.trim();
+            if (deduped.length !== 1 || deduped[0] !== legacyId) {
+              sendJson(res, 400, { error: 'conflicting_target_roles: targetRoleId 与 targetRoleIds 不一致' });
+              return;
+            }
+          }
+          rawRecipientIds = deduped;
+        } else if (body.targetRoleId?.trim()) {
+          rawRecipientIds = [body.targetRoleId.trim()];
+        }
+
+        const recipientRoles: AgentRole[] = rawRecipientIds.map((rId) => assertTaskMember(taskId, rId));
+
+        // Resolve & validate same-task quoted messages (strict Task isolation)
+        const quotes: ChannelMessageQuote[] = [];
+        if (body.quoteMessageIds !== undefined) {
+          if (!Array.isArray(body.quoteMessageIds)) {
+            sendJson(res, 400, { error: 'quoteMessageIds must be an array of message IDs' });
+            return;
+          }
+          const seenQuoteIds = new Set<string>();
+          for (const rawQId of body.quoteMessageIds) {
+            if (typeof rawQId !== 'string' || !rawQId.trim()) continue;
+            const qId = rawQId.trim();
+            if (seenQuoteIds.has(qId)) continue;
+            seenQuoteIds.add(qId);
+            const quotedMsg = store.getMessage(qId);
+            if (!quotedMsg || quotedMsg.taskId !== taskId) {
+              sendJson(res, 400, { error: 'invalid_quote_message: 引用消息不存在或不属于当前任务' });
+              return;
+            }
+            quotes.push({
+              messageId: quotedMsg.id,
+              authorId: quotedMsg.authorId,
+              authorName: quotedMsg.authorName,
+              kind: quotedMsg.kind,
+              excerpt: buildQuoteExcerpt(quotedMsg.content),
+              createdAt: quotedMsg.createdAt,
+            });
+          }
+        }
+
+        const requestedMode: ChannelDeliveryMode =
+          body.deliveryMode ?? (body.steerTurnId ? 'steer' : 'auto');
+        if (!['auto', 'steer', 'queue'].includes(requestedMode)) {
+          sendJson(res, 400, { error: 'invalid_delivery_mode: deliveryMode must be auto, steer, or queue' });
+          return;
+        }
+
+        if (recipientRoles.length === 0) {
+          if (body.steerTurnId || body.deliveryMode === 'steer') {
+            sendJson(res, 400, { error: 'steer_requires_recipient: 追加指令必须指定收件人' });
+            return;
+          }
+          const noteMsg: ChannelMessage = {
+            id: `msg-${randomUUID().slice(0, 8)}`,
+            taskId,
+            channelId: `ch-${taskId}`,
+            clientMsgId: body.clientMsgId,
+            authorId: 'human',
+            authorName: '你',
+            kind: 'user',
+            content: body.content.trim(),
+            targetRoleIds: [],
+            ...(quotes.length > 0 ? { quotes } : {}),
+            deliveries: [],
+            createdAt: Date.now(),
+          };
+          broadcast(store.appendMessageWithDeliveries(noteMsg));
+          store.saveIdempotent(body.clientMsgId, noteMsg);
+          sendJson(res, 201, noteMsg);
+          return;
+        }
+
+        const processMessagePromise = (async (): Promise<ChannelMessage> => {
+          // Optional per-message model/effort update when targeting a single recipient
+          if (recipientRoles.length === 1 && (body.model !== undefined || body.reasoningEffort !== undefined)) {
+            const singleRole = recipientRoles[0];
+            let targetSession = store.getTaskSessions(taskId).find((s) => s.roleId === singleRole.id);
+            if (!targetSession) {
+              targetSession = {
+                id: `sess-${randomUUID().slice(0, 8)}`,
+                taskId,
+                roleId: singleRole.id,
+                roleName: singleRole.name,
+                runtimeKind: singleRole.runtimeKind,
+                status: 'idle',
+                updatedAt: Date.now(),
+              };
+            }
+            if (body.model !== undefined) targetSession.model = body.model.trim() || undefined;
+            if (body.reasoningEffort !== undefined) {
+              targetSession.reasoningEffort = body.reasoningEffort.trim() || undefined;
+            }
+            broadcast(store.upsertSession(targetSession));
+          }
+
+          const now = Date.now();
+          const msgId = `msg-${randomUUID().slice(0, 8)}`;
+          const currentRun = activeTaskRun.get(taskId);
+
+          // Check whether in-flight Steer is applicable
+          let steerFallbackDetail: string | undefined;
+          if (requestedMode !== 'queue') {
+            const singleRole = recipientRoles.length === 1 ? recipientRoles[0] : undefined;
+            const singleKey = singleRole ? `${taskId}:${singleRole.id}` : '';
+            const singleSession = singleRole
+              ? store.getTaskSessions(taskId).find((s) => s.roleId === singleRole.id)
+              : undefined;
+            const handle = singleRole ? liveHandles.get(singleKey) : undefined;
+            const activeTurnId = body.steerTurnId ?? singleSession?.activeTurnId;
+            const isRealTurn =
+              Boolean(activeTurnId) &&
+              !activeTurnId!.startsWith('starting-') &&
+              !activeTurnId!.startsWith('resuming-');
+            const sameRoleRunning = Boolean(
+              singleRole &&
+                ((currentRun && currentRun.roleId === singleRole.id) ||
+                  (body.steerTurnId && isRealTurn)),
+            );
+
+            if (singleRole && sameRoleRunning && isRealTurn && handle?.steer && activeTurnId) {
+              const { prompt: steerPrompt } = buildDeliveryPrompt({
+                task,
+                recipientRole: singleRole,
+                session: singleSession ?? {
+                  id: '',
+                  taskId,
+                  roleId: singleRole.id,
+                  roleName: singleRole.name,
+                  runtimeKind: singleRole.runtimeKind,
+                  status: 'working',
+                  updatedAt: now,
+                },
+                sessions: store.getTaskSessions(taskId),
+                roles: store.getRoles(),
+                messageContent: body.content.trim(),
+                quotes,
+                isSteer: true,
+              });
+
+              try {
+                await handle.steer(activeTurnId, steerPrompt);
+                const delivery: ChannelMessageDelivery = {
+                  id: `dlv-${randomUUID().slice(0, 8)}`,
+                  messageId: msgId,
+                  taskId,
+                  roleId: singleRole.id,
+                  roleName: singleRole.name,
+                  status: 'delivered',
+                  requestedMode,
+                  deliveryMethod: 'steer',
+                  turnId: activeTurnId,
+                  statusDetail: '已追加到当前回合',
+                  createdAt: now,
+                  updatedAt: now,
+                  deliveredAt: now,
+                };
+                const steeredMsg: ChannelMessage = {
+                  id: msgId,
+                  taskId,
+                  channelId: `ch-${taskId}`,
+                  clientMsgId: body.clientMsgId,
+                  authorId: 'human',
+                  authorName: '你',
+                  kind: 'user',
+                  content: body.content.trim(),
+                  targetRoleIds: [singleRole.id],
+                  ...(quotes.length > 0 ? { quotes } : {}),
+                  deliveryMode: requestedMode,
+                  deliveries: [delivery],
+                  createdAt: now,
+                };
+                broadcast(store.appendMessageWithDeliveries(steeredMsg));
+                store.saveIdempotent(body.clientMsgId, steeredMsg);
+                return steeredMsg;
+              } catch (err) {
+                if (requestedMode === 'steer' || body.steerTurnId) {
+                  throw new HttpError(409, String(err));
+                }
+                steerFallbackDetail = '当前回合无法追加，已自动排队';
+              }
+            } else if (requestedMode === 'steer' || body.steerTurnId) {
+              throw new HttpError(
+                409,
+                body.steerTurnId
+                  ? 'no_active_turn'
+                  : 'steer_not_supported: 当前阶段或运行时不支持追加到当前回合，请改用排队发送',
+              );
+            } else if (currentRun) {
+              if (singleRole && currentRun.roleId === singleRole.id) {
+                steerFallbackDetail = '当前阶段或运行时不支持追加，已排队等待';
+              } else {
+                steerFallbackDetail = `等待 ${currentRun.roleName} 完成当前回合后按序投递`;
               }
             }
-            const content =
-              err instanceof SessionResumeError
-                ? `${targetRole.name} 原生会话恢复失败（Quest 频道历史已保留）：${err.safeMessage}。之前的消息未送达，可在面板选择「重试恢复」或「确认重开新会话」。`
-                : `Agent 执行失败：${err instanceof Error ? err.message : String(err)}`;
-            const errMsg: ChannelMessage = {
-              id: `msg-${randomUUID().slice(0, 8)}`,
-              taskId,
-              channelId: `ch-${taskId}`,
-              authorId: 'system',
-              authorName: 'Quest Daemon',
-              kind: 'system',
-              content,
-              createdAt: Date.now(),
-            };
-            broadcast(store.appendMessage(errMsg));
-          } finally {
-            if (activeTaskRun.get(taskId)?.startupId === startupId) {
-              activeTaskRun.delete(taskId);
-            }
+          } else if (currentRun) {
+            steerFallbackDetail = `已选择排队，等待 ${currentRun.roleName} 完成当前回合`;
           }
+
+          const deliveries: ChannelMessageDelivery[] = recipientRoles.map((role, idx) => {
+            let statusDetail = steerFallbackDetail;
+            if (!statusDetail) {
+              statusDetail = idx === 0 && !currentRun ? '等待投递' : '按顺序排队投递';
+            }
+            return {
+              id: `dlv-${randomUUID().slice(0, 8)}`,
+              messageId: msgId,
+              taskId,
+              roleId: role.id,
+              roleName: role.name,
+              status: 'queued',
+              requestedMode,
+              statusDetail,
+              createdAt: now,
+              updatedAt: now,
+            };
+          });
+
+          const userMsg: ChannelMessage = {
+            id: msgId,
+            taskId,
+            channelId: `ch-${taskId}`,
+            clientMsgId: body.clientMsgId,
+            authorId: 'human',
+            authorName: '你',
+            kind: 'user',
+            content: body.content.trim(),
+            targetRoleIds: recipientRoles.map((r) => r.id),
+            ...(quotes.length > 0 ? { quotes } : {}),
+            deliveryMode: requestedMode,
+            deliveries,
+            createdAt: now,
+          };
+
+          broadcast(store.appendMessageWithDeliveries(userMsg));
+          store.saveIdempotent(body.clientMsgId, userMsg);
+
+          if (task.status === 'todo') {
+            task.status = 'in_progress';
+            broadcast(store.upsertTask(task));
+          }
+
+          drainTaskQueue(taskId);
+          return userMsg;
         })();
 
-        sendJson(res, 201, userMsg);
+        inFlightIdempotency.set(body.clientMsgId, processMessagePromise);
+        try {
+          const userMsg = await processMessagePromise;
+          sendJson(res, 201, userMsg);
+        } finally {
+          inFlightIdempotency.delete(body.clientMsgId);
+        }
+        return;
+      }
+
+      const reconcileDeliveryMatch = pathname.match(
+        /^\/api\/tasks\/([^/]+)\/deliveries\/([^/]+)\/reconcile$/,
+      );
+      if (req.method === 'POST' && reconcileDeliveryMatch) {
+        const taskId = decodeURIComponent(reconcileDeliveryMatch[1]);
+        const deliveryId = decodeURIComponent(reconcileDeliveryMatch[2]);
+        const body = await readJsonBody<ReconcileDeliveryInput>(req);
+        if (!body.clientMsgId || !body.action) {
+          sendJson(res, 400, { error: 'clientMsgId and action are required' });
+          return;
+        }
+        if (!['retry', 'confirm_delivered', 'cancel'].includes(body.action)) {
+          sendJson(res, 400, { error: 'invalid_reconcile_action' });
+          return;
+        }
+        const cached = store.getIdempotent<ChannelMessage>(body.clientMsgId);
+        if (cached) {
+          const latest = store.getMessage(cached.id) ?? cached;
+          sendJson(res, 200, latest);
+          return;
+        }
+        const existing = store.getDelivery(deliveryId);
+        if (!existing || existing.taskId !== taskId) {
+          sendJson(res, 404, { error: 'delivery_not_found' });
+          return;
+        }
+
+        if (body.action === 'retry') {
+          if (existing.status !== 'pending_reconcile' && existing.status !== 'failed') {
+            sendJson(res, 409, { error: 'delivery_not_retryable: 仅待确认或失败的投递可重新投递' });
+            return;
+          }
+          const updated = store.updateDelivery(
+            deliveryId,
+            (d) => {
+              d.status = 'queued';
+              d.turnId = undefined;
+              d.responseMessageId = undefined;
+              d.statusDetail = body.note?.trim() || '已人工确认重新排队投递';
+            },
+            { bumpQueueOrder: true },
+          );
+          if (!updated) {
+            sendJson(res, 404, { error: 'delivery_not_found' });
+            return;
+          }
+          broadcast(updated.event);
+          store.saveIdempotent(body.clientMsgId, updated.message);
+          drainTaskQueue(taskId);
+          sendJson(res, 200, updated.message);
+          return;
+        }
+
+        if (body.action === 'confirm_delivered') {
+          if (existing.status !== 'pending_reconcile') {
+            sendJson(res, 409, { error: 'delivery_not_pending_reconcile: 仅待确认投递可标记为已确认' });
+            return;
+          }
+          const updated = store.updateDelivery(deliveryId, (d) => {
+            d.status = 'delivered';
+            d.deliveredAt = Date.now();
+            d.statusDetail = body.note?.trim() || '已人工确认完成';
+          });
+          if (!updated) {
+            sendJson(res, 404, { error: 'delivery_not_found' });
+            return;
+          }
+          broadcast(updated.event);
+          store.saveIdempotent(body.clientMsgId, updated.message);
+          sendJson(res, 200, updated.message);
+          return;
+        }
+
+        // cancel
+        if (existing.status !== 'pending_reconcile' && existing.status !== 'queued') {
+          sendJson(res, 409, { error: 'delivery_not_cancellable: 仅排队中或待确认的投递可取消' });
+          return;
+        }
+        const updated = store.updateDelivery(deliveryId, (d) => {
+          d.status = 'failed';
+          d.statusDetail = body.note?.trim() || '已取消投递';
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: 'delivery_not_found' });
+          return;
+        }
+        broadcast(updated.event);
+        store.saveIdempotent(body.clientMsgId, updated.message);
+        sendJson(res, 200, updated.message);
         return;
       }
 

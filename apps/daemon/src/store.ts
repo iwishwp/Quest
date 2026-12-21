@@ -9,6 +9,7 @@ import type {
   ApprovalRequest,
   ChannelBridgeInfo,
   ChannelMessage,
+  ChannelMessageDelivery,
   GitLabProviderConfigView,
   QuestEvent,
   QuestEventPayload,
@@ -94,10 +95,23 @@ export class QuestStore {
         response_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS message_deliveries (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        role_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        seq_order INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        json TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
       CREATE INDEX IF NOT EXISTS idx_links_from ON task_links(from_task_id);
       CREATE INDEX IF NOT EXISTS idx_links_to ON task_links(to_task_id);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_task_status ON message_deliveries(task_id, status, seq_order);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_message ON message_deliveries(message_id);
     `);
   }
 
@@ -210,6 +224,13 @@ export class QuestStore {
       | undefined;
     if (!seqRow) {
       this.db.prepare("INSERT INTO meta (key, value) VALUES ('seq', '0')").run();
+    }
+
+    const deliverySeqRow = this.db.prepare("SELECT value FROM meta WHERE key = 'delivery_seq'").get() as
+      | { value: string }
+      | undefined;
+    if (!deliverySeqRow) {
+      this.db.prepare("INSERT INTO meta (key, value) VALUES ('delivery_seq', '0')").run();
     }
 
     const roleCount = (this.db.prepare('SELECT COUNT(*) as c FROM roles').get() as { c: number }).c;
@@ -826,6 +847,119 @@ export class QuestStore {
       .prepare('INSERT OR REPLACE INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
       .run(message.id, message.taskId, message.createdAt, JSON.stringify(message));
     return this.recordEvent({ type: 'message.appended', message });
+  }
+
+  private nextDeliverySeq(): number {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'delivery_seq'").get() as
+      | { value: string }
+      | undefined;
+    const next = Number(row?.value ?? '0') + 1;
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('delivery_seq', ?)").run(String(next));
+    return next;
+  }
+
+  appendMessageWithDeliveries(message: ChannelMessage): QuestEvent {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db
+        .prepare('INSERT OR REPLACE INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
+        .run(message.id, message.taskId, message.createdAt, JSON.stringify(message));
+      for (const d of message.deliveries ?? []) {
+        const order = this.nextDeliverySeq();
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO message_deliveries (id, message_id, task_id, role_id, status, seq_order, created_at, updated_at, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(d.id, d.messageId, d.taskId, d.roleId, d.status, order, d.createdAt, d.updatedAt, JSON.stringify(d));
+      }
+      const event = this.recordEvent({ type: 'message.appended', message });
+      this.db.exec('COMMIT;');
+      return event;
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  getDelivery(deliveryId: string): ChannelMessageDelivery | undefined {
+    const row = this.db.prepare('SELECT json FROM message_deliveries WHERE id = ?').get(deliveryId) as
+      | { json: string }
+      | undefined;
+    return row ? (JSON.parse(row.json) as ChannelMessageDelivery) : undefined;
+  }
+
+  getNextQueuedDelivery(taskId: string): ChannelMessageDelivery | undefined {
+    const row = this.db
+      .prepare("SELECT json FROM message_deliveries WHERE task_id = ? AND status = 'queued' ORDER BY seq_order ASC LIMIT 1")
+      .get(taskId) as { json: string } | undefined;
+    return row ? (JSON.parse(row.json) as ChannelMessageDelivery) : undefined;
+  }
+
+  updateDelivery(
+    deliveryId: string,
+    mutate: (delivery: ChannelMessageDelivery) => void,
+    options?: { bumpQueueOrder?: boolean },
+  ): { message: ChannelMessage; delivery: ChannelMessageDelivery; event: QuestEvent } | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db.prepare('SELECT json, seq_order FROM message_deliveries WHERE id = ?').get(deliveryId) as
+        | { json: string; seq_order: number }
+        | undefined;
+      if (!row) {
+        this.db.exec('ROLLBACK;');
+        return null;
+      }
+      const delivery = JSON.parse(row.json) as ChannelMessageDelivery;
+      mutate(delivery);
+      delivery.updatedAt = Date.now();
+      const seqOrder = options?.bumpQueueOrder ? this.nextDeliverySeq() : row.seq_order;
+
+      this.db
+        .prepare(
+          'UPDATE message_deliveries SET status = ?, seq_order = ?, updated_at = ?, json = ? WHERE id = ?',
+        )
+        .run(delivery.status, seqOrder, delivery.updatedAt, JSON.stringify(delivery), delivery.id);
+
+      const msg = this.getMessage(delivery.messageId);
+      if (!msg) {
+        this.db.exec('ROLLBACK;');
+        return null;
+      }
+      const deliveries = Array.isArray(msg.deliveries) ? [...msg.deliveries] : [];
+      const idx = deliveries.findIndex((d) => d.id === delivery.id);
+      if (idx === -1) deliveries.push(delivery);
+      else deliveries[idx] = delivery;
+      msg.deliveries = deliveries;
+
+      this.db
+        .prepare('UPDATE messages SET json = ? WHERE id = ?')
+        .run(JSON.stringify(msg), msg.id);
+
+      const event = this.recordEvent({ type: 'message.updated', message: msg });
+      this.db.exec('COMMIT;');
+      return { message: msg, delivery, event };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  reconcileInFlightOnStartup(): QuestEvent[] {
+    const rows = this.db
+      .prepare("SELECT id, status FROM message_deliveries WHERE status IN ('delivering', 'queued') ORDER BY seq_order ASC")
+      .all() as Array<{ id: string; status: string }>;
+    const events: QuestEvent[] = [];
+    for (const row of rows) {
+      const res = this.updateDelivery(row.id, (d) => {
+        const wasDelivering = row.status === 'delivering';
+        d.status = 'pending_reconcile';
+        d.statusDetail = wasDelivering
+          ? '服务重启时正在执行，结果待确认，未自动重放'
+          : '服务重启，排队投递待确认，未自动执行';
+      });
+      if (res) events.push(res.event);
+    }
+    return events;
   }
 
   updateApproval(

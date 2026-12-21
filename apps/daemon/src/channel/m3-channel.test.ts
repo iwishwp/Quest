@@ -1,0 +1,552 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { QuestClient } from '@quest/client';
+import type { QuestEvent } from '@quest/protocol';
+import WebSocket from 'ws';
+import { startDaemonServer } from '../server.js';
+import { QuestStore } from '../store.js';
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('waitFor timed out');
+}
+
+test('M3.2: record-only notes never wake agents; text/code/quoted @ never triggers; minimal context & strict Task isolation', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const codexPrompts: string[] = [];
+  const agyPrompts: string[] = [];
+
+  const fakeCodex = {
+    kind: 'codex' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: { onStatus: (s: 'idle' | 'working', d?: string, t?: string) => void; onExternalSessionId: (id: string) => void },
+      threadId?: string,
+    ) {
+      cb.onExternalSessionId(threadId ?? 'ext-codex-iso');
+      cb.onStatus('idle');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          codexPrompts.push(prompt);
+          cb.onStatus('idle');
+          return `codex-ok:${codexPrompts.length}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const fakeAcp = {
+    kind: 'acp' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: { onStatus: (s: 'idle' | 'working') => void; onExternalSessionId: (id: string) => void },
+      threadId?: string,
+    ) {
+      cb.onExternalSessionId(threadId ?? 'ext-agy-iso');
+      cb.onStatus('idle');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          agyPrompts.push(prompt);
+          cb.onStatus('idle');
+          return `agy-ok:${agyPrompts.length}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { codex: fakeCodex, acp: fakeAcp },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    const taskA = await client.createTask({
+      title: 'Channel Isolation A',
+      description: 'Verify minimal context and strict Task isolation',
+      members: [
+        { roleId: 'role-codex', responsibility: '审查' },
+        { roleId: 'role-agy-coder', responsibility: '开发' },
+      ],
+    });
+    const taskB = await client.createTask({
+      title: 'Secret Task B',
+      description: 'TOP_SECRET_TASK_B_DESC',
+      members: [{ roleId: 'role-codex', responsibility: '开发' }],
+    });
+
+    // Record a secret message in Task B
+    const taskBMsg = await client.sendMessage(taskB.id, {
+      content: 'TOP_SECRET_TASK_B_MSG @Codex',
+      targetRoleIds: [],
+    });
+    assert.deepEqual(taskBMsg.targetRoleIds, []);
+    assert.deepEqual(taskBMsg.deliveries, []);
+
+    // 1. Record-only note in Task A containing @Codex, @Antigravity, and code block -> NEVER wakes anyone, keeps todo status
+    const note1 = await client.sendMessage(taskA.id, {
+      content: 'SECRET_UNQUOTED_NOTE_A: 普通文本 @Codex 和 ```ts\n// @Antigravity\n``` 不应触发唤醒',
+      targetRoleIds: [],
+    });
+    const note2 = await client.sendMessage(taskA.id, {
+      content: 'QUOTED_SPEC_FACT: 请按 M3.2 规范实现，正文里写 @Antigravity 也不应唤醒',
+    }); // omitting both targetRoleIds and targetRoleId => record-only note
+    assert.deepEqual(note1.targetRoleIds, []);
+    assert.deepEqual(note1.deliveries, []);
+    assert.deepEqual(note2.targetRoleIds, []);
+    assert.deepEqual(note2.deliveries, []);
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(codexPrompts.length, 0, 'record-only notes must never wake Codex');
+    assert.equal(agyPrompts.length, 0, 'record-only notes must never wake Antigravity');
+    assert.equal(store.getTask(taskA.id)?.status, 'todo', 'record-only note must not flip task status');
+
+    // 2. Cross-task quote MUST be rejected (400) with zero side effects
+    await assert.rejects(
+      () =>
+        client.sendMessage(taskA.id, {
+          content: '尝试跨任务引用',
+          targetRoleIds: ['role-codex'],
+          quoteMessageIds: [taskBMsg.id],
+        }),
+      /invalid_quote_message/,
+    );
+    assert.equal(codexPrompts.length, 0);
+
+    // 3. Structured @Codex quoting note2 -> ONLY Codex wakes; prompt has Task A goal, members, note2 quote, and directed content; NEVER has note1 or Task B
+    const directed1 = await client.sendMessage(taskA.id, {
+      content: '请审查这份需求（文本中的 @Antigravity 不应唤醒）',
+      targetRoleIds: ['role-codex'],
+      quoteMessageIds: [note2.id],
+    });
+    assert.deepEqual(directed1.targetRoleIds, ['role-codex']);
+    assert.equal(directed1.quotes?.length, 1);
+    assert.equal(directed1.quotes?.[0].messageId, note2.id);
+
+    await waitFor(() => codexPrompts.length === 1);
+    assert.equal(agyPrompts.length, 0, 'unselected Antigravity must never wake');
+    const firstPrompt = codexPrompts[0];
+    assert.match(firstPrompt, /Channel Isolation A/);
+    assert.match(firstPrompt, /审查/);
+    assert.match(firstPrompt, /QUOTED_SPEC_FACT/);
+    assert.match(firstPrompt, /请审查这份需求/);
+    assert.doesNotMatch(firstPrompt, /SECRET_UNQUOTED_NOTE_A/);
+    assert.doesNotMatch(firstPrompt, /TOP_SECRET_TASK_B/);
+
+    // 4. Subsequent wake-up without task change or quote -> minimal directed content only
+    await client.sendMessage(taskA.id, {
+      content: '第二轮简短跟进',
+      targetRoleIds: ['role-codex'],
+    });
+    await waitFor(() => codexPrompts.length === 2);
+    assert.equal(codexPrompts[1], '第二轮简短跟进');
+
+    // 5. Adding a member changes Task context -> next wake-up includes [任务变化]
+    await client.addTaskMember(taskA.id, { roleId: 'role-demo-bot', responsibility: '测试' });
+    await client.sendMessage(taskA.id, {
+      content: '第三轮确认新成员',
+      targetRoleIds: ['role-codex'],
+    });
+    await waitFor(() => codexPrompts.length === 3);
+    assert.match(codexPrompts[2], /\[任务变化\]/);
+    assert.match(codexPrompts[2], /Demo Bot/);
+    assert.match(codexPrompts[2], /第三轮确认新成员/);
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M3.2: multi-recipient per-recipient delivery status, strict serial FIFO queue, failure isolation, steer vs queue, and idempotency', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const executionLog: string[] = [];
+  let inFlightCount = 0;
+  let maxConcurrency = 0;
+  let releaseCodex: (() => void) | null = null;
+  let failCodexNext = false;
+  const steeredPrompts: string[] = [];
+
+  const fakeCodex = {
+    kind: 'codex' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: { onStatus: (s: 'idle' | 'working', d?: string, t?: string) => void; onExternalSessionId: (id: string) => void },
+    ) {
+      cb.onExternalSessionId('ext-codex-q');
+      cb.onStatus('idle');
+      let currentTurnId: string | null = null;
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          inFlightCount += 1;
+          maxConcurrency = Math.max(maxConcurrency, inFlightCount);
+          executionLog.push('codex:start');
+          currentTurnId = `turn-codex-${executionLog.length}`;
+          cb.onStatus('working', 'running', currentTurnId);
+          try {
+            if (failCodexNext) {
+              failCodexNext = false;
+              throw new Error('simulated_codex_turn_error');
+            }
+            if (prompt.includes('HOLD_CODEX')) {
+              await new Promise<void>((resolve) => {
+                releaseCodex = resolve;
+              });
+            }
+            executionLog.push('codex:end');
+            return `codex-reply:${prompt.slice(-20)}`;
+          } finally {
+            currentTurnId = null;
+            inFlightCount -= 1;
+            cb.onStatus('idle');
+          }
+        },
+        async steer(turnId: string, prompt: string) {
+          if (turnId !== currentTurnId) throw new Error('turn_not_active');
+          steeredPrompts.push(prompt);
+          executionLog.push(`codex:steer:${prompt}`);
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const fakeAcp = {
+    kind: 'acp' as const,
+    async start(
+      _task: unknown,
+      _role: unknown,
+      cb: { onStatus: (s: 'idle' | 'working') => void; onExternalSessionId: (id: string) => void },
+    ) {
+      cb.onExternalSessionId('ext-agy-q');
+      cb.onStatus('idle');
+      return {
+        isAlive: () => true,
+        async sendTurn(prompt: string) {
+          inFlightCount += 1;
+          maxConcurrency = Math.max(maxConcurrency, inFlightCount);
+          executionLog.push('agy:start');
+          cb.onStatus('working');
+          await new Promise((r) => setTimeout(r, 25));
+          executionLog.push('agy:end');
+          inFlightCount -= 1;
+          cb.onStatus('idle');
+          return `agy-reply:${prompt.slice(-20)}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { codex: fakeCodex, acp: fakeAcp },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const wsEvents: QuestEvent[] = [];
+    const ws = new WebSocket(`${daemon.wsUrl}?token=${daemon.token}&afterSeq=0`);
+    await new Promise<void>((resolve) => ws.once('open', resolve));
+    ws.on('message', (d) => wsEvents.push(JSON.parse(String(d)) as QuestEvent));
+
+    const task = await client.createTask({
+      title: 'Queue & Steer Task',
+      description: 'Serial queue and steer verification',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+
+    // 1. Multi-recipient message (with duplicate roleId in input -> deduped to 2 deliveries)
+    const multiMsg = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-multi-1',
+      content: 'HOLD_CODEX 请两位按顺序处理',
+      targetRoleIds: ['role-codex', 'role-agy-coder', 'role-codex'],
+    });
+    assert.equal(multiMsg.deliveries?.length, 2);
+    assert.deepEqual(
+      multiMsg.deliveries?.map((d) => d.roleId),
+      ['role-codex', 'role-agy-coder'],
+    );
+
+    // Wait until Codex is actively holding its turn
+    await waitFor(() => Boolean(releaseCodex));
+
+    // Idempotent retry with same clientMsgId must NOT duplicate message or wake again
+    const dupRetry = await client.sendMessage(task.id, {
+      clientMsgId: 'idem-multi-1',
+      content: 'HOLD_CODEX 请两位按顺序处理',
+      targetRoleIds: ['role-codex', 'role-agy-coder'],
+    });
+    assert.equal(dupRetry.id, multiMsg.id);
+    assert.equal(dupRetry.deliveries?.[0].status, 'delivering');
+    assert.equal(dupRetry.deliveries?.[1].status, 'queued');
+
+    // 2. While Codex is active:
+    //    a) Human default (deliveryMode: 'auto') to Codex -> STEERS into active turn!
+    const steeredMsg = await client.sendMessage(task.id, {
+      content: '追加一条细节',
+      targetRoleIds: ['role-codex'],
+    });
+    assert.equal(steeredMsg.deliveries?.length, 1);
+    assert.equal(steeredMsg.deliveries?.[0].status, 'delivered');
+    assert.equal(steeredMsg.deliveries?.[0].deliveryMethod, 'steer');
+    assert.equal(steeredPrompts.length, 1);
+    assert.equal(steeredPrompts[0], '追加一条细节');
+
+    //    b) Explicit queue (deliveryMode: 'queue') to Codex -> QUEUES behind agy!
+    const queuedForCodex = await client.sendMessage(task.id, {
+      content: '排队等下一轮',
+      targetRoleIds: ['role-codex'],
+      deliveryMode: 'queue',
+    });
+    assert.equal(queuedForCodex.deliveries?.[0].status, 'queued');
+
+    //    c) Explicit steer to Antigravity while Codex is running -> 409!
+    await assert.rejects(
+      () =>
+        client.sendMessage(task.id, {
+          content: '非法追加给非当前成员',
+          targetRoleIds: ['role-agy-coder'],
+          deliveryMode: 'steer',
+        }),
+      /409/,
+    );
+
+    // Release Codex -> agy runs 2nd -> queuedForCodex runs 3rd, strictly serially!
+    releaseCodex!();
+    releaseCodex = null;
+
+    await waitFor(() => {
+      const m = store.getMessage(queuedForCodex.id);
+      return m?.deliveries?.[0]?.status === 'delivered';
+    });
+
+    assert.equal(maxConcurrency, 1, 'same Task must strictly execute serially (max concurrency = 1)');
+    assert.deepEqual(executionLog, [
+      'codex:start',
+      'codex:steer:追加一条细节',
+      'codex:end',
+      'agy:start',
+      'agy:end',
+      'codex:start',
+      'codex:end',
+    ]);
+
+    const finalMulti = store.getMessage(multiMsg.id);
+    assert.equal(finalMulti?.deliveries?.[0].status, 'delivered');
+    assert.equal(finalMulti?.deliveries?.[1].status, 'delivered');
+    assert.ok(wsEvents.some((e) => e.type === 'message.updated' && e.message.id === multiMsg.id));
+
+    // 3. Failure isolation in multi-recipient message: Codex fails, Antigravity still runs and succeeds
+    failCodexNext = true;
+    const partialFailMsg = await client.sendMessage(task.id, {
+      content: '测试首个收件人失败不影响第二个',
+      targetRoleIds: ['role-codex', 'role-agy-coder'],
+    });
+    await waitFor(() => {
+      const m = store.getMessage(partialFailMsg.id);
+      return m?.deliveries?.[0]?.status === 'failed' && m?.deliveries?.[1]?.status === 'delivered';
+    });
+    const checkedPartial = store.getMessage(partialFailMsg.id);
+    assert.equal(checkedPartial?.deliveries?.[0].status, 'failed');
+    assert.match(checkedPartial?.deliveries?.[0].statusDetail ?? '', /simulated_codex_turn_error/);
+    assert.equal(checkedPartial?.deliveries?.[1].status, 'delivered');
+
+    ws.close();
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M3.2: Daemon restart reconciles delivering/queued into pending_reconcile without blind replay, supports reconcile actions, and preserves legacy DB rows', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m3-restart-'));
+  const dbPath = path.join(tmpRoot, 'quest.sqlite');
+
+  let releaseFirstRun: (() => void) | null = null;
+  let restartTurnCalls = 0;
+
+  try {
+    // Phase 1: Start daemon #1, leave 1 delivering + 1 queued in SQLite, then close daemon
+    const store1 = new QuestStore({ dbPath, seedDemo: false });
+    const daemon1 = await startDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      store: store1,
+      runtimes: {
+        codex: {
+          kind: 'codex',
+          async start(_t, _r, cb) {
+            cb.onExternalSessionId('ext-restart-1');
+            cb.onStatus('idle');
+            return {
+              isAlive: () => true,
+              async sendTurn() {
+                cb.onStatus('working', 'running', 'turn-inflight-1');
+                await new Promise<void>((resolve) => {
+                  releaseFirstRun = resolve;
+                });
+                return 'never-finished-before-crash';
+              },
+              stop() {},
+            };
+          },
+        },
+      },
+    });
+
+    const client1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const task = await client1.createTask({
+      title: 'Restart Reconcile Task',
+      description: 'Verify no blind replay on restart',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-agy-coder', responsibility: '审查' },
+      ],
+    });
+
+    // Also insert a legacy pre-M3.2 message (no targetRoleIds/deliveries) directly into SQLite
+    store1.appendMessage({
+      id: 'msg-legacy-1',
+      taskId: task.id,
+      channelId: `ch-${task.id}`,
+      authorId: 'human',
+      authorName: '你',
+      kind: 'user',
+      content: '历史遗留消息',
+      createdAt: Date.now() - 1000,
+    });
+
+    const msgInFlight = await client1.sendMessage(task.id, {
+      content: '重启时仍在执行且有副作用的操作',
+      targetRoleIds: ['role-codex', 'role-agy-coder'],
+    });
+    await waitFor(() => Boolean(releaseFirstRun));
+    // Verify DB currently has 1 delivering + 1 queued
+    const beforeCrash = store1.getMessage(msgInFlight.id);
+    assert.equal(beforeCrash?.deliveries?.[0].status, 'delivering');
+    assert.equal(beforeCrash?.deliveries?.[1].status, 'queued');
+
+    // Simulate daemon shutdown while turn is in-flight
+    await daemon1.close();
+    store1.close();
+
+    // Phase 2: Restart daemon #2 on same SQLite DB
+    const store2 = new QuestStore({ dbPath, seedDemo: false });
+    const daemon2 = await startDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      store: store2,
+      runtimes: {
+        codex: {
+          kind: 'codex',
+          async start(_t, _r, cb) {
+            cb.onExternalSessionId('ext-restart-1');
+            cb.onStatus('idle');
+            return {
+              isAlive: () => true,
+              async sendTurn(prompt: string) {
+                restartTurnCalls += 1;
+                cb.onStatus('idle');
+                return `restarted-codex:${prompt}`;
+              },
+              stop() {},
+            };
+          },
+        },
+        acp: {
+          kind: 'acp',
+          async start(_t, _r, cb) {
+            cb.onExternalSessionId('ext-restart-agy');
+            cb.onStatus('idle');
+            return {
+              isAlive: () => true,
+              async sendTurn(prompt: string) {
+                restartTurnCalls += 1;
+                cb.onStatus('idle');
+                return `restarted-agy:${prompt}`;
+              },
+              stop() {},
+            };
+          },
+        },
+      },
+    });
+
+    try {
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(restartTurnCalls, 0, 'daemon restart must NEVER blindly replay delivering or queued turns');
+
+      const client2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+      const snap2 = await client2.getSnapshot();
+      const msgs2 = snap2.messagesByTask[task.id] ?? [];
+
+      // Legacy message preserved intact
+      const legacy = msgs2.find((m) => m.id === 'msg-legacy-1');
+      assert.equal(legacy?.content, '历史遗留消息');
+      assert.equal(legacy?.deliveries, undefined);
+
+      // Both deliveries transitioned to pending_reconcile
+      const reconciledMsg = msgs2.find((m) => m.id === msgInFlight.id);
+      assert.equal(reconciledMsg?.deliveries?.[0].status, 'pending_reconcile');
+      assert.match(reconciledMsg?.deliveries?.[0].statusDetail ?? '', /结果待确认/);
+      assert.equal(reconciledMsg?.deliveries?.[1].status, 'pending_reconcile');
+      assert.match(reconciledMsg?.deliveries?.[1].statusDetail ?? '', /排队投递待确认/);
+
+      // Session reset to idle
+      const codexSess = snap2.sessions.find((s) => s.taskId === task.id && s.roleId === 'role-codex');
+      assert.equal(codexSess?.status, 'idle');
+      assert.equal(codexSess?.activeTurnId, undefined);
+
+      // User confirms delivery #0 as already delivered (no replay)
+      const d0Id = reconciledMsg!.deliveries![0].id;
+      const d1Id = reconciledMsg!.deliveries![1].id;
+      const afterConfirm = await client2.reconcileDelivery(task.id, d0Id, {
+        clientMsgId: 'idem-rec-confirm',
+        action: 'confirm_delivered',
+      });
+      assert.equal(afterConfirm.deliveries?.[0].status, 'delivered');
+      assert.equal(restartTurnCalls, 0);
+
+      // User explicitly retries delivery #1 (idempotent!) -> wakes Antigravity exactly once
+      const afterRetry1 = await client2.reconcileDelivery(task.id, d1Id, {
+        clientMsgId: 'idem-rec-retry',
+        action: 'retry',
+      });
+      const afterRetryDup = await client2.reconcileDelivery(task.id, d1Id, {
+        clientMsgId: 'idem-rec-retry',
+        action: 'retry',
+      });
+      assert.equal(afterRetry1.id, afterRetryDup.id);
+      await waitFor(() => store2.getMessage(msgInFlight.id)?.deliveries?.[1].status === 'delivered');
+      assert.equal(restartTurnCalls, 1, 'explicit retry with duplicate clientMsgId must execute exactly once');
+    } finally {
+      await daemon2.close();
+      store2.close();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

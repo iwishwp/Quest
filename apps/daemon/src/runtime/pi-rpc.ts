@@ -188,10 +188,26 @@ class PiRpcHandle implements LiveAgentHandle {
 
   private handleEvent(ev: PiRpcEvent): void {
     if (ev.type === 'response' && ev.id === 'quest-cap-probe') {
-      const commands = Array.isArray(ev.data?.commands) ? ev.data.commands : [];
-      const hasExtensionCommand = commands.some((c) => c?.name === 'quest_channel_tools');
-      const hasCapFlag = Boolean(ev.data?.capabilities?.questChannelTools);
-      const supported = Boolean(ev.success && (hasExtensionCommand || hasCapFlag));
+      const isValidResponse =
+        ev.command === 'get_commands' &&
+        ev.success === true &&
+        ev.data !== null &&
+        typeof ev.data === 'object';
+      const commands =
+        isValidResponse && Array.isArray(ev.data?.commands) ? ev.data.commands : [];
+      const hasExtensionCommand = commands.some(
+        (c) =>
+          c !== null &&
+          typeof c === 'object' &&
+          c.name === 'quest_channel_tools' &&
+          c.source === 'extension',
+      );
+      const hasCapFlag =
+        isValidResponse &&
+        ev.data?.capabilities !== null &&
+        typeof ev.data?.capabilities === 'object' &&
+        ev.data.capabilities.questChannelTools === true;
+      const supported = isValidResponse && (hasExtensionCommand || hasCapFlag);
       const fn = this.capResolve;
       this.capResolve = null;
       fn?.(supported);

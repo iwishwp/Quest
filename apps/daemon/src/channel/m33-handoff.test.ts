@@ -984,6 +984,130 @@ rl.on('line', (line) => {
   }
 });
 
+test('M3.3 review B1 Pi strict negotiation: same-name prompt and malformed capability payloads stay none', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest m33 pi strict '));
+  const cases: Array<{ label: string; response: Record<string, unknown> }> = [
+    {
+      label: 'same-name-prompt',
+      response: {
+        type: 'response',
+        command: 'get_commands',
+        success: true,
+        data: { commands: [{ name: 'quest_channel_tools', source: 'prompt' }] },
+      },
+    },
+    {
+      label: 'missing-source',
+      response: {
+        type: 'response',
+        command: 'get_commands',
+        success: true,
+        data: { commands: [{ name: 'quest_channel_tools' }] },
+      },
+    },
+    {
+      label: 'string-false-capability',
+      response: {
+        type: 'response',
+        command: 'get_commands',
+        success: true,
+        data: { commands: [], capabilities: { questChannelTools: 'false' } },
+      },
+    },
+    {
+      label: 'string-true-success',
+      response: {
+        type: 'response',
+        command: 'get_commands',
+        success: 'true',
+        data: { commands: [{ name: 'quest_channel_tools', source: 'extension' }] },
+      },
+    },
+    {
+      label: 'wrong-command',
+      response: {
+        type: 'response',
+        command: 'get_state',
+        success: true,
+        data: { commands: [{ name: 'quest_channel_tools', source: 'extension' }] },
+      },
+    },
+  ];
+
+  const rt = new PiRpcAgentRuntime();
+  try {
+    for (const tc of cases) {
+      const scriptPath = path.join(tmpDir, `fake-pi-${tc.label}.mjs`);
+      fs.writeFileSync(
+        scriptPath,
+        `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.type === 'get_commands') {
+    process.stdout.write(JSON.stringify({ id: msg.id, ...${JSON.stringify(tc.response)} }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+      const handle = await rt.start(
+        {
+          id: 't-strict',
+          code: '#1',
+          tags: [],
+          title: 'strict',
+          description: '',
+          status: 'todo',
+          cwd: tmpDir,
+          participants: [],
+          steps: [],
+          artifacts: [],
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        {
+          id: 'role-pi-reviewer',
+          name: 'Pi',
+          runtimeKind: 'pi-rpc',
+          command: process.execPath,
+          args: [scriptPath],
+        },
+        {
+          onStatus() {},
+          onDelta() {},
+          onProcess() {},
+          onApprovalRequest: async () => false,
+          onExternalSessionId() {},
+        },
+        undefined,
+        undefined,
+        {
+          daemonBaseUrl: 'http://127.0.0.1:1',
+          toolToken: 'tok-strict',
+          mcpServer: { name: 'quest_channel', command: process.execPath, args: [], env: {} },
+          adapter: {
+            getTaskContext: async () => { throw new Error('unused'); },
+            getStepOwners: async () => { throw new Error('unused'); },
+            readMessages: async () => { throw new Error('unused'); },
+            sendMessage: async () => { throw new Error('unused'); },
+          },
+        },
+      );
+      try {
+        assert.equal(handle.channelToolsMode, 'none', `case ${tc.label} must remain none`);
+      } finally {
+        handle.stop();
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('M3.3 review B2: user pause or disable blocks already-queued auto-handoffs while human messages and last legal quota still run', async () => {
   const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
   const releaseRef: { fn: (() => void) | null } = { fn: null };

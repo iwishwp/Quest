@@ -14,6 +14,7 @@ import type {
   GitLabProviderConfigView,
   PostReviewCommentInput,
   QuestEvent,
+  ReconcileDeliveryInput,
   ReopenSessionInput,
   ResolveApprovalInput,
   SaveGitLabConfigInput,
@@ -239,6 +240,22 @@ export class QuestClient {
       clientMsgId: input.clientMsgId ?? makeClientMsgId(),
     };
     return this.request<ChannelMessage>('POST', `/api/tasks/${encodeURIComponent(taskId)}/messages`, payload);
+  }
+
+  async reconcileDelivery(
+    taskId: string,
+    deliveryId: string,
+    input: Omit<ReconcileDeliveryInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<ChannelMessage> {
+    const payload: ReconcileDeliveryInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<ChannelMessage>(
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/deliveries/${encodeURIComponent(deliveryId)}/reconcile`,
+      payload,
+    );
   }
 
   async startConsensus(

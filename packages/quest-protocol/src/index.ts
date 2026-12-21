@@ -94,6 +94,8 @@ export interface AgentSession {
   activeTurnId?: string;
   externalSessionId?: string;
   recoveryError?: string;
+  contextInitialized?: boolean;
+  lastTaskContextHash?: string;
   status: AgentSessionStatus;
   statusDetail?: string;
   updatedAt: number;
@@ -183,6 +185,44 @@ export interface ConsensusRecord {
 
 export type ChannelMessageKind = 'user' | 'agent' | 'process' | 'approval' | 'consensus' | 'system';
 
+export type ChannelDeliveryStatus =
+  | 'recorded'
+  | 'queued'
+  | 'delivering'
+  | 'delivered'
+  | 'failed'
+  | 'pending_reconcile';
+
+export type ChannelDeliveryMode = 'auto' | 'steer' | 'queue';
+
+export type ChannelDeliveryMethod = 'turn' | 'steer';
+
+export interface ChannelMessageQuote {
+  messageId: string;
+  authorId: string;
+  authorName: string;
+  kind: ChannelMessageKind;
+  excerpt: string;
+  createdAt: number;
+}
+
+export interface ChannelMessageDelivery {
+  id: string;
+  messageId: string;
+  taskId: string;
+  roleId: string;
+  roleName: string;
+  status: ChannelDeliveryStatus;
+  requestedMode?: ChannelDeliveryMode;
+  deliveryMethod?: ChannelDeliveryMethod;
+  statusDetail?: string;
+  responseMessageId?: string;
+  turnId?: string;
+  createdAt: number;
+  updatedAt: number;
+  deliveredAt?: number;
+}
+
 export interface ChannelMessage {
   id: string;
   taskId: string;
@@ -193,6 +233,10 @@ export interface ChannelMessage {
   authorRole?: string;
   kind: ChannelMessageKind;
   content: string;
+  targetRoleIds?: string[];
+  quotes?: ChannelMessageQuote[];
+  deliveryMode?: ChannelDeliveryMode;
+  deliveries?: ChannelMessageDelivery[];
   processSummary?: string;
   approval?: ApprovalRequest;
   consensus?: ConsensusRecord;
@@ -266,6 +310,7 @@ export type QuestEventPayload =
   | { type: 'agent_group.deleted'; groupId: string }
   | { type: 'session.upserted'; session: AgentSession }
   | { type: 'message.appended'; message: ChannelMessage }
+  | { type: 'message.updated'; message: ChannelMessage }
   | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
   | { type: 'snapshot'; snapshot: Snapshot }
@@ -334,9 +379,20 @@ export interface SendMessageInput {
   clientMsgId: string;
   content: string;
   targetRoleId?: string;
+  targetRoleIds?: string[];
+  quoteMessageIds?: string[];
+  deliveryMode?: ChannelDeliveryMode;
   model?: string;
   reasoningEffort?: string;
   steerTurnId?: string;
+}
+
+export type ReconcileDeliveryAction = 'retry' | 'confirm_delivered' | 'cancel';
+
+export interface ReconcileDeliveryInput {
+  clientMsgId: string;
+  action: ReconcileDeliveryAction;
+  note?: string;
 }
 
 export interface UpdateSessionConfigInput {

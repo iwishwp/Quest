@@ -39,7 +39,7 @@ Quest 通过精简中文 PR 模板与最小权限 `pull_request` 工作流，在
 | 公输 | 推送开发分支、创建 PR、提交修复 | Contents 读写、Pull requests 读写 |
 | 明鉴 | 读取 PR、发布绑定当前提交 SHA 的独立检查结果 | Pull requests 只读、Checks 读写 |
 
-两个 App 均保留默认的 Metadata 读取权限，不启用 Webhooks，不授予管理权限。私钥留在仓库外，不放入 PR 工作流。明鉴的检查结果与人工批准分开记录。
+两个 App 均保留默认的 Metadata 读取权限，不启用 Webhooks，不授予管理权限。临时开发时私钥留在仓库外，不放入 PR 工作流。后续由 [Quest 托管凭据](../specs/profile-credentials.md)，按智能体身份授权。明鉴的检查结果与人工批准分开记录。
 
 接入后先验证公输创建 PR、明鉴上报检查和人类批准，再配置必需审查检查与一次人工批准。由人类执行最终合并。仅靠上述 App 权限无法保证公输不能合并，启用前还需限制合并操作并验证。
 

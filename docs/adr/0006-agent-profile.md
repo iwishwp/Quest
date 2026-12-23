@@ -13,7 +13,7 @@
 
 ## 外部身份与独立审查
 
-Git 提交身份、GitHub App 和 GitLab Bot 分别绑定到 AgentProfile。更换 BaseAgent 无需重新注册 App。外部账号名与显示名可以不同，凭据只保存引用，密钥留在仓库外。
+Git 提交身份、GitHub App 和 GitLab Bot 分别绑定到 AgentProfile。更换 BaseAgent 无需重新注册 App。外部账号名与显示名可以不同，AgentProfile 只保存凭据引用。Quest 通过隔离服务托管密钥并按绑定授权代办操作，智能体无权读取任何私钥原文。详见[凭据托管需求](../specs/profile-credentials.md)。
 
 初期由公输使用 Antigravity 开发，明鉴使用 Codex 审查。两者可以在其他任务中交换职责，但任务分工不自动增加外部权限。操作前核对当前身份、任务授权和平台权限。
 

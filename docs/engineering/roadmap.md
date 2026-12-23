@@ -7,20 +7,21 @@
 - **Phase 0 已完成**。建立[工程原则](principles.md)、[完成标准](definition-of-done.md)、分层指令与轻量 Spec。
 - **Phase 1 已交付第一版**。需求澄清、审查与产品验收三个 Skill 已进入仓库。
 - **Phase 2 已完成首轮实验**。跨厂商审查发现了自测遗漏的缺陷。证据和未验证项见[最终复盘](../retrospectives/phase-2-codex.md)。
-- **Phase 3 进行中**。本地 Git 守卫与 UI 规范已交付第一版。首次发布仍暂停，M3.1、M3.2 已本地合入，下一步先补齐 PR/CI 基建再推进 M3.3。
+- **Phase 3 进行中**。本地 Git 守卫、UI 规范与 PR/CI 基建已交付。M3.1 至 M3.3 已合入，首个功能 PR 完成人工批准、Agent 合并。
 
 ## Phase 3 进度
 
-已交付项核对至本地 main 的 `4a1809e`。
+已交付项核对至 `main` 的 `ca0adfd`。
 
 | 工作 | 状态 | 证据与剩余工作 |
 |---|---|---|
-| 首次发布审计 | 进行中 | `main 4a1809e` 通用复扫 52 提交、243 blob 及路径与提交元数据，唯一告警已确认是 `1934d4b` UI 测试误报（已配极窄 `.gitleaks.toml`）。空词表实测拒绝，仓库外私有词表已配置，首发仍待最终放行 |
+| 首次发布审计 | 已完成 | `main 397bb13` 首发审计覆盖 63 个提交、265 个 blob、116 条路径及提交元数据：公司私有词表零命中，通用扫描一条已确认历史 UI 测试误报（已配极窄 `.gitleaks.toml`），精确基线实测通过 |
 | [Git 守卫与自动日志](git-guards.md) | 已合入，已启用 | `eb33a78` 已通过临时仓库拦截、脱敏和日志关联验证；共享 `.githooks` 已启用，仓库外私有词表已配置，待持续核对真实开发记录 |
-| GitHub 与 PR 流程 | 进行中 | GitHub 公开仓库与 `main` 规则集已创建并回读生效（禁删禁强推、需 PR + 解决讨论 + `PR Gate`、首次创建分支免检查、批准数 0）；本地已配 `origin` 拉取地址并临时阻断推送，PR 模板、三平台 CI 与基线校验落地后待首发最终放行 |
+| GitHub 与 PR 流程 | 首次验证通过 | [PR #1](https://github.com/iwishwp/Quest/pull/1) 已通过三平台 PR Gate、明鉴独立审查和一次人工批准，公输执行合并。详见[合并规则](pr-ci.md#人工批准与合并) |
 | [UI 规范](ui-design.md)与 [Quest UI Skill](../../.agents/skills/quest-ui/SKILL.md) | 已合入 | `bbcaec0` 已通过语义颜色检查和回归测试。Linux 浏览器中用临时界面验证组件复用与明暗主题，实验改动已撤销 |
 | M3.1 成员与会话 | 已合入 | `8e23b51` 通过独立复审。Linux Chrome 与模拟 Runtime 验证预设复制、成员切换、刷新和会话恢复。接口验证同任务互斥、拒绝过期确认及冲突成员。真实 CLI 模型发现已单独验证 |
 | M3.2 群聊与消息 | 已合入（部分验证） | `4a1809e` 已通过独立审查并本地合入。Linux Chrome 模拟 Runtime 与假 stdio 已通过验收；真实 CLI 与 Windows、macOS 尚未验证 |
+| M3.3 自主交接 | 已合入，部分验证 | `ca0adfd`。Linux 浏览器模拟交接、真实 Codex 启动 MCP、原生 Pi 降级已验证。未完成真实多智能体对话和 Windows、macOS 桌面验收。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

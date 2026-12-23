@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -15,6 +15,12 @@ import type {
   ChannelMessage,
   ChannelMessageDelivery,
   ChannelMessageQuote,
+  ChannelToolContextResponse,
+  ChannelToolHandoffReason,
+  ChannelToolReadMessagesResponse,
+  ChannelToolSendMessageInput,
+  ChannelToolSendMessageResponse,
+  ChannelToolStepOwnerInfo,
   CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
@@ -28,13 +34,19 @@ import type {
   SendMessageInput,
   SpawnTaskInput,
   StartConsensusInput,
+  Task,
   TaskParticipant,
+  TaskStep,
   UpdateAgentGroupInput,
   UpdateSessionConfigInput,
+  UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
+  UpdateTaskStepsInput,
 } from '@quest/protocol';
 import { ChannelBridgeRegistry } from './channel/bridge.js';
+import { resolveMcpServerCommand } from './channel/mcp-server.js';
 import { buildDeliveryPrompt, buildQuoteExcerpt } from './channel/prompt.js';
+import { ControlledChannelToolAdapter, redactChannelToolError } from './channel/tool-adapter.js';
 import { runCrossModelConsensus } from './consensus.js';
 import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
 import { GitLabCredentialStore } from './gitlab/credentials.js';
@@ -42,8 +54,13 @@ import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { MockAgentRuntime } from './runtime/mock.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
-import { SteerNotDispatchedError, type AgentRuntime, type LiveAgentHandle } from './runtime/types.js';
-import { QuestStore } from './store.js';
+import {
+  SteerNotDispatchedError,
+  type AgentChannelToolContext,
+  type AgentRuntime,
+  type LiveAgentHandle,
+} from './runtime/types.js';
+import { normalizeTaskCollaboration, QuestStore } from './store.js';
 import {
   archiveTaskWorktree,
   createTaskWorktree,
@@ -68,6 +85,8 @@ export interface RunningDaemon {
   baseUrl: string;
   wsUrl: string;
   token: string;
+  issueAgentToolContext(taskId: string, roleId: string): AgentChannelToolContext;
+  revokeAgentToolToken(taskId: string, roleId: string): void;
   close(): Promise<void>;
 }
 
@@ -350,6 +369,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   >();
   const drainingTasks = new Set<string>();
   const inFlightIdempotency = new Map<string, { fingerprint: string; promise: Promise<ChannelMessage> }>();
+  const inFlightAgentToolIdempotency = new Map<
+    string,
+    { fingerprint: string; promise: Promise<ChannelToolSendMessageResponse> }
+  >();
+  let boundBaseUrl = `http://${host}:${requestedPort}`;
+  const toolTokens = new Map<
+    string,
+    { taskId: string; roleId: string; sessionId: string; handleRef?: LiveAgentHandle }
+  >();
+  const sessionToolTokenByKey = new Map<string, string>();
 
   const resolveScopedRouteIdempotent = <T>(
     clientMsgId: string,
@@ -660,6 +689,92 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return role;
   };
 
+  const issueAgentToolContext = (
+    taskId: string,
+    roleId: string,
+    explicitSessionId?: string,
+  ): AgentChannelToolContext => {
+    const task = store.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+    const role = assertTaskMember(taskId, roleId);
+    const key = `${taskId}:${role.id}`;
+    const existingSession = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+    const sessionId = explicitSessionId ?? existingSession?.id;
+    if (!sessionId) {
+      throw new HttpError(409, 'session_not_initialized: 成员会话尚未初始化');
+    }
+    // Always rotate to a fresh per-handle token and revoke any previous token for this member.
+    const previous = sessionToolTokenByKey.get(key);
+    if (previous) {
+      toolTokens.delete(previous);
+    }
+    const toolToken = randomBytes(24).toString('hex');
+    sessionToolTokenByKey.set(key, toolToken);
+    toolTokens.set(toolToken, { taskId, roleId: role.id, sessionId });
+    return {
+      daemonBaseUrl: boundBaseUrl,
+      toolToken,
+      mcpServer: resolveMcpServerCommand({ daemonBaseUrl: boundBaseUrl, toolToken }),
+      adapter: new ControlledChannelToolAdapter({ daemonBaseUrl: boundBaseUrl, toolToken }),
+    };
+  };
+
+  const revokeSpecificToolToken = (toolToken: string, taskId: string, roleId: string): void => {
+    toolTokens.delete(toolToken);
+    const key = `${taskId}:${roleId}`;
+    if (sessionToolTokenByKey.get(key) === toolToken) {
+      sessionToolTokenByKey.delete(key);
+    }
+  };
+
+  const revokeAgentToolToken = (taskId: string, roleId: string): void => {
+    const key = `${taskId}:${roleId}`;
+    const existing = sessionToolTokenByKey.get(key);
+    if (existing) {
+      toolTokens.delete(existing);
+      sessionToolTokenByKey.delete(key);
+    }
+  };
+
+  const buildStepOwnerInfos = (task: Task): ChannelToolStepOwnerInfo[] => {
+    const memberRoles = getTaskMemberRoles(task.id);
+    const memberById = new Map(memberRoles.map((r) => [r.id, r]));
+    const sessionByRole = new Map(store.getTaskSessions(task.id).map((s) => [s.roleId, s]));
+    const participantByRole = new Map(
+      task.participants.filter((p) => p.type === 'agent_role').map((p) => [p.id, p]),
+    );
+    const toMemberRef = (rId: string) => {
+      const role = memberById.get(rId);
+      if (!role) return null;
+      const responsibility =
+        sessionByRole.get(rId)?.responsibility?.trim() ||
+        participantByRole.get(rId)?.responsibility?.trim() ||
+        undefined;
+      return {
+        roleId: role.id,
+        name: role.name,
+        ...(responsibility ? { responsibility } : {}),
+      };
+    };
+
+    return task.steps.map((step) => {
+      const owner = step.ownerRoleId ? toMemberRef(step.ownerRoleId) : null;
+      const collaborators = (step.collaboratorRoleIds ?? [])
+        .map((id) => toMemberRef(id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x) && x?.roleId !== owner?.roleId);
+      const needsHumanHandling = !owner;
+      return {
+        stepId: step.id,
+        title: step.title,
+        status: step.status,
+        owner,
+        collaborators,
+        needsHumanHandling,
+        ...(needsHumanHandling ? { guidance: '当前步骤未指定负责人，请提示人工处理' } : {}),
+      };
+    });
+  };
+
   const ensureAgentHandle = async (taskId: string, roleId: string): Promise<{ session: AgentSession; handle: LiveAgentHandle }> => {
     const task = store.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
@@ -715,10 +830,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return current;
     };
     const attemptingResume = Boolean(session.externalSessionId);
+    const channelTools = issueAgentToolContext(taskId, role.id, session.id);
     let handleStarted = false;
     let handle: LiveAgentHandle;
     try {
       handle = await runtime.start(task, role, {
+        onExit: () => {
+          revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+        },
         onStatus: (status, detail, turnId) => {
           const run = activeTaskRun.get(taskId);
           const pending = run && run.roleId === role.id && role.runtimeKind === 'codex' ? run : undefined;
@@ -822,9 +941,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }, session.externalSessionId, {
         model: session.model,
         reasoningEffort: session.reasoningEffort,
-      });
+      }, channelTools);
       handleStarted = true;
     } catch (err) {
+      revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
       if (attemptingResume) {
         const safeReason = formatSessionRecoveryError(err);
         updateSession((current) => {
@@ -844,7 +964,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       });
     }
 
+    const effectiveToolsMode = handle.channelToolsMode ?? 'none';
+    if (effectiveToolsMode === 'none') {
+      // Do not leave an active credential open for runtimes without channel tool support.
+      revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+    } else {
+      const grantEntry = toolTokens.get(channelTools.toolToken);
+      if (grantEntry) {
+        grantEntry.handleRef = handle;
+      }
+    }
+
     const wrappedHandle: LiveAgentHandle = {
+      channelToolsMode: effectiveToolsMode,
       interrupt: handle.interrupt?.bind(handle),
       steer: handle.steer?.bind(handle),
       setModelConfig: handle.setModelConfig?.bind(handle),
@@ -853,7 +985,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         activeStreamingMsgId = null;
         return handle.sendTurn(prompt);
       },
-      stop: () => handle.stop(),
+      stop: () => {
+        revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+        handle.stop();
+      },
     };
 
     liveHandles.set(key, wrappedHandle);
@@ -881,6 +1016,31 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (failed) broadcast(failed.event);
             continue;
+          }
+
+          // Enforce user pause or disable on queued auto-handoffs that have not started yet.
+          // Quota auto-pause (pauseSource === 'quota') preserves the last legal queued delivery,
+          // and human / manual_trigger deliveries always proceed normally.
+          if (delivery.origin === 'auto_handoff') {
+            const collab = normalizeTaskCollaboration(task.collaboration);
+            const blockedByUserControl =
+              !collab.autoHandoffEnabled || (collab.paused && collab.pauseSource === 'user');
+            if (blockedByUserControl) {
+              const reasonDetail = !collab.autoHandoffEnabled
+                ? '自动协作已关闭，已阻止尚未开始的自动交接，可手动投递'
+                : '自动协作已由用户暂停，已阻止尚未开始的自动交接，可手动投递';
+              const blocked = store.updateDelivery(delivery.id, (d) => {
+                d.status = 'recorded';
+                d.statusDetail = reasonDetail;
+              });
+              if (blocked) broadcast(blocked.event);
+              if (collab.autoHandoffCount > 0) {
+                collab.autoHandoffCount -= 1;
+                task.collaboration = collab;
+                broadcast(store.upsertTask(task));
+              }
+              continue;
+            }
           }
 
           const startupId = 'starting-' + randomUUID();
@@ -947,6 +1107,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               messageContent: sourceMsg.content,
               quotes: sourceMsg.quotes,
               isSteer: false,
+              channelToolsMode: handle.channelToolsMode ?? 'none',
             });
 
             const replyText = await handle.sendTurn(prompt);
@@ -1047,6 +1208,501 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         sendJson(res, 200, { token });
         return;
+      }
+
+      if (pathname.startsWith('/api/agent-tools/')) {
+        const authHeader = req.headers.authorization ?? '';
+        const presented = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const grant = presented ? toolTokens.get(presented) : undefined;
+        if (!grant) {
+          sendJson(res, 401, { error: 'unauthorized_tool_token: 无效或已失效的成员工具凭证' });
+          return;
+        }
+        if (grant.handleRef && grant.handleRef.isAlive && !grant.handleRef.isAlive()) {
+          revokeSpecificToolToken(presented, grant.taskId, grant.roleId);
+          sendJson(res, 401, { error: 'unauthorized_tool_token: 成员运行时句柄已退出，凭证已失效' });
+          return;
+        }
+        try {
+          const task = store.getTask(grant.taskId);
+          if (!task) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          const memberRoles = getTaskMemberRoles(grant.taskId);
+          const callerRole = memberRoles.find((r) => r.id === grant.roleId);
+          if (!callerRole) {
+            sendJson(res, 403, { error: 'not_a_task_member: 当前成员已不在任务协作组中，无权读写该任务频道' });
+            return;
+          }
+
+          const taskSessions = store.getTaskSessions(grant.taskId);
+          const sessionByRole = new Map(taskSessions.map((s) => [s.roleId, s]));
+          const activeSession = sessionByRole.get(callerRole.id);
+          if (!activeSession || activeSession.id !== grant.sessionId) {
+            sendJson(res, 401, { error: 'unauthorized_tool_token: 会话凭证已过期或与当前成员会话不匹配' });
+            return;
+          }
+          const participantByRole = new Map(
+            task.participants.filter((p) => p.type === 'agent_role').map((p) => [p.id, p]),
+          );
+          const collab = normalizeTaskCollaboration(task.collaboration);
+
+          if (req.method === 'GET' && pathname === '/api/agent-tools/context') {
+            const callerResp =
+              sessionByRole.get(callerRole.id)?.responsibility?.trim() ||
+              participantByRole.get(callerRole.id)?.responsibility?.trim() ||
+              undefined;
+            const payload: ChannelToolContextResponse = {
+              task: {
+                id: task.id,
+                code: task.code,
+                title: task.title,
+                description: task.description,
+                status: task.status,
+              },
+              caller: {
+                roleId: callerRole.id,
+                roleName: callerRole.name,
+                ...(callerResp ? { responsibility: callerResp } : {}),
+              },
+              members: memberRoles.map((r) => {
+                const s = sessionByRole.get(r.id);
+                const resp =
+                  s?.responsibility?.trim() ||
+                  participantByRole.get(r.id)?.responsibility?.trim() ||
+                  undefined;
+                return {
+                  roleId: r.id,
+                  name: r.name,
+                  runtimeKind: r.runtimeKind,
+                  ...(resp ? { responsibility: resp } : {}),
+                  status: s?.status ?? 'idle',
+                };
+              }),
+              steps: buildStepOwnerInfos(task),
+              collaboration: collab,
+              artifacts: task.artifacts.map((a) => ({
+                id: a.id,
+                kind: a.kind,
+                label: a.label,
+                ...(a.path ? { path: a.path } : {}),
+                ...(a.url ? { url: a.url } : {}),
+              })),
+            };
+            sendJson(res, 200, payload);
+            return;
+          }
+
+          if (req.method === 'GET' && pathname === '/api/agent-tools/steps') {
+            const stepIdFilter = url.searchParams.get('stepId')?.trim() || '';
+            const queryFilter = url.searchParams.get('query')?.trim().toLowerCase() || '';
+            let steps = buildStepOwnerInfos(task);
+            if (stepIdFilter) {
+              steps = steps.filter((s) => s.stepId === stepIdFilter);
+            }
+            if (queryFilter) {
+              steps = steps.filter((s) => s.title.toLowerCase().includes(queryFilter));
+            }
+            const hasUnassigned = steps.some((s) => s.needsHumanHandling);
+            const guidance =
+              steps.length === 0
+                ? '当前任务未找到匹配步骤，请提示人工处理'
+                : hasUnassigned
+                  ? '存在未指定负责人的步骤，请提示人工处理'
+                  : undefined;
+            sendJson(res, 200, {
+              taskId: task.id,
+              steps,
+              hasUnassigned,
+              ...(guidance ? { guidance } : {}),
+            });
+            return;
+          }
+
+          if (req.method === 'GET' && pathname === '/api/agent-tools/messages') {
+            const includeProcess = url.searchParams.get('includeProcess') === '1';
+            const queryText = url.searchParams.get('query')?.trim().toLowerCase() || '';
+            const messageIdsRaw = url.searchParams.get('messageIds')?.trim() || '';
+            const requestedIds = messageIdsRaw
+              ? new Set(
+                  messageIdsRaw
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                )
+              : null;
+            const beforeRaw = url.searchParams.get('before');
+            const afterRaw = url.searchParams.get('after');
+            const beforeTs = beforeRaw !== null && beforeRaw !== '' ? Number(beforeRaw) : undefined;
+            const afterTs = afterRaw !== null && afterRaw !== '' ? Number(afterRaw) : undefined;
+            const limitRaw = Number(url.searchParams.get('limit') ?? '20');
+            const limit = Number.isFinite(limitRaw)
+              ? Math.max(1, Math.min(100, Math.trunc(limitRaw)))
+              : 20;
+
+            let filtered = store.getTaskMessages(task.id);
+            if (!includeProcess) {
+              filtered = filtered.filter((m) => m.kind !== 'process');
+            }
+            if (requestedIds) {
+              filtered = filtered.filter((m) => requestedIds.has(m.id));
+            }
+            if (queryText) {
+              filtered = filtered.filter(
+                (m) =>
+                  m.content.toLowerCase().includes(queryText) ||
+                  m.authorName.toLowerCase().includes(queryText),
+              );
+            }
+            if (beforeTs !== undefined && Number.isFinite(beforeTs)) {
+              filtered = filtered.filter((m) => m.createdAt < beforeTs);
+            }
+            if (afterTs !== undefined && Number.isFinite(afterTs)) {
+              filtered = filtered.filter((m) => m.createdAt > afterTs);
+            }
+
+            const hasMore = filtered.length > limit;
+            const sliced = hasMore ? filtered.slice(filtered.length - limit) : filtered;
+            const payload: ChannelToolReadMessagesResponse = {
+              taskId: task.id,
+              messages: sliced.map((m) => ({
+                id: m.id,
+                authorId: m.authorId,
+                authorName: m.authorName,
+                kind: m.kind,
+                content: m.content,
+                ...(m.targetRoleIds ? { targetRoleIds: m.targetRoleIds } : {}),
+                ...(m.quotes ? { quotes: m.quotes } : {}),
+                ...(m.deliveries
+                  ? {
+                      deliveries: m.deliveries.map((d) => ({
+                        id: d.id,
+                        roleId: d.roleId,
+                        roleName: d.roleName,
+                        status: d.status,
+                        ...(d.statusDetail ? { statusDetail: d.statusDetail } : {}),
+                      })),
+                    }
+                  : {}),
+                createdAt: m.createdAt,
+              })),
+              hasMore,
+            };
+            sendJson(res, 200, payload);
+            return;
+          }
+
+          if (req.method === 'POST' && pathname === '/api/agent-tools/messages') {
+            const body = await readJsonBody<ChannelToolSendMessageInput>(req);
+            const trimmedContent = typeof body.content === 'string' ? body.content.trim() : '';
+            const idempotencyKey = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+            if (!trimmedContent || !idempotencyKey) {
+              sendJson(res, 400, { error: 'invalid_arguments: content 和 idempotencyKey 为必填项' });
+              return;
+            }
+
+            let rawTargetIds: string[] = [];
+            if (body.targetRoleIds !== undefined) {
+              if (!Array.isArray(body.targetRoleIds)) {
+                sendJson(res, 400, { error: 'invalid_arguments: targetRoleIds 必须为字符串数组' });
+                return;
+              }
+              const deduped: string[] = [];
+              for (const rawId of body.targetRoleIds) {
+                if (typeof rawId !== 'string') {
+                  sendJson(res, 400, { error: 'invalid_arguments: targetRoleIds 元素必须为字符串' });
+                  return;
+                }
+                const trimmed = rawId.trim();
+                if (trimmed && !deduped.includes(trimmed)) deduped.push(trimmed);
+              }
+              rawTargetIds = deduped;
+            }
+
+            if (rawTargetIds.includes(callerRole.id)) {
+              sendJson(res, 400, { error: 'cannot_target_self: Agent 不能将自己设为交接接收者' });
+              return;
+            }
+            const recipientRoles = rawTargetIds.map((rId) => assertTaskMember(task.id, rId));
+
+            const quotes: ChannelMessageQuote[] = [];
+            const normalizedQuoteIds: string[] = [];
+            if (body.quoteMessageIds !== undefined) {
+              if (!Array.isArray(body.quoteMessageIds)) {
+                sendJson(res, 400, { error: 'invalid_arguments: quoteMessageIds 必须为字符串数组' });
+                return;
+              }
+              const seenQuoteIds = new Set<string>();
+              for (const rawQId of body.quoteMessageIds) {
+                if (typeof rawQId !== 'string' || !rawQId.trim()) continue;
+                const qId = rawQId.trim();
+                if (seenQuoteIds.has(qId)) continue;
+                seenQuoteIds.add(qId);
+                const quotedMsg = store.getMessage(qId);
+                if (!quotedMsg || quotedMsg.taskId !== task.id) {
+                  sendJson(res, 400, { error: 'invalid_quote_message: 引用消息不存在或不属于当前任务' });
+                  return;
+                }
+                normalizedQuoteIds.push(qId);
+                quotes.push({
+                  messageId: quotedMsg.id,
+                  authorId: quotedMsg.authorId,
+                  authorName: quotedMsg.authorName,
+                  kind: quotedMsg.kind,
+                  excerpt: buildQuoteExcerpt(quotedMsg.content),
+                  createdAt: quotedMsg.createdAt,
+                });
+              }
+            }
+
+            const scopedIdemKey = `agent_tool:${task.id}:${callerRole.id}:${idempotencyKey}`;
+            const requestFingerprint = computeIdempotencyFingerprint({
+              op: 'agent_tool.send_message',
+              taskId: task.id,
+              senderRoleId: callerRole.id,
+              content: trimmedContent,
+              targetRoleIds: recipientRoles.map((r) => r.id),
+              quoteMessageIds: normalizedQuoteIds,
+            });
+
+            const cachedEntry = store.getIdempotentEntry<ChannelToolSendMessageResponse>(scopedIdemKey);
+            if (cachedEntry) {
+              if (cachedEntry.fingerprint !== requestFingerprint) {
+                sendJson(res, 409, {
+                  error: 'idempotency_conflict: 相同 idempotencyKey 已被不同内容的交接请求占用',
+                });
+                return;
+              }
+              const latestMsg = store.getMessage(cachedEntry.response.messageId);
+              const latestTask = store.getTask(task.id);
+              const latestCollab = normalizeTaskCollaboration(latestTask?.collaboration);
+              sendJson(res, 200, {
+                ...cachedEntry.response,
+                deliveries: latestMsg?.deliveries ?? cachedEntry.response.deliveries,
+                remainingAutoHandoffs: Math.max(
+                  0,
+                  latestCollab.maxAutoHandoffs - latestCollab.autoHandoffCount,
+                ),
+                deduplicated: true,
+              });
+              return;
+            }
+
+            const inflight = inFlightAgentToolIdempotency.get(scopedIdemKey);
+            if (inflight) {
+              if (inflight.fingerprint !== requestFingerprint) {
+                sendJson(res, 409, {
+                  error: 'idempotency_conflict: 相同 idempotencyKey 正在被不同请求使用',
+                });
+                return;
+              }
+              const resolved = await inflight.promise;
+              sendJson(res, 200, { ...resolved, deduplicated: true });
+              return;
+            }
+
+            const sendPromise = (async (): Promise<ChannelToolSendMessageResponse> => {
+              const now = Date.now();
+              const msgId = `msg-${randomUUID().slice(0, 8)}`;
+              const latestTask = store.getTask(task.id) ?? task;
+              const currentCollab = normalizeTaskCollaboration(latestTask.collaboration);
+              const currentRun = activeTaskRun.get(task.id);
+
+              let reason: ChannelToolHandoffReason = 'record_only';
+              let notice: string | undefined;
+              let autoWakeTriggered = false;
+              let deliveries: ChannelMessageDelivery[] = [];
+              let hitQuotaLimitNow = false;
+
+              if (recipientRoles.length === 0) {
+                reason = 'record_only';
+                deliveries = [];
+              } else if (!currentCollab.autoHandoffEnabled) {
+                reason = 'auto_handoff_disabled';
+                notice = '当前任务未开启自动协作，交接消息已保留在频道中，需人工触发投递或开启自动协作。';
+                deliveries = recipientRoles.map((role) => ({
+                  id: `dlv-${randomUUID().slice(0, 8)}`,
+                  messageId: msgId,
+                  taskId: task.id,
+                  roleId: role.id,
+                  roleName: role.name,
+                  origin: 'auto_handoff',
+                  status: 'recorded',
+                  requestedMode: 'queue',
+                  statusDetail: '自动协作未开启，已保留消息，需人工触发投递',
+                  createdAt: now,
+                  updatedAt: now,
+                }));
+              } else if (currentCollab.paused) {
+                reason = 'auto_handoff_paused';
+                notice = currentCollab.pauseReason
+                  ? `自动协作已暂停（${currentCollab.pauseReason}），交接消息已保留，需人工触发或恢复协作。`
+                  : '自动协作已暂停，交接消息已保留，需人工触发或恢复协作。';
+                deliveries = recipientRoles.map((role) => ({
+                  id: `dlv-${randomUUID().slice(0, 8)}`,
+                  messageId: msgId,
+                  taskId: task.id,
+                  roleId: role.id,
+                  roleName: role.name,
+                  origin: 'auto_handoff',
+                  status: 'recorded',
+                  requestedMode: 'queue',
+                  statusDetail: currentCollab.pauseReason
+                    ? `自动协作已暂停（${currentCollab.pauseReason}），需人工触发`
+                    : '自动协作已暂停，需人工触发投递',
+                  createdAt: now,
+                  updatedAt: now,
+                }));
+              } else if (currentCollab.autoHandoffCount >= currentCollab.maxAutoHandoffs) {
+                reason = 'auto_handoff_quota_exceeded';
+                currentCollab.paused = true;
+                currentCollab.pauseSource = 'quota';
+                currentCollab.pauseReason = `已达到自动交接次数上限（${currentCollab.autoHandoffCount}/${currentCollab.maxAutoHandoffs}）`;
+                latestTask.collaboration = currentCollab;
+                broadcast(store.upsertTask(latestTask));
+                notice = `已达到自动交接次数上限（${currentCollab.autoHandoffCount}/${currentCollab.maxAutoHandoffs}），已自动暂停并保留消息，请等待人工处理。`;
+                deliveries = recipientRoles.map((role) => ({
+                  id: `dlv-${randomUUID().slice(0, 8)}`,
+                  messageId: msgId,
+                  taskId: task.id,
+                  roleId: role.id,
+                  roleName: role.name,
+                  origin: 'auto_handoff',
+                  status: 'recorded',
+                  requestedMode: 'queue',
+                  statusDetail: '已达自动交接上限，已暂停并等待人工触发',
+                  createdAt: now,
+                  updatedAt: now,
+                }));
+              } else {
+                const remaining = currentCollab.maxAutoHandoffs - currentCollab.autoHandoffCount;
+                const wakeCount = Math.min(recipientRoles.length, remaining);
+                autoWakeTriggered = wakeCount > 0;
+                reason = wakeCount < recipientRoles.length ? 'partial_quota_exceeded' : 'queued';
+                deliveries = recipientRoles.map((role, idx) => {
+                  if (idx < wakeCount) {
+                    return {
+                      id: `dlv-${randomUUID().slice(0, 8)}`,
+                      messageId: msgId,
+                      taskId: task.id,
+                      roleId: role.id,
+                      roleName: role.name,
+                      origin: 'auto_handoff',
+                      status: 'queued',
+                      requestedMode: 'queue',
+                      statusDetail: currentRun
+                        ? `等待 ${currentRun.roleName} 完成当前回合后按序投递`
+                        : idx === 0
+                          ? '自动交接排队投递'
+                          : '按顺序排队投递',
+                      createdAt: now,
+                      updatedAt: now,
+                    };
+                  }
+                  return {
+                    id: `dlv-${randomUUID().slice(0, 8)}`,
+                    messageId: msgId,
+                    taskId: task.id,
+                    roleId: role.id,
+                    roleName: role.name,
+                    origin: 'auto_handoff',
+                    status: 'recorded',
+                    requestedMode: 'queue',
+                    statusDetail: '超出剩余自动交接额度，已保留消息，需人工触发',
+                    createdAt: now,
+                    updatedAt: now,
+                  };
+                });
+
+                currentCollab.autoHandoffCount += wakeCount;
+                if (currentCollab.autoHandoffCount >= currentCollab.maxAutoHandoffs) {
+                  currentCollab.paused = true;
+                  currentCollab.pauseSource = 'quota';
+                  currentCollab.pauseReason = `已达到自动交接次数上限（${currentCollab.autoHandoffCount}/${currentCollab.maxAutoHandoffs}）`;
+                  hitQuotaLimitNow = true;
+                }
+                latestTask.collaboration = currentCollab;
+                broadcast(store.upsertTask(latestTask));
+                if (reason === 'partial_quota_exceeded') {
+                  notice = `剩余自动交接额度仅够唤醒 ${wakeCount} 位成员，其余目标已保留在频道中等待人工触发。`;
+                }
+              }
+
+              const agentMsg: ChannelMessage = {
+                id: msgId,
+                taskId: task.id,
+                channelId: `ch-${task.id}`,
+                clientMsgId: scopedIdemKey,
+                authorId: callerRole.id,
+                authorName: callerRole.name,
+                kind: 'agent',
+                content: trimmedContent,
+                targetRoleIds: recipientRoles.map((r) => r.id),
+                ...(quotes.length > 0 ? { quotes } : {}),
+                deliveryMode: 'queue',
+                deliveries,
+                createdAt: now,
+              };
+
+              broadcast(store.appendMessageWithDeliveries(agentMsg));
+
+              if (hitQuotaLimitNow) {
+                const quotaSysMsg: ChannelMessage = {
+                  id: `msg-${randomUUID().slice(0, 8)}`,
+                  taskId: task.id,
+                  channelId: `ch-${task.id}`,
+                  authorId: 'system',
+                  authorName: 'Quest Daemon',
+                  kind: 'system',
+                  content: `自动交接已达到次数上限（${currentCollab.autoHandoffCount}/${currentCollab.maxAutoHandoffs}），已自动暂停后续自动交接。你可以提高上限、重置计数或手动触发未投递的交接消息。`,
+                  createdAt: Date.now(),
+                };
+                broadcast(store.appendMessage(quotaSysMsg));
+              }
+
+              const response: ChannelToolSendMessageResponse = {
+                messageId: agentMsg.id,
+                taskId: task.id,
+                senderRoleId: callerRole.id,
+                deliveries,
+                autoWakeTriggered,
+                remainingAutoHandoffs: Math.max(
+                  0,
+                  currentCollab.maxAutoHandoffs - currentCollab.autoHandoffCount,
+                ),
+                reason,
+                ...(notice ? { notice } : {}),
+              };
+
+              store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+              if (autoWakeTriggered) {
+                drainTaskQueue(task.id);
+              }
+              return response;
+            })();
+
+            inFlightAgentToolIdempotency.set(scopedIdemKey, {
+              fingerprint: requestFingerprint,
+              promise: sendPromise,
+            });
+            try {
+              const result = await sendPromise;
+              sendJson(res, 201, result);
+            } finally {
+              inFlightAgentToolIdempotency.delete(scopedIdemKey);
+            }
+            return;
+          }
+
+          sendJson(res, 404, { error: 'agent_tool_route_not_found' });
+          return;
+        } catch (err) {
+          const status = err instanceof HttpError ? err.status : 500;
+          const safeError = redactChannelToolError(err, [presented, token]);
+          sendJson(res, status, { error: safeError || 'CHANNEL_TOOL_INTERNAL_ERROR' });
+          return;
+        }
       }
 
       if (pathname.startsWith('/api/')) {
@@ -1378,6 +2034,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const key = `${taskId}:${role.id}`;
         liveHandles.get(key)?.stop();
         liveHandles.delete(key);
+        revokeAgentToolToken(taskId, role.id);
 
         session.externalSessionId = undefined;
         session.recoveryError = undefined;
@@ -1586,6 +2243,135 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         broadcast(updated.event);
         sendJson(res, 200, updated.task);
+        return;
+      }
+
+      const stepsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/steps$/);
+      if (req.method === 'PATCH' && stepsMatch) {
+        const taskId = decodeURIComponent(stepsMatch[1]);
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        const body = await readJsonBody<UpdateTaskStepsInput>(req);
+        if (!Array.isArray(body.steps)) {
+          sendJson(res, 400, { error: 'steps must be an array' });
+          return;
+        }
+        const memberRoleIds = new Set(getTaskMemberRoles(taskId).map((r) => r.id));
+        const existingById = new Map(task.steps.map((s) => [s.id, s]));
+        const now = Date.now();
+        const nextSteps: TaskStep[] = [];
+        const seenStepIds = new Set<string>();
+        for (const item of body.steps) {
+          const title = typeof item.title === 'string' ? item.title.trim() : '';
+          if (!title) {
+            sendJson(res, 400, { error: 'step title is required' });
+            return;
+          }
+          const status = item.status ?? 'pending';
+          if (!['pending', 'in_progress', 'done', 'blocked'].includes(status)) {
+            sendJson(res, 400, { error: `invalid_step_status: ${String(status)}` });
+            return;
+          }
+          const ownerRoleId =
+            typeof item.ownerRoleId === 'string' && item.ownerRoleId.trim()
+              ? item.ownerRoleId.trim()
+              : undefined;
+          if (ownerRoleId && !memberRoleIds.has(ownerRoleId)) {
+            sendJson(res, 400, { error: `role_not_in_task: 步骤负责人 ${ownerRoleId} 不是当前任务成员` });
+            return;
+          }
+          const collaboratorRoleIds: string[] = [];
+          if (Array.isArray(item.collaboratorRoleIds)) {
+            for (const cId of item.collaboratorRoleIds) {
+              if (typeof cId !== 'string' || !cId.trim()) continue;
+              const trimmed = cId.trim();
+              if (!memberRoleIds.has(trimmed)) {
+                sendJson(res, 400, { error: `role_not_in_task: 步骤协作者 ${trimmed} 不是当前任务成员` });
+                return;
+              }
+              if (trimmed !== ownerRoleId && !collaboratorRoleIds.includes(trimmed)) {
+                collaboratorRoleIds.push(trimmed);
+              }
+            }
+          }
+          const candidateId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+          const stepId =
+            candidateId && !seenStepIds.has(candidateId)
+              ? candidateId
+              : `step-${randomUUID().slice(0, 6)}`;
+          seenStepIds.add(stepId);
+          const prev = existingById.get(stepId);
+          nextSteps.push({
+            id: stepId,
+            title,
+            status,
+            ...(ownerRoleId ? { ownerRoleId } : {}),
+            ...(collaboratorRoleIds.length > 0 ? { collaboratorRoleIds } : {}),
+            updatedAt: prev && prev.title === title && prev.status === status && prev.ownerRoleId === ownerRoleId ? prev.updatedAt : now,
+          });
+        }
+        task.steps = nextSteps;
+        broadcast(store.upsertTask(task));
+        sendJson(res, 200, task);
+        return;
+      }
+
+      const collabMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/collaboration$/);
+      if (req.method === 'PATCH' && collabMatch) {
+        const taskId = decodeURIComponent(collabMatch[1]);
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        const body = await readJsonBody<UpdateTaskCollaborationInput>(req);
+        const collab = normalizeTaskCollaboration(task.collaboration);
+
+        if (body.maxAutoHandoffs !== undefined) {
+          const parsedMax = Math.trunc(Number(body.maxAutoHandoffs));
+          if (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 100) {
+            sendJson(res, 400, { error: 'invalid_max_auto_handoffs: 自动交接上限必须为 1 到 100 之间的整数' });
+            return;
+          }
+          collab.maxAutoHandoffs = parsedMax;
+        }
+        if (body.resetCount) {
+          collab.autoHandoffCount = 0;
+        }
+        if (typeof body.autoHandoffEnabled === 'boolean') {
+          collab.autoHandoffEnabled = body.autoHandoffEnabled;
+        }
+        if (typeof body.paused === 'boolean') {
+          if (!body.paused && collab.autoHandoffCount >= collab.maxAutoHandoffs) {
+            sendJson(res, 409, {
+              error: 'quota_exhausted: 自动交接额度已用完，请提高上限或重置计数后再恢复',
+            });
+            return;
+          }
+          collab.paused = body.paused;
+          if (body.paused) {
+            collab.pauseSource = 'user';
+            collab.pauseReason = body.pauseReason?.trim() || '已由用户暂停';
+          } else {
+            collab.pauseSource = undefined;
+            collab.pauseReason = undefined;
+          }
+        } else if (
+          (body.resetCount || body.maxAutoHandoffs !== undefined) &&
+          collab.autoHandoffCount < collab.maxAutoHandoffs &&
+          (collab.pauseSource === 'quota' || collab.pauseReason?.includes('上限'))
+        ) {
+          collab.paused = false;
+          collab.pauseSource = undefined;
+          collab.pauseReason = undefined;
+        }
+
+        task.collaboration = collab;
+        broadcast(store.upsertTask(task));
+        sendJson(res, 200, task);
         return;
       }
 
@@ -1921,6 +2707,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 taskId,
                 roleId: singleRole.id,
                 roleName: singleRole.name,
+                origin: 'human',
                 status: 'delivering',
                 requestedMode,
                 deliveryMethod: 'steer',
@@ -2038,6 +2825,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               taskId,
               roleId: role.id,
               roleName: role.name,
+              origin: 'human',
               status: 'queued',
               requestedMode,
               statusDetail,
@@ -2098,7 +2886,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'clientMsgId and action are required' });
           return;
         }
-        if (!['retry', 'confirm_delivered', 'cancel'].includes(body.action)) {
+        if (!['retry', 'confirm_delivered', 'cancel', 'trigger'].includes(body.action)) {
           sendJson(res, 400, { error: 'invalid_reconcile_action' });
           return;
         }
@@ -2145,6 +2933,33 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const existing = store.getDelivery(deliveryId);
         if (!existing || existing.taskId !== taskId) {
           sendJson(res, 404, { error: 'delivery_not_found' });
+          return;
+        }
+
+        if (body.action === 'trigger') {
+          if (existing.status !== 'recorded') {
+            sendJson(res, 409, { error: 'delivery_not_triggerable: 仅未自动唤醒的记录态投递可手动触发' });
+            return;
+          }
+          const updated = store.updateDelivery(
+            deliveryId,
+            (d) => {
+              d.origin = 'manual_trigger';
+              d.status = 'queued';
+              d.turnId = undefined;
+              d.responseMessageId = undefined;
+              d.statusDetail = body.note?.trim() || '已由人工手动触发投递';
+            },
+            { bumpQueueOrder: true },
+          );
+          if (!updated) {
+            sendJson(res, 404, { error: 'delivery_not_found' });
+            return;
+          }
+          broadcast(updated.event);
+          store.saveIdempotent(body.clientMsgId, updated.message, reconcileFingerprint);
+          drainTaskQueue(taskId);
+          sendJson(res, 200, updated.message);
           return;
         }
 
@@ -2492,16 +3307,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : requestedPort;
+  boundBaseUrl = `http://${host}:${actualPort}`;
 
   return {
     server,
     wss,
     port: actualPort,
-    baseUrl: `http://${host}:${actualPort}`,
+    baseUrl: boundBaseUrl,
     wsUrl: `ws://${host}:${actualPort}/ws`,
     token,
+    issueAgentToolContext,
+    revokeAgentToolToken,
     async close() {
       clearInterval(heartbeatTimer);
+      toolTokens.clear();
+      sessionToolTokenByKey.clear();
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
       for (const ws of sockets) ws.close();

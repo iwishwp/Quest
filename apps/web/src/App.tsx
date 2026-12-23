@@ -13,6 +13,8 @@ import type {
   ReconcileDeliveryAction,
   Task,
   TaskLink,
+  UpdateTaskCollaborationInput,
+  UpdateTaskStepsInput,
 } from '@quest/protocol';
 import {
   Blocks,
@@ -648,6 +650,14 @@ export function App() {
                 onReconcileDelivery={async (deliveryId: string, action: ReconcileDeliveryAction) => {
                   if (!clientRef.current) return;
                   await clientRef.current.reconcileDelivery(activeTask.id, deliveryId, { action });
+                }}
+                onUpdateTaskSteps={async (input: UpdateTaskStepsInput) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.updateTaskSteps(activeTask.id, input);
+                }}
+                onUpdateTaskCollaboration={async (input: UpdateTaskCollaborationInput) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.updateTaskCollaboration(activeTask.id, input);
                 }}
                 onResolveApproval={async (messageId, approved) => {
                   if (!clientRef.current) return;

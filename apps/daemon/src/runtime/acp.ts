@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import type { AgentModelOption, AgentReasoningEffortOption, AgentRole, Task } from '@quest/protocol';
-import type { AgentCallbacks, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
 
 interface AcpConfigOptionValue {
   value: string;
@@ -131,8 +131,11 @@ export class AcpAgentRuntime implements AgentRuntime {
     callbacks: AgentCallbacks,
     threadId?: string,
     modelConfig?: AgentModelConfig,
+    channelTools?: AgentChannelToolContext,
   ): Promise<LiveAgentHandle> {
     const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
+    // Never inject QUEST_TOOL_TOKEN into the main ACP process environment;
+    // pass it strictly inside the local MCP server entry in session/new, session/load, and session/resume.
     const child = spawn(role.command, role.args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -149,7 +152,18 @@ export class AcpAgentRuntime implements AgentRuntime {
       },
     });
 
-    const handle = new AcpProcessHandle(child, cwd, callbacks, modelConfig, this.rpcTimeoutMs);
+    const mcpServers = channelTools
+      ? [
+          {
+            name: channelTools.mcpServer.name,
+            command: channelTools.mcpServer.command,
+            args: channelTools.mcpServer.args,
+            env: Object.entries(channelTools.mcpServer.env).map(([name, value]) => ({ name, value })),
+          },
+        ]
+      : [];
+
+    const handle = new AcpProcessHandle(child, cwd, callbacks, modelConfig, this.rpcTimeoutMs, mcpServers);
     try {
       await handle.initialize(threadId);
       return handle;
@@ -184,6 +198,7 @@ export class AcpAgentRuntime implements AgentRuntime {
 const ACP_RPC_TIMEOUT_MS = 30_000;
 
 class AcpProcessHandle implements LiveAgentHandle {
+  readonly channelToolsMode: 'mcp' | 'none';
   private nextId = 1;
   private sessionId: string | null = null;
   private turnBuffer = '';
@@ -204,7 +219,14 @@ class AcpProcessHandle implements LiveAgentHandle {
     private readonly callbacks: AgentCallbacks,
     modelConfig?: AgentModelConfig,
     private readonly defaultRpcTimeoutMs = ACP_RPC_TIMEOUT_MS,
+    private readonly mcpServers: Array<{
+      name: string;
+      command: string;
+      args: string[];
+      env: Array<{ name: string; value: string }>;
+    }> = [],
   ) {
+    this.channelToolsMode = this.mcpServers.length > 0 ? 'mcp' : 'none';
     this.desiredConfig = {
       model: modelConfig?.model || undefined,
       reasoningEffort: modelConfig?.reasoningEffort || undefined,
@@ -237,6 +259,7 @@ class AcpProcessHandle implements LiveAgentHandle {
   private fail(err: Error, status: 'done' | 'error' = 'error'): void {
     if (this.closed) return;
     this.closed = true;
+    this.callbacks.onExit?.();
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(err);
@@ -311,7 +334,7 @@ class AcpProcessHandle implements LiveAgentHandle {
       const resumed = (await this.rpc(method, {
         sessionId: resumeSessionId,
         cwd: this.cwd,
-        mcpServers: [],
+        mcpServers: this.mcpServers,
       })) as AcpSessionNewResult | undefined;
       sessionResult = {
         ...resumed,
@@ -320,7 +343,7 @@ class AcpProcessHandle implements LiveAgentHandle {
     } else {
       sessionResult = (await this.rpc('session/new', {
         cwd: this.cwd,
-        mcpServers: [],
+        mcpServers: this.mcpServers,
       })) as AcpSessionNewResult;
     }
 

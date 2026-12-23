@@ -5,6 +5,7 @@ import type {
   ChannelMessageQuote,
   Task,
 } from '@quest/protocol';
+import type { ChannelToolsMode } from '../runtime/types.js';
 
 export function buildQuoteExcerpt(content: string, maxLen = 240): string {
   const normalized = content.replace(/\s+/g, ' ').trim();
@@ -61,8 +62,27 @@ export function computeTaskContextHash(
     title: task.title,
     description: task.description,
     members: collectTaskMembers(task, sessions, roles),
+    steps: task.steps.map((s) => ({
+      id: s.id,
+      title: s.title,
+      status: s.status,
+      ownerRoleId: s.ownerRoleId ?? null,
+      collaboratorRoleIds: s.collaboratorRoleIds ?? [],
+    })),
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
+}
+
+function formatStepsBlock(task: Task, members: MemberSummary[]): string {
+  if (task.steps.length === 0) return '（暂无步骤）';
+  const memberById = new Map(members.map((m) => [m.roleId, m]));
+  return task.steps
+    .map((s) => {
+      const owner = s.ownerRoleId ? memberById.get(s.ownerRoleId) : undefined;
+      const ownerText = owner ? `负责人：${owner.name} (${owner.roleId})` : '负责人：未指定（需人工处理）';
+      return `- [${s.status}] ${s.title} | ${ownerText}`;
+    })
+    .join('\n');
 }
 
 function formatQuotesBlock(quotes: ChannelMessageQuote[]): string {
@@ -93,6 +113,7 @@ export interface BuildDeliveryPromptParams {
   messageContent: string;
   quotes?: ChannelMessageQuote[];
   isSteer?: boolean;
+  channelToolsMode?: ChannelToolsMode;
 }
 
 /**
@@ -105,7 +126,17 @@ export function buildDeliveryPrompt(params: BuildDeliveryPromptParams): {
   prompt: string;
   contextHash: string;
 } {
-  const { task, recipientRole, session, sessions, roles, messageContent, quotes, isSteer } = params;
+  const {
+    task,
+    recipientRole,
+    session,
+    sessions,
+    roles,
+    messageContent,
+    quotes,
+    isSteer,
+    channelToolsMode = 'none',
+  } = params;
   const contextHash = computeTaskContextHash(task, sessions, roles);
   const validQuotes = (quotes ?? []).filter((q) => Boolean(q.excerpt));
 
@@ -131,6 +162,14 @@ export function buildDeliveryPrompt(params: BuildDeliveryPromptParams): {
         '',
         '[任务成员与分工]',
         formatMembersBlock(members, recipientRole.id),
+        '',
+        '[当前步骤与负责人]',
+        formatStepsBlock(task, members),
+        '',
+        '[频道工具说明]',
+        channelToolsMode === 'mcp' || channelToolsMode === 'controlled_adapter'
+          ? '你可通过 Quest 频道工具（quest_get_task_context / quest_get_step_owners / quest_read_messages / quest_send_message）按需读取当前任务历史、查询实际步骤负责人并发送定向交接；若目标步骤未指定负责人，请直接提示人工处理。'
+          : '当前运行时未接入 Quest 频道工具，无法自动读取未引用历史或发起自动交接；如需补充上下文或交接给其他成员，请直接回复说明并提示人工处理。',
       ].join('\n'),
     );
   } else if (session.lastTaskContextHash && session.lastTaskContextHash !== contextHash) {
@@ -141,6 +180,8 @@ export function buildDeliveryPrompt(params: BuildDeliveryPromptParams): {
         `说明：${task.description || '（无补充描述）'}`,
         '成员与分工：',
         formatMembersBlock(members, recipientRole.id),
+        '步骤与负责人：',
+        formatStepsBlock(task, members),
       ].join('\n'),
     );
   }

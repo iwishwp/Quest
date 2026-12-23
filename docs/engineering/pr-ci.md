@@ -23,25 +23,27 @@ Quest 通过精简中文 PR 模板与最小权限 `pull_request` 工作流，在
 | `Verify (ubuntu / macos / windows)` | Node 22 三平台矩阵 | 依次执行 `npm ci`、`build`、`typecheck`、`test`、`check:ui`、`test:ui-check`、`test:guards`、`test:ci` |
 | `Doc-Impact` | PR 描述 + `base..head` 非合并提交 | 全量获取历史并校验 `base`/`head` 后切换到 `base.sha` 运行基线脚本；普通单父提交即使标题形如 `Merge branch ...` 也不得跳过，缺失、无理由 `Unaffected` 或模板占位符均阻断 |
 | `Gitleaks (PR Range)` | `base..head` 全部提交、路径、分支名与 PR 标题/描述 | 切换到 `base.sha` 并显式传入基线 `.gitleaks.toml`，使用校验 SHA-256 的官方 Gitleaks v8.30.1 在隔离临时目录执行通用规则扫描（忽略 `gitleaks:allow`），输出使用 `targetHash` 脱敏且无私有词表；基线缺失时不回退 PR 代码 |
-| `PR Gate` | 汇总门禁 | `if: always()` 汇总上述三项结果，作为 `main` 规则集唯一稳定的必需检查名 |
+| `PR Gate` | 汇总门禁 | `if: always()` 汇总上述三项结果，作为 `main` 的必需 CI 检查 |
 
 ## 远端规则集与安全边界
 
-- **`main` 规则集**：禁止删除与强推，要求通过 PR 合并、解决所有讨论并通过 GitHub Actions 的 **`PR Gate`**（首次创建分支免检查，批准数 0）。
+- **`main` 规则集**：禁止删除与强推，要求通过 PR 合并、解决所有讨论、保持分支最新并取得一次有效批准。必须通过 GitHub Actions 的 `PR Gate` 和明鉴的 `Independent Review`，两项均绑定来源 App。新提交会使旧批准失效，需针对新版本重新审查。
 - **可信基线与工作流复核**：`Doc-Impact` 与 `Gitleaks` 在运行期切到 `base.sha`，确保 PR 无法篡改自己的检查脚本或 `.gitleaks.toml`（首轮底座由本地审计引导）。但 GitHub Actions 在 `pull_request` 上按 PR 分支加载工作流定义，因此 **`.github/workflows/*` 自身变更仍必须经过独立复核**。
 
-## 公输和明鉴的 GitHub 身份（规划）
+## 公输和明鉴的 GitHub 身份
 
-按 [ADR 0006](../adr/0006-agent-profile.md) 为智能体绑定私有 GitHub App，仅安装到 Quest。公输和明鉴是智能体显示名。计划分别注册 `gongshu-ai` 和 `mingjian-ai`，最终名称以 GitHub 注册结果为准。
+公输使用 `gongshu-ai`，明鉴使用 `mingjian-ai`。两个私有 App 仅安装到 Quest。当前通过仓库外的临时工具调用，产品内的身份绑定见 [ADR 0006](../adr/0006-agent-profile.md)。
 
-| 智能体 | 初期职责 | 建议仓库权限 |
+| 智能体 | 初期职责 | 已核实仓库权限 |
 |---|---|---|
 | 公输 | 推送开发分支、创建 PR、提交修复 | Contents 读写、Pull requests 读写 |
 | 明鉴 | 读取 PR、发布绑定当前提交 SHA 的独立检查结果 | Pull requests 只读、Checks 读写 |
 
 两个 App 均保留默认的 Metadata 读取权限，不启用 Webhooks，不授予管理权限。临时开发时私钥留在仓库外，不放入 PR 工作流。后续由 [Quest 托管凭据](../specs/profile-credentials.md)，按智能体身份授权。明鉴的检查结果与人工批准分开记录。
 
-接入后先验证公输创建 PR、明鉴上报检查和人类批准，再配置必需审查检查与一次人工批准。由人类执行最终合并。仅靠上述 App 权限无法保证公输不能合并，启用前还需限制合并操作并验证。
+[首次功能 PR #1](https://github.com/iwishwp/Quest/pull/1) 由公输创建。提交 `a8c50cb` 通过了[三平台 CI](https://github.com/iwishwp/Quest/actions/runs/51242265168) 和明鉴上报的独立审查检查。两项通过后，GitHub 仍返回 `REVIEW_REQUIRED`，验证了批准要求。
+
+维护者负责批准和最终合并。GitHub 的一次批准要求没有限定具体批准人。临时工具没有合并命令，App 权限本身也没有强制人类专属合并。同一系统用户下的两个 App 尚未实现进程隔离。
 
 ## 本地复现命令
 

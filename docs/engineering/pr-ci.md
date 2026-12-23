@@ -30,14 +30,18 @@ Quest 通过精简中文 PR 模板与最小权限 `pull_request` 工作流，在
 - **`main` 规则集**：禁止删除与强推，要求通过 PR 合并、解决所有讨论并通过 GitHub Actions 的 **`PR Gate`**（首次创建分支免检查，批准数 0）。
 - **可信基线与工作流复核**：`Doc-Impact` 与 `Gitleaks` 在运行期切到 `base.sha`，确保 PR 无法篡改自己的检查脚本或 `.gitleaks.toml`（首轮底座由本地审计引导）。但 GitHub Actions 在 `pull_request` 上按 PR 分支加载工作流定义，因此 **`.github/workflows/*` 自身变更仍必须经过独立复核**。
 
-## 私有 GitHub App `quest-reviewer` 最小配置建议
+## Atlas 和 Argus 的 GitHub 身份（规划）
 
-如需为独立审查接入独立汇报身份，可配置**私有** GitHub App `quest-reviewer`（以下仅为配置建议，不会由仓库脚本自动注册）：
+按 [ADR 0006](../adr/0006-agent-profile.md) 为智能体绑定私有 GitHub App，仅安装到 Quest。下表使用智能体显示名，实际 App 注册名待定。
 
-- **可见性与安装**：App 保持私有，仅安装到 Quest 仓库。
-- **最小权限**：`Checks: Read & write`、`Pull requests: Read-only`、`Metadata: Read-only`（默认读）。
-- **关闭项**：不启用 Webhooks，不授予 `Contents` 写权限。
-- **凭据与职责**：私钥及凭据仅留在仓库外，不进入仓库或 CI Secrets；独立审查结果绑定准确的 `head SHA`，最终合并由人类完成。
+| 智能体 | 初期职责 | 建议仓库权限 |
+|---|---|---|
+| Atlas | 推送开发分支、创建 PR、提交修复 | Contents 读写、Pull requests 读写 |
+| Argus | 读取 PR、发布绑定当前提交 SHA 的独立检查结果 | Pull requests 只读、Checks 读写 |
+
+两个 App 均保留默认的 Metadata 读取权限，不启用 Webhooks，不授予管理权限。私钥留在仓库外，不放入 PR 工作流。Argus 的检查结果与人工批准分开记录。
+
+接入后先验证 Atlas 创建 PR、Argus 上报检查和人类批准，再配置必需审查检查与一次人工批准。由人类执行最终合并。仅靠上述 App 权限无法保证 Atlas 不能合并，启用前还需限制合并操作并验证。
 
 ## 本地复现命令
 

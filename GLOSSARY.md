@@ -22,12 +22,16 @@ _Avoid_: Subtask, dependency edge
 An AI coding tool available to a **Task**, such as Codex, Antigravity or Pi. Each **BaseAgent** can participate at most once in a given **Task** for now.
 _Avoid_: Model, task assignment
 
-**AgentRole**:
+**AgentProfile**:
+The stable identity of an agent across tasks. A profile can switch **BaseAgent** and model, and can reference Git and **Provider** identities. Assign responsibilities in each **Task**. See [ADR 0006](docs/adr/0006-agent-profile.md).
+_Avoid_: Runtime, task assignment, GitHub App
+
+**AgentRole** (current implementation):
 A reusable profile for a **BaseAgent** that can reference a Git identity and a **Provider** bot. Responsibilities such as implementation or review are assigned within the **Task**.
 _Avoid_: Job title, step owner
 
 **AgentGroup**:
-A reusable selection of **BaseAgents** and their profiles for a context such as personal or company work. It can supply default assignments when creating a **Task**.
+A reusable selection of agent profiles for a context such as personal or company work. It can supply default assignments when creating a **Task**.
 _Avoid_: Channel, running team
 
 **TaskStep**:
@@ -35,7 +39,7 @@ A unit of work within a **Task** with one primary owner once assigned and option
 _Avoid_: AgentRole, separate Task
 
 **AgentSession**:
-A continuing conversation with a **BaseAgent** in one **Task**, with its own context, settings and execution state.
+A continuing conversation with one member in one **Task**, with its own context, settings and execution state.
 _Avoid_: Terminal, pane, worker
 
 **Provider**:
@@ -90,12 +94,16 @@ _避免使用_：子任务、依赖边
 **Task** 可选用的 AI 编码工具，如 Codex、Antigravity 或 Pi。现阶段，同一 **BaseAgent** 在一个 **Task** 中最多加入一次。
 _避免使用_：模型、任务分工
 
-**AgentRole（基座配置）**：
+**AgentProfile（智能体身份）**：
+跨任务保持稳定的智能体身份。可更换 **BaseAgent** 与模型，关联 Git 身份和 **Provider** 账号。具体职责由 **Task** 分配。见 [ADR 0006](docs/adr/0006-agent-profile.md)。
+_避免使用_：运行时、任务分工、GitHub App
+
+**AgentRole（现有实现中的基座配置）**：
 可复用的 **BaseAgent** 配置，可关联 Git 身份和 **Provider** Bot。开发、审查等职责由具体 **Task** 分配。
 _避免使用_：职位、步骤负责人
 
 **AgentGroup（协作组预设）**：
-为个人或公司等场景保存的一组 **BaseAgent** 及其配置，可在创建 **Task** 时提供默认分工。
+为个人或公司等场景保存的一组智能体配置，可在创建 **Task** 时提供默认分工。
 _避免使用_：频道、运行中的团队
 
 **TaskStep（任务步骤）**：
@@ -103,7 +111,7 @@ _避免使用_：频道、运行中的团队
 _避免使用_：AgentRole、独立任务
 
 **AgentSession（Agent 会话）**：
-某个 **BaseAgent** 在一个 **Task** 中持续参与协作的逻辑会话，拥有独立的上下文、配置与执行状态。
+某位成员在一个 **Task** 中持续参与协作的逻辑会话，拥有独立的上下文、配置与执行状态。
 _避免使用_：终端、窗格、Worker
 
 **Provider（外部平台源）**：

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
 import type { AgentRole, Task } from '@quest/protocol';
 import { redactChannelToolError } from '../channel/tool-adapter.js';
+import { buildSanitizedRuntimeEnv } from './env.js';
 import type { AgentCallbacks, AgentChannelToolContext, AgentRuntime, LiveAgentHandle } from './types.js';
 
 interface PiRpcEvent {
@@ -46,22 +47,21 @@ export class PiRpcAgentRuntime implements AgentRuntime {
         ? task.worktree.path
         : task.cwd ?? process.cwd();
 
-    // Never inject QUEST_TOOL_TOKEN into Pi's child process environment;
+    // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into Pi's child process environment;
     // Pi invokes Quest channel tools via the in-process controlled adapter over RPC stdio.
     const child = spawn(role.command, role.args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        ...(role.providerBot
+      env: buildSanitizedRuntimeEnv(
+        role.providerBot
           ? {
               GIT_AUTHOR_NAME: role.providerBot.gitName,
               GIT_AUTHOR_EMAIL: role.providerBot.gitEmail,
               GIT_COMMITTER_NAME: role.providerBot.gitName,
               GIT_COMMITTER_EMAIL: role.providerBot.gitEmail,
             }
-          : {}),
-      },
+          : undefined,
+      ),
     });
 
     const handle = new PiRpcHandle(child, callbacks, channelTools);

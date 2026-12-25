@@ -8,6 +8,8 @@ const port = Number(process.env.QUEST_PORT ?? '4317');
 const dbPath =
   process.env.QUEST_DB_PATH ?? path.join(os.homedir(), '.quest', 'quest.sqlite');
 const explicitPairingToken = process.env.QUEST_PAIRING_TOKEN?.trim() || undefined;
+// Scrub pairing credential from process.env immediately after reading so no child process inherits it.
+delete process.env.QUEST_PAIRING_TOKEN;
 const webOrigin = process.env.QUEST_WEB_ORIGIN?.trim().replace(/\/+$/, '') || undefined;
 
 const store = new QuestStore({ dbPath, seedDemo: true, pairingToken: explicitPairingToken });

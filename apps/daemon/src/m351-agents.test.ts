@@ -334,3 +334,244 @@ test('M3.5.1: availability recheck recovers missing CLI, broadcasts WS update, i
     store.close();
   }
 });
+
+test('M3.5.1 review B1: conservative seed comparison preserves edited steps/fields, protects TaskLink referential integrity, and prevents TOCTOU deletion', async () => {
+  // Case 1: Exact reviewer repro — edit task-101.steps[0].title and task-102.title
+  {
+    const store = new QuestStore({ dbPath: ':memory:', seedDemo: true });
+    const t101 = store.getTask('task-101')!;
+    t101.steps[0].title = '用户编辑过的步骤标题';
+    store.upsertTask(t101);
+
+    const t102 = store.getTask('task-102')!;
+    t102.title = '用户改过标题的任务 102';
+    store.upsertTask(t102);
+
+    const inspection = store.inspectLegacyDemoData();
+    assert.deepEqual(
+      inspection.removableTasks.map((t) => t.taskId).sort(),
+      ['task-118', 'task-131'],
+      'edited task-101 and task-102 must NOT be marked removable',
+    );
+    assert.deepEqual(
+      inspection.retainedTasks.map((t) => t.taskId).sort(),
+      ['task-101', 'task-102'],
+    );
+
+    const cleanup = store.cleanupLegacyDemoData();
+    assert.deepEqual(cleanup.removedTaskIds.sort(), ['task-118', 'task-131']);
+    assert.equal(store.getTask('task-101')?.steps[0]?.title, '用户编辑过的步骤标题');
+    assert.equal(store.getTask('task-102')?.title, '用户改过标题的任务 102');
+    // Link between retained task-101 and task-102 remains valid with zero dangling endpoints
+    const links = store.getLinks();
+    assert.equal(links.length, 1);
+    assert.ok(store.getTask(links[0].fromTaskId));
+    assert.ok(store.getTask(links[0].toTaskId));
+    store.close();
+  }
+
+  // Case 2: Referential integrity — task-101 untouched, only task-102 modified -> task-101 must ALSO be retained to avoid dangling link-101-102
+  {
+    const store = new QuestStore({ dbPath: ':memory:', seedDemo: true });
+    const t102 = store.getTask('task-102')!;
+    t102.description = '用户修改了描述';
+    store.upsertTask(t102);
+
+    const inspection = store.inspectLegacyDemoData();
+    assert.equal(
+      inspection.removableTasks.some((t) => t.taskId === 'task-101' || t.taskId === 'task-102'),
+      false,
+      'untouched task-101 linked to modified task-102 must be retained to protect link integrity',
+    );
+    const retained101 = inspection.retainedTasks.find((t) => t.taskId === 'task-101');
+    assert.match(retained101?.reason ?? '', /上下游关联/);
+
+    // Case 3: TOCTOU — task-131 looks removable at preview time, then user modifies it before cleanup executes
+    assert.ok(inspection.removableTasks.some((t) => t.taskId === 'task-131'));
+    const t131 = store.getTask('task-131')!;
+    t131.steps[0].status = 'in_progress';
+    store.upsertTask(t131);
+
+    const cleanup = store.cleanupLegacyDemoData();
+    assert.deepEqual(cleanup.removedTaskIds, ['task-118']);
+    assert.ok(store.getTask('task-131'), 'task-131 modified between preview and cleanup must not be deleted');
+    assert.ok(store.getTask('task-101'));
+    assert.ok(store.getTask('task-102'));
+    assert.equal(store.getLinks().length, 1);
+    store.close();
+  }
+});
+
+test('M3.5.1 review B2: unified operation maintenance.cleanup_legacy_demo enforces confirm: true with zero side effects and keeps human-only & audit', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: true });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    probeAvailability: async (role) => makeAvail(role, 'available', `${role.name} 已就绪`),
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // 1. Missing confirm via POST /api/operations/execute -> 400, zero tasks deleted
+    await assert.rejects(
+      () =>
+        client.executeOperation({
+          operationId: 'maintenance.cleanup_legacy_demo',
+        }),
+      /400|confirmation_required/,
+    );
+    assert.equal(store.getTasks().length, 4, 'missing confirm must have zero side effects');
+
+    // 2. Explicit confirm: false -> 400, zero tasks deleted
+    await assert.rejects(
+      () =>
+        client.executeOperation({
+          operationId: 'maintenance.cleanup_legacy_demo',
+          params: { confirm: false },
+        }),
+      /400|confirmation_required/,
+    );
+    assert.equal(store.getTasks().length, 4, 'confirm: false must have zero side effects');
+
+    // 3. Agent calling with confirm: true -> 403 human_only_operation
+    const { token: agentToken } = await client.createAgentGrant({
+      label: 'cleanup-denied-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['agent.list_availability'],
+    });
+    const agentClient = new QuestClient({ baseUrl: daemon.baseUrl, token: agentToken });
+    await assert.rejects(
+      () =>
+        agentClient.executeOperation({
+          operationId: 'maintenance.cleanup_legacy_demo',
+          params: { confirm: true },
+        }),
+      /403|human_only_operation/,
+    );
+    assert.equal(store.getTasks().length, 4);
+
+    // 4. Human calling with confirm: true -> 200 and cleans untouched demo tasks + records audit
+    const okRes = await client.executeOperation<{ removedTaskIds: string[] }>({
+      operationId: 'maintenance.cleanup_legacy_demo',
+      params: { confirm: true },
+    });
+    assert.equal(okRes.outcome, 'succeeded');
+    assert.equal(okRes.result?.removedTaskIds.length, 4);
+    assert.equal(store.getTasks().length, 0);
+
+    const audits = await client.listOperationAudit({ operationId: 'maintenance.cleanup_legacy_demo' });
+    assert.ok(audits.some((a) => a.outcome === 'failed' && a.reasonCode === 'confirmation_required'));
+    assert.ok(audits.some((a) => a.outcome === 'denied' && a.reasonCode === 'human_only_operation'));
+    assert.ok(audits.some((a) => a.outcome === 'succeeded' && a.actorKind === 'human'));
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M3.5.1 review M1: per-role availability sequencing prevents stale overwrite, cleans failed inFlight, and invalidates in-flight model cache', async () => {
+  let failNextInitialProbe = true;
+  const releaseSlowFullCodex: { fn?: () => void } = {};
+  const releaseStaleModelFetch: { fn?: () => void } = {};
+  let codexProbeCall = 0;
+  let modelFetchCall = 0;
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start() {
+          throw new Error('not used');
+        },
+        async listModels() {
+          const call = ++modelFetchCall;
+          if (call === 1) {
+            await new Promise<void>((resolve) => {
+              releaseStaleModelFetch.fn = resolve;
+            });
+            return [{ id: 'stale-model', displayName: 'Stale Model', isDefault: true }];
+          }
+          return [{ id: 'fresh-model', displayName: 'Fresh Model', isDefault: true }];
+        },
+      },
+    },
+    probeAvailability: async (role) => {
+      if (failNextInitialProbe) {
+        throw new Error('transient probe failure');
+      }
+      if (role.id === 'role-codex') {
+        const call = ++codexProbeCall;
+        if (call === 1) {
+          // Slow full-probe call that resolves AFTER a newer single-role recheck
+          await new Promise<void>((resolve) => {
+            releaseSlowFullCodex.fn = resolve;
+          });
+          return makeAvail(role, 'not_found', 'stale not_found', 'binary_not_found');
+        }
+        return makeAvail(role, 'available', 'fresh available');
+      }
+      return makeAvail(role, 'unverified', `${role.name} unverified`, 'auth_unverified');
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // 1. Failed initial non-refresh probe must clear availabilityInFlight so retry works
+    await assert.rejects(() => client.getAgentAvailability(false));
+    failNextInitialProbe = false;
+
+    const events: QuestEvent[] = [];
+    const ws = new WebSocket(`${daemon.wsUrl}?token=${daemon.token}&afterSeq=0`);
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.on('message', (data) => {
+      events.push(JSON.parse(String(data)) as QuestEvent);
+    });
+
+    // 2. Start slow full refresh AND a stale in-flight model fetch
+    const slowFullPromise = client.recheckAgentAvailability();
+    const staleModelPromise = client.getRoleModels('role-codex');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 3. While slow full probe is still in-flight, run a newer single-role recheck for role-codex (succeeds immediately)
+    const fastSingle = await client.recheckAgentAvailability('role-codex');
+    assert.equal(fastSingle.find((a) => a.roleId === 'role-codex')?.status, 'available');
+
+    // 4. Now let the older slow full probe AND older stale model fetch finish
+    releaseSlowFullCodex.fn?.();
+    releaseStaleModelFetch.fn?.();
+    const slowResult = await slowFullPromise;
+    await staleModelPromise;
+
+    // Older slow full probe must NOT overwrite newer role-codex='available' in cache, return value, or WS
+    assert.equal(slowResult.find((a) => a.roleId === 'role-codex')?.status, 'available');
+    const cached = await client.getAgentAvailability(false);
+    assert.equal(cached.find((a) => a.roleId === 'role-codex')?.status, 'available');
+
+    await new Promise((r) => setTimeout(r, 50));
+    const availEvents = events.filter(
+      (e): e is Extract<QuestEvent, { type: 'agent_availability.updated' }> =>
+        e.type === 'agent_availability.updated',
+    );
+    assert.ok(availEvents.length >= 1);
+    assert.equal(
+      availEvents[availEvents.length - 1].availability.find((a) => a.roleId === 'role-codex')?.status,
+      'available',
+      'latest WS broadcast must never revert role-codex to stale not_found',
+    );
+    ws.close();
+
+    // 5. Stale model fetch that resolved after recheck must NOT have poisoned roleModelsCache
+    const freshModels = await client.getRoleModels('role-codex');
+    assert.equal(freshModels.models[0]?.id, 'fresh-model');
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

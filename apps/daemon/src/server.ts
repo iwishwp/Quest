@@ -389,8 +389,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const probeRole = opts.probeAvailability ?? ((role: AgentRole) => probeAgentAvailability(role));
   const availabilityCache = new Map<string, AgentAvailability>();
+  const availabilityRoleSeq = new Map<string, number>();
   let availabilityInFlight: Promise<AgentAvailability[]> | null = null;
   let serverClosed = false;
+
+  const invalidateRoleModelsCache = (roleId: string): void => {
+    roleModelsCache.delete(roleId);
+    roleModelsInFlight.delete(roleId);
+    roleModelsReqSeq.set(roleId, (roleModelsReqSeq.get(roleId) ?? 0) + 1);
+  };
 
   const getCachedAvailabilityList = (): AgentAvailability[] => {
     const enabled = getEnabledRoles();
@@ -413,11 +420,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       if (!targetRole) {
         throw new HttpError(404, `role_not_found: ${targetRoleId}`);
       }
+      const seq = (availabilityRoleSeq.get(targetRole.id) ?? 0) + 1;
+      availabilityRoleSeq.set(targetRole.id, seq);
       if (refresh) {
-        roleModelsCache.delete(targetRole.id);
+        invalidateRoleModelsCache(targetRole.id);
       }
       const result = await probeRole(targetRole);
-      if (!serverClosed) {
+      if (!serverClosed && availabilityRoleSeq.get(targetRole.id) === seq) {
         availabilityCache.set(targetRole.id, result);
         const list = getCachedAvailabilityList();
         if (options?.broadcastUpdate) {
@@ -425,7 +434,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         return list;
       }
-      return [result];
+      return getCachedAvailabilityList();
     }
 
     const allCached = enabled.every((r) => availabilityCache.has(r.id));
@@ -437,32 +446,50 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return availabilityInFlight;
     }
 
-    const run = (async () => {
+    const seqByRole = new Map<string, number>();
+    for (const r of enabled) {
+      const nextSeq = (availabilityRoleSeq.get(r.id) ?? 0) + 1;
+      availabilityRoleSeq.set(r.id, nextSeq);
+      seqByRole.set(r.id, nextSeq);
       if (refresh) {
-        for (const r of enabled) {
-          roleModelsCache.delete(r.id);
-        }
+        invalidateRoleModelsCache(r.id);
       }
+    }
+
+    const run = (async () => {
       const results = await Promise.all(enabled.map((r) => probeRole(r)));
       if (!serverClosed) {
-        availabilityCache.clear();
+        const enabledIdSet = new Set(enabled.map((r) => r.id));
+        for (const cachedRoleId of [...availabilityCache.keys()]) {
+          if (!enabledIdSet.has(cachedRoleId)) {
+            availabilityCache.delete(cachedRoleId);
+          }
+        }
+        let committedCount = 0;
         for (const item of results) {
-          availabilityCache.set(item.roleId, item);
+          if (availabilityRoleSeq.get(item.roleId) === seqByRole.get(item.roleId)) {
+            availabilityCache.set(item.roleId, item);
+            committedCount += 1;
+          }
         }
-        if (options?.broadcastUpdate) {
-          broadcast(store.recordEvent({ type: 'agent_availability.updated', availability: results }));
+        const latestList = getCachedAvailabilityList();
+        if (options?.broadcastUpdate && committedCount > 0) {
+          broadcast(store.recordEvent({ type: 'agent_availability.updated', availability: latestList }));
         }
+        return latestList;
       }
       return results;
     })();
 
     if (!refresh) {
-      availabilityInFlight = run.finally(() => {
-        if (availabilityInFlight === run) {
+      let tracked: Promise<AgentAvailability[]> | null = null;
+      tracked = run.finally(() => {
+        if (availabilityInFlight === tracked) {
           availabilityInFlight = null;
         }
       });
-      return availabilityInFlight;
+      availabilityInFlight = tracked;
+      return tracked;
     }
     return run;
   };
@@ -1718,7 +1745,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return probeAndCacheAvailability({ refresh: true, roleId, broadcastUpdate: true });
   });
 
-  operationEngine.registerHandler('maintenance.cleanup_legacy_demo', () => {
+  operationEngine.registerHandler('maintenance.cleanup_legacy_demo', ({ params }) => {
+    if (params.confirm !== true) {
+      throw new OperationError(
+        400,
+        'confirmation_required',
+        'confirmation_required: 必须传入 confirm: true 以执行旧演示数据安全清理',
+      );
+    }
     const result = store.cleanupLegacyDemoData();
     broadcast(store.recordEvent({ type: 'snapshot', snapshot: buildSnapshot() }));
     return result;
@@ -2617,17 +2651,25 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
       if (req.method === 'POST' && pathname === '/api/maintenance/legacy-demo/cleanup') {
         const body = await readJsonBody<{ confirm?: boolean }>(req).catch(() => ({} as { confirm?: boolean }));
-        if (body.confirm !== true) {
-          sendJson(res, 400, { error: 'confirmation_required: 必须传入 confirm: true 以执行旧演示数据安全清理' });
-          return;
+        try {
+          const opRes = await operationEngine.execute<LegacyDemoCleanupResult>({
+            caller: humanCaller!,
+            operationId: 'maintenance.cleanup_legacy_demo',
+            params: { ...(body.confirm !== undefined ? { confirm: body.confirm } : {}) },
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+        } catch (err) {
+          if (err instanceof OperationError) {
+            sendJson(res, err.status, {
+              error: err.message,
+              code: err.code,
+              ...(err.auditId ? { auditId: err.auditId } : {}),
+            });
+          } else {
+            throw err;
+          }
         }
-        const opRes = await operationEngine.execute<LegacyDemoCleanupResult>({
-          caller: humanCaller!,
-          operationId: 'maintenance.cleanup_legacy_demo',
-          params: { confirm: true },
-          secretsToRedact: [token, initialBootstrapCode],
-        });
-        sendJson(res, 200, opRes.result);
         return;
       }
 

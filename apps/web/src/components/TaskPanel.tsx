@@ -11,6 +11,8 @@ import type {
   ChannelMessageDelivery,
   FileContentResponse,
   FileTreeNode,
+  OperationApprovalTicket,
+  OperationDefinition,
   Project,
   ReconcileDeliveryAction,
   Task,
@@ -39,12 +41,16 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { AgentIcon } from './AgentIcon';
+import { ApprovalSidePanel } from './ApprovalSidePanel';
 import { CompactSelect } from './CompactSelect';
 import { ConsensusCard } from './ConsensusCard';
 import { FilePreviewPane } from './FilePreviewPane';
 import { MemberListEditor } from './MemberListEditor';
 import { ModelConfigControls } from './ModelConfigControls';
+import { OperationApprovalCard } from './OperationApprovalCard';
 import { TagPicker } from './TagPicker';
+import type { DesktopSystemAuthStatus } from '../utils/desktopBridge';
+import { getApprovalsForTask, sortOperationApprovals } from '../utils/operationApprovals';
 import {
   filterParticipantBadge,
   getAvailabilityMeta,
@@ -113,6 +119,15 @@ interface TaskPanelProps {
   onUpdateTaskSteps: (input: UpdateTaskStepsInput) => Promise<void>;
   onUpdateTaskCollaboration: (input: UpdateTaskCollaborationInput) => Promise<void>;
   onResolveApproval: (messageId: string, approved: boolean) => Promise<void>;
+  operationApprovals: OperationApprovalTicket[];
+  operationDefinitions: OperationDefinition[];
+  desktopAuthStatus: DesktopSystemAuthStatus | null;
+  resolvingApprovalIds: Set<string>;
+  approvalFeedbackById: Record<string, { kind: 'info' | 'error'; message: string }>;
+  approvalSyncNotice: string | null;
+  refreshingApprovals: boolean;
+  onRefreshOperationApprovals: () => Promise<void>;
+  onResolveOperationApproval: (approvalId: string, approved: boolean, note?: string) => Promise<void>;
 }
 
 function formatControlError(error: unknown): string {
@@ -269,6 +284,15 @@ export function TaskPanel({
   onUpdateTaskSteps,
   onUpdateTaskCollaboration,
   onResolveApproval,
+  operationApprovals,
+  operationDefinitions,
+  desktopAuthStatus,
+  resolvingApprovalIds,
+  approvalFeedbackById,
+  approvalSyncNotice,
+  refreshingApprovals,
+  onRefreshOperationApprovals,
+  onResolveOperationApproval,
 }: TaskPanelProps) {
   const [worktreeError, setWorktreeError] = useState<string | null>(null);
   const [assigningProject, setAssigningProject] = useState(false);
@@ -301,6 +325,10 @@ export function TaskPanel({
   const [leftView, setLeftView] = useState<'chat' | 'files'>('chat');
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'chat' | 'desc' | 'progress'>('chat');
+  const taskOperationApprovals = sortOperationApprovals(getApprovalsForTask(operationApprovals, task));
+  const pendingTaskApprovalsCount = taskOperationApprovals.filter((t) => t.status === 'pending').length;
+  const totalPendingApprovalsCount = operationApprovals.filter((t) => t.status === 'pending').length;
+  const taskApprovalsRef = useRef<HTMLDivElement | null>(null);
   const [showSpawnModal, setShowSpawnModal] = useState(false);
   const [spawnTitle, setSpawnTitle] = useState('');
   const [spawnDesc, setSpawnDesc] = useState('');
@@ -901,8 +929,13 @@ export function TaskPanel({
       <div className="flex lg:hidden border-b border-divider bg-surface-panel px-3">
         {(
           [
-            ['chat', '对话'],
-            ['desc', 'Task 描述'],
+            ['chat', pendingTaskApprovalsCount > 0 ? `对话 (${pendingTaskApprovalsCount} 待批)` : '对话'],
+            [
+              'desc',
+              totalPendingApprovalsCount > 0
+                ? `审批与描述 (${totalPendingApprovalsCount})`
+                : 'Task 描述',
+            ],
             ['progress', `Task 进度 (${doneCount}/${task.steps.length})`],
           ] as const
         ).map(([id, label]) => (
@@ -938,6 +971,20 @@ export function TaskPanel({
             />
           ) : (
             <>
+              {pendingTaskApprovalsCount > 0 ? (
+                <div className="shrink-0 px-4 md:px-10 py-2 border-b border-divider bg-brand-subtle flex items-center justify-between gap-2 text-xs">
+                  <span className="text-content-primary font-medium truncate">
+                    当前任务有 {pendingTaskApprovalsCount} 项待人工批准的操作申请（对话回复不会放行）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => taskApprovalsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })}
+                    className="shrink-0 rounded-btn border border-divider bg-surface-card px-2.5 py-1 text-[11px] font-medium text-content-primary hover:bg-surface-subtle"
+                  >
+                    定位审批卡片
+                  </button>
+                </div>
+              ) : null}
               <div className="flex-1 overflow-y-auto px-4 md:px-10 py-6">
                 <div className="max-w-[720px] mx-auto flex flex-col gap-4">
                   {messages.map((m) => {
@@ -1343,6 +1390,38 @@ export function TaskPanel({
                       </div>
                     </div>
                   ))}
+
+                  {taskOperationApprovals.length > 0 ? (
+                    <div
+                      ref={taskApprovalsRef}
+                      data-task-operation-approvals="true"
+                      className="flex flex-col gap-2.5 pt-2 border-t border-divider/70"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-content-primary">
+                          当前任务操作审批（{pendingTaskApprovalsCount} 项待批准）
+                        </span>
+                        <span className="text-[11px] text-content-tertiary">
+                          可继续在下方对话讨论，不会自动放行
+                        </span>
+                      </div>
+                      {taskOperationApprovals.map((ticket) => (
+                        <OperationApprovalCard
+                          key={ticket.id}
+                          ticket={ticket}
+                          definitions={operationDefinitions}
+                          tasks={allTasks}
+                          projects={projects}
+                          desktopAuthStatus={desktopAuthStatus}
+                          resolving={resolvingApprovalIds.has(ticket.id)}
+                          feedback={approvalFeedbackById[ticket.id] ?? null}
+                          onResolve={onResolveOperationApproval}
+                          onSelectTask={onSelectTask}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+
                   <div ref={endRef} />
                 </div>
               </div>
@@ -1735,12 +1814,32 @@ export function TaskPanel({
 
         {/* RIGHT: Top = Task 描述 & 参与组 & Worktree, Bottom = Task 进度 & Artifacts */}
         <aside className="w-full lg:w-[400px] xl:w-[430px] shrink-0 lg:border-l border-divider bg-surface-panel flex flex-col min-h-0">
-          {/* Right Top: Task 描述 */}
+          {/* Right Top: Side Pending Approvals + Task 描述 */}
           <div
             className={`p-5 border-b border-divider flex-col gap-3 overflow-y-auto lg:flex-[1_1_48%] ${
               mobileTab === 'desc' ? 'flex flex-1' : 'hidden lg:flex'
             }`}
           >
+            {operationApprovals.length > 0 ? (
+              <div className="pb-3 border-b border-divider">
+                <ApprovalSidePanel
+                  embedded
+                  approvals={operationApprovals}
+                  definitions={operationDefinitions}
+                  tasks={allTasks}
+                  projects={projects}
+                  desktopAuthStatus={desktopAuthStatus}
+                  resolvingIds={resolvingApprovalIds}
+                  feedbackById={approvalFeedbackById}
+                  syncNotice={approvalSyncNotice}
+                  refreshing={refreshingApprovals}
+                  onRefresh={onRefreshOperationApprovals}
+                  onResolve={onResolveOperationApproval}
+                  onSelectTask={onSelectTask}
+                />
+              </div>
+            ) : null}
+
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-medium text-content-primary">Task 描述</h3>
               <div className="flex items-center gap-1 flex-wrap">

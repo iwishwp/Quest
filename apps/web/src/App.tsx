@@ -11,6 +11,8 @@ import type {
   ChannelMessage,
   GitLabProviderConfigView,
   LegacyDemoDataSummary,
+  OperationApprovalTicket,
+  OperationDefinition,
   Project,
   QuestEvent,
   ReconcileDeliveryAction,
@@ -32,12 +34,14 @@ import {
   PanelLeftOpen,
   Plus,
   Settings,
+  ShieldAlert,
   Sun,
   User,
   Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentGroupsModal } from './components/AgentGroupsModal';
+import { ApprovalSidePanel } from './components/ApprovalSidePanel';
 import { CompactSelect } from './components/CompactSelect';
 import { MemberListEditor } from './components/MemberListEditor';
 import { ProjectModal } from './components/ProjectModal';
@@ -46,6 +50,15 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
+import {
+  getDesktopSystemAuthStatus,
+  type DesktopSystemAuthStatus,
+} from './utils/desktopBridge';
+import {
+  createApprovalSyncBus,
+  isAlreadyResolvedApprovalError,
+  redactSensitiveText,
+} from './utils/operationApprovals';
 
 const ACTIVE_TASK_STORAGE_KEY = 'quest.activeTaskId';
 const HUMAN_TOKEN_STORAGE_KEY = 'quest.humanToken';
@@ -188,11 +201,24 @@ export function App() {
   const [pairingCodeInput, setPairingCodeInput] = useState('');
   const [pairingSubmitting, setPairingSubmitting] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
+  const [operationApprovals, setOperationApprovals] = useState<OperationApprovalTicket[]>([]);
+  const [operationDefinitions, setOperationDefinitions] = useState<OperationDefinition[]>([]);
+  const [desktopAuthStatus, setDesktopAuthStatus] = useState<DesktopSystemAuthStatus | null>(null);
+  const [showApprovalPanel, setShowApprovalPanel] = useState(false);
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Set<string>>(() => new Set());
+  const [approvalFeedbackById, setApprovalFeedbackById] = useState<
+    Record<string, { kind: 'info' | 'error'; message: string }>
+  >({});
+  const [approvalSyncNotice, setApprovalSyncNotice] = useState<string | null>(null);
+  const [refreshingApprovals, setRefreshingApprovals] = useState(false);
 
   const clientRef = useRef<QuestClient | null>(null);
   const modelsLoadedRef = useRef<Set<string>>(new Set());
   const modelsInFlightRef = useRef<Set<string>>(new Set());
   const modelsReqSeqRef = useRef<Record<string, number>>({});
+  const approvalPanelDismissedRef = useRef(false);
+  const approvalsFetchInFlightRef = useRef(false);
+  const approvalSyncBusRef = useRef<ReturnType<typeof createApprovalSyncBus> | null>(null);
 
   const loadRoleModels = useCallback(async (roleId: string, refresh = false) => {
     if (!roleId || !clientRef.current) return;
@@ -242,6 +268,134 @@ export function App() {
     writeStoredActiveTaskId(activeTaskId);
   }, [activeTaskId, clientReady]);
 
+  const refreshOperationApprovals = useCallback(async (opts?: { silent?: boolean }) => {
+    const client = clientRef.current;
+    if (!client || approvalsFetchInFlightRef.current) return;
+    approvalsFetchInFlightRef.current = true;
+    if (!opts?.silent) setRefreshingApprovals(true);
+    try {
+      const tickets = await client.listOperationApprovals();
+      setOperationApprovals(tickets);
+      setApprovalSyncNotice(null);
+      if (tickets.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
+        setShowApprovalPanel(true);
+      }
+    } catch {
+      // Non-fatal background sync error; preserve last known tickets
+    } finally {
+      approvalsFetchInFlightRef.current = false;
+      if (!opts?.silent) setRefreshingApprovals(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void getDesktopSystemAuthStatus().then((status) => {
+      if (status) setDesktopAuthStatus(status);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!clientReady) return;
+    const bus = createApprovalSyncBus(() => {
+      void refreshOperationApprovals({ silent: true });
+    });
+    approvalSyncBusRef.current = bus;
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshOperationApprovals({ silent: true });
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshOperationApprovals({ silent: true });
+      }
+    }, 4000);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      bus.close();
+      approvalSyncBusRef.current = null;
+    };
+  }, [clientReady, refreshOperationApprovals]);
+
+  const handleResolveOperationApproval = useCallback(
+    async (approvalId: string, approved: boolean, note?: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      setResolvingApprovalIds((prev) => {
+        if (prev.has(approvalId)) return prev;
+        const next = new Set(prev);
+        next.add(approvalId);
+        return next;
+      });
+      setApprovalFeedbackById((prev) => {
+        if (!(approvalId in prev)) return prev;
+        const next = { ...prev };
+        delete next[approvalId];
+        return next;
+      });
+      try {
+        const updated = await client.resolveOperationApproval(approvalId, {
+          approved,
+          ...(note ? { note } : {}),
+        });
+        setOperationApprovals((prev) => {
+          const idx = prev.findIndex((t) => t.id === updated.id);
+          if (idx === -1) return [updated, ...prev];
+          const next = [...prev];
+          next[idx] = updated;
+          return next;
+        });
+        setApprovalFeedbackById((prev) => ({
+          ...prev,
+          [approvalId]: {
+            kind: 'info',
+            message: approved
+              ? '已批准该申请，等待申请方携带此审批票据发起执行。'
+              : '已拒绝该申请，操作不会执行。',
+          },
+        }));
+        approvalSyncBusRef.current?.notifyChanged(approvalId);
+        void refreshOperationApprovals({ silent: true });
+      } catch (err) {
+        if (isAlreadyResolvedApprovalError(err)) {
+          await refreshOperationApprovals({ silent: true });
+          approvalSyncBusRef.current?.notifyChanged(approvalId);
+          setApprovalFeedbackById((prev) => ({
+            ...prev,
+            [approvalId]: {
+              kind: 'info',
+              message: '该审批已由其他入口处理或已失效，已同步服务端最新状态。',
+            },
+          }));
+          setApprovalSyncNotice('检测到审批状态在其他窗口更新，已自动同步最新结果。');
+        } else {
+          setApprovalFeedbackById((prev) => ({
+            ...prev,
+            [approvalId]: {
+              kind: 'error',
+              message: redactSensitiveText(err instanceof Error ? err.message : String(err)),
+            },
+          }));
+        }
+      } finally {
+        setResolvingApprovalIds((prev) => {
+          if (!prev.has(approvalId)) return prev;
+          const next = new Set(prev);
+          next.delete(approvalId);
+          return next;
+        });
+      }
+    },
+    [refreshOperationApprovals],
+  );
+
   const applyEvent = useCallback((ev: QuestEvent) => {
     if (ev.type === 'snapshot') {
       setProjects(ev.snapshot.projects ?? []);
@@ -256,6 +410,7 @@ export function App() {
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
+      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'project.upserted') {
@@ -266,11 +421,13 @@ export function App() {
         next[idx] = ev.project;
         return next;
       });
+      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'project.deleted') {
       setProjects((prev) => prev.filter((p) => p.id !== ev.projectId));
       setActiveProjectFilter((prev) => (prev === ev.projectId ? 'all' : prev));
+      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'agent_availability.updated') {
@@ -302,6 +459,7 @@ export function App() {
         next[idx] = ev.task;
         return next;
       });
+      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'link.created') {
@@ -394,7 +552,7 @@ export function App() {
         };
       });
     }
-  }, []);
+  }, [refreshOperationApprovals]);
 
   const resetSessionAndShowPairing = useCallback((message: string) => {
     initialBootstrapPromise = null;
@@ -427,6 +585,13 @@ export function App() {
     setShowSettings(false);
     setShowGroupsModal(false);
     setShowNewModal(false);
+    setOperationApprovals([]);
+    setOperationDefinitions([]);
+    setShowApprovalPanel(false);
+    setResolvingApprovalIds(new Set());
+    setApprovalFeedbackById({});
+    setApprovalSyncNotice(null);
+    approvalPanelDismissedRef.current = false;
     setClientReady(false);
     setErrorBanner(null);
     setNeedsPairing(true);
@@ -476,6 +641,17 @@ export function App() {
       setClientReady(true);
       setErrorBanner(null);
       client.connect();
+      void Promise.all([
+        client.listOperationApprovals().catch(() => [] as OperationApprovalTicket[]),
+        client.listOperations().catch(() => [] as OperationDefinition[]),
+      ]).then(([tickets, defs]) => {
+        if (isCancelled() || clientRef.current !== client) return;
+        setOperationApprovals(tickets);
+        setOperationDefinitions(defs);
+        if (tickets.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
+          setShowApprovalPanel(true);
+        }
+      });
     },
     [applyEvent, resetSessionAndShowPairing],
   );
@@ -641,6 +817,15 @@ export function App() {
   };
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
+  const pendingOperationApprovalsCount = operationApprovals.filter((t) => t.status === 'pending').length;
+
+  const toggleApprovalPanel = () => {
+    setShowApprovalPanel((prev) => {
+      const next = !prev;
+      approvalPanelDismissedRef.current = !next;
+      return next;
+    });
+  };
 
   if (needsPairing && !clientReady) {
     return (
@@ -729,8 +914,25 @@ export function App() {
               onClick={() => setActiveTaskId(null)}
               className="w-9 h-9 rounded-btn bg-brand-subtle text-content-primary flex items-center justify-center"
               title="任务总览"
+              aria-label="任务总览"
             >
               <Kanban className="w-[18px] h-[18px]" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleApprovalPanel}
+              className={`relative w-9 h-9 rounded-btn flex items-center justify-center ${
+                showApprovalPanel
+                  ? 'bg-brand-subtle text-content-primary'
+                  : 'text-content-secondary hover:text-content-primary hover:bg-surface-subtle'
+              }`}
+              title={`待处理审批 (${pendingOperationApprovalsCount})`}
+              aria-label={`待处理审批，${pendingOperationApprovalsCount} 项待批准`}
+            >
+              <ShieldAlert className="w-[18px] h-[18px]" />
+              {pendingOperationApprovalsCount > 0 ? (
+                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-accent" />
+              ) : null}
             </button>
             <div className="flex-1" />
             <button
@@ -784,6 +986,30 @@ export function App() {
                 <Kanban className="w-4 h-4" />
                 <span>任务总览</span>
                 <span className="ml-auto text-xs font-mono text-content-tertiary">{tasks.length}</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleApprovalPanel}
+                aria-expanded={showApprovalPanel}
+                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm ${
+                  showApprovalPanel
+                    ? 'bg-brand-subtle text-content-primary font-medium'
+                    : 'text-content-secondary hover:text-content-primary'
+                }`}
+              >
+                <ShieldAlert
+                  className={`w-4 h-4 ${pendingOperationApprovalsCount > 0 ? 'text-accent' : ''}`}
+                />
+                <span>待处理审批</span>
+                <span
+                  className={`ml-auto text-xs font-mono ${
+                    pendingOperationApprovalsCount > 0
+                      ? 'text-accent font-medium'
+                      : 'text-content-tertiary'
+                  }`}
+                >
+                  {pendingOperationApprovalsCount}
+                </span>
               </button>
               <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm text-content-tertiary">
                 <GitPullRequest className="w-4 h-4" />
@@ -975,36 +1201,59 @@ export function App() {
           </div>
         ) : null}
 
-        <TaskBoard
-          projects={projects}
-          activeProject={activeProject}
-          unassignedOnly={activeProjectFilter === 'unassigned'}
-          tasks={visibleTasks}
-          allTasksCount={tasks.length}
-          links={links}
-          roles={roles}
-          agentAvailability={agentAvailability}
-          recheckingAvailability={recheckingAvailability}
-          onRecheckAvailability={handleRecheckAvailability}
-          legacyDemoData={legacyDemoData}
-          cleaningLegacyDemo={cleaningLegacyDemo}
-          onCleanupLegacyDemo={async () => {
-            await handleCleanupLegacyDemo();
-          }}
-          legacyDemoNotice={legacyDemoNotice}
-          sessions={sessions}
-          onSelectTask={(id) => setActiveTaskId(id)}
-          onOpenNewTask={openNewTaskModal}
-          onOpenAddProject={() => setShowProjectModal(true)}
-          onRenameProject={async (projectId, name) => {
-            if (!clientRef.current) return;
-            await clientRef.current.renameProject(projectId, { name });
-          }}
-          onRemoveProject={async (projectId) => {
-            if (!clientRef.current) return;
-            await clientRef.current.removeProject(projectId);
-          }}
-        />
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          <TaskBoard
+            projects={projects}
+            activeProject={activeProject}
+            unassignedOnly={activeProjectFilter === 'unassigned'}
+            tasks={visibleTasks}
+            allTasksCount={tasks.length}
+            links={links}
+            roles={roles}
+            agentAvailability={agentAvailability}
+            recheckingAvailability={recheckingAvailability}
+            onRecheckAvailability={handleRecheckAvailability}
+            legacyDemoData={legacyDemoData}
+            cleaningLegacyDemo={cleaningLegacyDemo}
+            onCleanupLegacyDemo={async () => {
+              await handleCleanupLegacyDemo();
+            }}
+            legacyDemoNotice={legacyDemoNotice}
+            sessions={sessions}
+            onSelectTask={(id) => setActiveTaskId(id)}
+            onOpenNewTask={openNewTaskModal}
+            onOpenAddProject={() => setShowProjectModal(true)}
+            onRenameProject={async (projectId, name) => {
+              if (!clientRef.current) return;
+              await clientRef.current.renameProject(projectId, { name });
+            }}
+            onRemoveProject={async (projectId) => {
+              if (!clientRef.current) return;
+              await clientRef.current.removeProject(projectId);
+            }}
+          />
+
+          {showApprovalPanel ? (
+            <ApprovalSidePanel
+              approvals={operationApprovals}
+              definitions={operationDefinitions}
+              tasks={tasks}
+              projects={projects}
+              desktopAuthStatus={desktopAuthStatus}
+              resolvingIds={resolvingApprovalIds}
+              feedbackById={approvalFeedbackById}
+              syncNotice={approvalSyncNotice}
+              refreshing={refreshingApprovals}
+              onRefresh={() => refreshOperationApprovals()}
+              onResolve={handleResolveOperationApproval}
+              onSelectTask={(id) => setActiveTaskId(id)}
+              onClose={() => {
+                approvalPanelDismissedRef.current = true;
+                setShowApprovalPanel(false);
+              }}
+            />
+          ) : null}
+        </div>
 
         {/* Centered Floating Task Panel (nearly Quest size) */}
         {activeTask ? (
@@ -1116,6 +1365,15 @@ export function App() {
                   if (!clientRef.current) return;
                   await clientRef.current.resolveApproval(activeTask.id, messageId, { approved });
                 }}
+                operationApprovals={operationApprovals}
+                operationDefinitions={operationDefinitions}
+                desktopAuthStatus={desktopAuthStatus}
+                resolvingApprovalIds={resolvingApprovalIds}
+                approvalFeedbackById={approvalFeedbackById}
+                approvalSyncNotice={approvalSyncNotice}
+                refreshingApprovals={refreshingApprovals}
+                onRefreshOperationApprovals={() => refreshOperationApprovals()}
+                onResolveOperationApproval={handleResolveOperationApproval}
               />
             </div>
           </div>

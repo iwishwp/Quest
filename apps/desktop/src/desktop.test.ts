@@ -26,6 +26,35 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+/**
+ * Builds an isolated daemon environment for tests only:
+ * - Strips all PATH/Path variants (case-insensitive for Windows) so managed daemons
+ *   cannot discover or execute real host CLIs (e.g. codex/agy/pi) during snapshot probes.
+ * - Keeps node executable resolution independent of PATH via QUEST_NODE_BIN = process.execPath.
+ * - Parent test process keeps its original PATH/Path so Windows `taskkill` remains unaffected.
+ */
+function buildIsolatedTestDaemonEnv(
+  tmpHome: string,
+  emptyBinDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  fs.mkdirSync(emptyBinDir, { recursive: true });
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (key.toLowerCase() === 'path') continue;
+    env[key] = value;
+  }
+  env.HOME = tmpHome;
+  env.USERPROFILE = tmpHome;
+  if (platform === 'win32') {
+    env.Path = emptyBinDir;
+  } else {
+    env.PATH = emptyBinDir;
+  }
+  return env;
+}
+
 function isPidRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -273,13 +302,16 @@ test('extractActiveTasksFromSnapshot detects working sessions and queued/deliver
 test('DaemonManager + UiBridgeServer: spawns isolated standalone Node daemon with spaces/Chinese path, pairs securely, proxies Web UI/API/WS, and cleans up process tree', async () => {
   const rootTmp = makeTempDir('quest-m352-测试 空间-');
   const tmpHome = path.join(rootTmp, '临时 HOME');
+  const emptyBinDir = path.join(rootTmp, 'empty-bin');
   const devDataDirA = path.join(rootTmp, '开发实例 A 数据');
   const devDataDirB = path.join(rootTmp, '开发实例 B 数据');
   fs.mkdirSync(tmpHome, { recursive: true });
+  const daemonEnv = buildIsolatedTestDaemonEnv(tmpHome, emptyBinDir);
 
   const cfgA = resolveDesktopConfig({
     env: {
       HOME: tmpHome,
+      QUEST_NODE_BIN: process.execPath,
       QUEST_DESKTOP_MODE: 'dev',
       QUEST_DESKTOP_PROFILE: 'dev-a',
       QUEST_DESKTOP_USER_DATA_DIR: path.join(devDataDirA, 'userData'),
@@ -292,6 +324,7 @@ test('DaemonManager + UiBridgeServer: spawns isolated standalone Node daemon wit
   const cfgB = resolveDesktopConfig({
     env: {
       HOME: tmpHome,
+      QUEST_NODE_BIN: process.execPath,
       QUEST_DESKTOP_MODE: 'dev',
       QUEST_DESKTOP_PROFILE: 'dev-b',
       QUEST_DESKTOP_USER_DATA_DIR: path.join(devDataDirB, 'userData'),
@@ -301,8 +334,8 @@ test('DaemonManager + UiBridgeServer: spawns isolated standalone Node daemon wit
     homeDir: tmpHome,
   });
 
-  const daemonA = new DaemonManager({ config: cfgA, env: { ...process.env, HOME: tmpHome } });
-  const daemonB = new DaemonManager({ config: cfgB, env: { ...process.env, HOME: tmpHome } });
+  const daemonA = new DaemonManager({ config: cfgA, env: daemonEnv });
+  const daemonB = new DaemonManager({ config: cfgB, env: daemonEnv });
   let bridgeA: Awaited<ReturnType<typeof startUiBridgeServer>> | null = null;
 
   try {
@@ -465,6 +498,7 @@ test('terminateProcessTree stops a spawned child process cleanly', async () => {
 test('B1: same HOME isolates stable credentials and two concurrent dev instances from each other', async () => {
   const rootTmp = makeTempDir('quest-b1-creds-');
   const tmpHome = path.join(rootTmp, 'home');
+  const emptyBinDir = path.join(rootTmp, 'empty-bin');
   const stableCredsPath = path.join(tmpHome, '.quest', 'credentials.json');
   fs.mkdirSync(path.dirname(stableCredsPath), { recursive: true });
   const initialStableCreds = {
@@ -473,10 +507,12 @@ test('B1: same HOME isolates stable credentials and two concurrent dev instances
     roleBotTokens: {},
   };
   fs.writeFileSync(stableCredsPath, JSON.stringify(initialStableCreds, null, 2), 'utf8');
+  const daemonEnv = buildIsolatedTestDaemonEnv(tmpHome, emptyBinDir);
 
   const cfgA = resolveDesktopConfig({
     env: {
       HOME: tmpHome,
+      QUEST_NODE_BIN: process.execPath,
       QUEST_DESKTOP_MODE: 'dev',
       QUEST_DESKTOP_PROFILE: 'dev-creds-a',
       QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'dev-a', 'userData'),
@@ -487,6 +523,7 @@ test('B1: same HOME isolates stable credentials and two concurrent dev instances
   const cfgB = resolveDesktopConfig({
     env: {
       HOME: tmpHome,
+      QUEST_NODE_BIN: process.execPath,
       QUEST_DESKTOP_MODE: 'dev',
       QUEST_DESKTOP_PROFILE: 'dev-creds-b',
       QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'dev-b', 'userData'),
@@ -495,8 +532,8 @@ test('B1: same HOME isolates stable credentials and two concurrent dev instances
     homeDir: tmpHome,
   });
 
-  const daemonA = new DaemonManager({ config: cfgA, env: { ...process.env, HOME: tmpHome } });
-  const daemonB = new DaemonManager({ config: cfgB, env: { ...process.env, HOME: tmpHome } });
+  const daemonA = new DaemonManager({ config: cfgA, env: daemonEnv });
+  const daemonB = new DaemonManager({ config: cfgB, env: daemonEnv });
 
   try {
     const [startedA, startedB] = await Promise.all([daemonA.start(), daemonB.start()]);
@@ -619,22 +656,26 @@ test('M1: terminateProcessTree reaps SIGTERM-ignoring descendants even when pare
   // External unmanaged daemon must NOT be terminated when DaemonManager.stop() is called.
   const rootTmp = makeTempDir('quest-m1-ext-');
   const tmpHome = path.join(rootTmp, 'home');
+  const emptyBinDir = path.join(rootTmp, 'empty-bin');
   fs.mkdirSync(tmpHome, { recursive: true });
+  const daemonEnv = buildIsolatedTestDaemonEnv(tmpHome, emptyBinDir);
   const ownerCfg = resolveDesktopConfig({
     env: {
       HOME: tmpHome,
+      QUEST_NODE_BIN: process.execPath,
       QUEST_DESKTOP_MODE: 'dev',
       QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'owner', 'userData'),
     },
     argv: [],
     homeDir: tmpHome,
   });
-  const ownerDaemon = new DaemonManager({ config: ownerCfg, env: { ...process.env, HOME: tmpHome } });
+  const ownerDaemon = new DaemonManager({ config: ownerCfg, env: daemonEnv });
   try {
     const started = await ownerDaemon.start();
     const externalCfg = resolveDesktopConfig({
       env: {
         HOME: tmpHome,
+        QUEST_NODE_BIN: process.execPath,
         QUEST_DESKTOP_MODE: 'dev',
         QUEST_DESKTOP_DAEMON_URL: started.baseUrl,
         QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'attached', 'userData'),
@@ -642,7 +683,7 @@ test('M1: terminateProcessTree reaps SIGTERM-ignoring descendants even when pare
       argv: [],
       homeDir: tmpHome,
     });
-    const attached = new DaemonManager({ config: externalCfg, env: { ...process.env, HOME: tmpHome } });
+    const attached = new DaemonManager({ config: externalCfg, env: daemonEnv });
     const attachedResult = await attached.start();
     assert.equal(attachedResult.managed, false);
     await attached.stop();
@@ -767,4 +808,33 @@ test('M3: evaluateSmokeResult requires genuine authenticated board and rejects p
   assert.ok(insecure.failureReasons.includes('url_hash_not_cleared'));
   assert.ok(insecure.failureReasons.includes('renderer_exposed_require'));
   assert.ok(insecure.failureReasons.includes('error_banner_visible'));
+});
+
+test('test daemon env helper strips all PATH/Path case variants for POSIX and Windows CLI isolation', () => {
+  const rootTmp = makeTempDir('quest-path-iso-');
+  const tmpHome = path.join(rootTmp, 'home');
+  const emptyBin = path.join(rootTmp, 'empty-bin');
+  try {
+    const posixEnv = buildIsolatedTestDaemonEnv(
+      tmpHome,
+      emptyBin,
+      { PATH: '/fake/codex/bin:/usr/bin', Path: '/fake/win/bin', KEEP_ME: '1' },
+      'linux',
+    );
+    assert.equal(posixEnv.PATH, emptyBin);
+    assert.equal(posixEnv.Path, undefined);
+    assert.equal(posixEnv.KEEP_ME, '1');
+
+    const winEnv = buildIsolatedTestDaemonEnv(
+      tmpHome,
+      emptyBin,
+      { PATH: 'C:\\fake\\codex', Path: 'C:\\Windows\\System32', KEEP_ME: '1' },
+      'win32',
+    );
+    assert.equal(winEnv.Path, emptyBin);
+    assert.equal(winEnv.PATH, undefined);
+    assert.equal(winEnv.KEEP_ME, '1');
+  } finally {
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
 });

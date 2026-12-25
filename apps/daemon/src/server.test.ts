@@ -11,12 +11,18 @@ import { QuestClient } from '@quest/client';
 import type { QuestEvent } from '@quest/protocol';
 import type { AgentRuntime, LiveAgentHandle } from './runtime/types.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
-import { startDaemonServer } from './server.js';
+import { startTestDaemonServer as startDaemonServer } from './test-helpers.js';
+import { MockAgentRuntime } from './runtime/mock.js';
 import { QuestStore } from './store.js';
 
 test('Quest Daemon enforces Bearer auth, clientMsgId idempotency, and seq event replay', async () => {
   const store = new QuestStore({ dbPath: ':memory:', seedDemo: true });
-  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: { mock: new MockAgentRuntime() },
+  });
 
   try {
     const unauth = await fetch(`${daemon.baseUrl}/api/snapshot`);
@@ -135,7 +141,7 @@ test('M1: TaskLink spawn, Worktree lifecycle + setup.sh, file tree, Markdown rea
       clientMsgId: 'idem-spawn-1',
       tags: ['开发', '后端'],
       title: '开发导出功能',
-      roleId: 'role-demo-bot',
+      roleId: 'role-codex',
     });
     assert.deepEqual(spawned.task.tags, ['开发', '后端']);
     assert.equal(spawned.link.fromTaskId, upstream.id);
@@ -374,7 +380,7 @@ test('Codex AgentSession lifecycle: interrupt, idle handle recovery, startup fai
     const taskB = await client.createTask({
       title: 'Codex Task B',
       description: 'Isolation check',
-      roleId: 'role-demo-bot',
+      roleId: 'role-pi-reviewer',
     });
 
     // 1. Start long turn, steer in flight, interrupt, and continue
@@ -876,11 +882,7 @@ rl.on('line', (line) => {
   try {
     const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
 
-    // 1. Unsupported runtime (mock / pi-rpc) reports supported: false
-    const mockCatalog = await client.getRoleModels('role-demo-bot');
-    assert.equal(mockCatalog.supported, false);
-    assert.deepEqual(mockCatalog.models, []);
-
+    // 1. Unsupported runtime (pi-rpc) reports supported: false
     const piCatalog = await client.getRoleModels('role-pi-reviewer');
     assert.equal(piCatalog.supported, false);
     assert.deepEqual(piCatalog.models, []);
@@ -1252,11 +1254,11 @@ rl.on('line', (line) => {
 test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniqueness, and native resume failure reopen decision', async () => {
   const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
   store.upsertRole({
-    id: 'role-mock-alt',
-    name: 'Mock Alt',
-    runtimeKind: 'mock',
-    command: 'mock',
-    args: [],
+    id: 'role-pi-alt',
+    name: 'Pi Alt',
+    runtimeKind: 'pi-rpc',
+    command: 'pi',
+    args: ['--mode', 'rpc'],
   });
 
   const failResumeFor = new Set<string>(['ext-broken-thread']);
@@ -1313,8 +1315,8 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
         client.createAgentGroup({
           name: 'Invalid Duplicate',
           members: [
-            { roleId: 'role-demo-bot', responsibility: '开发' },
-            { roleId: 'role-mock-alt', responsibility: '审查' },
+            { roleId: 'role-pi-reviewer', responsibility: '开发' },
+            { roleId: 'role-pi-alt', responsibility: '审查' },
           ],
         }),
       /duplicate_base_agent/,
@@ -1322,10 +1324,10 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
 
     const group = await client.createAgentGroup({
       name: '核心双人组',
-      description: 'Codex 开发 + Demo Bot 审查',
+      description: 'Codex 开发 + Pi 审查',
       members: [
         { roleId: 'role-codex', model: 'gpt-5', reasoningEffort: 'high', responsibility: '开发' },
-        { roleId: 'role-demo-bot', responsibility: '审查' },
+        { roleId: 'role-pi-reviewer', responsibility: '审查' },
       ],
     });
 
@@ -1340,7 +1342,7 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
       description: 'Adjusted responsibility & model',
       members: [
         { roleId: 'role-codex', model: 'gpt-5-mini', reasoningEffort: 'low', responsibility: '审查' },
-        { roleId: 'role-demo-bot', responsibility: '开发' },
+        { roleId: 'role-pi-reviewer', responsibility: '开发' },
       ],
     });
 
@@ -1356,8 +1358,8 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
     const sessACodex = snapAfterGroupDelete.sessions.find(
       (s) => s.taskId === taskA.id && s.roleId === 'role-codex',
     );
-    const sessADemo = snapAfterGroupDelete.sessions.find(
-      (s) => s.taskId === taskA.id && s.roleId === 'role-demo-bot',
+    const sessAPi = snapAfterGroupDelete.sessions.find(
+      (s) => s.taskId === taskA.id && s.roleId === 'role-pi-reviewer',
     );
     const sessBCodex = snapAfterGroupDelete.sessions.find(
       (s) => s.taskId === taskB.id && s.roleId === 'role-codex',
@@ -1365,13 +1367,13 @@ test('M3.1: AgentGroup presets, multi-member task isolation, BaseAgent uniquenes
     assert.equal(sessACodex?.model, 'gpt-5');
     assert.equal(sessACodex?.reasoningEffort, 'high');
     assert.equal(sessACodex?.responsibility, '开发');
-    assert.equal(sessADemo?.responsibility, '审查');
+    assert.equal(sessAPi?.responsibility, '审查');
     assert.equal(sessBCodex?.model, 'gpt-5-mini');
     assert.equal(sessBCodex?.responsibility, '审查');
 
     // 3. Enforce BaseAgent uniqueness on addTaskMember & createTask
     await assert.rejects(
-      () => client.addTaskMember(taskA.id, { roleId: 'role-mock-alt', responsibility: '重复测试' }),
+      () => client.addTaskMember(taskA.id, { roleId: 'role-pi-alt', responsibility: '重复测试' }),
       /duplicate_base_agent/,
     );
     const added = await client.addTaskMember(taskA.id, {
@@ -1759,7 +1761,7 @@ test('M3.1 review regressions: B1 per-task lock, B2 member & reopen guards, M1 r
           title: 'Conflict Group Participants',
           description: 'must reject',
           agentGroupId: defaultGroupId,
-          participants: [{ type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot' }],
+          participants: [{ type: 'agent_role', id: 'role-pi-reviewer', name: 'Pi' }],
         }),
       /conflicting_task_members/,
     );

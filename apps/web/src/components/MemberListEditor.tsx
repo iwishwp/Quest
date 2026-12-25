@@ -1,11 +1,13 @@
 import type {
+  AgentAvailability,
   AgentGroup,
   AgentGroupMember,
   AgentRole,
   AgentRoleModelsResponse,
 } from '@quest/protocol';
-import { Copy, Plus, Trash2, Users } from 'lucide-react';
+import { Copy, Plus, RefreshCw, Trash2, Users } from 'lucide-react';
 import { useEffect } from 'react';
+import { getAvailabilityMeta } from '../utils/agentDisplay';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 
@@ -19,6 +21,9 @@ interface MemberListEditorProps {
   loadingModelsByRole: Record<string, boolean>;
   modelErrorByRole: Record<string, string>;
   onLoadRoleModels: (roleId: string, refresh?: boolean) => Promise<void>;
+  availabilityByRole?: Record<string, AgentAvailability>;
+  recheckingAvailability?: boolean;
+  onRecheckAvailability?: () => Promise<void>;
   agentGroups?: AgentGroup[];
   onOpenManageGroups?: () => void;
   minMembers?: number;
@@ -32,17 +37,20 @@ export function MemberListEditor({
   loadingModelsByRole,
   modelErrorByRole,
   onLoadRoleModels,
+  availabilityByRole,
+  recheckingAvailability = false,
+  onRecheckAvailability,
   agentGroups,
   onOpenManageGroups,
   minMembers = 1,
 }: MemberListEditorProps) {
   useEffect(() => {
     for (const member of members) {
-      if (member.roleId) {
+      if (member.roleId && roles.some((r) => r.id === member.roleId)) {
         void onLoadRoleModels(member.roleId);
       }
     }
-  }, [members, onLoadRoleModels]);
+  }, [members, roles, onLoadRoleModels]);
 
   const usedRoleIds = new Set(members.map((m) => m.roleId));
   const usedBaseAgents = new Set(
@@ -139,36 +147,60 @@ export function MemberListEditor({
       ) : null}
 
       <div className="flex flex-col gap-2">
+        {members.length === 0 ? (
+          <div className="rounded-md border border-divider bg-surface-subtle/60 px-3 py-2 text-xs text-content-secondary">
+            当前未选择 Agent 成员（可从下方添加 BaseAgent，或先创建纯记录任务待环境就绪后再添加成员）。
+          </div>
+        ) : null}
         {members.map((member, index) => {
           const role = roles.find((r) => r.id === member.roleId);
+          const isLegacyDisabled = !role;
+          const avail = availabilityByRole?.[member.roleId];
+          const availMeta = avail ? getAvailabilityMeta(avail.status) : null;
           return (
             <div
               key={member.roleId}
               className="rounded-md border border-divider bg-surface-bg p-2.5 flex flex-col gap-2"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-center gap-2 min-w-0 flex-wrap">
                   <AgentIcon roleId={member.roleId} runtimeKind={role?.runtimeKind} />
                   <span className="text-xs font-medium text-content-primary truncate">
-                    {role?.name ?? member.roleId}
+                    {role?.name ?? (member.roleId === 'role-demo-bot' ? 'Demo Bot' : member.roleId)}
                   </span>
-                  {role ? (
-                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-surface-subtle text-content-tertiary border border-divider shrink-0">
-                      {role.runtimeKind}
+                  {isLegacyDisabled ? (
+                    <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-danger-light text-danger border border-divider shrink-0">
+                      已停用（旧 Mock）
+                    </span>
+                  ) : availMeta ? (
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] bg-surface-subtle border border-divider shrink-0 ${availMeta.textClass}`}
+                      title={avail?.detail}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${availMeta.dotClass}`} />
+                      <span>{availMeta.label}</span>
                     </span>
                   ) : null}
                 </div>
-                {members.length > minMembers ? (
+                {members.length > minMembers || isLegacyDisabled ? (
                   <button
                     type="button"
                     aria-label={`移除成员 ${role?.name ?? member.roleId}`}
                     onClick={() => handleRemoveMember(index)}
-                    className="p-1 rounded-btn text-content-tertiary hover:text-danger hover:bg-surface-subtle"
+                    className="p-1 rounded-btn text-content-tertiary hover:text-danger hover:bg-surface-subtle shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 ) : null}
               </div>
+
+              {isLegacyDisabled ? (
+                <div role="alert" className="text-[11px] text-danger">
+                  正式环境不再提供 Demo Bot / Mock，请移除该旧成员并改选真实 BaseAgent。
+                </div>
+              ) : avail && avail.status !== 'available' ? (
+                <div className="text-[11px] text-content-secondary">{avail.detail}</div>
+              ) : null}
 
               <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2">
@@ -205,27 +237,29 @@ export function MemberListEditor({
                 />
               </div>
 
-              <ModelConfigControls
-                variant="field"
-                placement="bottom"
-                modelAriaLabel={`${role?.name ?? member.roleId} 模型`}
-                effortAriaLabel={`${role?.name ?? member.roleId} 思考档位`}
-                catalog={modelsByRole[member.roleId]}
-                loading={loadingModelsByRole[member.roleId]}
-                error={modelErrorByRole[member.roleId]}
-                modelValue={member.model ?? ''}
-                effortValue={member.reasoningEffort ?? ''}
-                onModelChange={(nextModel, resetEffort) =>
-                  handleUpdateMember(index, {
-                    model: nextModel,
-                    ...(resetEffort ? { reasoningEffort: '' } : {}),
-                  })
-                }
-                onEffortChange={(nextEffort) =>
-                  handleUpdateMember(index, { reasoningEffort: nextEffort })
-                }
-                onRetry={() => void onLoadRoleModels(member.roleId, true)}
-              />
+              {!isLegacyDisabled ? (
+                <ModelConfigControls
+                  variant="field"
+                  placement="bottom"
+                  modelAriaLabel={`${role?.name ?? member.roleId} 模型`}
+                  effortAriaLabel={`${role?.name ?? member.roleId} 思考档位`}
+                  catalog={modelsByRole[member.roleId]}
+                  loading={loadingModelsByRole[member.roleId]}
+                  error={modelErrorByRole[member.roleId]}
+                  modelValue={member.model ?? ''}
+                  effortValue={member.reasoningEffort ?? ''}
+                  onModelChange={(nextModel, resetEffort) =>
+                    handleUpdateMember(index, {
+                      model: nextModel,
+                      ...(resetEffort ? { reasoningEffort: '' } : {}),
+                    })
+                  }
+                  onEffortChange={(nextEffort) =>
+                    handleUpdateMember(index, { reasoningEffort: nextEffort })
+                  }
+                  onRetry={() => void onLoadRoleModels(member.roleId, true)}
+                />
+              ) : null}
             </div>
           );
         })}
@@ -235,24 +269,46 @@ export function MemberListEditor({
         {availableRoles.length > 0 ? (
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-[11px] text-content-tertiary">添加 BaseAgent：</span>
-            {availableRoles.map((role) => (
-              <button
-                key={role.id}
-                type="button"
-                onClick={() => handleAddRole(role)}
-                className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle transition-colors"
-              >
-                <Plus className="w-3 h-3" />
-                <AgentIcon roleId={role.id} runtimeKind={role.runtimeKind} />
-                <span>{role.name}</span>
-              </button>
-            ))}
+            {availableRoles.map((role) => {
+              const avail = availabilityByRole?.[role.id];
+              const meta = avail ? getAvailabilityMeta(avail.status) : null;
+              return (
+                <button
+                  key={role.id}
+                  type="button"
+                  onClick={() => handleAddRole(role)}
+                  title={avail?.detail || role.name}
+                  className="inline-flex items-center gap-1.5 rounded-btn border border-divider bg-surface-bg px-2 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle transition-colors"
+                >
+                  <Plus className="w-3 h-3 shrink-0" />
+                  <AgentIcon roleId={role.id} runtimeKind={role.runtimeKind} />
+                  <span>{role.name}</span>
+                  {meta ? (
+                    <span className={`inline-flex items-center gap-1 text-[10px] ${meta.textClass}`}>
+                      <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
+                      <span>{meta.label}</span>
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
           </div>
         ) : (
           <span className="text-[11px] text-content-tertiary">
             已添加全部可用 BaseAgent（同一 Task 每种 BaseAgent 最多一位）
           </span>
         )}
+        {onRecheckAvailability ? (
+          <button
+            type="button"
+            disabled={recheckingAvailability}
+            onClick={() => void onRecheckAvailability()}
+            className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2 py-1 text-[11px] text-content-secondary hover:text-content-primary hover:bg-surface-subtle disabled:opacity-40 shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${recheckingAvailability ? 'animate-spin' : ''}`} />
+            <span>{recheckingAvailability ? '检测中…' : '重新检测'}</span>
+          </button>
+        ) : null}
       </div>
     </div>
   );

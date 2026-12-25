@@ -1,5 +1,6 @@
 import type {
   AddTaskMemberInput,
+  AgentAvailability,
   AgentGroup,
   AgentGroupMember,
   AgentRole,
@@ -30,6 +31,7 @@ import {
   MessageSquare,
   Plus,
   Quote,
+  RefreshCw,
   RotateCcw,
   Scale,
   X,
@@ -44,6 +46,8 @@ import { ModelConfigControls } from './ModelConfigControls';
 import { TagPicker } from './TagPicker';
 import {
   filterParticipantBadge,
+  getAvailabilityMeta,
+  pickDefaultNewMembers,
   resolveParticipantDisplayName,
   resolveRoleDisplayName,
 } from '../utils/agentDisplay';
@@ -60,6 +64,9 @@ interface TaskPanelProps {
   allTasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
+  agentAvailability: AgentAvailability[];
+  recheckingAvailability: boolean;
+  onRecheckAvailability: () => Promise<void>;
   agentGroups: AgentGroup[];
   sessions: AgentSession[];
   modelsByRole: Record<string, AgentRoleModelsResponse>;
@@ -217,7 +224,7 @@ function pickInitialRoleId(
     (p) => p.type === 'agent_role' && roles.some((r) => r.id === p.id),
   );
   if (agentParticipant) return agentParticipant.id;
-  return roles[0]?.id ?? 'role-demo-bot';
+  return roles[0]?.id ?? '';
 }
 
 export function TaskPanel({
@@ -225,6 +232,9 @@ export function TaskPanel({
   allTasks,
   links,
   roles,
+  agentAvailability,
+  recheckingAvailability,
+  onRecheckAvailability,
   agentGroups,
   sessions,
   modelsByRole,
@@ -276,7 +286,13 @@ export function TaskPanel({
   const [spawnTitle, setSpawnTitle] = useState('');
   const [spawnDesc, setSpawnDesc] = useState('');
   const [spawnTags, setSpawnTags] = useState<string[]>(['开发']);
-  const [spawnMembers, setSpawnMembers] = useState<AgentGroupMember[]>([{ roleId: 'role-agy-coder' }]);
+  const [spawnMembers, setSpawnMembers] = useState<AgentGroupMember[]>(() =>
+    pickDefaultNewMembers(roles, agentAvailability),
+  );
+  const availabilityByRole = Object.fromEntries(agentAvailability.map((a) => [a.roleId, a]));
+  const allAgentsUnavailable =
+    agentAvailability.length > 0 &&
+    agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
   const [spawnWorktree, setSpawnWorktree] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
@@ -601,7 +617,7 @@ export function TaskPanel({
   };
 
   const handleSpawn = async () => {
-    if (!spawnTitle.trim() || spawnMembers.length === 0 || busyAction) return;
+    if (!spawnTitle.trim() || (!allAgentsUnavailable && spawnMembers.length === 0) || busyAction) return;
     setBusyAction(true);
     try {
       await onSpawnDownstream({
@@ -613,7 +629,7 @@ export function TaskPanel({
       });
       setSpawnTitle('');
       setSpawnDesc('');
-      setSpawnMembers([{ roleId: 'role-agy-coder' }]);
+      setSpawnMembers(pickDefaultNewMembers(roles, agentAvailability));
       setShowSpawnModal(false);
     } finally {
       setBusyAction(false);
@@ -768,8 +784,12 @@ export function TaskPanel({
                 loadingModelsByRole={loadingModelsByRole}
                 modelErrorByRole={modelErrorByRole}
                 onLoadRoleModels={onLoadRoleModels}
+                availabilityByRole={availabilityByRole}
+                recheckingAvailability={recheckingAvailability}
+                onRecheckAvailability={onRecheckAvailability}
                 agentGroups={agentGroups}
                 onOpenManageGroups={onOpenManageGroups}
+                minMembers={allAgentsUnavailable ? 0 : 1}
               />
             </div>
             <label className="flex items-center gap-2 text-xs text-content-secondary">
@@ -1272,41 +1292,58 @@ export function TaskPanel({
                     </button>
                     {taskMemberRoleIds.map((rId) => {
                       const role = roles.find((r) => r.id === rId);
+                      const isLegacyDisabled = !role;
+                      const avail = availabilityByRole[rId];
+                      const availMeta = avail ? getAvailabilityMeta(avail.status) : null;
                       const sess = sessions.find((s) => s.roleId === rId);
                       const part = task.participants.find((p) => p.type === 'agent_role' && p.id === rId);
                       const responsibility = sess?.responsibility || part?.responsibility;
-                      const isRecipient = validRecipientIds.includes(rId);
-                      const dotCls =
-                        sess?.recoveryError || sess?.status === 'error'
-                          ? 'bg-danger'
-                          : sess?.status === 'working'
-                            ? 'bg-info'
-                            : sess?.status === 'blocked'
-                              ? 'bg-accent'
-                              : 'bg-success';
+                      const isRecipient = !isLegacyDisabled && validRecipientIds.includes(rId);
+                      const dotCls = isLegacyDisabled
+                        ? 'bg-danger'
+                        : avail && (avail.status === 'not_found' || avail.status === 'unavailable')
+                          ? availMeta!.dotClass
+                          : sess?.recoveryError || sess?.status === 'error'
+                            ? 'bg-danger'
+                            : sess?.status === 'working'
+                              ? 'bg-info'
+                              : sess?.status === 'blocked'
+                                ? 'bg-accent'
+                                : availMeta?.dotClass ?? 'bg-success';
                       return (
                         <button
                           key={rId}
                           type="button"
+                          disabled={isLegacyDisabled}
                           aria-pressed={isRecipient}
                           onClick={() => toggleRecipient(rId)}
-                          className={`inline-flex items-center gap-1.5 rounded-btn px-2 py-0.5 text-xs border transition-colors ${
+                          className={`inline-flex items-center gap-1.5 rounded-btn px-2 py-0.5 text-xs border transition-colors disabled:opacity-50 ${
                             isRecipient
                               ? 'bg-brand-subtle border-divider text-content-primary font-medium'
                               : 'bg-surface-bg border-divider/70 text-content-secondary hover:text-content-primary'
                           }`}
                           title={
-                            sess?.recoveryError
-                              ? `原生会话恢复失败：${sess.recoveryError}`
-                              : sess?.statusDetail || role?.name || rId
+                            isLegacyDisabled
+                              ? '正式环境已停用旧 Demo Bot / Mock，历史记录已保留，请添加真实 BaseAgent'
+                              : sess?.recoveryError
+                                ? `原生会话恢复失败：${sess.recoveryError}`
+                                : avail && avail.status !== 'available'
+                                  ? avail.detail
+                                  : sess?.statusDetail || role?.name || rId
                           }
                         >
                           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
                           <AgentIcon roleId={rId} runtimeKind={role?.runtimeKind} className="w-3.5 h-3.5 shrink-0" />
                           <span className="truncate max-w-[120px]">
-                            @{resolveRoleDisplayName(rId, role?.name ?? sess?.roleName ?? rId, roles)}
+                            @{resolveRoleDisplayName(rId, role?.name ?? sess?.roleName ?? (rId === 'role-demo-bot' ? 'Demo Bot' : rId), roles)}
                           </span>
-                          {responsibility ? (
+                          {isLegacyDisabled ? (
+                            <span className="text-[10px] text-danger">已停用</span>
+                          ) : avail && avail.status !== 'available' ? (
+                            <span className={`text-[10px] ${availMeta!.textClass}`}>
+                              {availMeta!.label}
+                            </span>
+                          ) : responsibility ? (
                             <span className="text-[10px] font-mono text-content-tertiary">
                               {responsibility}
                             </span>
@@ -1314,6 +1351,21 @@ export function TaskPanel({
                         </button>
                       );
                     })}
+                    {taskMemberRoleIds.some((rId) => {
+                      const st = availabilityByRole[rId]?.status;
+                      return st === 'not_found' || st === 'unavailable' || st === 'unverified';
+                    }) ? (
+                      <button
+                        type="button"
+                        disabled={recheckingAvailability}
+                        onClick={() => void onRecheckAvailability()}
+                        title="重新检测本机 BaseAgent 可用性"
+                        className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2 py-0.5 text-[11px] text-content-secondary hover:text-content-primary disabled:opacity-40"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${recheckingAvailability ? 'animate-spin' : ''}`} />
+                        <span>{recheckingAvailability ? '检测中' : '重检'}</span>
+                      </button>
+                    ) : null}
                     {addableRoles.length > 0 ? (
                       <div className="relative inline-flex items-center gap-1 flex-wrap">
                         <button

@@ -12,7 +12,7 @@ const explicitPairingToken = process.env.QUEST_PAIRING_TOKEN?.trim() || undefine
 delete process.env.QUEST_PAIRING_TOKEN;
 const webOrigin = process.env.QUEST_WEB_ORIGIN?.trim().replace(/\/+$/, '') || undefined;
 
-const store = new QuestStore({ dbPath, seedDemo: true, pairingToken: explicitPairingToken });
+const store = new QuestStore({ dbPath, pairingToken: explicitPairingToken });
 const daemon = await startDaemonServer({ host, port, store });
 
 console.log(`[quest-daemon] listening on ${daemon.baseUrl}`);

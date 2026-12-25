@@ -41,15 +41,40 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+function canonicalizeExistingPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {
+    real = resolved;
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
 async function isRegisteredWorktree(repoRoot: string, wtPath: string): Promise<boolean> {
+  // Never treat a symlink leaf or non-directory at wtPath as a reusable worktree,
+  // even if the symlink points to another registered worktree.
+  let wtStat: fs.Stats;
+  try {
+    wtStat = fs.lstatSync(wtPath);
+  } catch {
+    return false;
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return false;
+  }
+
   try {
     const out = await runGit(repoRoot, ['worktree', 'list', '--porcelain']);
-    const targetNorm = path.resolve(wtPath);
-    const targetKey = process.platform === 'win32' ? targetNorm.toLowerCase() : targetNorm;
+    const repoKey = canonicalizeExistingPath(repoRoot);
+    const targetKey = canonicalizeExistingPath(wtPath);
+    if (targetKey === repoKey) return false;
     for (const line of out.split(/\r?\n/)) {
       if (!line.startsWith('worktree ')) continue;
-      const listed = path.resolve(line.slice('worktree '.length).trim());
-      const listedKey = process.platform === 'win32' ? listed.toLowerCase() : listed;
+      const listed = line.slice('worktree '.length).trim();
+      if (!listed) continue;
+      const listedKey = canonicalizeExistingPath(listed);
       if (listedKey === targetKey) return true;
     }
   } catch {
@@ -84,7 +109,15 @@ export async function createTaskWorktree(opts: {
   const cleanCode = opts.code.replace(/[^a-zA-Z0-9]/g, '');
   const branch = opts.branch?.trim() || `quest/${cleanCode || opts.taskId}-${slugify(opts.title)}`;
 
-  if (fs.existsSync(wtPath)) {
+  let targetExists = false;
+  try {
+    fs.lstatSync(wtPath);
+    targetExists = true;
+  } catch {
+    targetExists = false;
+  }
+
+  if (targetExists) {
     const registered = await isRegisteredWorktree(repoRoot, wtPath);
     if (!registered) {
       throw new WorktreeError(

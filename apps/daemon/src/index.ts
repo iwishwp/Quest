@@ -13,7 +13,8 @@ const daemon = await startDaemonServer({ host, port, store });
 
 console.log(`[quest-daemon] listening on ${daemon.baseUrl}`);
 console.log(`[quest-daemon] sqlite db: ${dbPath}`);
-console.log(`[quest-daemon] pairing token: ${daemon.token.slice(0, 8)}... (loaded via /api/local-bootstrap)`);
+console.log(`[quest-daemon] one-time web bootstrap URL: http://127.0.0.1:5173/#bootstrap=${daemon.bootstrapCode}`);
+console.log(`[quest-daemon] note: /api/local-bootstrap is disabled; exchange one-time code via POST /api/local-bootstrap/exchange`);
 
 const shutdown = async () => {
   console.log('\n[quest-daemon] shutting down...');

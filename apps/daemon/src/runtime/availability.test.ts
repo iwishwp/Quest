@@ -4,7 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { AgentRole } from '@quest/protocol';
-import { probeAgentAvailability, resolveExecutable } from './availability.js';
+import {
+  probeAgentAvailability,
+  resolveExecutable,
+  resolveExecutableDetailed,
+} from './availability.js';
 
 function writeExecutableScript(dir: string, name: string, scriptBody: string): string {
   const filePath = path.join(dir, name);
@@ -241,6 +245,72 @@ rl.on('line', (line) => {
     );
     const readyPi = await probeAgentAvailability(piRole, { env: baseEnv, timeoutMs: 2000 });
     assert.equal(readyPi.status, 'available');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.1 review M2: POSIX non-executable file reports unavailable (permission_denied) while preserving later valid PATH candidates', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-avail-perm-'));
+  const dirNoExec = path.join(tmpDir, 'no-exec-bin');
+  const dirValid = path.join(tmpDir, 'valid-bin');
+  fs.mkdirSync(dirNoExec, { recursive: true });
+  fs.mkdirSync(dirValid, { recursive: true });
+
+  const codexRole: AgentRole = {
+    id: 'role-codex',
+    name: 'Codex',
+    runtimeKind: 'codex',
+    command: 'codex',
+    args: ['app-server'],
+  };
+
+  try {
+    // 1. Non-executable file only -> permission_denied -> unavailable (NOT not_found)
+    const nonExecCodex = path.join(dirNoExec, 'codex');
+    fs.writeFileSync(nonExecCodex, '#!/bin/sh\necho codex 1.0\n', { mode: 0o644 });
+    fs.chmodSync(nonExecCodex, 0o644);
+
+    const onlyNoExecEnv: NodeJS.ProcessEnv = {
+      PATH: dirNoExec,
+      HOME: tmpDir,
+    };
+    const detailedDenied = resolveExecutableDetailed('codex', onlyNoExecEnv, 'linux');
+    assert.deepEqual(detailedDenied, { kind: 'permission_denied', path: nonExecCodex });
+
+    const deniedAvail = await probeAgentAvailability(codexRole, {
+      env: onlyNoExecEnv,
+      platform: 'linux',
+      timeoutMs: 2000,
+    });
+    assert.equal(deniedAvail.status, 'unavailable');
+    assert.equal(deniedAvail.reasonCode, 'permission_denied');
+    assert.equal(deniedAvail.resolvedPath, nonExecCodex);
+
+    // 2. Non-executable earlier PATH entry + valid executable later PATH entry -> resolves later candidate!
+    const validCodex = writeExecutableScript(
+      dirValid,
+      'codex',
+      `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log('codex-cli 1.0.0'); process.exit(0); }
+if (process.argv.includes('login') && process.argv.includes('status')) { console.log('Logged in'); process.exit(0); }
+process.exit(0);
+`,
+    );
+    const fallbackPathEnv: NodeJS.ProcessEnv = {
+      PATH: `${dirNoExec}:${dirValid}:${path.dirname(process.execPath)}`,
+      HOME: tmpDir,
+    };
+    const detailedFound = resolveExecutableDetailed('codex', fallbackPathEnv, 'linux');
+    assert.deepEqual(detailedFound, { kind: 'found', path: validCodex });
+
+    const recoveredAvail = await probeAgentAvailability(codexRole, {
+      env: fallbackPathEnv,
+      platform: 'linux',
+      timeoutMs: 2000,
+    });
+    assert.equal(recoveredAvail.status, 'available');
+    assert.equal(recoveredAvail.resolvedPath, validCodex);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

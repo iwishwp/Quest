@@ -28,30 +28,46 @@ function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): strin
   return undefined;
 }
 
-function isExecutableFile(filePath: string, isWindows: boolean): boolean {
+type CandidateCheckResult = 'executable' | 'permission_denied' | 'missing';
+
+function checkCandidateFile(filePath: string, isWindows: boolean): CandidateCheckResult {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return false;
+    if (!stat.isFile()) return 'missing';
     if (!isWindows) {
-      fs.accessSync(filePath, fs.constants.X_OK);
+      try {
+        fs.accessSync(filePath, fs.constants.X_OK);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EACCES' || code === 'EPERM') {
+          return 'permission_denied';
+        }
+        return 'missing';
+      }
     }
-    return true;
+    return 'executable';
   } catch {
-    return false;
+    return 'missing';
   }
 }
 
+export type ResolveExecutableResult =
+  | { kind: 'found'; path: string }
+  | { kind: 'permission_denied'; path: string }
+  | { kind: 'not_found' };
+
 /**
- * Cross-platform executable resolver for Windows (PATHEXT, ; delimiter, quoted entries)
- * and POSIX (Linux/macOS, : delimiter, X_OK check).
+ * Detailed cross-platform executable resolver:
+ * - Continues scanning later PATH entries when an earlier POSIX file lacks X_OK.
+ * - Reports `permission_denied` if a matching regular file exists without execute permission and no later executable candidate is found.
  */
-export function resolveExecutable(
+export function resolveExecutableDetailed(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): string | null {
+): ResolveExecutableResult {
   const trimmed = command.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return { kind: 'not_found' };
 
   const isWindows = platform === 'win32';
   const hasSeparator = isWindows ? /[\\/]/.test(trimmed) : trimmed.includes('/');
@@ -75,13 +91,21 @@ export function resolveExecutable(
     return [basePath, ...pathExts.map((ext) => `${basePath}${ext}`)];
   };
 
+  let firstPermissionDeniedPath: string | null = null;
+
   if (hasSeparator) {
     for (const candidate of buildCandidates(trimmed)) {
-      if (isExecutableFile(candidate, isWindows)) {
-        return candidate;
+      const check = checkCandidateFile(candidate, isWindows);
+      if (check === 'executable') {
+        return { kind: 'found', path: candidate };
+      }
+      if (check === 'permission_denied' && !firstPermissionDeniedPath) {
+        firstPermissionDeniedPath = candidate;
       }
     }
-    return null;
+    return firstPermissionDeniedPath
+      ? { kind: 'permission_denied', path: firstPermissionDeniedPath }
+      : { kind: 'not_found' };
   }
 
   const rawPath = getEnvCaseInsensitive(env, 'PATH') ?? '';
@@ -94,13 +118,32 @@ export function resolveExecutable(
   for (const dir of dirs) {
     const base = path.join(dir, trimmed);
     for (const candidate of buildCandidates(base)) {
-      if (isExecutableFile(candidate, isWindows)) {
-        return candidate;
+      const check = checkCandidateFile(candidate, isWindows);
+      if (check === 'executable') {
+        return { kind: 'found', path: candidate };
+      }
+      if (check === 'permission_denied' && !firstPermissionDeniedPath) {
+        firstPermissionDeniedPath = candidate;
       }
     }
   }
 
-  return null;
+  return firstPermissionDeniedPath
+    ? { kind: 'permission_denied', path: firstPermissionDeniedPath }
+    : { kind: 'not_found' };
+}
+
+/**
+ * Cross-platform executable resolver for Windows (PATHEXT, ; delimiter, quoted entries)
+ * and POSIX (Linux/macOS, : delimiter, X_OK check).
+ */
+export function resolveExecutable(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const res = resolveExecutableDetailed(command, env, platform);
+  return res.kind === 'found' ? res.path : null;
 }
 
 function quoteWinCmdArg(arg: string): string {
@@ -696,8 +739,8 @@ export async function probeAgentAvailability(
     };
   }
 
-  const resolvedPath = resolveExecutable(role.command, env, platform);
-  if (!resolvedPath) {
+  const resolved = resolveExecutableDetailed(role.command, env, platform);
+  if (resolved.kind === 'not_found') {
     return {
       roleId: role.id,
       roleName: role.name,
@@ -709,6 +752,20 @@ export async function probeAgentAvailability(
       checkedAt,
     };
   }
+  if (resolved.kind === 'permission_denied') {
+    return {
+      roleId: role.id,
+      roleName: role.name,
+      runtimeKind: role.runtimeKind,
+      command: role.command,
+      status: 'unavailable',
+      reasonCode: 'permission_denied',
+      detail: `无法执行 ${role.command}（权限不足），请检查可执行权限`,
+      resolvedPath: resolved.path,
+      checkedAt,
+    };
+  }
+  const resolvedPath = resolved.path;
 
   // Step 1: Verify executable can launch via non-billable --version
   const verRes = await runQuickCommand(resolvedPath, ['--version'], {

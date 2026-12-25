@@ -14,7 +14,7 @@
     "start:desktop": "npm -w @quest/desktop run start",
     "build": "npm -w @quest/protocol run build && npm -w @quest/client run build && npm -w @quest/cli run build && npm -w @quest/daemon run build && npm -w @quest/web run build && npm -w @quest/desktop run build",
     "typecheck": "npm -w @quest/protocol run typecheck && npm -w @quest/client run typecheck && npm -w @quest/cli run typecheck && npm -w @quest/daemon run typecheck && npm -w @quest/web run typecheck && npm -w @quest/desktop run typecheck",
-    "test": "npm -w @quest/daemon run test && npm -w @quest/desktop run test && npm -w @quest/cli run test",
+    "test": "npm -w @quest/daemon run test && npm -w @quest/desktop run test && npm -w @quest/cli run test && npm -w @quest/web run test --if-present",
     "test:cli": "npm -w @quest/cli run test",
     "test:desktop": "npm -w @quest/desktop run test",
     "quest": "node packages/quest-cli/dist/bin.js",

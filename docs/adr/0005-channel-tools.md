@@ -1,6 +1,6 @@
 # 0005 · 通过统一的 Quest 工具读写任务频道
 
-决策已采纳，接入待实现。适用于 [Task 群聊与交接](../specs/task-channel.md)。
+决策已采纳，任务频道工具已接入。其他业务操作见 [ADR 0007](0007-quest-operations.md)。适用于 [Task 群聊与交接](../specs/task-channel.md)。
 
 Agent 通过同一套工具查询成员和分工、检索消息、引用成果与发消息。优先使用本地 MCP 暴露这些能力。不能使用 MCP 的 Runtime 可通过受控适配器调用相同的 Daemon 操作。Web 使用现有客户端接入同一套规则。
 

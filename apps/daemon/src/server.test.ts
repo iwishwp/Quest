@@ -11,7 +11,7 @@ import { QuestClient } from '@quest/client';
 import type { QuestEvent } from '@quest/protocol';
 import type { AgentRuntime, LiveAgentHandle } from './runtime/types.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
-import { startDaemonServer } from './server.js';
+import { startTestDaemonServer as startDaemonServer } from './test-helpers.js';
 import { MockAgentRuntime } from './runtime/mock.js';
 import { QuestStore } from './store.js';
 

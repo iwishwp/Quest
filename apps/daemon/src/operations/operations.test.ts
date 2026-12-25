@@ -15,7 +15,7 @@ import { QuestChannelMcpServer } from '../channel/mcp-server.js';
 import { AcpAgentRuntime } from '../runtime/acp.js';
 import { CodexRuntime } from '../runtime/codex.js';
 import { PiRpcAgentRuntime } from '../runtime/pi-rpc.js';
-import { startDaemonServer } from '../server.js';
+import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
 
 function makeTempDir(prefix: string): string {

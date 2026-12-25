@@ -7,7 +7,7 @@ import { QuestClient } from '@quest/client';
 import type { QuestEvent } from '@quest/protocol';
 import WebSocket from 'ws';
 import { SteerNotDispatchedError } from '../runtime/types.js';
-import { startDaemonServer } from '../server.js';
+import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
 
 async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 2000): Promise<void> {

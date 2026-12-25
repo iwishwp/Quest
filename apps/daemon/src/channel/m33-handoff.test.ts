@@ -17,7 +17,7 @@ import type {
   AgentRuntime,
   LiveAgentHandle,
 } from '../runtime/types.js';
-import { startDaemonServer } from '../server.js';
+import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {

@@ -21,8 +21,8 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 
 | 顺序 | 交付目标 |
 |---|---|
-| M3.5.0 | 明确[统一操作与授权边界](adr/0007-quest-operations.md)，验证本机 Agent 无法取得人类权限（已在 `dev/m350-operations` 完成最小实现、Linux 自动化与 Chrome+Vite 回归，待复审合入与 Windows/macOS 验证） |
-| M3.5.1 | 移除正式环境的 Mock 和演示数据生成，展示真实 BaseAgent 可用性 |
+| M3.5.0 | 明确[统一操作与授权边界](adr/0007-quest-operations.md)，验证本机 Agent 无法取得人类权限（已通过 [PR #3](https://github.com/iwishwp/Quest/pull/3) 合入 `main`，已通过三平台 PR Gate CI、独立审查与 Linux Chrome+Vite 回归；Windows、macOS 桌面实测待验证） |
+| M3.5.1 | [移除正式环境的 Mock 和演示数据生成，展示真实 BaseAgent 可用性](specs/base-agent-availability.md)（`dev/m351-agents` 开发中） |
 | M3.5.2 | [Electron 桌面端](adr/0008-desktop.md)复用 Web，启动并管理本地 Daemon |
 | M3.5.3 | [项目](specs/projects.md)支持本地绑定、克隆与任务归属，验证 GUI 和 Agent 调用 |
 | M3.5.4 | 提供 Quest CLI 与 Skill，逐步覆盖任务、工作树和进度管理，保留 MCP |

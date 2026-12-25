@@ -657,8 +657,8 @@ test('M3.5.4 B safety guards: refuse agent repoPath override, unapproved setup.s
       return execOp<Task>(daemon.baseUrl, grant.token, { ...req, approvalId });
     };
 
-    // 1. Agent cannot override source directory with arbitrary repoPath
-    const overrideRes = await approveAndRun({
+    // 1. Agent cannot override source directory with arbitrary repoPath (rejected immediately before approval)
+    const overrideRes = await execOp<Task>(daemon.baseUrl, grant.token, {
       operationId: 'worktree.create',
       targetId: taskClean.id,
       params: { repoPath: otherRepo, branch: 'quest/override-attempt' },
@@ -706,7 +706,7 @@ test('M3.5.4 B safety guards: refuse agent repoPath override, unapproved setup.s
     assert.equal(createdClean.status, 200);
     const wtPath = createdClean.json.result!.worktree!.path;
 
-    const dupCreate = await approveAndRun({
+    const dupCreate = await execOp<Task>(daemon.baseUrl, grant.token, {
       operationId: 'worktree.create',
       targetId: taskClean.id,
       params: { branch: 'quest/another-branch' },
@@ -727,8 +727,8 @@ test('M3.5.4 B safety guards: refuse agent repoPath override, unapproved setup.s
     assert.equal(dirtyRead.json.result?.dirty, true);
     assert.ok(dirtyRead.json.result?.dirtyFiles?.includes('uncommitted-notes.txt'));
 
-    // Agent passing force: true is explicitly denied
-    const forceArchiveRes = await approveAndRun({
+    // Agent passing force: true is explicitly denied immediately
+    const forceArchiveRes = await execOp<Task>(daemon.baseUrl, grant.token, {
       operationId: 'worktree.archive',
       targetId: taskClean.id,
       params: { force: true },
@@ -949,6 +949,281 @@ test('M3.5.4 B resilience: restart approval persistence, param/target tamper rej
   } finally {
     await daemon3.close();
     store3.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.4 B review B1: archive approval binds specific worktree instance across rebuilds (different or same path/branch) and restart, and create detects source dir drift', async () => {
+  const root = makeTempDir('quest-m354-b1-');
+  const dbPath = path.join(root, 'quest.sqlite');
+  const repoA = path.join(root, 'repo-a');
+  const repoB = path.join(root, 'repo-b');
+  const worktreesRoot = path.join(root, 'worktrees');
+  initTempGitRepo(repoA);
+  initTempGitRepo(repoB);
+
+  let taskArchiveId = '';
+  let taskCreateId = '';
+  let projBId = '';
+  let agentToken = '';
+  let approvalBId = '';
+  let approvalCreateId = '';
+  let wtBInstanceId = '';
+  let wtBPath = '';
+
+  // Phase 1: Test different-branch replacement + prepare same-path/same-branch & create-drift approvals before restart
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startTestDaemonServer({ store: store1, port: 0, worktreesRoot });
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const projA = await human1.bindProject({ rootPath: repoA, name: 'Repo A' });
+    const projB = await human1.bindProject({ rootPath: repoB, name: 'Repo B' });
+    projBId = projB.id;
+
+    const taskArchive = await human1.createTask({
+      projectId: projA.id,
+      title: 'B1 Archive Instance Task',
+      description: '验证工作树实例绑定',
+    });
+    taskArchiveId = taskArchive.id;
+
+    const taskCreate = await human1.createTask({
+      projectId: projA.id,
+      title: 'B1 Create Drift Task',
+      description: '验证源目录漂移拦截',
+    });
+    taskCreateId = taskCreate.id;
+
+    const grant = await human1.createAgentGrant({
+      label: 'b1-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+    agentToken = grant.token;
+
+    // 1. Create Worktree A (branch-a), request & approve archive for A
+    const wtA = (await human1.createWorktree(taskArchiveId, { branch: 'quest/branch-a' })).worktree!;
+    assert.ok(wtA.instanceId, 'worktree must carry a persistent instanceId');
+
+    const pendingA = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      operationId: 'worktree.archive',
+      targetId: taskArchiveId,
+      idempotencyKey: 'b1-archive-a',
+    });
+    assert.equal(pendingA.status, 202);
+    const approvalA = pendingA.json.approval!;
+    assert.equal(approvalA.paramsSummary?.worktreeInstanceId, wtA.instanceId);
+    assert.equal(approvalA.paramsSummary?.branch, 'quest/branch-a');
+    await human1.resolveOperationApproval(approvalA.id, { approved: true });
+
+    // Human archives A and creates Worktree B on a DIFFERENT branch (branch-b)
+    await human1.archiveWorktree(taskArchiveId);
+    const wtB = (await human1.createWorktree(taskArchiveId, { branch: 'quest/branch-b' })).worktree!;
+    assert.notEqual(wtB.instanceId, wtA.instanceId);
+    wtBInstanceId = wtB.instanceId!;
+    wtBPath = wtB.path;
+
+    // Executing old approval for A MUST be rejected and MUST NOT touch Worktree B!
+    const staleExecA = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      operationId: 'worktree.archive',
+      targetId: taskArchiveId,
+      idempotencyKey: 'b1-archive-a',
+      approvalId: approvalA.id,
+    });
+    assert.equal(staleExecA.status, 409);
+    assert.equal(staleExecA.json.code, 'worktree_instance_mismatch');
+    assert.equal(fs.existsSync(wtB.path), true, 'Worktree B must remain intact on disk');
+    const currentAfterStaleA = await human1.getWorktree(taskArchiveId);
+    assert.equal(currentAfterStaleA.worktree?.branch, 'quest/branch-b');
+    assert.equal(currentAfterStaleA.worktree?.archived, false);
+
+    // 2. Request & approve archive for Worktree B, then restart before execution
+    const pendingB = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      operationId: 'worktree.archive',
+      targetId: taskArchiveId,
+      idempotencyKey: 'b1-archive-b',
+    });
+    assert.equal(pendingB.status, 202);
+    approvalBId = pendingB.json.approval!.id;
+    await human1.resolveOperationApproval(approvalBId, { approved: true });
+
+    // 3. Request & approve worktree.create on taskCreate (bound to Repo A), then restart
+    const pendingCreate = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskCreateId,
+      params: { branch: 'quest/create-drift' },
+      idempotencyKey: 'b1-create-drift',
+    });
+    assert.equal(pendingCreate.status, 202);
+    assert.equal(
+      canonicalRealPath(String(pendingCreate.json.approval!.paramsSummary?.repoPath)),
+      canonicalRealPath(repoA),
+    );
+    approvalCreateId = pendingCreate.json.approval!.id;
+    await human1.resolveOperationApproval(approvalCreateId, { approved: true });
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // Phase 2: Restart Daemon -> rebuild Worktree C at SAME path AND SAME branch, and drift taskCreate's source dir!
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon2 = await startTestDaemonServer({ store: store2, port: 0, worktreesRoot });
+  try {
+    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+
+    // Human archives B and recreates C on the EXACT SAME path and branch (quest/branch-b)
+    await human2.archiveWorktree(taskArchiveId);
+    const wtC = (await human2.createWorktree(taskArchiveId, { branch: 'quest/branch-b' })).worktree!;
+    assert.equal(canonicalRealPath(wtC.path), canonicalRealPath(wtBPath));
+    assert.equal(wtC.branch, 'quest/branch-b');
+    assert.notEqual(wtC.instanceId, wtBInstanceId, 'recreated worktree must have a fresh instanceId');
+
+    // Old approval for B MUST be rejected even though path and branch match!
+    const staleExecB = await execOp<Task>(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.archive',
+      targetId: taskArchiveId,
+      idempotencyKey: 'b1-archive-b',
+      approvalId: approvalBId,
+    });
+    assert.equal(staleExecB.status, 409);
+    assert.equal(staleExecB.json.code, 'worktree_instance_mismatch');
+    assert.equal(fs.existsSync(wtC.path), true, 'recreated Worktree C must remain untouched');
+    assert.equal((await human2.getWorktree(taskArchiveId)).worktree?.archived, false);
+
+    // Drift taskCreate's source directory (simulate reassigning project + cwd to Repo B)
+    const driftedTask = store2.getTask(taskCreateId)!;
+    driftedTask.projectId = projBId;
+    driftedTask.cwd = repoB;
+    store2.upsertTask(driftedTask);
+
+    const driftedCreate = await execOp<Task>(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskCreateId,
+      params: { branch: 'quest/create-drift' },
+      idempotencyKey: 'b1-create-drift',
+      approvalId: approvalCreateId,
+    });
+    assert.equal(driftedCreate.status, 409);
+    assert.equal(driftedCreate.json.code, 'worktree_target_drifted');
+    assert.equal((await human2.getWorktree(taskCreateId)).worktree, null);
+  } finally {
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.4 B review B2: worktree.read detects .gitignore files and directories without leaking secrets, Agent archive refuses deletion, Human archive still works', async () => {
+  const root = makeTempDir('quest-m354-b2-');
+  const repoDir = path.join(root, 'repo-ignored');
+  const worktreesRoot = path.join(root, 'worktrees');
+  initTempGitRepo(repoDir);
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Synthetic',
+    GIT_AUTHOR_EMAIL: 'synthetic@example.test',
+    GIT_COMMITTER_NAME: 'Quest Synthetic',
+    GIT_COMMITTER_EMAIL: 'synthetic@example.test',
+  };
+  fs.writeFileSync(
+    path.join(repoDir, '.gitignore'),
+    'ignored.txt\nignored-dir/\nempty-ignored-dir/\n.env.secret\n',
+    'utf8',
+  );
+  execFileSync('git', ['add', '.gitignore'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'Add gitignore'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startTestDaemonServer({ store, port: 0, worktreesRoot });
+  try {
+    const human = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const proj = await human.bindProject({ rootPath: repoDir, name: 'Ignored Repo' });
+    const task = await human.createTask({
+      projectId: proj.id,
+      title: 'B2 Ignored Files Task',
+      description: '验证被忽略文件与目录保护',
+    });
+
+    const wt = (await human.createWorktree(task.id, { branch: 'quest/b2-ignored' })).worktree!;
+    const ignoredFile = path.join(wt.path, 'ignored.txt');
+    const ignoredDir = path.join(wt.path, 'ignored-dir');
+    const ignoredNested = path.join(ignoredDir, 'local.txt');
+    const emptyIgnoredDir = path.join(wt.path, 'empty-ignored-dir');
+    const envSecret = path.join(wt.path, '.env.secret');
+
+    fs.writeFileSync(ignoredFile, 'SYNTHETIC_IGNORED_CONTENT_123\n', 'utf8');
+    fs.mkdirSync(ignoredDir, { recursive: true });
+    fs.writeFileSync(ignoredNested, 'nested ignored data\n', 'utf8');
+    fs.mkdirSync(emptyIgnoredDir, { recursive: true });
+    fs.writeFileSync(envSecret, 'SYNTHETIC_ENV_SECRET_456\n', 'utf8');
+
+    const grant = await human.createAgentGrant({
+      label: 'b2-agent',
+      scopeKind: 'task',
+      taskId: task.id,
+      allowedOperations: ['worktree.read', 'worktree.archive'],
+    });
+
+    // 1. Both human and agent worktree.read report dirty=true & ignoredCount=4 without leaking sensitive content/names
+    const humanInfo = await human.getWorktree(task.id);
+    const agentInfoRes = await execOp<TaskWorktreeInfo>(daemon.baseUrl, grant.token, {
+      operationId: 'worktree.read',
+      targetId: task.id,
+    });
+    assert.equal(agentInfoRes.status, 200);
+    assert.deepEqual(agentInfoRes.json.result, humanInfo);
+    assert.equal(humanInfo.dirty, true);
+    assert.equal(humanInfo.ignoredCount, 4);
+    const infoText = JSON.stringify(humanInfo);
+    assert.equal(infoText.includes('SYNTHETIC_IGNORED_CONTENT_123'), false);
+    assert.equal(infoText.includes('SYNTHETIC_ENV_SECRET_456'), false);
+    assert.equal(infoText.includes('.env.secret'), false);
+
+    // 2. Agent approved worktree.archive MUST refuse and preserve ALL ignored files & directories!
+    const pending = await execOp<Task>(daemon.baseUrl, grant.token, {
+      operationId: 'worktree.archive',
+      targetId: task.id,
+      idempotencyKey: 'b2-archive-ignored-1',
+    });
+    assert.equal(pending.status, 202);
+    const approvalId = pending.json.approval!.id;
+    await human.resolveOperationApproval(approvalId, { approved: true });
+
+    const refused = await execOp<Task>(daemon.baseUrl, grant.token, {
+      operationId: 'worktree.archive',
+      targetId: task.id,
+      idempotencyKey: 'b2-archive-ignored-1',
+      approvalId,
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.json.code, 'worktree_dirty_requires_human');
+    assert.equal(JSON.stringify(refused.json).includes('SYNTHETIC_ENV_SECRET_456'), false);
+    assert.equal(JSON.stringify(refused.json).includes('.env.secret'), false);
+
+    // Every single ignored file and directory is preserved untouched!
+    assert.equal(fs.existsSync(ignoredFile), true);
+    assert.equal(fs.existsSync(ignoredNested), true);
+    assert.equal(fs.existsSync(emptyIgnoredDir), true);
+    assert.equal(fs.existsSync(envSecret), true);
+    assert.equal((await human.getWorktree(task.id)).worktree?.archived, false);
+
+    // 3. Even if only an empty ignored directory remains, worktree.read is still dirty=true
+    fs.unlinkSync(ignoredFile);
+    fs.rmSync(ignoredDir, { recursive: true, force: true });
+    fs.unlinkSync(envSecret);
+    const emptyDirInfo = await human.getWorktree(task.id);
+    assert.equal(emptyDirInfo.dirty, true);
+    assert.equal(emptyDirInfo.ignoredCount, 1);
+
+    // 4. Existing human archive entrypoint still works normally
+    const humanArchived = await human.archiveWorktree(task.id);
+    assert.equal(humanArchived.worktree?.archived, true);
+    assert.equal(fs.existsSync(wt.path), false);
+  } finally {
+    await daemon.close();
+    store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

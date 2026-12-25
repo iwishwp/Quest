@@ -372,10 +372,19 @@ function classifyGitCloneError(
   );
 }
 
+export type GitCommandRunner = (
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number },
+) => Promise<{ stdout: string; stderr: string }>;
+
+const defaultGitRunner: GitCommandRunner = (args, options) =>
+  execFileAsync('git', args, options);
+
 export async function cloneGitRepository(opts: {
   remoteUrl: string;
   targetPath: string;
   timeoutMs?: number;
+  gitRunner?: GitCommandRunner;
 }): Promise<InspectedProjectDirectory> {
   const { normalizedUrl, sanitizedUrl } = validateCloneUrl(opts.remoteUrl);
   const targetPath = normalizeProjectPath(opts.targetPath);
@@ -426,8 +435,9 @@ export async function cloneGitRepository(opts: {
       extraSecrets.push(normalizedUrl);
     }
 
+    const runGit = opts.gitRunner ?? defaultGitRunner;
     try {
-      await execFileAsync('git', ['clone', '--', normalizedUrl, stagingRepoDir], {
+      await runGit(['clone', '--', normalizedUrl, stagingRepoDir], {
         cwd: stagingParent,
         env,
         timeout: opts.timeoutMs ?? DEFAULT_CLONE_TIMEOUT_MS,

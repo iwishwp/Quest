@@ -81,6 +81,7 @@ import {
   inspectBindDirectory,
   normalizeProjectName,
   normalizeProjectPath,
+  type GitCommandRunner,
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { CodexRuntime } from './runtime/codex.js';
@@ -109,6 +110,9 @@ export interface DaemonServerOptions {
   credentialsPath?: string;
   runtimes?: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>>;
   probeAvailability?: (role: AgentRole) => Promise<AgentAvailability>;
+  gitCloneRunner?: GitCommandRunner;
+  createWorktree?: typeof createTaskWorktree;
+  archiveWorktree?: typeof archiveTaskWorktree;
 }
 
 export interface RunningDaemon {
@@ -1853,6 +1857,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const cloned = await cloneGitRepository({
       remoteUrl: rawUrl,
       targetPath: normalizedTarget,
+      gitRunner: opts.gitCloneRunner,
     });
     const { project, event } = store.createProject({
       name,
@@ -3236,6 +3241,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
         }
 
+        const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+        if (body.createWorktree) {
+          const repoPath = spawnedCwd || process.cwd();
+          const gitInfo = await detectGitRepository(repoPath);
+          if (!gitInfo.isGitRepo) {
+            sendJson(res, 400, {
+              error:
+                'not_a_git_repository: 当前目录不是 Git 仓库，无法在派生时创建独立 Worktree；请取消勾选独立 Worktree 或改用 Git 项目后重试。',
+            });
+            return;
+          }
+        }
+
         const { task, event: taskEv } = store.createTask({
           ...(spawnedProjectId ? { projectId: spawnedProjectId } : {}),
           tags: body.tags ?? ['开发'],
@@ -3247,28 +3265,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           participants,
           inheritedArtifacts: parentTask.artifacts,
         });
-        broadcast(taskEv);
-
-        if (body.createWorktree && task.cwd) {
-          try {
-            const { worktree } = await createTaskWorktree({
-              taskId: task.id,
-              code: task.code,
-              title: task.title,
-              repoPath: task.cwd,
-              worktreesRoot: opts.worktreesRoot,
-            });
-            task.worktree = worktree;
-            broadcast(store.upsertTask(task));
-          } catch {
-            // Non-git directory: continue without worktree
-          }
-        }
-
         const { link, event: linkEv } = store.createLink(fromTaskId, task.id, body.relation ?? 'spawns');
-        broadcast(linkEv);
 
+        const createdSessions: AgentSession[] = [];
+        const existingRoleIds = new Set(store.getTaskSessions(task.id).map((s) => s.roleId));
         for (const { role, member } of resolvedMembers) {
+          if (existingRoleIds.has(role.id)) continue;
+          existingRoleIds.add(role.id);
           const session: AgentSession = {
             id: `sess-${randomUUID().slice(0, 8)}`,
             taskId: task.id,
@@ -3281,10 +3284,75 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             status: 'idle',
             updatedAt: Date.now(),
           };
+          createdSessions.push(session);
+        }
+
+        if (body.createWorktree) {
+          // Lock the new task BEFORE broadcasting so concurrent callers cannot start turns or
+          // create duplicate sessions while Worktree initialization is in progress.
+          pendingWorktreeOps.add(task.id);
+        }
+
+        broadcast(taskEv);
+        broadcast(linkEv);
+        for (const session of createdSessions) {
           broadcast(store.upsertSession(session));
         }
 
-        const result = { task, link };
+        let finalTask = task;
+        if (body.createWorktree) {
+          try {
+            const repoPath = task.cwd || process.cwd();
+            const { worktree, setupRan } = await createWorktreeFn({
+              taskId: task.id,
+              code: task.code,
+              title: task.title,
+              repoPath,
+              worktreesRoot: opts.worktreesRoot,
+            });
+            // Re-read latest task from SQLite to preserve any concurrent updates (e.g. assignTaskProject)
+            const latestTask = store.getTask(task.id) ?? task;
+            latestTask.worktree = worktree;
+            broadcast(store.upsertTask(latestTask));
+            evictMismatchedIdleHandles(task.id, worktree.path);
+            const noteMsg: ChannelMessage = {
+              id: `msg-${randomUUID().slice(0, 8)}`,
+              taskId: latestTask.id,
+              channelId: `ch-${latestTask.id}`,
+              authorId: 'system',
+              authorName: 'Quest Daemon',
+              kind: 'process',
+              content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+              processSummary: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+              createdAt: Date.now(),
+            };
+            broadcast(store.appendMessage(noteMsg));
+            finalTask = latestTask;
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            const errMsg: ChannelMessage = {
+              id: `msg-${randomUUID().slice(0, 8)}`,
+              taskId: task.id,
+              channelId: `ch-${task.id}`,
+              authorId: 'system',
+              authorName: 'Quest Daemon',
+              kind: 'system',
+              content: `创建独立 Worktree 失败，未静默降级至原目录：${detail}。请排查后在任务面板重试「创建 Worktree」。`,
+              createdAt: Date.now(),
+            };
+            broadcast(store.appendMessage(errMsg));
+            sendJson(res, 422, {
+              error: `worktree_create_failed: 派生任务创建独立 Worktree 失败，未静默降级至原目录（${detail}），请排查后重试。`,
+              taskId: task.id,
+            });
+            return;
+          } finally {
+            pendingWorktreeOps.delete(task.id);
+            drainTaskQueue(task.id);
+          }
+        }
+
+        const result = { task: finalTask, link };
         store.saveIdempotent(body.clientMsgId, result, idem.fingerprint);
         sendJson(res, 201, result);
         return;
@@ -3419,6 +3487,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 404, { error: 'session_not_found' });
           return;
         }
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再重试恢复会话。',
+          });
+          return;
+        }
         const running = activeTaskRun.get(taskId);
         if (running || Boolean(session.activeTurnId) || session.status === 'working') {
           sendJson(res, 409, {
@@ -3526,7 +3601,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             return;
           }
-          const { worktree, setupRan } = await createTaskWorktree({
+          const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+          const { worktree, setupRan } = await createWorktreeFn({
             taskId: taskBeforeWt.id,
             code: taskBeforeWt.code,
             title: taskBeforeWt.title,
@@ -3589,7 +3665,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         pendingWorktreeOps.add(taskId);
         try {
-          const archivedWt = await archiveTaskWorktree(initialTask.worktree);
+          const archiveWorktreeFn = opts.archiveWorktree ?? archiveTaskWorktree;
+          const archivedWt = await archiveWorktreeFn(initialTask.worktree);
           // Re-read latest task from SQLite to preserve any concurrent updates
           const latestTask = store.getTask(taskId);
           if (!latestTask) {

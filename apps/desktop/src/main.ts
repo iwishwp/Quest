@@ -8,6 +8,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  safeStorage,
   shell,
   Tray,
   type IpcMainInvokeEvent,
@@ -21,6 +22,7 @@ import {
   isSafeExternalUrl,
 } from './navigation-guard.js';
 import { evaluateSmokeResult, type RendererSmokeSnapshot } from './smoke-check.js';
+import { buildDesktopSystemAuthStatus } from './system-auth.js';
 import { startUiBridgeServer, type RunningUiBridgeServer } from './ui-bridge-server.js';
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -72,6 +74,19 @@ function registerNarrowIpcHandlers(): void {
       profile: config.profile,
       platform: config.platform,
     };
+  });
+
+  ipcMain.handle('quest:system-auth-status', (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    let encryptionAvailable = false;
+    try {
+      encryptionAvailable = safeStorage.isEncryptionAvailable();
+    } catch {
+      encryptionAvailable = false;
+    }
+    return buildDesktopSystemAuthStatus(config.platform, encryptionAvailable);
   });
 
   ipcMain.handle(

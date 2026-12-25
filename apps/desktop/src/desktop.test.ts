@@ -20,6 +20,7 @@ import {
   terminateProcessTree,
 } from './process-utils.js';
 import { evaluateSmokeResult } from './smoke-check.js';
+import { buildDesktopSystemAuthStatus } from './system-auth.js';
 import { startUiBridgeServer } from './ui-bridge-server.js';
 
 function removeTempDir(dirPath: string): void {
@@ -841,4 +842,21 @@ test('test daemon env helper strips all PATH/Path case variants for POSIX and Wi
   } finally {
     removeTempDir(rootTmp);
   }
+});
+
+test('desktop system-auth narrow status reports platform availability without exposing secrets', () => {
+  const macOk = buildDesktopSystemAuthStatus('darwin', true);
+  assert.equal(macOk.platform, 'darwin');
+  assert.equal(macOk.encryptionAvailable, true);
+  assert.match(macOk.providerLabel, /Keychain/);
+
+  const winOk = buildDesktopSystemAuthStatus('win32', true);
+  assert.equal(winOk.platform, 'win32');
+  assert.equal(winOk.encryptionAvailable, true);
+  assert.match(winOk.providerLabel, /Windows/);
+
+  const linuxUnavailable = buildDesktopSystemAuthStatus('linux', false);
+  assert.equal(linuxUnavailable.platform, 'linux');
+  assert.equal(linuxUnavailable.encryptionAvailable, false);
+  assert.match(linuxUnavailable.detail, /Secret Service|libsecret/);
 });

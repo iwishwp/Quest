@@ -118,13 +118,19 @@ export class QuestOperationEngine {
 
     // 1. Policy decision (identity, scope, explicit grant, isolation boundary)
     const targetProjectId =
-      def.scopeKind === 'task' && targetId ? this.store.getTask(targetId)?.projectId : undefined;
+      def.scopeKind === 'task' && targetId
+        ? this.store.getTask(targetId)?.projectId
+        : def.id === 'task.list' && req.caller.scope.kind === 'task' && req.caller.scope.taskId
+          ? this.store.getTask(req.caller.scope.taskId)?.projectId
+          : undefined;
     const requestedProjectId =
-      def.id === 'task.assign_project' &&
+      (def.id === 'task.assign_project' || def.id === 'task.list') &&
       typeof params.projectId === 'string' &&
       params.projectId.trim()
         ? params.projectId.trim()
-        : undefined;
+        : def.id === 'task.list' && params.projectId === null
+          ? '__unassigned__'
+          : undefined;
     const policy = evaluateOperationPolicy({
       caller: req.caller,
       definition: def,

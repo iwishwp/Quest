@@ -23,7 +23,11 @@ export type WorktreeErrorCode =
   | 'worktree_git_failed'
   | 'worktree_setup_failed'
   | 'worktree_setup_timeout'
+  | 'worktree_setup_script_requires_human'
   | 'worktree_path_conflict'
+  | 'worktree_invalid_ref'
+  | 'worktree_dirty_requires_human'
+  | 'worktree_archive_unverified_state'
   | 'worktree_archive_failed';
 
 export class WorktreeError extends Error {
@@ -83,6 +87,98 @@ async function isRegisteredWorktree(repoRoot: string, wtPath: string): Promise<b
   return false;
 }
 
+export function validateGitRefInput(value: string, kind: 'branch' | 'baseRef'): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('-') || /[\s\0\r\n]/.test(trimmed)) {
+    throw new WorktreeError(
+      'worktree_invalid_ref',
+      `无效的 Git ${kind === 'branch' ? '分支名' : '基准引用'}，不能以连字符开头或包含空白字符。`,
+    );
+  }
+  if (
+    kind === 'branch' &&
+    (trimmed.includes('..') ||
+      trimmed.includes('@{') ||
+      trimmed.includes('\\') ||
+      trimmed.startsWith('/') ||
+      trimmed.endsWith('/'))
+  ) {
+    throw new WorktreeError(
+      'worktree_invalid_ref',
+      '无效的 Git 分支名格式，请检查后重试。',
+    );
+  }
+  return trimmed;
+}
+
+export function hasSetupScriptInDir(dirPath: string): boolean {
+  try {
+    return fs.existsSync(path.join(dirPath, '.quest', 'setup.sh'));
+  } catch {
+    return false;
+  }
+}
+
+async function hasSetupScriptInGitRef(repoRoot: string, ref: string): Promise<boolean> {
+  try {
+    await runGit(repoRoot, ['cat-file', '-e', `${ref}:.quest/setup.sh`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function inspectWorktreeDirtyState(wtPath: string): Promise<{
+  verified: boolean;
+  dirty: boolean;
+  files: string[];
+}> {
+  if (!fs.existsSync(wtPath)) {
+    return { verified: true, dirty: false, files: [] };
+  }
+  try {
+    const out = await runGit(wtPath, ['status', '--porcelain', '--untracked-files=all']);
+    const files: string[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      const file = line.slice(3).trim().replace(/^"|"$/g, '');
+      if (file) files.push(file);
+    }
+    return { verified: true, dirty: files.length > 0, files };
+  } catch {
+    return { verified: false, dirty: true, files: [] };
+  }
+}
+
+export async function assertSafeAgentWorktreeArchive(worktree: WorktreeRef): Promise<void> {
+  if (worktree.archived || !fs.existsSync(worktree.path)) {
+    return;
+  }
+  const registered = await isRegisteredWorktree(worktree.repoPath, worktree.path);
+  if (!registered) {
+    throw new WorktreeError(
+      'worktree_archive_unverified_state',
+      'Worktree 目录不是已注册的受管 Git Worktree，Agent 归档已拒绝；请由人类核查目录状态后处理。',
+    );
+  }
+  const state = await inspectWorktreeDirtyState(worktree.path);
+  if (!state.verified) {
+    throw new WorktreeError(
+      'worktree_archive_unverified_state',
+      '无法核实 Worktree 是否存在未提交改动，Agent 归档已拒绝；请由人类核查 Git 状态后处理。',
+    );
+  }
+  if (state.dirty) {
+    const preview = state.files.slice(0, 5).join(', ');
+    const suffix = state.files.length > 5 ? ` 等 ${state.files.length} 个文件` : '';
+    throw new WorktreeError(
+      'worktree_dirty_requires_human',
+      `Worktree 存在未提交或未跟踪文件（${preview}${suffix}），Agent 归档已拒绝以防丢失改动；请先提交或清理改动，或由人类通过人类入口确认归档。`,
+    );
+  }
+}
+
 export async function createTaskWorktree(opts: {
   taskId: string;
   code: string;
@@ -91,7 +187,12 @@ export async function createTaskWorktree(opts: {
   branch?: string;
   baseRef?: string;
   worktreesRoot?: string;
+  setupScriptPolicy?: 'run' | 'reject';
 }): Promise<{ worktree: WorktreeRef; setupRan: boolean }> {
+  const setupScriptPolicy = opts.setupScriptPolicy ?? 'run';
+  const normalizedBranch = opts.branch ? validateGitRefInput(opts.branch, 'branch') : '';
+  const normalizedBaseRef = opts.baseRef ? validateGitRefInput(opts.baseRef, 'baseRef') : '';
+
   let repoRoot: string;
   try {
     repoRoot = (await runGit(opts.repoPath, ['rev-parse', '--show-toplevel'])).trim();
@@ -107,7 +208,7 @@ export async function createTaskWorktree(opts: {
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
 
   const cleanCode = opts.code.replace(/[^a-zA-Z0-9]/g, '');
-  const branch = opts.branch?.trim() || `quest/${cleanCode || opts.taskId}-${slugify(opts.title)}`;
+  const branch = normalizedBranch || `quest/${cleanCode || opts.taskId}-${slugify(opts.title)}`;
 
   let targetExists = false;
   try {
@@ -115,6 +216,28 @@ export async function createTaskWorktree(opts: {
     targetExists = true;
   } catch {
     targetExists = false;
+  }
+
+  let branchExists = false;
+  try {
+    await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+    branchExists = true;
+  } catch {
+    branchExists = false;
+  }
+
+  if (setupScriptPolicy === 'reject') {
+    const refToCheck = branchExists ? branch : normalizedBaseRef || 'HEAD';
+    const hasScript =
+      hasSetupScriptInDir(repoRoot) ||
+      (targetExists && hasSetupScriptInDir(wtPath)) ||
+      (await hasSetupScriptInGitRef(repoRoot, refToCheck));
+    if (hasScript) {
+      throw new WorktreeError(
+        'worktree_setup_script_requires_human',
+        '仓库包含初始化脚本（.quest/setup.sh），Agent 入口不会自动执行未经审批的脚本；请由人类核查脚本后通过人类入口创建 Worktree。',
+      );
+    }
   }
 
   if (targetExists) {
@@ -128,21 +251,12 @@ export async function createTaskWorktree(opts: {
     // Already registered as a valid Git worktree for this repo (e.g. retrying after setup.sh failure):
     // reuse it without deleting any existing files!
   } else {
-    // Check if branch already exists locally
-    let branchExists = false;
-    try {
-      await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
-      branchExists = true;
-    } catch {
-      branchExists = false;
-    }
-
     try {
       if (branchExists) {
         await runGit(repoRoot, ['worktree', 'add', wtPath, branch]);
       } else {
         const args = ['worktree', 'add', '-b', branch, wtPath];
-        if (opts.baseRef) args.push(opts.baseRef);
+        if (normalizedBaseRef) args.push(normalizedBaseRef);
         await runGit(repoRoot, args);
       }
     } catch {
@@ -156,6 +270,12 @@ export async function createTaskWorktree(opts: {
   let setupRan = false;
   const setupScript = path.join(wtPath, '.quest', 'setup.sh');
   if (fs.existsSync(setupScript)) {
+    if (setupScriptPolicy === 'reject') {
+      throw new WorktreeError(
+        'worktree_setup_script_requires_human',
+        '仓库包含初始化脚本（.quest/setup.sh），Agent 入口不会自动执行未经审批的脚本；请由人类核查脚本后通过人类入口创建 Worktree。',
+      );
+    }
     try {
       await execFileAsync('bash', [setupScript], { cwd: wtPath, timeout: 120_000 });
       setupRan = true;
@@ -185,10 +305,20 @@ export async function createTaskWorktree(opts: {
   };
 }
 
-export async function archiveTaskWorktree(worktree: WorktreeRef): Promise<WorktreeRef> {
+export async function archiveTaskWorktree(
+  worktree: WorktreeRef,
+  opts?: { force?: boolean },
+): Promise<WorktreeRef> {
+  const force = opts?.force ?? true;
   if (!worktree.archived && fs.existsSync(worktree.path)) {
+    if (!force) {
+      await assertSafeAgentWorktreeArchive(worktree);
+    }
     try {
-      await runGit(worktree.repoPath, ['worktree', 'remove', '--force', worktree.path]);
+      const args = force
+        ? ['worktree', 'remove', '--force', worktree.path]
+        : ['worktree', 'remove', worktree.path];
+      await runGit(worktree.repoPath, args);
     } catch {
       throw new WorktreeError(
         'worktree_archive_failed',

@@ -1,0 +1,954 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { WebSocket } from 'ws';
+import { QuestClient } from '@quest/client';
+import type {
+  AgentRole,
+  ExecuteOperationResponse,
+  OperationDefinition,
+  QuestEvent,
+  Task,
+  TaskWorktreeInfo,
+} from '@quest/protocol';
+import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from '../runtime/types.js';
+import { QuestStore } from '../store.js';
+import { startTestDaemonServer } from '../test-helpers.js';
+import { createTaskWorktree } from '../worktree.js';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function canonicalRealPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function initTempGitRepo(repoDir: string, opts?: { setupScript?: string }): void {
+  fs.mkdirSync(repoDir, { recursive: true });
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Synthetic',
+    GIT_AUTHOR_EMAIL: 'synthetic@example.test',
+    GIT_COMMITTER_NAME: 'Quest Synthetic',
+    GIT_COMMITTER_EMAIL: 'synthetic@example.test',
+  };
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Temp Git Repo\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'app.txt'), 'initial-content\n', 'utf8');
+  if (opts?.setupScript) {
+    const questDir = path.join(repoDir, '.quest');
+    fs.mkdirSync(questDir, { recursive: true });
+    fs.writeFileSync(path.join(questDir, 'setup.sh'), opts.setupScript, { mode: 0o755 });
+  }
+  execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+}
+
+async function execOp<T = unknown>(
+  baseUrl: string,
+  token: string,
+  body: {
+    operationId: string;
+    targetId?: string;
+    params?: Record<string, unknown>;
+    idempotencyKey?: string;
+    approvalId?: string;
+  },
+): Promise<{
+  status: number;
+  json: ExecuteOperationResponse<T> & { error?: string; code?: string };
+}> {
+  const res = await fetch(`${baseUrl}/api/operations/execute`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json()) as ExecuteOperationResponse<T> & {
+    error?: string;
+    code?: string;
+  };
+  return { status: res.status, json };
+}
+
+test('M3.5.4 B: operation catalog exposes task.list and worktree.* and task.list strictly enforces authorized scopes', async () => {
+  const root = makeTempDir('quest-m354-tasklist-');
+  const repoA = path.join(root, 'repo-a');
+  const repoB = path.join(root, 'repo-b');
+  initTempGitRepo(repoA);
+  initTempGitRepo(repoB);
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot: path.join(root, 'worktrees'),
+  });
+
+  try {
+    const human = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // 1. Catalog check for dynamic CLI discovery
+    const defs: OperationDefinition[] = await human.listOperations();
+    const byId = new Map(defs.map((d) => [d.id, d]));
+    assert.equal(byId.get('task.list')?.agentPolicy, 'allow_if_granted');
+    assert.equal(byId.get('worktree.read')?.scopeKind, 'task');
+    assert.equal(byId.get('worktree.read')?.agentPolicy, 'allow_if_granted');
+    assert.equal(byId.get('worktree.create')?.scopeKind, 'task');
+    assert.equal(byId.get('worktree.create')?.requiresIdempotency, true);
+    assert.equal(byId.get('worktree.create')?.agentPolicy, 'require_approval');
+    assert.equal(byId.get('worktree.archive')?.scopeKind, 'task');
+    assert.equal(byId.get('worktree.archive')?.requiresIdempotency, true);
+    assert.equal(byId.get('worktree.archive')?.agentPolicy, 'require_approval');
+
+    // Seed two projects and tasks
+    const projA = await human.bindProject({ rootPath: repoA, name: 'Project A' });
+    const projB = await human.bindProject({ rootPath: repoB, name: 'Project B' });
+
+    const taskA1 = await human.createTask({
+      projectId: projA.id,
+      title: 'A1 后端接口',
+      description: '实现任务列表筛选',
+      tags: ['backend', 'm354'],
+    });
+    await human.updateTaskStatus(taskA1.id, { status: 'in_progress' });
+
+    const taskA2 = await human.createTask({
+      projectId: projA.id,
+      title: 'A2 前端联动',
+      description: '等待后续',
+      tags: ['frontend'],
+    });
+    const taskB1 = await human.createTask({
+      projectId: projB.id,
+      title: 'B1 独立项目任务',
+      description: '跨项目隔离目标',
+      tags: ['backend'],
+    });
+    const taskUnassigned = await human.createTask({
+      title: 'U1 未归属任务',
+      description: '不属于任何项目',
+      tags: ['misc'],
+    });
+
+    // 2. Human GET /api/tasks vs POST /api/operations/execute (task.list) parity
+    const humanAll = await human.listTasks();
+    assert.equal(humanAll.length, 4);
+
+    const humanFilteredRest = await human.listTasks({
+      projectId: projA.id,
+      status: 'in_progress',
+      tag: 'backend',
+      query: '后端',
+    });
+    const humanFilteredOp = await execOp<Task[]>(daemon.baseUrl, daemon.token, {
+      operationId: 'task.list',
+      params: {
+        projectId: projA.id,
+        status: 'in_progress',
+        tag: 'backend',
+        query: '后端',
+      },
+    });
+    assert.equal(humanFilteredOp.status, 200);
+    assert.deepEqual(
+      humanFilteredRest.map((t) => t.id),
+      [taskA1.id],
+    );
+    assert.deepEqual(humanFilteredOp.json.result, humanFilteredRest);
+
+    // 3. Quest-scoped Agent gets exact same list as Human
+    const questGrant = await human.createAgentGrant({
+      label: 'quest-reader',
+      scopeKind: 'quest',
+      allowedOperations: ['task.list'],
+    });
+    const questList = await execOp<Task[]>(daemon.baseUrl, questGrant.token, {
+      operationId: 'task.list',
+    });
+    assert.equal(questList.status, 200);
+    assert.deepEqual(
+      questList.json.result?.map((t) => t.id),
+      humanAll.map((t) => t.id),
+    );
+
+    // 4. Project-scoped Agent only sees tasks in Project A and is denied cross-project/unassigned filters
+    const projAGrant = await human.createAgentGrant({
+      label: 'proj-a-reader',
+      scopeKind: 'project',
+      projectId: projA.id,
+      allowedOperations: ['task.list'],
+    });
+    const projAList = await execOp<Task[]>(daemon.baseUrl, projAGrant.token, {
+      operationId: 'task.list',
+    });
+    assert.equal(projAList.status, 200);
+    assert.deepEqual(
+      (projAList.json.result ?? []).map((t) => t.id).sort(),
+      [taskA1.id, taskA2.id].sort(),
+    );
+
+    const projACrossFilter = await execOp<Task[]>(daemon.baseUrl, projAGrant.token, {
+      operationId: 'task.list',
+      params: { projectId: projB.id },
+    });
+    assert.equal(projACrossFilter.status, 403);
+    assert.equal(projACrossFilter.json.code, 'cross_project_scope_denied');
+
+    const projAUnassignedFilter = await execOp<Task[]>(daemon.baseUrl, projAGrant.token, {
+      operationId: 'task.list',
+      params: { projectId: null },
+    });
+    assert.equal(projAUnassignedFilter.status, 403);
+    assert.equal(projAUnassignedFilter.json.code, 'cross_project_scope_denied');
+
+    // 5. Task-scoped Agent only sees its own task and is denied cross-task/cross-project filters
+    const taskA1Grant = await human.createAgentGrant({
+      label: 'task-a1-reader',
+      scopeKind: 'task',
+      taskId: taskA1.id,
+      allowedOperations: ['task.list'],
+    });
+    const taskA1List = await execOp<Task[]>(daemon.baseUrl, taskA1Grant.token, {
+      operationId: 'task.list',
+    });
+    assert.equal(taskA1List.status, 200);
+    assert.deepEqual(
+      (taskA1List.json.result ?? []).map((t) => t.id),
+      [taskA1.id],
+    );
+
+    const taskA1CrossProject = await execOp<Task[]>(daemon.baseUrl, taskA1Grant.token, {
+      operationId: 'task.list',
+      params: { projectId: projB.id },
+    });
+    assert.equal(taskA1CrossProject.status, 403);
+    assert.equal(taskA1CrossProject.json.code, 'cross_project_scope_denied');
+
+    const taskA1CrossTask = await execOp<Task[]>(daemon.baseUrl, taskA1Grant.token, {
+      operationId: 'task.list',
+      targetId: taskB1.id,
+    });
+    assert.equal(taskA1CrossTask.status, 403);
+    assert.equal(taskA1CrossTask.json.code, 'cross_task_scope_denied');
+
+    // 6. Agent without task.list grant is rejected; direct human endpoint is 401 + audited
+    const noListGrant = await human.createAgentGrant({
+      label: 'no-list-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['project.list'],
+    });
+    const deniedNoGrant = await execOp<Task[]>(daemon.baseUrl, noListGrant.token, {
+      operationId: 'task.list',
+    });
+    assert.equal(deniedNoGrant.status, 403);
+    assert.equal(deniedNoGrant.json.code, 'operation_not_granted');
+
+    const directHumanRes = await fetch(`${daemon.baseUrl}/api/tasks`, {
+      headers: { Authorization: `Bearer ${questGrant.token}` },
+    });
+    assert.equal(directHumanRes.status, 401);
+
+    const audit = await human.listOperationAudit({ operationId: 'task.list', limit: 30 });
+    assert.ok(
+      audit.some((a) => a.reasonCode === 'human_endpoint_agent_denied'),
+      'direct agent access to GET /api/tasks must be audited as task.list',
+    );
+    assert.ok(
+      !JSON.stringify(audit).includes(questGrant.token),
+      'audit records must never leak agent tokens',
+    );
+    assert.ok(taskUnassigned.id);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.4 B: Human vs authorized Agent worktree.read/create/archive parity, runtime cwd switching, WS sync, and cross-scope denial', async () => {
+  const root = makeTempDir('quest-m354-wt-parity-');
+  const repoA = path.join(root, 'repo-a');
+  const repoB = path.join(root, 'repo-b');
+  const worktreesRoot = path.join(root, 'worktrees');
+  initTempGitRepo(repoA);
+  initTempGitRepo(repoB);
+
+  const turnsByTask: Record<string, string[]> = {};
+  const mockRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+      const boundCwd =
+        task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd ?? '';
+      let alive = true;
+      callbacks.onExternalSessionId(`ext-${task.id}-${Math.random().toString(36).slice(2, 6)}`);
+      return {
+        async sendTurn() {
+          const turnId = `turn-${Math.random().toString(36).slice(2, 8)}`;
+          turnsByTask[task.id] = turnsByTask[task.id] ?? [];
+          turnsByTask[task.id].push(boundCwd);
+          callbacks.onStatus('working', 'running', turnId);
+          callbacks.onDelta(`ran in ${path.basename(boundCwd)}`);
+          callbacks.onStatus('idle', undefined, turnId);
+          return `ran in ${path.basename(boundCwd)}`;
+        },
+        async interrupt() {},
+        stop() {
+          alive = false;
+        },
+        isAlive() {
+          return alive;
+        },
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: mockRuntime },
+  });
+
+  const wsEvents: QuestEvent[] = [];
+  const ws = new WebSocket(`${daemon.wsUrl}?token=${encodeURIComponent(daemon.token)}`);
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve());
+    ws.once('error', reject);
+  });
+  ws.on('message', (data) => {
+    wsEvents.push(JSON.parse(String(data)) as QuestEvent);
+  });
+
+  try {
+    const human = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const projA = await human.bindProject({ rootPath: repoA, name: 'Repo A' });
+    const projB = await human.bindProject({ rootPath: repoB, name: 'Repo B' });
+
+    const humanTask = await human.createTask({
+      projectId: projA.id,
+      title: 'Human Worktree Task',
+      description: '人类对照任务',
+      roleId: 'role-codex',
+    });
+    const agentTask = await human.createTask({
+      projectId: projA.id,
+      title: 'Agent Worktree Task',
+      description: 'Agent 对照任务',
+      roleId: 'role-codex',
+    });
+    const otherProjTask = await human.createTask({
+      projectId: projB.id,
+      title: 'Other Project Task',
+      description: '跨项目拒绝目标',
+      roleId: 'role-codex',
+    });
+
+    // 1. Human flow: read -> create -> runtime turn in worktree -> archive -> runtime turn in base repo
+    const humanReadBefore = await human.getWorktree(humanTask.id);
+    assert.equal(humanReadBefore.taskId, humanTask.id);
+    assert.equal(humanReadBefore.isGitRepo, true);
+    assert.equal(humanReadBefore.worktree, null);
+    assert.equal(canonicalRealPath(humanReadBefore.effectiveCwd), canonicalRealPath(repoA));
+
+    const humanCreated = await human.createWorktree(humanTask.id, {
+      branch: 'quest/human-branch',
+    });
+    assert.ok(humanCreated.worktree);
+    assert.equal(humanCreated.worktree.branch, 'quest/human-branch');
+    assert.equal(humanCreated.worktree.archived, false);
+
+    await human.sendMessage(humanTask.id, {
+      content: '@Codex run in human wt',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      canonicalRealPath(turnsByTask[humanTask.id][0]),
+      canonicalRealPath(humanCreated.worktree.path),
+    );
+
+    const humanArchived = await human.archiveWorktree(humanTask.id);
+    assert.equal(humanArchived.worktree?.archived, true);
+    assert.equal(fs.existsSync(humanCreated.worktree.path), false);
+
+    // 2. Agent flow: project-scoped grant for projA
+    const agentGrant = await human.createAgentGrant({
+      label: 'proj-a-wt-worker',
+      scopeKind: 'project',
+      projectId: projA.id,
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+
+    // Cross-project denial on all 3 worktree ops
+    for (const opId of ['worktree.read', 'worktree.create', 'worktree.archive'] as const) {
+      const denied = await execOp(daemon.baseUrl, agentGrant.token, {
+        operationId: opId,
+        targetId: otherProjTask.id,
+        ...(opId !== 'worktree.read' ? { idempotencyKey: `cross-${opId}` } : {}),
+      });
+      assert.equal(denied.status, 403, `${opId} must deny cross-project target`);
+      assert.equal(denied.json.code, 'cross_project_scope_denied');
+    }
+
+    // Task-scoped agent cross-task denial
+    const taskOnlyGrant = await human.createAgentGrant({
+      label: 'task-only-wt',
+      scopeKind: 'task',
+      taskId: agentTask.id,
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+    const crossTaskRead = await execOp(daemon.baseUrl, taskOnlyGrant.token, {
+      operationId: 'worktree.read',
+      targetId: humanTask.id,
+    });
+    assert.equal(crossTaskRead.status, 403);
+    assert.equal(crossTaskRead.json.code, 'cross_task_scope_denied');
+
+    // Run a turn before worktree creation so there's an idle handle bound to repoA
+    await human.sendMessage(agentTask.id, {
+      content: '@Codex initial base turn',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(canonicalRealPath(turnsByTask[agentTask.id][0]), canonicalRealPath(repoA));
+
+    // Agent worktree.read matches human GET /api/tasks/:id/worktree
+    const agentReadBefore = await execOp<TaskWorktreeInfo>(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.read',
+      targetId: agentTask.id,
+    });
+    const humanReadAgentTask = await human.getWorktree(agentTask.id);
+    assert.equal(agentReadBefore.status, 200);
+    assert.deepEqual(agentReadBefore.json.result, humanReadAgentTask);
+
+    // Agent worktree.create requires idempotencyKey
+    const noIdem = await execOp(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.create',
+      targetId: agentTask.id,
+      params: { branch: 'quest/agent-branch' },
+    });
+    assert.equal(noIdem.status, 400);
+    assert.equal(noIdem.json.code, 'idempotency_key_required');
+
+    // Agent worktree.create requires explicit human approval
+    const pendingCreate = await execOp<Task>(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.create',
+      targetId: agentTask.id,
+      params: { branch: 'quest/agent-branch' },
+      idempotencyKey: 'agent-wt-create-1',
+    });
+    assert.equal(pendingCreate.status, 202);
+    assert.equal(pendingCreate.json.outcome, 'pending_approval');
+    const createApprovalId = pendingCreate.json.approval!.id;
+
+    // Verify no worktree created before approval
+    assert.equal((await human.getWorktree(agentTask.id)).worktree, null);
+
+    // Human approves -> Agent executes
+    await human.resolveOperationApproval(createApprovalId, { approved: true, note: '允许创建工作树' });
+    const execCreate = await execOp<Task>(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.create',
+      targetId: agentTask.id,
+      params: { branch: 'quest/agent-branch' },
+      idempotencyKey: 'agent-wt-create-1',
+      approvalId: createApprovalId,
+    });
+    assert.equal(execCreate.status, 200);
+    assert.equal(execCreate.json.outcome, 'succeeded');
+    const agentWt = execCreate.json.result!.worktree!;
+    assert.equal(agentWt.branch, 'quest/agent-branch');
+    assert.equal(agentWt.archived, false);
+    assert.equal(fs.existsSync(agentWt.path), true);
+
+    // WS broadcast observed by human GUI
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(
+      wsEvents.some(
+        (ev) =>
+          ev.type === 'task.upserted' &&
+          ev.task.id === agentTask.id &&
+          ev.task.worktree?.branch === 'quest/agent-branch',
+      ),
+    );
+
+    // Stale idle handle was evicted -> next runtime turn runs inside the new Worktree!
+    await human.sendMessage(agentTask.id, {
+      content: '@Codex turn in agent worktree',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(canonicalRealPath(turnsByTask[agentTask.id][1]), canonicalRealPath(agentWt.path));
+
+    // Agent worktree.read after create matches human GET
+    const agentReadAfter = await execOp<TaskWorktreeInfo>(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.read',
+      targetId: agentTask.id,
+    });
+    assert.equal(agentReadAfter.status, 200);
+    assert.equal(agentReadAfter.json.result?.dirty, false);
+    assert.deepEqual(agentReadAfter.json.result, await human.getWorktree(agentTask.id));
+
+    // Agent worktree.archive requires approval -> succeeds on clean worktree -> runtime reverts to base repo
+    const pendingArchive = await execOp<Task>(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.archive',
+      targetId: agentTask.id,
+      idempotencyKey: 'agent-wt-archive-1',
+    });
+    assert.equal(pendingArchive.status, 202);
+    const archiveApprovalId = pendingArchive.json.approval!.id;
+    await human.resolveOperationApproval(archiveApprovalId, { approved: true });
+
+    const execArchive = await execOp<Task>(daemon.baseUrl, agentGrant.token, {
+      operationId: 'worktree.archive',
+      targetId: agentTask.id,
+      idempotencyKey: 'agent-wt-archive-1',
+      approvalId: archiveApprovalId,
+    });
+    assert.equal(execArchive.status, 200);
+    assert.equal(execArchive.json.result?.worktree?.archived, true);
+    assert.equal(fs.existsSync(agentWt.path), false);
+
+    await human.sendMessage(agentTask.id, {
+      content: '@Codex turn after archive',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(canonicalRealPath(turnsByTask[agentTask.id][2]), canonicalRealPath(repoA));
+
+    // Direct agent access to human worktree endpoints returns 401 and records correct operationId in audit
+    for (const [method, expectedOp] of [
+      ['GET', 'worktree.read'],
+      ['POST', 'worktree.create'],
+      ['DELETE', 'worktree.archive'],
+    ] as const) {
+      const r = await fetch(`${daemon.baseUrl}/api/tasks/${encodeURIComponent(agentTask.id)}/worktree`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${agentGrant.token}`,
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(method === 'POST' ? { body: JSON.stringify({}) } : {}),
+      });
+      assert.equal(r.status, 401);
+      const audits = await human.listOperationAudit({ operationId: expectedOp, limit: 10 });
+      assert.ok(audits.some((a) => a.reasonCode === 'human_endpoint_agent_denied'));
+    }
+  } finally {
+    ws.close();
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.4 B safety guards: refuse agent repoPath override, unapproved setup.sh, dirty archive, force archive, already-exists, and active run', async () => {
+  const root = makeTempDir('quest-m354-safety-');
+  const cleanRepo = path.join(root, 'clean-repo');
+  const otherRepo = path.join(root, 'other-repo');
+  const scriptRepo = path.join(root, 'script-repo');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const setupMarker = path.join(root, 'SETUP_RAN_MARKER');
+
+  initTempGitRepo(cleanRepo);
+  initTempGitRepo(otherRepo);
+  initTempGitRepo(scriptRepo, {
+    setupScript: `#!/usr/bin/env bash\necho "ran" > "${setupMarker.replace(/\\/g, '/')}"\n`,
+  });
+
+  const activeTurnGate = createDeferred<void>();
+  const activeTurnStarted = createDeferred<void>();
+  let holdNextTurn = false;
+
+  const mockRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+      let alive = true;
+      callbacks.onExternalSessionId(`ext-${task.id}`);
+      return {
+        async sendTurn() {
+          const turnId = `turn-${Math.random().toString(36).slice(2, 8)}`;
+          callbacks.onStatus('working', 'running', turnId);
+          if (holdNextTurn) {
+            activeTurnStarted.resolve();
+            await activeTurnGate.promise;
+          }
+          callbacks.onDelta('ok');
+          callbacks.onStatus('idle', undefined, turnId);
+          return 'ok';
+        },
+        async interrupt() {
+          activeTurnGate.resolve();
+        },
+        stop() {
+          alive = false;
+        },
+        isAlive() {
+          return alive;
+        },
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: mockRuntime },
+  });
+
+  try {
+    const human = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const cleanProj = await human.bindProject({ rootPath: cleanRepo, name: 'Clean Repo' });
+    const scriptProj = await human.bindProject({ rootPath: scriptRepo, name: 'Script Repo' });
+
+    const taskClean = await human.createTask({
+      projectId: cleanProj.id,
+      title: 'Clean Safety Task',
+      description: '验证安全边界',
+      roleId: 'role-codex',
+    });
+    const taskScript = await human.createTask({
+      projectId: scriptProj.id,
+      title: 'Script Safety Task',
+      description: '验证未审批脚本拒绝',
+      roleId: 'role-codex',
+    });
+
+    const grant = await human.createAgentGrant({
+      label: 'safety-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+
+    const approveAndRun = async (req: {
+      operationId: 'worktree.create' | 'worktree.archive';
+      targetId: string;
+      params?: Record<string, unknown>;
+      idempotencyKey: string;
+    }) => {
+      const pending = await execOp(daemon.baseUrl, grant.token, req);
+      assert.equal(pending.status, 202);
+      const approvalId = pending.json.approval!.id;
+      await human.resolveOperationApproval(approvalId, { approved: true });
+      return execOp<Task>(daemon.baseUrl, grant.token, { ...req, approvalId });
+    };
+
+    // 1. Agent cannot override source directory with arbitrary repoPath
+    const overrideRes = await approveAndRun({
+      operationId: 'worktree.create',
+      targetId: taskClean.id,
+      params: { repoPath: otherRepo, branch: 'quest/override-attempt' },
+      idempotencyKey: 'guard-override-1',
+    });
+    assert.equal(overrideRes.status, 403);
+    assert.equal(overrideRes.json.code, 'worktree_repo_override_denied');
+    assert.match(overrideRes.json.error ?? '', /人类/);
+    assert.equal((await human.getWorktree(taskClean.id)).worktree, null);
+
+    // 2. Agent refuses repository with unapproved .quest/setup.sh (zero script execution, zero leftover worktree)
+    const scriptInfo = await execOp<TaskWorktreeInfo>(daemon.baseUrl, grant.token, {
+      operationId: 'worktree.read',
+      targetId: taskScript.id,
+    });
+    assert.equal(scriptInfo.status, 200);
+    assert.equal(scriptInfo.json.result?.hasSetupScript, true);
+
+    const scriptRes = await approveAndRun({
+      operationId: 'worktree.create',
+      targetId: taskScript.id,
+      params: { branch: 'quest/script-attempt' },
+      idempotencyKey: 'guard-script-1',
+    });
+    assert.equal(scriptRes.status, 403);
+    assert.equal(scriptRes.json.code, 'worktree_setup_script_requires_human');
+    assert.match(scriptRes.json.error ?? '', /人类/);
+    assert.equal(fs.existsSync(setupMarker), false, '.quest/setup.sh must NEVER run for agent');
+    assert.equal((await human.getWorktree(taskScript.id)).worktree, null);
+
+    // Human entrypoint CAN still create worktree and run .quest/setup.sh as before
+    const humanScriptWt = await human.createWorktree(taskScript.id, {
+      branch: 'quest/human-script-ok',
+    });
+    assert.ok(humanScriptWt.worktree);
+    assert.equal(fs.existsSync(setupMarker), true, 'human createWorktree still runs .quest/setup.sh');
+
+    // 3. Agent creates clean worktree, then duplicate create with new idempotencyKey is rejected
+    const createdClean = await approveAndRun({
+      operationId: 'worktree.create',
+      targetId: taskClean.id,
+      params: { branch: 'quest/clean-wt' },
+      idempotencyKey: 'guard-clean-create-1',
+    });
+    assert.equal(createdClean.status, 200);
+    const wtPath = createdClean.json.result!.worktree!.path;
+
+    const dupCreate = await approveAndRun({
+      operationId: 'worktree.create',
+      targetId: taskClean.id,
+      params: { branch: 'quest/another-branch' },
+      idempotencyKey: 'guard-clean-create-2',
+    });
+    assert.equal(dupCreate.status, 409);
+    assert.equal(dupCreate.json.code, 'worktree_already_exists');
+
+    // 4. Dirty worktree (untracked + modified file): agent archive refused, files preserved!
+    const untrackedFile = path.join(wtPath, 'uncommitted-notes.txt');
+    fs.writeFileSync(untrackedFile, 'do not delete me\n', 'utf8');
+
+    const dirtyRead = await execOp<TaskWorktreeInfo>(daemon.baseUrl, grant.token, {
+      operationId: 'worktree.read',
+      targetId: taskClean.id,
+    });
+    assert.equal(dirtyRead.status, 200);
+    assert.equal(dirtyRead.json.result?.dirty, true);
+    assert.ok(dirtyRead.json.result?.dirtyFiles?.includes('uncommitted-notes.txt'));
+
+    // Agent passing force: true is explicitly denied
+    const forceArchiveRes = await approveAndRun({
+      operationId: 'worktree.archive',
+      targetId: taskClean.id,
+      params: { force: true },
+      idempotencyKey: 'guard-force-archive-1',
+    });
+    assert.equal(forceArchiveRes.status, 403);
+    assert.equal(forceArchiveRes.json.code, 'worktree_force_archive_denied');
+    assert.equal(fs.existsSync(untrackedFile), true);
+
+    // Agent normal archive on dirty worktree is refused with human-handling path
+    const dirtyArchiveRes = await approveAndRun({
+      operationId: 'worktree.archive',
+      targetId: taskClean.id,
+      idempotencyKey: 'guard-dirty-archive-1',
+    });
+    assert.equal(dirtyArchiveRes.status, 409);
+    assert.equal(dirtyArchiveRes.json.code, 'worktree_dirty_requires_human');
+    assert.match(dirtyArchiveRes.json.error ?? '', /人类/);
+    assert.equal(fs.existsSync(untrackedFile), true, 'uncommitted file must be preserved');
+    assert.equal((await human.getWorktree(taskClean.id)).worktree?.archived, false);
+
+    // Clean up uncommitted file -> now verify active runtime blocks archive!
+    fs.unlinkSync(untrackedFile);
+    holdNextTurn = true;
+    await human.sendMessage(taskClean.id, {
+      content: '@Codex long running turn',
+      targetRoleIds: ['role-codex'],
+    });
+    await activeTurnStarted.promise;
+
+    const blockedActiveRes = await approveAndRun({
+      operationId: 'worktree.archive',
+      targetId: taskClean.id,
+      idempotencyKey: 'guard-active-archive-1',
+    });
+    assert.equal(blockedActiveRes.status, 409);
+    assert.equal(blockedActiveRes.json.code, 'worktree_change_blocked_by_active_run');
+
+    // Release active turn -> agent archive now succeeds cleanly
+    holdNextTurn = false;
+    activeTurnGate.resolve();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const cleanArchiveRes = await approveAndRun({
+      operationId: 'worktree.archive',
+      targetId: taskClean.id,
+      idempotencyKey: 'guard-clean-archive-2',
+    });
+    assert.equal(cleanArchiveRes.status, 200);
+    assert.equal(cleanArchiveRes.json.result?.worktree?.archived, true);
+    assert.equal(fs.existsSync(wtPath), false);
+  } finally {
+    activeTurnGate.resolve();
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.4 B resilience: restart approval persistence, param/target tamper rejection, concurrent idempotent dedup, and per-task lock', async () => {
+  const root = makeTempDir('quest-m354-resilience-');
+  const dbPath = path.join(root, 'quest.sqlite');
+  const repoDir = path.join(root, 'repo');
+  const worktreesRoot = path.join(root, 'worktrees');
+  initTempGitRepo(repoDir);
+
+  let taskAId = '';
+  let taskBId = '';
+  let agentToken = '';
+  let approvalId = '';
+
+  // Phase 1: Create tasks, request approval, approve, then restart daemon BEFORE execution
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startTestDaemonServer({ store: store1, port: 0, worktreesRoot });
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const proj = await human1.bindProject({ rootPath: repoDir, name: 'Resilience Repo' });
+    const taskA = await human1.createTask({
+      projectId: proj.id,
+      title: 'Resilience Task A',
+      description: '重启与并发测试 A',
+    });
+    const taskB = await human1.createTask({
+      projectId: proj.id,
+      title: 'Resilience Task B',
+      description: '重启与并发测试 B',
+    });
+    taskAId = taskA.id;
+    taskBId = taskB.id;
+
+    const grant = await human1.createAgentGrant({
+      label: 'resilience-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+    agentToken = grant.token;
+
+    const pending = await execOp(daemon1.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskAId,
+      params: { branch: 'quest/approved-branch' },
+      idempotencyKey: 'resilience-idem-1',
+    });
+    assert.equal(pending.status, 202);
+    approvalId = pending.json.approval!.id;
+    await human1.resolveOperationApproval(approvalId, { approved: true });
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // Phase 2: Restart daemon with a controllable slow createWorktree wrapper to test tamper + concurrency
+  const slowGate = createDeferred<void>();
+  const slowEntered = createDeferred<void>();
+  let createCalls = 0;
+
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon2 = await startTestDaemonServer({
+    store: store2,
+    port: 0,
+    worktreesRoot,
+    createWorktree: async (opts) => {
+      createCalls += 1;
+      slowEntered.resolve();
+      await slowGate.promise;
+      return createTaskWorktree(opts);
+    },
+  });
+
+  try {
+    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+
+    // 1. Tamper branch param -> 409 approval_params_mismatch (ticket NOT consumed!)
+    const tamperParam = await execOp(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskAId,
+      params: { branch: 'quest/tampered-branch' },
+      idempotencyKey: 'resilience-idem-1',
+      approvalId,
+    });
+    assert.equal(tamperParam.status, 409);
+    assert.equal(tamperParam.json.code, 'approval_params_mismatch');
+
+    // 2. Tamper targetId -> 403 approval_binding_mismatch (ticket NOT consumed!)
+    const tamperTarget = await execOp(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskBId,
+      params: { branch: 'quest/approved-branch' },
+      idempotencyKey: 'resilience-idem-1',
+      approvalId,
+    });
+    assert.equal(tamperTarget.status, 403);
+    assert.equal(tamperTarget.json.code, 'approval_binding_mismatch');
+
+    // 3. Different idempotencyKey with original approvalId -> 409 idempotency_conflict (ticket NOT consumed!)
+    const tamperIdem = await execOp(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskAId,
+      params: { branch: 'quest/approved-branch' },
+      idempotencyKey: 'resilience-idem-other',
+      approvalId,
+    });
+    assert.equal(tamperIdem.status, 409);
+    assert.equal(tamperIdem.json.code, 'idempotency_conflict');
+
+    // 4. Fire two concurrent identical retries + one competing human createWorktree on same taskId
+    const req1 = execOp<Task>(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskAId,
+      params: { branch: 'quest/approved-branch' },
+      idempotencyKey: 'resilience-idem-1',
+      approvalId,
+    });
+    await slowEntered.promise;
+
+    const req2 = execOp<Task>(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskAId,
+      params: { branch: 'quest/approved-branch' },
+      idempotencyKey: 'resilience-idem-1',
+      approvalId,
+    });
+
+    // Competing human request on the same taskId hits pendingWorktreeOps lock -> 409
+    await assert.rejects(
+      () => human2.createWorktree(taskAId, { branch: 'quest/competing-human' }),
+      /worktree_operation_in_progress/,
+    );
+
+    slowGate.resolve();
+    const [res1, res2] = await Promise.all([req1, req2]);
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    assert.equal(createCalls, 1, 'concurrent idempotent retries must invoke createWorktree exactly once');
+    assert.equal(res1.json.result?.worktree?.branch, 'quest/approved-branch');
+    assert.equal(res2.json.result?.worktree?.branch, 'quest/approved-branch');
+    assert.equal(res2.json.deduplicated, true);
+  } finally {
+    slowGate.resolve();
+    await daemon2.close();
+    store2.close();
+  }
+
+  // Phase 3: Third daemon restart -> retry with original idempotencyKey returns persisted deduplicated result
+  const store3 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon3 = await startTestDaemonServer({ store: store3, port: 0, worktreesRoot });
+  try {
+    const replayAfterRestart = await execOp<Task>(daemon3.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskAId,
+      params: { branch: 'quest/approved-branch' },
+      idempotencyKey: 'resilience-idem-1',
+      approvalId,
+    });
+    assert.equal(replayAfterRestart.status, 200);
+    assert.equal(replayAfterRestart.json.deduplicated, true);
+    assert.equal(replayAfterRestart.json.result?.worktree?.branch, 'quest/approved-branch');
+  } finally {
+    await daemon3.close();
+    store3.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

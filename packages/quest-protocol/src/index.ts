@@ -188,9 +188,20 @@ export interface Artifact {
   createdAt: number;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  rootPath: string;
+  isGitRepo: boolean;
+  remoteUrl?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Task {
   id: string;
   code: string;
+  projectId?: string;
   tags: string[];
   title: string;
   description: string;
@@ -347,6 +358,7 @@ export interface FileContentResponse {
 export interface Snapshot {
   seq: number;
   daemonVersion: string;
+  projects: Project[];
   tasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
@@ -360,6 +372,8 @@ export interface Snapshot {
 }
 
 export type QuestEventPayload =
+  | { type: 'project.upserted'; project: Project }
+  | { type: 'project.deleted'; projectId: string }
   | { type: 'task.upserted'; task: Task }
   | { type: 'link.created'; link: TaskLink }
   | { type: 'agent_group.upserted'; group: AgentGroup }
@@ -378,8 +392,30 @@ export type QuestEvent = QuestEventPayload & {
   ts: number;
 };
 
+export interface BindProjectInput {
+  clientMsgId: string;
+  rootPath: string;
+  name?: string;
+}
+
+export interface CloneProjectInput {
+  clientMsgId: string;
+  remoteUrl: string;
+  targetPath: string;
+  name?: string;
+}
+
+export interface RenameProjectInput {
+  name: string;
+}
+
+export interface AssignTaskProjectInput {
+  projectId: string | null;
+}
+
 export interface CreateTaskInput {
   clientMsgId: string;
+  projectId?: string;
   tags?: string[];
   title: string;
   description: string;
@@ -394,6 +430,7 @@ export interface CreateTaskInput {
 
 export interface SpawnTaskInput {
   clientMsgId: string;
+  projectId?: string | null;
   tags?: string[];
   title: string;
   description?: string;
@@ -629,12 +666,19 @@ export type IsolationBoundary =
   | 'isolated_runtime';
 
 export type OperationId =
+  | 'project.list'
+  | 'project.read'
+  | 'project.bind'
+  | 'project.clone'
+  | 'project.rename'
+  | 'project.remove'
   | 'task.read_context'
   | 'task.read_steps'
   | 'task.read_messages'
   | 'task.send_message'
   | 'task.update_status'
   | 'task.update_steps'
+  | 'task.assign_project'
   | 'task.create'
   | 'task.resolve_approval'
   | 'agent.list_availability'
@@ -723,6 +767,7 @@ export interface AgentOperationGrantView {
   id: string;
   label: string;
   scopeKind: OperationScopeKind;
+  projectId?: string;
   taskId?: string;
   allowedOperations: OperationId[];
   isolationBoundary: IsolationBoundary;
@@ -733,7 +778,8 @@ export interface AgentOperationGrantView {
 
 export interface CreateAgentGrantInput {
   label: string;
-  scopeKind: 'quest' | 'task';
+  scopeKind: 'quest' | 'project' | 'task';
+  projectId?: string;
   taskId?: string;
   allowedOperations: OperationId[];
   expiresAt?: number;

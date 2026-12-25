@@ -1,12 +1,32 @@
-import type { AgentRole, AgentSession, Task, TaskLink, TaskStatus } from '@quest/protocol';
-import { GitPullRequest, SlidersHorizontal } from 'lucide-react';
+import type {
+  AgentAvailability,
+  AgentRole,
+  AgentSession,
+  LegacyDemoDataSummary,
+  Task,
+  TaskLink,
+  TaskStatus,
+} from '@quest/protocol';
+import { GitPullRequest, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { resolveParticipantDisplayName, resolveRoleDisplayName } from '../utils/agentDisplay';
+import {
+  getAvailabilityMeta,
+  resolveParticipantDisplayName,
+  resolveRoleDisplayName,
+} from '../utils/agentDisplay';
+import { AgentIcon } from './AgentIcon';
 
 interface TaskBoardProps {
   tasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
+  agentAvailability: AgentAvailability[];
+  recheckingAvailability: boolean;
+  onRecheckAvailability: () => Promise<void>;
+  legacyDemoData: LegacyDemoDataSummary | null;
+  cleaningLegacyDemo: boolean;
+  onCleanupLegacyDemo: () => Promise<void>;
+  legacyDemoNotice: string | null;
   sessions: AgentSession[];
   onSelectTask: (taskId: string) => void;
   onOpenNewTask: () => void;
@@ -19,8 +39,25 @@ const COLUMNS: Array<{ status: TaskStatus; title: string; dotClass: string }> = 
   { status: 'done', title: '已完成', dotClass: 'bg-success' },
 ];
 
-export function TaskBoard({ tasks, links, roles, sessions, onSelectTask, onOpenNewTask }: TaskBoardProps) {
+export function TaskBoard({
+  tasks,
+  links,
+  roles,
+  agentAvailability,
+  recheckingAvailability,
+  onRecheckAvailability,
+  legacyDemoData,
+  cleaningLegacyDemo,
+  onCleanupLegacyDemo,
+  legacyDemoNotice,
+  sessions,
+  onSelectTask,
+  onOpenNewTask,
+}: TaskBoardProps) {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
+  const allAgentsUnavailable =
+    agentAvailability.length > 0 &&
+    agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
 
   const taskById = new Map(tasks.map((t) => [t.id, t]));
   const getChainSummary = (taskId: string): string | null => {
@@ -76,9 +113,112 @@ export function TaskBoard({ tasks, links, roles, sessions, onSelectTask, onOpenN
             </span>
           </div>
         </div>
-        <p className="text-sm text-content-secondary mb-4">
+        <p className="text-sm text-content-secondary mb-3">
           每个 Task 是一个人机协作组，支持通过任务链表连接上游意图与下游开发；点击卡片居中悬浮展开详情。
         </p>
+
+        {/* BaseAgent Availability Strip */}
+        {agentAvailability.length > 0 ? (
+          <div className="mb-4 rounded-card border border-divider bg-surface-panel px-3.5 py-2.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap min-w-0">
+                <span className="text-xs font-medium text-content-secondary shrink-0">
+                  本机 BaseAgent
+                </span>
+                {agentAvailability.map((item) => {
+                  const meta = getAvailabilityMeta(item.status);
+                  return (
+                    <span
+                      key={item.roleId}
+                      title={item.detail}
+                      className="inline-flex items-center gap-1.5 rounded-btn border border-divider bg-surface-card px-2 py-0.5 text-xs text-content-primary"
+                    >
+                      <AgentIcon
+                        roleId={item.roleId}
+                        runtimeKind={item.runtimeKind}
+                        className="w-3.5 h-3.5 shrink-0"
+                      />
+                      <span className="font-medium">{item.roleName}</span>
+                      <span className={`inline-flex items-center gap-1 text-[11px] ${meta.textClass}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
+                        <span>{meta.label}</span>
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={recheckingAvailability}
+                onClick={() => void onRecheckAvailability()}
+                className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle disabled:opacity-40 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${recheckingAvailability ? 'animate-spin' : ''}`} />
+                <span>{recheckingAvailability ? '检测中…' : '重新检测'}</span>
+              </button>
+            </div>
+            {allAgentsUnavailable ? (
+              <div
+                role="alert"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger"
+              >
+                未检测到可启动的本机 BaseAgent（Codex、Antigravity、Pi）。请在终端安装或修复后点击「重新检测」；在此之前仍可查看历史任务或创建纯记录任务。
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Legacy Demo Data Safe Cleanup Notice */}
+        {legacyDemoData?.hasLegacyDemoData &&
+        (legacyDemoData.removableTasks.length > 0 || legacyDemoData.removableDemoRole) ? (
+          <div className="mb-4 rounded-card border border-divider bg-surface-panel px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+            <div className="text-xs text-content-secondary min-w-0">
+              检测到旧版演示数据：可安全清理{' '}
+              <span className="font-mono text-content-primary">
+                {legacyDemoData.removableTasks.length}
+              </span>{' '}
+              个未修改的旧演示任务
+              {legacyDemoData.removableDemoRole ? '及未被引用的 Demo Bot' : ''}
+              {legacyDemoData.retainedTasks.length > 0
+                ? `（已自动保留 ${legacyDemoData.retainedTasks.length} 个含真实修改或对话的任务）`
+                : '（不会影响任何真实任务和历史记录）'}
+              。
+            </div>
+            <button
+              type="button"
+              disabled={cleaningLegacyDemo}
+              onClick={() => void onCleanupLegacyDemo()}
+              className="inline-flex items-center gap-1.5 rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-danger hover:bg-danger-light disabled:opacity-40 shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{cleaningLegacyDemo ? '正在清理…' : '安全清理旧演示数据'}</span>
+            </button>
+          </div>
+        ) : null}
+
+        {legacyDemoNotice ? (
+          <div className="mb-4 rounded-card border border-divider bg-surface-panel px-3.5 py-2 text-xs text-success">
+            {legacyDemoNotice}
+          </div>
+        ) : null}
+
+        {tasks.length === 0 ? (
+          <div className="mb-4 rounded-card border border-divider bg-surface-panel px-5 py-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="text-sm font-medium text-content-primary">当前还没有任务</div>
+              <div className="text-xs text-content-secondary">
+                正式环境不再自动生成演示任务。点击「新建任务」开始一个真实协作任务。
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenNewTask}
+              className="bg-content-primary text-surface-bg rounded-btn px-3.5 py-1.5 text-xs font-medium hover:opacity-90 shrink-0"
+            >
+              新建任务
+            </button>
+          </div>
+        ) : null}
 
         {viewMode === 'board' ? (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">

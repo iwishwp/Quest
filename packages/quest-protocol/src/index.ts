@@ -152,6 +152,7 @@ export interface WorkItemRef {
 }
 
 export interface WorktreeRef {
+  instanceId?: string;
   path: string;
   branch: string;
   repoPath: string;
@@ -492,6 +493,7 @@ export interface TaskWorktreeInfo {
   hasSetupScript: boolean;
   dirty?: boolean;
   dirtyFiles?: string[];
+  ignoredCount?: number;
 }
 
 export interface SendMessageInput {

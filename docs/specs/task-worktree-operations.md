@@ -16,7 +16,7 @@
 - **`worktree.read`**（只读，`scopeKind: task`，`allow_if_granted`）
   - 目标：`targetId` 为 `taskId`。
   - 入口：人类可用 `GET /api/tasks/:taskId/worktree` 或 `POST /api/operations/execute`；Agent 用 `POST /api/operations/execute`。
-  - 结果：返回 `TaskWorktreeInfo`（`baseCwd`、`effectiveCwd`、`isGitRepo`、`worktree`、`worktreeRequired`、`worktreeError`、`hasSetupScript` 以及活动 Worktree 的未提交改动摘要 `dirty` / `dirtyFiles`）。
+  - 结果：返回 `TaskWorktreeInfo`（`baseCwd`、`effectiveCwd`、`isGitRepo`、`worktree`（含持久 `instanceId`）、`worktreeRequired`、`worktreeError`、`hasSetupScript` 以及活动 Worktree 的未提交/被忽略状态摘要 `dirty`、`dirtyFiles`、`ignoredCount`；不读取文件内容，敏感文件名自动脱敏）。
 - **`worktree.create`**（写操作，`scopeKind: task`，需 `idempotencyKey`，Agent `require_approval`）
   - 目标：`targetId` 为 `taskId`。
   - 入口：人类可用 `POST /api/tasks/:taskId/worktree` 或 `POST /api/operations/execute`；Agent 用 `POST /api/operations/execute` 发起申请，仅人类可通过审批接口放行。
@@ -30,9 +30,11 @@
   - 入口：人类可用 `DELETE /api/tasks/:taskId/worktree` 或 `POST /api/operations/execute`；Agent 用 `POST /api/operations/execute` 发起申请，仅人类可批准。
   - 共享规则与安全拒绝：
     - 复用人类路径的任务锁、活动会话阻断、空闲句柄回退驱逐与历史兼容。
-    - Agent 归档禁止强制删除（传 `force: true` 返回 `403 worktree_force_archive_denied`）。归档前校验受管 Worktree 注册状态与 `git status --porcelain --untracked-files=all`；若存在未提交/未跟踪文件（`409 worktree_dirty_requires_human`）或无法核实目录状态（`409 worktree_archive_unverified_state`），拒绝删除并保留文件，提示先提交/清理或由人类确认处理；安全归档执行不带 `--force` 的 `git worktree remove`。
-- **审批绑定、重启与并发重试**
-  - 沿用现有 M3.5.0 审批票据机制（不并行重写 M3.5.5）：批准绑定申请者、操作、`taskId`、参数指纹与 `idempotencyKey`。等待审批或批准后重启 Daemon，原票据有效；若修改 `taskId`、分支参数或幂等键，原批准自动失效并拒绝。
+    - Agent 归档禁止强制删除（传 `force: true` 返回 `403 worktree_force_archive_denied`）。归档前校验受管 Worktree 注册状态与 `git status --porcelain=v1 -z --untracked-files=all --ignored=matching`；只要存在未提交、未跟踪或 `.gitignore` 忽略的文件与目录（`409 worktree_dirty_requires_human`），或无法核实目录状态（`409 worktree_archive_unverified_state`），即拒绝删除并保留原文件（不依赖 `git worktree remove` 默认行为，不暴露敏感内容），提示先处理/清理或由人类确认归档；安全归档执行不带 `--force` 的 `git worktree remove`。
+- **实例与源目录绑定、重启与并发重试**
+  - 沿用现有 M3.5.0 审批票据机制（不并行重写 M3.5.5）：批准绑定申请者、操作、`taskId`、参数指纹、`idempotencyKey` 以及持久化目标绑定（`worktree.archive` 绑定具体 `worktreeInstanceId`、路径、分支与仓库；`worktree.create` 绑定实际源目录、`repoRoot`、目标路径、分支与项目归属），并在审批摘要中展示。
+  - 执行前及进入 `pendingWorktreeOps` 任务锁后均重验目标绑定：若工作树已被归档或重建（即便同路径同分支重建）或创建源目录发生漂移，旧批准一律 `409` 拒绝（`worktree_instance_mismatch` / `worktree_target_drifted`）且不触碰当前工作树。
+  - 等待审批或批准后重启 Daemon，原票据与绑定均持久保留；修改 `taskId`、分支参数或幂等键自动拒绝。
   - 相同 `idempotencyKey` + 相同参数的并发或重启后重试返回去重结果，不重复创建/归档；相同 `taskId` 的并发不同请求由任务锁串行隔离并返回 `409 worktree_operation_in_progress`。
   - 人类已有 HTTP 入口保持向后兼容（未传 `clientMsgId` 时由服务端生成单次幂等键），且 Agent 令牌直接访问人类端点一律 `401` 并记录脱敏审计。
 

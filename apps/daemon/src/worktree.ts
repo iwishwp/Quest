@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -129,25 +130,100 @@ async function hasSetupScriptInGitRef(repoRoot: string, ref: string): Promise<bo
   }
 }
 
+const SENSITIVE_PATH_PATTERN =
+  /(^|[/\\])(\.env(\..+)?|\.(npmrc|netrc|pypirc)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*(secret|token|passwd|password|credential|private[_-]?key).*|[^/\\]+\.(pem|key|p12|pfx))$/i;
+
+function sanitizeDirtyPathForDisplay(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, '/');
+  if (SENSITIVE_PATH_PATTERN.test(normalized)) {
+    return '[REDACTED_SENSITIVE_PATH]';
+  }
+  return relPath;
+}
+
+export async function resolveWorktreeCreateTarget(opts: {
+  taskId: string;
+  code: string;
+  title: string;
+  repoPath: string;
+  branch?: string;
+  baseRef?: string;
+  worktreesRoot?: string;
+}): Promise<{
+  repoRoot: string;
+  wtPath: string;
+  branch: string;
+  baseRef?: string;
+}> {
+  const normalizedBranch = opts.branch ? validateGitRefInput(opts.branch, 'branch') : '';
+  const normalizedBaseRef = opts.baseRef ? validateGitRefInput(opts.baseRef, 'baseRef') : '';
+
+  let repoRoot: string;
+  try {
+    repoRoot = (await runGit(opts.repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  } catch {
+    throw new WorktreeError(
+      'worktree_git_failed',
+      '无法识别有效的 Git 仓库根目录，请确认项目目录后重试。',
+    );
+  }
+  const repoName = path.basename(repoRoot);
+  const worktreesRoot = opts.worktreesRoot ?? path.join(os.homedir(), '.quest', 'worktrees');
+  const wtPath = path.join(worktreesRoot, repoName, opts.taskId);
+  const cleanCode = opts.code.replace(/[^a-zA-Z0-9]/g, '');
+  const branch = normalizedBranch || `quest/${cleanCode || opts.taskId}-${slugify(opts.title)}`;
+
+  return {
+    repoRoot,
+    wtPath,
+    branch,
+    ...(normalizedBaseRef ? { baseRef: normalizedBaseRef } : {}),
+  };
+}
+
 export async function inspectWorktreeDirtyState(wtPath: string): Promise<{
   verified: boolean;
   dirty: boolean;
   files: string[];
+  ignoredCount: number;
 }> {
   if (!fs.existsSync(wtPath)) {
-    return { verified: true, dirty: false, files: [] };
+    return { verified: true, dirty: false, files: [], ignoredCount: 0 };
   }
   try {
-    const out = await runGit(wtPath, ['status', '--porcelain', '--untracked-files=all']);
+    const out = await runGit(wtPath, [
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=all',
+      '--ignored=matching',
+    ]);
     const files: string[] = [];
-    for (const line of out.split(/\r?\n/)) {
-      if (line.length < 4) continue;
-      const file = line.slice(3).trim().replace(/^"|"$/g, '');
-      if (file) files.push(file);
+    let ignoredCount = 0;
+    const tokens = out.split('\0');
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const relPath = entry.slice(3);
+      if (xy.includes('R') || xy.includes('C')) {
+        // Rename/copy records carry a second NUL-terminated original path token.
+        i += 1;
+      }
+      if (xy === '!!') {
+        ignoredCount += 1;
+      } else if (relPath) {
+        files.push(sanitizeDirtyPathForDisplay(relPath));
+      }
     }
-    return { verified: true, dirty: files.length > 0, files };
+    return {
+      verified: true,
+      dirty: files.length > 0 || ignoredCount > 0,
+      files,
+      ignoredCount,
+    };
   } catch {
-    return { verified: false, dirty: true, files: [] };
+    return { verified: false, dirty: true, files: [], ignoredCount: 0 };
   }
 }
 
@@ -166,15 +242,16 @@ export async function assertSafeAgentWorktreeArchive(worktree: WorktreeRef): Pro
   if (!state.verified) {
     throw new WorktreeError(
       'worktree_archive_unverified_state',
-      '无法核实 Worktree 是否存在未提交改动，Agent 归档已拒绝；请由人类核查 Git 状态后处理。',
+      '无法核实 Worktree 是否存在未提交或被忽略的文件，Agent 归档已拒绝；请由人类核查 Git 状态后处理。',
     );
   }
   if (state.dirty) {
-    const preview = state.files.slice(0, 5).join(', ');
-    const suffix = state.files.length > 5 ? ` 等 ${state.files.length} 个文件` : '';
+    const parts: string[] = [];
+    if (state.files.length > 0) parts.push(`${state.files.length} 个未提交/未跟踪项`);
+    if (state.ignoredCount > 0) parts.push(`${state.ignoredCount} 个被忽略文件或目录`);
     throw new WorktreeError(
       'worktree_dirty_requires_human',
-      `Worktree 存在未提交或未跟踪文件（${preview}${suffix}），Agent 归档已拒绝以防丢失改动；请先提交或清理改动，或由人类通过人类入口确认归档。`,
+      `Worktree 存在本地未提交或被忽略内容（${parts.join('、')}），Agent 归档已拒绝以防丢失文件；请先提交或清理后重试，或由人类通过人类入口确认归档。`,
     );
   }
 }
@@ -296,6 +373,7 @@ export async function createTaskWorktree(opts: {
 
   return {
     worktree: {
+      instanceId: `wt-${randomUUID().slice(0, 12)}`,
       path: wtPath,
       branch,
       repoPath: repoRoot,

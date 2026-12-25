@@ -416,6 +416,40 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
       }
       await new Promise((r) => setTimeout(r, 150));
     }
+
+    if (evaluation.passed) {
+      const themeCheck = (await win.webContents.executeJavaScript(`(async () => {
+        const root = document.documentElement;
+        const btn = document.querySelector('button[title="切换明暗主题"]');
+        const initialTheme = root.getAttribute('data-theme');
+        const lightBg = getComputedStyle(document.body).backgroundColor;
+        if (!btn) {
+          return { themeToggleVerified: false, initialTheme, toggledTheme: null, restoredTheme: null, lightBg, darkBg: null };
+        }
+        btn.click();
+        await new Promise((r) => setTimeout(r, 100));
+        const toggledTheme = root.getAttribute('data-theme');
+        const darkBg = getComputedStyle(document.body).backgroundColor;
+        btn.click();
+        await new Promise((r) => setTimeout(r, 100));
+        const restoredTheme = root.getAttribute('data-theme');
+        return {
+          themeToggleVerified: initialTheme === 'light' && toggledTheme === 'dark' && restoredTheme === 'light' && lightBg !== darkBg,
+          initialTheme,
+          toggledTheme,
+          restoredTheme,
+          lightBg,
+          darkBg,
+        };
+      })()`)) as Record<string, unknown>;
+      Object.assign(report, themeCheck);
+      if (themeCheck.themeToggleVerified !== true) {
+        evaluation = {
+          passed: false,
+          failureReasons: [...evaluation.failureReasons, 'theme_toggle_failed'],
+        };
+      }
+    }
   } catch (err) {
     evaluation = {
       passed: false,

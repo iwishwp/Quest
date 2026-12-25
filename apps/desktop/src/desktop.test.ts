@@ -22,6 +22,10 @@ import {
 import { evaluateSmokeResult } from './smoke-check.js';
 import { startUiBridgeServer } from './ui-bridge-server.js';
 
+function removeTempDir(dirPath: string): void {
+  fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
@@ -475,7 +479,7 @@ test('DaemonManager + UiBridgeServer: spawns isolated standalone Node daemon wit
     if (bridgeA) await bridgeA.close();
     await daemonA.stop();
     await daemonB.stop();
-    fs.rmSync(rootTmp, { recursive: true, force: true });
+    removeTempDir(rootTmp);
   }
 });
 
@@ -592,7 +596,7 @@ test('B1: same HOME isolates stable credentials and two concurrent dev instances
   } finally {
     await daemonA.stop();
     await daemonB.stop();
-    fs.rmSync(rootTmp, { recursive: true, force: true });
+    removeTempDir(rootTmp);
   }
 });
 
@@ -692,7 +696,7 @@ test('M1: terminateProcessTree reaps SIGTERM-ignoring descendants even when pare
     assert.equal(healthAfter.status, 200);
   } finally {
     await ownerDaemon.stop();
-    fs.rmSync(rootTmp, { recursive: true, force: true });
+    removeTempDir(rootTmp);
   }
 });
 
@@ -835,6 +839,6 @@ test('test daemon env helper strips all PATH/Path case variants for POSIX and Wi
     assert.equal(winEnv.PATH, undefined);
     assert.equal(winEnv.KEEP_ME, '1');
   } finally {
-    fs.rmSync(rootTmp, { recursive: true, force: true });
+    removeTempDir(rootTmp);
   }
 });

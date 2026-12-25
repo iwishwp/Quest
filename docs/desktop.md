@@ -42,10 +42,10 @@ npm run test:desktop    # 运行桌面端单元与集成测试（仅用临时 HO
 - **进程回收**：Linux/macOS 通过独立进程组 `SIGTERM` 优雅退出并持续检查整个进程组（含父进程先退出后的后代），超时升级 `SIGKILL`；Windows 通过 `taskkill /pid <pid> /T` 优雅终止整棵树并在超时后升级 `taskkill /pid <pid> /T /F`；仅回收自身托管的进程树，保留外部非托管 Daemon。
 - **验证覆盖**：已在 Linux 完成单元测试、独立 Daemon + UI 桥接集成测试（含同 `HOME` 凭据隔离与 POSIX 后代进程树回收回归）以及真实 Electron 正/负例最小闭环验证；Windows 与 macOS 的路径解析与跨平台 `dev` 启动器已完成单元测试，但 Windows `taskkill` 进程树回收与 macOS 进程组回收仅完成代码实现、尚未在对应平台或 CI 上执行验证。
 
-## 依赖与后续缺口（待 M3.5.1 合入及跨工作区协调）
+## 依赖与后续缺口（待后续里程碑与跨工作区协调）
 
-1. **Web UI 窄接口接入**：桌面端已通过 `window.questDesktop.selectDirectory()` 提供目录选择能力，`apps/web` 本次未修改，待后续项目管理界面按需接入。
-2. **真实 Agent 与打包后 MCP 联调**：本机 Git、真实 Agent CLI 发现及打包后的 MCP 启动联调留待 M3.5.1 合入后统一验证。
+1. **Web UI 窄接口接入**：桌面端已通过 `window.questDesktop.selectDirectory()` 提供目录选择能力，`apps/web` 本次未修改，待后续项目管理界面（M3.5.3）按需接入。
+2. **真实 Agent 与打包后 MCP 联调**：M3.5.1 已通过 PR #4 合入 `main`，后续需在打包产物中联调本机 Git、真实 Agent CLI 发现与打包后的 MCP 启动。
 3. **安装包构建与三平台 CI**：本次交付可运行的 Electron 外壳与最小闭环，未引入安装包打包工具（如 `electron-builder` / `electron-forge`）及 CI 流水线变更。
 
 > 更新时机：变更桌面端启动方式、安全边界、隔离策略或补齐上述缺口时同步更新本文档。

@@ -19,9 +19,43 @@ function slugify(input: string): string {
   return ascii || 'task';
 }
 
+export type WorktreeErrorCode =
+  | 'worktree_git_failed'
+  | 'worktree_setup_failed'
+  | 'worktree_setup_timeout'
+  | 'worktree_path_conflict'
+  | 'worktree_archive_failed';
+
+export class WorktreeError extends Error {
+  constructor(
+    readonly code: WorktreeErrorCode,
+    readonly publicMessage: string,
+  ) {
+    super(`${code}: ${publicMessage}`);
+    this.name = 'WorktreeError';
+  }
+}
+
 async function runGit(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 4 * 1024 * 1024 });
   return stdout;
+}
+
+async function isRegisteredWorktree(repoRoot: string, wtPath: string): Promise<boolean> {
+  try {
+    const out = await runGit(repoRoot, ['worktree', 'list', '--porcelain']);
+    const targetNorm = path.resolve(wtPath);
+    const targetKey = process.platform === 'win32' ? targetNorm.toLowerCase() : targetNorm;
+    for (const line of out.split(/\r?\n/)) {
+      if (!line.startsWith('worktree ')) continue;
+      const listed = path.resolve(line.slice('worktree '.length).trim());
+      const listedKey = process.platform === 'win32' ? listed.toLowerCase() : listed;
+      if (listedKey === targetKey) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export async function createTaskWorktree(opts: {
@@ -33,7 +67,15 @@ export async function createTaskWorktree(opts: {
   baseRef?: string;
   worktreesRoot?: string;
 }): Promise<{ worktree: WorktreeRef; setupRan: boolean }> {
-  const repoRoot = (await runGit(opts.repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  let repoRoot: string;
+  try {
+    repoRoot = (await runGit(opts.repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  } catch {
+    throw new WorktreeError(
+      'worktree_git_failed',
+      '无法识别有效的 Git 仓库根目录，请确认项目目录后重试。',
+    );
+  }
   const repoName = path.basename(repoRoot);
   const worktreesRoot = opts.worktreesRoot ?? path.join(os.homedir(), '.quest', 'worktrees');
   const wtPath = path.join(worktreesRoot, repoName, opts.taskId);
@@ -42,28 +84,61 @@ export async function createTaskWorktree(opts: {
   const cleanCode = opts.code.replace(/[^a-zA-Z0-9]/g, '');
   const branch = opts.branch?.trim() || `quest/${cleanCode || opts.taskId}-${slugify(opts.title)}`;
 
-  // Check if branch already exists locally
-  let branchExists = false;
-  try {
-    await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
-    branchExists = true;
-  } catch {
-    branchExists = false;
-  }
-
-  if (branchExists) {
-    await runGit(repoRoot, ['worktree', 'add', wtPath, branch]);
+  if (fs.existsSync(wtPath)) {
+    const registered = await isRegisteredWorktree(repoRoot, wtPath);
+    if (!registered) {
+      throw new WorktreeError(
+        'worktree_path_conflict',
+        'Worktree 目标路径已存在非受管文件或目录，已保留原文件，请清理冲突后重试。',
+      );
+    }
+    // Already registered as a valid Git worktree for this repo (e.g. retrying after setup.sh failure):
+    // reuse it without deleting any existing files!
   } else {
-    const args = ['worktree', 'add', '-b', branch, wtPath];
-    if (opts.baseRef) args.push(opts.baseRef);
-    await runGit(repoRoot, args);
+    // Check if branch already exists locally
+    let branchExists = false;
+    try {
+      await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+      branchExists = true;
+    } catch {
+      branchExists = false;
+    }
+
+    try {
+      if (branchExists) {
+        await runGit(repoRoot, ['worktree', 'add', wtPath, branch]);
+      } else {
+        const args = ['worktree', 'add', '-b', branch, wtPath];
+        if (opts.baseRef) args.push(opts.baseRef);
+        await runGit(repoRoot, args);
+      }
+    } catch {
+      throw new WorktreeError(
+        'worktree_git_failed',
+        '创建 Git Worktree 失败，请检查分支状态与仓库权限后重试。',
+      );
+    }
   }
 
   let setupRan = false;
   const setupScript = path.join(wtPath, '.quest', 'setup.sh');
   if (fs.existsSync(setupScript)) {
-    await execFileAsync('bash', [setupScript], { cwd: wtPath, timeout: 120_000 });
-    setupRan = true;
+    try {
+      await execFileAsync('bash', [setupScript], { cwd: wtPath, timeout: 120_000 });
+      setupRan = true;
+    } catch (err) {
+      const e = err as { killed?: boolean; signal?: string };
+      if (e?.killed || e?.signal === 'SIGTERM') {
+        throw new WorktreeError(
+          'worktree_setup_timeout',
+          'Worktree 初始化脚本（.quest/setup.sh）执行超时，请检查脚本后重试。',
+        );
+      }
+      throw new WorktreeError(
+        'worktree_setup_failed',
+        'Worktree 初始化脚本（.quest/setup.sh）执行失败，请排查脚本后重试。',
+      );
+    }
   }
 
   return {
@@ -79,7 +154,14 @@ export async function createTaskWorktree(opts: {
 
 export async function archiveTaskWorktree(worktree: WorktreeRef): Promise<WorktreeRef> {
   if (!worktree.archived && fs.existsSync(worktree.path)) {
-    await runGit(worktree.repoPath, ['worktree', 'remove', '--force', worktree.path]);
+    try {
+      await runGit(worktree.repoPath, ['worktree', 'remove', '--force', worktree.path]);
+    } catch {
+      throw new WorktreeError(
+        'worktree_archive_failed',
+        '归档清理 Worktree 失败，请检查目录占用或 Git 状态后重试。',
+      );
+    }
   }
   return { ...worktree, archived: true };
 }

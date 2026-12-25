@@ -1880,6 +1880,7 @@ export class QuestStore {
     title: string;
     description: string;
     cwd?: string;
+    worktreeRequired?: boolean;
     participants?: TaskParticipant[];
     inheritedArtifacts?: Task['artifacts'];
   }): { task: Task; event: QuestEvent } {
@@ -1890,6 +1891,7 @@ export class QuestStore {
       id,
       code: `#${shortNum}`,
       ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.worktreeRequired ? { worktreeRequired: true } : {}),
       tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean),
       title: input.title,
       description: input.description,

@@ -210,6 +210,8 @@ export interface Task {
   participants: TaskParticipant[];
   workItem?: WorkItemRef;
   worktree?: WorktreeRef;
+  worktreeRequired?: boolean;
+  worktreeError?: string;
   steps: TaskStep[];
   artifacts: Artifact[];
   collaboration?: TaskCollaborationConfig;

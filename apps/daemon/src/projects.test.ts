@@ -1268,3 +1268,158 @@ test('M3.5.3 review M1 live-handle: idle & starting legacy handles lock cwd, wor
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.3 review M1 reverse-race: per-task worktree mutex blocks same-task sends during slow setup.sh, preserves concurrent task updates, releases lock on failure, and isolates other tasks', async () => {
+  const root = makeTempDir('quest-m353-wt-race-');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const slowRepo = path.join(root, 'slow-repo');
+  const failRepo = path.join(root, 'fail-repo');
+  const otherDir = path.join(root, 'other-dir');
+  fs.mkdirSync(path.join(slowRepo, '.quest'), { recursive: true });
+  fs.mkdirSync(path.join(failRepo, '.quest'), { recursive: true });
+  fs.mkdirSync(otherDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+  const setupStartedMarker = path.join(root, 'setup-started');
+  fs.writeFileSync(
+    path.join(slowRepo, '.quest', 'setup.sh'),
+    `#!/usr/bin/env bash\ntouch ${JSON.stringify(setupStartedMarker)}\nsleep 0.6\n`,
+    { encoding: 'utf8', mode: 0o755 },
+  );
+  execFileSync('git', ['init', '-b', 'main'], { cwd: slowRepo, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: slowRepo, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init slow-repo'], { cwd: slowRepo, env: gitEnv, stdio: 'pipe' });
+
+  fs.writeFileSync(
+    path.join(failRepo, '.quest', 'setup.sh'),
+    '#!/usr/bin/env bash\nexit 1\n',
+    { encoding: 'utf8', mode: 0o755 },
+  );
+  execFileSync('git', ['init', '-b', 'main'], { cwd: failRepo, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: failRepo, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init fail-repo'], { cwd: failRepo, env: gitEnv, stdio: 'pipe' });
+
+  const turnsByTask: Record<string, string[]> = {};
+  let stoppedDuringWork = 0;
+  const stubRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+      const boundCwd =
+        task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
+      let working = false;
+      return {
+        isAlive: () => true,
+        async sendTurn() {
+          working = true;
+          callbacks.onStatus('working', 'running', 'turn-wt');
+          turnsByTask[task.id] = [...(turnsByTask[task.id] ?? []), boundCwd ?? ''];
+          callbacks.onDelta('ok');
+          working = false;
+          callbacks.onStatus('idle', undefined, undefined);
+          return 'ok';
+        },
+        stop() {
+          if (working) stoppedDuringWork += 1;
+        },
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: stubRuntime },
+  });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  try {
+    const slowProj = await human.bindProject({ rootPath: slowRepo, name: 'Slow Repo' });
+    const failProj = await human.bindProject({ rootPath: failRepo, name: 'Fail Repo' });
+    const otherProj = await human.bindProject({ rootPath: otherDir, name: 'Other Project' });
+
+    const taskA = await human.createTask({
+      projectId: slowProj.id,
+      title: '慢 setup.sh 任务 A',
+      description: '验证 Worktree 创建期互斥',
+      roleId: 'role-codex',
+    });
+    const taskB = await human.createTask({
+      projectId: otherProj.id,
+      title: '独立任务 B',
+      description: '不受任务 A Worktree 锁影响',
+      roleId: 'role-codex',
+    });
+
+    // 1. Start slow worktree creation on Task A
+    const createWtP = human.createWorktree(taskA.id);
+
+    // Wait until .quest/setup.sh has actually started executing
+    for (let i = 0; i < 40; i++) {
+      if (fs.existsSync(setupStartedMarker)) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(fs.existsSync(setupStartedMarker), true, 'setup.sh should be running');
+
+    // During setup.sh: sending @Codex to Task A is explicitly rejected with 409
+    await assert.rejects(
+      () =>
+        human.sendMessage(taskA.id, {
+          content: '@Codex 创建期间发消息',
+          targetRoleIds: ['role-codex'],
+        }),
+      /worktree_operation_in_progress/,
+    );
+
+    // Concurrent status update on Task A must NOT be clobbered by stale pre-await task snapshot
+    await human.updateTaskStatus(taskA.id, { status: 'in_progress' });
+
+    // Different Task B is completely unaffected during Task A's slow worktree creation
+    await human.sendMessage(taskB.id, {
+      content: '@Codex 任务 B 正常执行',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal((turnsByTask[taskB.id] ?? []).length, 1, 'Task B must run unaffected');
+
+    const wtDone = await createWtP;
+    assert.ok(wtDone.worktree);
+    assert.equal(wtDone.status, 'in_progress', 'concurrent status update must be preserved');
+    assert.equal(stoppedDuringWork, 0, 'no active turn should ever be interrupted');
+
+    // After worktree creation completes, Task A accepts messages and runs inside the new Worktree
+    await human.sendMessage(taskA.id, {
+      content: '@Codex 创建完成后发消息',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(turnsByTask[taskA.id], [wtDone.worktree.path]);
+
+    // 2. Failing setup.sh must release per-task lock cleanly
+    const taskC = await human.createTask({
+      projectId: failProj.id,
+      title: '失败 setup.sh 任务 C',
+      description: '验证失败后锁释放',
+      roleId: 'role-codex',
+    });
+    await assert.rejects(() => human.createWorktree(taskC.id));
+    await human.sendMessage(taskC.id, {
+      content: '@Codex 失败后仍可正常发消息',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(turnsByTask[taskC.id], [path.resolve(failRepo)]);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

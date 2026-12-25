@@ -624,6 +624,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const liveHandles = new Map<string, LiveAgentHandle>();
   const liveHandleCwds = new Map<string, string>();
   const startingHandles = new Set<string>();
+  const pendingWorktreeOps = new Set<string>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const sockets = new Set<WebSocket>();
   const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -884,6 +885,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   };
 
   const evictMismatchedIdleHandles = (tId: string, nextCwd: string): number => {
+    if (hasActiveOrStartingSession(tId)) return 0;
     let evicted = 0;
     const prefix = `${tId}:`;
     for (const [handleKey, handle] of [...liveHandles.entries()]) {
@@ -1292,13 +1294,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   };
 
   const drainTaskQueue = (taskId: string): void => {
-    if (drainingTasks.has(taskId) || activeTaskRun.has(taskId)) return;
+    if (drainingTasks.has(taskId) || activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) return;
     drainingTasks.add(taskId);
 
     void (async () => {
       try {
         while (true) {
-          if (activeTaskRun.has(taskId)) break;
+          if (activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) break;
           const delivery = store.getNextQueuedDelivery(taskId);
           if (!delivery) break;
 
@@ -3475,9 +3477,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       const wtMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/worktree$/);
       if (req.method === 'POST' && wtMatch) {
         const taskId = decodeURIComponent(wtMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task) {
+        const initialTask = store.getTask(taskId);
+        if (!initialTask) {
           sendJson(res, 404, { error: 'task_not_found' });
+          return;
+        }
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+          });
           return;
         }
         if (hasActiveOrStartingSession(taskId)) {
@@ -3488,49 +3497,87 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         const body = await readJsonBody<CreateWorktreeInput>(req);
-        const repoPath = body.repoPath?.trim() || resolveTaskBaseCwd(task);
-        const gitInfo = await detectGitRepository(repoPath);
-        if (!gitInfo.isGitRepo) {
-          sendJson(res, 400, {
-            error: 'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
           });
           return;
         }
-        const { worktree, setupRan } = await createTaskWorktree({
-          taskId: task.id,
-          code: task.code,
-          title: task.title,
-          repoPath,
-          branch: body.branch,
-          baseRef: body.baseRef,
-          worktreesRoot: opts.worktreesRoot,
-        });
-        task.worktree = worktree;
-        broadcast(store.upsertTask(task));
-        const evictedCount = evictMismatchedIdleHandles(taskId, worktree.path);
+        if (hasActiveOrStartingSession(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
+          });
+          return;
+        }
+        pendingWorktreeOps.add(taskId);
+        try {
+          const taskBeforeWt = store.getTask(taskId);
+          if (!taskBeforeWt) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          const repoPath = body.repoPath?.trim() || resolveTaskBaseCwd(taskBeforeWt);
+          const gitInfo = await detectGitRepository(repoPath);
+          if (!gitInfo.isGitRepo) {
+            sendJson(res, 400, {
+              error: 'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+            });
+            return;
+          }
+          const { worktree, setupRan } = await createTaskWorktree({
+            taskId: taskBeforeWt.id,
+            code: taskBeforeWt.code,
+            title: taskBeforeWt.title,
+            repoPath,
+            branch: body.branch,
+            baseRef: body.baseRef,
+            worktreesRoot: opts.worktreesRoot,
+          });
+          // Re-read latest task from SQLite to avoid overwriting concurrent updates (status, steps, projectId)
+          const latestTask = store.getTask(taskId);
+          if (!latestTask) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          latestTask.worktree = worktree;
+          broadcast(store.upsertTask(latestTask));
+          const evictedCount = evictMismatchedIdleHandles(taskId, worktree.path);
 
-        const noteMsg: ChannelMessage = {
-          id: `msg-${randomUUID().slice(0, 8)}`,
-          taskId: task.id,
-          channelId: `ch-${task.id}`,
-          authorId: 'system',
-          authorName: 'Quest Daemon',
-          kind: 'process',
-          content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}${evictedCount > 0 ? '；已重置旧目录空闲会话句柄，下一轮将在 Worktree 目录运行' : ''}`,
-          processSummary: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
-          createdAt: Date.now(),
-        };
-        broadcast(store.appendMessage(noteMsg));
-        sendJson(res, 201, task);
-        return;
+          const noteMsg: ChannelMessage = {
+            id: `msg-${randomUUID().slice(0, 8)}`,
+            taskId: latestTask.id,
+            channelId: `ch-${latestTask.id}`,
+            authorId: 'system',
+            authorName: 'Quest Daemon',
+            kind: 'process',
+            content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}${evictedCount > 0 ? '；已重置旧目录空闲会话句柄，下一轮将在 Worktree 目录运行' : ''}`,
+            processSummary: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+            createdAt: Date.now(),
+          };
+          broadcast(store.appendMessage(noteMsg));
+          sendJson(res, 201, latestTask);
+          return;
+        } finally {
+          pendingWorktreeOps.delete(taskId);
+          drainTaskQueue(taskId);
+        }
       }
 
       // Explicitly archive & remove Worktree
       if (req.method === 'DELETE' && wtMatch) {
         const taskId = decodeURIComponent(wtMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task || !task.worktree) {
+        const initialTask = store.getTask(taskId);
+        if (!initialTask || !initialTask.worktree) {
           sendJson(res, 404, { error: 'worktree_not_found' });
+          return;
+        }
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+          });
           return;
         }
         if (hasActiveOrStartingSession(taskId)) {
@@ -3540,11 +3587,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
           return;
         }
-        task.worktree = await archiveTaskWorktree(task.worktree);
-        broadcast(store.upsertTask(task));
-        evictMismatchedIdleHandles(taskId, resolveTaskBaseCwd(task));
-        sendJson(res, 200, task);
-        return;
+        pendingWorktreeOps.add(taskId);
+        try {
+          const archivedWt = await archiveTaskWorktree(initialTask.worktree);
+          // Re-read latest task from SQLite to preserve any concurrent updates
+          const latestTask = store.getTask(taskId);
+          if (!latestTask) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          latestTask.worktree = archivedWt;
+          broadcast(store.upsertTask(latestTask));
+          evictMismatchedIdleHandles(taskId, resolveTaskBaseCwd(latestTask));
+          sendJson(res, 200, latestTask);
+          return;
+        } finally {
+          pendingWorktreeOps.delete(taskId);
+          drainTaskQueue(taskId);
+        }
       }
 
       // List workspace / Worktree file tree
@@ -3826,6 +3886,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
 
         const recipientRoles: AgentRole[] = rawRecipientIds.map((rId) => assertTaskMember(taskId, rId));
+
+        if (recipientRoles.length > 0 && pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再发送消息（草稿已保留）。',
+          });
+          return;
+        }
 
         // Resolve & validate same-task quoted messages (strict Task isolation)
         const quotes: ChannelMessageQuote[] = [];

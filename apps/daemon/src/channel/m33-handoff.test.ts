@@ -328,6 +328,7 @@ test('M3.3: real local MCP stdio server executes all 4 channel tools and redacts
           'quest_get_task_context',
           'quest_read_messages',
           'quest_send_message',
+          'quest_update_task_status',
         ],
       );
 
@@ -1216,7 +1217,7 @@ test('M3.3 review M1: local MCP server launches from external cwd with spaces an
           assert.equal(msg.result?.serverInfo?.name, 'quest-channel');
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
         } else if (msg.id === 2) {
-          assert.equal(msg.result?.tools?.length, 4);
+          assert.equal(msg.result?.tools?.length, 5);
           clearTimeout(timer);
           rl.close();
           child.kill('SIGTERM');

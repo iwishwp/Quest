@@ -1,6 +1,6 @@
 # 0007 · 人和 Agent 共用 Quest 业务操作
 
-已采纳，待实施。现有[频道工具](0005-channel-tools.md)继续使用。
+已采纳，M3.5.0 已落地最小统一操作与授权边界（见下方落地范围与限制）。现有[频道工具](0005-channel-tools.md)继续使用。
 
 ## 调用方式
 
@@ -15,4 +15,10 @@ Daemon 统一处理业务规则、权限、审批、去重和审计。Web 和桌
 - 本机回环地址不足以识别人类客户端。开放管理能力前，须隔离人类引导凭据与 Agent 运行环境，验证 Shell、子进程和其他入口无法绕过限制。缺少可靠边界时拒绝相关操作。
 - 有副作用的请求按身份、操作、目标和参数核对重试。结果不明时先核实，禁止盲目重放。详见[审批验收](../specs/operation-approval.md)。
 
-验收时从界面创建项目，用授权工具查询并改名，界面应同步。更换为仅有 Task 权限的调用者，同一改名请求须被拒绝，原名保持不变。
+## M3.5.0 落地范围与隔离限制
+
+- **收紧本地引导与凭据持久化**：禁用无鉴权回环 `GET /api/local-bootstrap`（固定返回 `403`），改为通过一次性引导码或配对凭据调用 `POST /api/local-bootstrap/exchange` 换取可撤销人类会话；SQLite 仅保存令牌 SHA-256 哈希，自动清理历史明文 `pairing_token`，并支持人类会话与 Agent 授权即时撤销（含断开活跃 WebSocket）。
+- **最小统一操作引擎与纵向打通**：建立操作定义表、策略决策（`allow` / `require_approval` / `deny`）、按身份+操作+目标+参数绑定的持久化审批票据、作用域幂等去重及脱敏持久化审计；用 `task.read_context`、`task.read_steps`、`task.update_status`、`task.update_steps`、`task.create`（Agent 需人类审批）纵向打通人与 Agent 入口，并对 `task.resolve_approval`、`provider.gitlab.save_config`、`auth.manage_grants` 强制人类独占拒绝路径。
+- **未宣称的系统级隔离边界**：上述边界可阻断本机 Agent 通过回环接口、客户端标记/提示词或 SQLite 明文令牌取得人类 API 权限，并拒绝向 Agent 授予需隔离边界的管理能力；但对于以**同一 OS 用户**直接执行任意 Shell 的本机进程，M3.5.0 **尚未**建立 OS 级用户/容器/沙箱文件系统隔离（例如同 OS 用户下的本地文件如 `~/.quest/credentials.json` 仍需后续系统凭据托管与运行环境隔离）。
+
+验收时从界面创建项目（M3.5.3 交付前先以现有 Task 操作验收），用授权工具查询并修改状态/步骤，界面应实时同步；更换为无权限或仅有其他 Task 权限的调用者，同一修改请求须被拒绝，原状态保持不变。

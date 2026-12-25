@@ -22,10 +22,27 @@ test('Quest Daemon enforces Bearer auth, clientMsgId idempotency, and seq event 
     const unauth = await fetch(`${daemon.baseUrl}/api/snapshot`);
     assert.equal(unauth.status, 401);
 
-    const bootRes = await fetch(`${daemon.baseUrl}/api/local-bootstrap`);
-    assert.equal(bootRes.status, 200);
-    const { token } = (await bootRes.json()) as { token: string };
-    assert.equal(token, daemon.token);
+    // M3.5.0: unauthenticated loopback GET /api/local-bootstrap is disabled
+    const openBootRes = await fetch(`${daemon.baseUrl}/api/local-bootstrap`);
+    assert.equal(openBootRes.status, 403);
+
+    // Exchange one-time bootstrap code for a revocable human session token
+    const exchangeRes = await fetch(`${daemon.baseUrl}/api/local-bootstrap/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: daemon.bootstrapCode, label: 'server-test' }),
+    });
+    assert.equal(exchangeRes.status, 200);
+    const { token } = (await exchangeRes.json()) as { sessionId: string; token: string };
+    assert.ok(token.startsWith('qhs_'));
+
+    // Replaying the consumed one-time bootstrap code must fail
+    const replayRes = await fetch(`${daemon.baseUrl}/api/local-bootstrap/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: daemon.bootstrapCode }),
+    });
+    assert.equal(replayRes.status, 401);
 
     const client = new QuestClient({
       baseUrl: daemon.baseUrl,

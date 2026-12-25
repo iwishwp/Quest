@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { QuestClient } from '@quest/client';
-import type { Project, QuestEvent } from '@quest/protocol';
+import type { AgentRole, Project, QuestEvent, Task } from '@quest/protocol';
+import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './runtime/types.js';
 import { QuestStore } from './store.js';
 import { startTestDaemonServer } from './test-helpers.js';
 
@@ -839,6 +840,221 @@ if (args[0] === 'clone' && delayMs > 0) {
     else process.env.QUEST_FAKE_GIT_DELAY_MS = prevDelay;
     if (prevMarker === undefined) delete process.env.QUEST_FAKE_GIT_MARKER;
     else process.env.QUEST_FAKE_GIT_MARKER = prevMarker;
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.3 review B2: task.assign_project enforces destination project authorization for project/task grants while allowing human and quest grants', async () => {
+  const root = makeTempDir('quest-m353-b2-');
+  const dirA = path.join(root, 'proj-a');
+  const dirB = path.join(root, 'proj-b');
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({ store, port: 0 });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  try {
+    const projA = await human.bindProject({ rootPath: dirA, name: '项目 A' });
+    const projB = await human.bindProject({ rootPath: dirB, name: '项目 B' });
+    const taskA = await human.createTask({
+      projectId: projA.id,
+      title: 'A 项目任务',
+      description: '验证目标项目越权拦截',
+    });
+
+    // 1. Project-A-only agent cannot reassign taskA to projB or probe non-existent projects
+    const grantProjA = await human.createAgentGrant({
+      label: 'agent-only-a',
+      scopeKind: 'project',
+      projectId: projA.id,
+      allowedOperations: ['task.assign_project'],
+    });
+    const denyToB = await execAgentOp(baseUrl, grantProjA.token, {
+      operationId: 'task.assign_project',
+      targetId: taskA.id,
+      params: { projectId: projB.id },
+    });
+    assert.equal(denyToB.status, 403);
+    assert.equal(denyToB.json.code, 'cross_project_scope_denied');
+    assert.equal(store.getTask(taskA.id)?.projectId, projA.id, 'task projectId must remain unchanged');
+
+    const denyProbeGhost = await execAgentOp(baseUrl, grantProjA.token, {
+      operationId: 'task.assign_project',
+      targetId: taskA.id,
+      params: { projectId: 'proj-nonexistent-oracle' },
+    });
+    assert.equal(denyProbeGhost.status, 403);
+    assert.equal(denyProbeGhost.json.code, 'cross_project_scope_denied');
+
+    // 2. Task-scoped agent cannot reassign taskA to projB or probe non-existent projects
+    const grantTaskA = await human.createAgentGrant({
+      label: 'agent-only-task-a',
+      scopeKind: 'task',
+      taskId: taskA.id,
+      allowedOperations: ['task.assign_project'],
+    });
+    const denyTaskToB = await execAgentOp(baseUrl, grantTaskA.token, {
+      operationId: 'task.assign_project',
+      targetId: taskA.id,
+      params: { projectId: projB.id },
+    });
+    assert.equal(denyTaskToB.status, 403);
+    assert.equal(denyTaskToB.json.code, 'scope_denied_project_required');
+    assert.equal(store.getTask(taskA.id)?.projectId, projA.id, 'task projectId must remain unchanged');
+
+    const denyTaskGhost = await execAgentOp(baseUrl, grantTaskA.token, {
+      operationId: 'task.assign_project',
+      targetId: taskA.id,
+      params: { projectId: 'proj-nonexistent-oracle' },
+    });
+    assert.equal(denyTaskGhost.status, 403);
+    assert.equal(denyTaskGhost.json.code, 'scope_denied_project_required');
+
+    // 3. Explicit quest-scoped agent grant can reassign across projects
+    const grantQuest = await human.createAgentGrant({
+      label: 'agent-quest-global',
+      scopeKind: 'quest',
+      allowedOperations: ['task.assign_project'],
+    });
+    const okQuestMove = await execAgentOp(baseUrl, grantQuest.token, {
+      operationId: 'task.assign_project',
+      targetId: taskA.id,
+      params: { projectId: projB.id },
+    });
+    assert.equal(okQuestMove.status, 200);
+    assert.equal(store.getTask(taskA.id)?.projectId, projB.id);
+
+    // 4. Human caller can reassign freely
+    const backToA = await human.assignTaskProject(taskA.id, { projectId: projA.id });
+    assert.equal(backToA.projectId, projA.id);
+    const detached = await human.assignTaskProject(taskA.id, { projectId: null });
+    assert.equal(detached.projectId, undefined);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.3 review M1: consistent task working directory across file view, worktree creation, and runtime start for legacy and reassigned tasks', async () => {
+  const root = makeTempDir('quest-m353-m1-');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const repoA = path.join(root, 'repo-a');
+  const dirB = path.join(root, 'dir-b');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoA, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(repoA, 'marker.txt'), 'from-repo-a\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: repoA, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init repo-a'], { cwd: repoA, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(dirB, 'marker.txt'), 'from-dir-b\n', 'utf8');
+
+  const startedCwds: Array<{ taskId: string; effectiveCwd?: string }> = [];
+  const captureRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+      const effectiveCwd =
+        task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
+      startedCwds.push({ taskId: task.id, effectiveCwd });
+      return {
+        isAlive: () => true,
+        async sendTurn(_prompt: string) {
+          callbacks.onStatus('working', 'running', 'turn-1');
+          callbacks.onDelta('ok');
+          callbacks.onStatus('idle', undefined, undefined);
+          return 'ok';
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: captureRuntime },
+  });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  try {
+    const projA = await human.bindProject({ rootPath: repoA, name: 'Git 项目 A' });
+    const projB = await human.bindProject({ rootPath: dirB, name: '非 Git 项目 B' });
+
+    // 1. Legacy task without cwd assigned to Project A -> materializes cwd = repoA for files AND runtime
+    const legacyTask = await human.createTask({
+      title: '旧无 cwd 任务',
+      description: '模拟历史库中无 cwd 字段的旧任务',
+      roleId: 'role-codex',
+    });
+    const rawLegacy = store.getTask(legacyTask.id)!;
+    delete rawLegacy.cwd;
+    store.upsertTask(rawLegacy);
+    assert.equal(store.getTask(legacyTask.id)?.cwd, undefined);
+
+    const assignedLegacy = await human.assignTaskProject(legacyTask.id, { projectId: projA.id });
+    assert.equal(assignedLegacy.projectId, projA.id);
+    assert.equal(assignedLegacy.cwd, path.resolve(repoA));
+    assert.equal((await human.readFile(legacyTask.id, 'marker.txt')).content.trim(), 'from-repo-a');
+
+    await human.sendMessage(legacyTask.id, {
+      content: '@Codex 检查目录',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      startedCwds.find((e) => e.taskId === legacyTask.id)?.effectiveCwd,
+      path.resolve(repoA),
+      'runtime.start must receive the same materialized project directory as file view',
+    );
+
+    // 2. Task created in Git Project A, reassigned to non-Git Project B:
+    //    preserves explicit cwd (repoA) across file view, worktree creation, and runtime start!
+    const taskA = await human.createTask({
+      projectId: projA.id,
+      title: '从 A 改归 B 的任务',
+      description: '验证目录一致性',
+      roleId: 'role-codex',
+    });
+    const reassigned = await human.assignTaskProject(taskA.id, { projectId: projB.id });
+    assert.equal(reassigned.projectId, projB.id);
+    assert.equal(reassigned.cwd, path.resolve(repoA), 'reassignment must preserve existing explicit cwd');
+
+    // File view still reads from repoA (NOT dirB)
+    assert.equal((await human.readFile(taskA.id, 'marker.txt')).content.trim(), 'from-repo-a');
+
+    // Worktree creation uses task.cwd (repoA), NOT projB (which is non-Git!)
+    const withWt = await human.createWorktree(taskA.id);
+    assert.ok(withWt.worktree);
+    assert.equal(withWt.worktree.repoPath, path.resolve(repoA));
+
+    // Runtime start uses active worktree (worktree takes precedence over task.cwd)
+    await human.sendMessage(taskA.id, {
+      content: '@Codex 在 worktree 运行',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      startedCwds.find((e) => e.taskId === taskA.id)?.effectiveCwd,
+      withWt.worktree.path,
+      'runtime.start must prioritize active worktree',
+    );
+  } finally {
     await daemon.close();
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

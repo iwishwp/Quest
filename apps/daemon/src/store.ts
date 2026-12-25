@@ -1914,11 +1914,20 @@ export class QuestStore {
     return { task, event };
   }
 
-  assignTaskProject(taskId: string, projectId: string | null): { task: Task; event: QuestEvent } | null {
+  assignTaskProject(
+    taskId: string,
+    projectId: string | null,
+    defaultCwdIfUnset?: string,
+  ): { task: Task; event: QuestEvent } | null {
     const task = this.getTask(taskId);
     if (!task) return null;
     if (projectId) {
       task.projectId = projectId;
+      // Preserve any existing explicit cwd/worktree to avoid disrupting running or established tasks;
+      // only materialize project rootPath for legacy tasks that had no cwd recorded.
+      if (!task.cwd && defaultCwdIfUnset) {
+        task.cwd = defaultCwdIfUnset;
+      }
     } else {
       delete task.projectId;
     }

@@ -855,18 +855,22 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   };
 
-  const resolveTaskRoot = (taskId: string): string | null => {
-    const task = store.getTask(taskId);
-    if (!task) return null;
-    if (task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')) {
-      return task.worktree.path;
-    }
+  const resolveTaskBaseCwd = (task: Task): string => {
     if (task.cwd) return task.cwd;
     if (task.projectId) {
       const proj = store.getProject(task.projectId);
       if (proj) return proj.rootPath;
     }
     return process.cwd();
+  };
+
+  const resolveTaskRoot = (taskId: string): string | null => {
+    const task = store.getTask(taskId);
+    if (!task) return null;
+    if (task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')) {
+      return task.worktree.path;
+    }
+    return resolveTaskBaseCwd(task);
   };
 
   const getTaskMemberRoles = (taskId: string): AgentRole[] => {
@@ -1078,8 +1082,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const channelTools = issueAgentToolContext(taskId, role.id, session.id);
     let handleStarted = false;
     let handle: LiveAgentHandle;
+    const taskForRuntime: Task = task.cwd ? task : { ...task, cwd: resolveTaskBaseCwd(task) };
     try {
-      handle = await runtime.start(task, role, {
+      handle = await runtime.start(taskForRuntime, role, {
         onExit: () => {
           revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
         },
@@ -1838,6 +1843,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const task = store.getTask(targetId);
     if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
     let nextProjectId: string | null = null;
+    let projectRootPath: string | undefined;
     if (params.projectId !== null && params.projectId !== undefined && params.projectId !== '') {
       if (typeof params.projectId !== 'string') {
         throw new OperationError(400, 'invalid_arguments', 'projectId must be a string or null');
@@ -1848,8 +1854,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         throw new OperationError(404, 'project_not_found', 'project_not_found: 指定的项目不存在');
       }
       nextProjectId = proj.id;
+      projectRootPath = proj.rootPath;
     }
-    const updated = store.assignTaskProject(targetId, nextProjectId);
+    const updated = store.assignTaskProject(targetId, nextProjectId, projectRootPath);
     if (!updated) throw new OperationError(404, 'task_not_found', 'task_not_found');
     broadcast(updated.event);
     return updated.task;
@@ -3426,8 +3433,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         const body = await readJsonBody<CreateWorktreeInput>(req);
-        const projectRoot = task.projectId ? store.getProject(task.projectId)?.rootPath : undefined;
-        const repoPath = body.repoPath?.trim() || projectRoot || task.cwd || process.cwd();
+        const repoPath = body.repoPath?.trim() || resolveTaskBaseCwd(task);
         const gitInfo = await detectGitRepository(repoPath);
         if (!gitInfo.isGitRepo) {
           sendJson(res, 400, {

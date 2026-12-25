@@ -275,7 +275,12 @@ export function TaskPanel({
   const activeWorktreePath =
     task.worktree && !task.worktree.archived ? task.worktree.path : undefined;
   const effectiveDir = activeWorktreePath ?? task.cwd ?? taskProject?.rootPath;
-  const isNonGitProject = taskProject ? !taskProject.isGitRepo : false;
+  const keepsOriginalCwd = Boolean(
+    !activeWorktreePath && taskProject && task.cwd && task.cwd !== taskProject.rootPath,
+  );
+  const isNonGitProject = Boolean(
+    taskProject && !taskProject.isGitRepo && (!task.cwd || task.cwd === taskProject.rootPath),
+  );
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -1844,16 +1849,23 @@ export function TaskPanel({
                 </div>
               </div>
               {effectiveDir ? (
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-content-tertiary shrink-0">
-                    {activeWorktreePath ? '运行目录（Worktree 优先）' : '运行目录'}
-                  </span>
-                  <span
-                    className="font-mono text-content-secondary truncate max-w-[220px]"
-                    title={effectiveDir}
-                  >
-                    {effectiveDir}
-                  </span>
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-content-tertiary shrink-0">
+                      {activeWorktreePath ? '运行目录（Worktree 优先）' : '运行目录'}
+                    </span>
+                    <span
+                      className="font-mono text-content-secondary truncate max-w-[220px]"
+                      title={effectiveDir}
+                    >
+                      {effectiveDir}
+                    </span>
+                  </div>
+                  {keepsOriginalCwd ? (
+                    <div className="text-[11px] text-content-tertiary">
+                      改归项目时保留原运行目录（与新项目目录不同），避免中断已有会话；文件视图、Worktree 与后续会话统一使用此目录。
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               <div className="flex items-center justify-between gap-2 text-xs">

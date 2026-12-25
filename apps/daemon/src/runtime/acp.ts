@@ -135,7 +135,10 @@ export class AcpAgentRuntime implements AgentRuntime {
     modelConfig?: AgentModelConfig,
     channelTools?: AgentChannelToolContext,
   ): Promise<LiveAgentHandle> {
-    const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
+    const cwd =
+      task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')
+        ? task.worktree.path
+        : task.cwd ?? process.cwd();
     // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into the main ACP process environment;
     // pass toolToken strictly inside the local MCP server entry in session/new, session/load, and session/resume.
     const child = spawnCli(role.command, role.args, {

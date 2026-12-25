@@ -420,8 +420,9 @@ export function evaluateOperationPolicy(opts: {
   definition: OperationDefinition;
   targetId?: string;
   targetProjectId?: string;
+  requestedProjectId?: string;
 }): PolicyEvaluationResult {
-  const { caller, definition, targetId, targetProjectId } = opts;
+  const { caller, definition, targetId, targetProjectId, requestedProjectId } = opts;
 
   // 1. Human-only & management boundary checks (never overridable by grants or client flags)
   if (definition.humanOnly && caller.kind !== 'human') {
@@ -456,6 +457,17 @@ export function evaluateOperationPolicy(opts: {
     }
     if (caller.scope.kind === 'project') {
       if (!targetProjectId || caller.scope.projectId !== targetProjectId) {
+        return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
+      }
+    }
+    // B2: For task.assign_project, enforce least-privilege authorization on the destination projectId
+    // BEFORE the handler runs so scoped agents cannot reassign tasks to unauthorized projects
+    // or probe the existence of other projects.
+    if (definition.id === 'task.assign_project' && caller.kind !== 'human' && requestedProjectId) {
+      if (caller.scope.kind === 'task') {
+        return { decision: 'deny', reasonCode: 'scope_denied_project_required' };
+      }
+      if (caller.scope.kind === 'project' && caller.scope.projectId !== requestedProjectId) {
         return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
       }
     }

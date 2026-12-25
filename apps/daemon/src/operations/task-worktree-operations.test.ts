@@ -1227,3 +1227,118 @@ test('M3.5.4 B review B2: worktree.read detects .gitignore files and directories
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.4 B review concurrency: Promise.all same-key same-params shares 1 approval ticket, same-key diff-params allows 1 and 409s rest, consistent after restart', async () => {
+  const root = makeTempDir('quest-m354-concurrent-apr-');
+  const dbPath = path.join(root, 'quest.sqlite');
+  const repoDir = path.join(root, 'repo');
+  const worktreesRoot = path.join(root, 'worktrees');
+  initTempGitRepo(repoDir);
+
+  let taskId = '';
+  let agentToken = '';
+  let sharedApprovalId = '';
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startTestDaemonServer({ store: store1, port: 0, worktreesRoot });
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const proj = await human1.bindProject({ rootPath: repoDir, name: 'Concurrent Approval Repo' });
+    const task = await human1.createTask({
+      projectId: proj.id,
+      title: 'Concurrent Approval Task',
+      description: '验证并发建票竞态',
+    });
+    taskId = task.id;
+
+    const grant = await human1.createAgentGrant({
+      label: 'concurrent-apr-agent',
+      scopeKind: 'task',
+      taskId,
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+    agentToken = grant.token;
+
+    // 1. Promise.all 5x same idempotencyKey + same params -> all 5 return 202 with the EXACT SAME single approval ID
+    const sameResults = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        execOp<Task>(daemon1.baseUrl, agentToken, {
+          operationId: 'worktree.create',
+          targetId: taskId,
+          params: { branch: 'qa-one' },
+          idempotencyKey: 'same',
+        }),
+      ),
+    );
+    for (const r of sameResults) {
+      assert.equal(r.status, 202);
+      assert.equal(r.json.outcome, 'pending_approval');
+      assert.ok(r.json.approval?.id);
+    }
+    const uniqueSameIds = new Set(sameResults.map((r) => r.json.approval!.id));
+    assert.equal(uniqueSameIds.size, 1, '5 concurrent same-key same-params requests must share 1 approval ticket');
+    sharedApprovalId = [...uniqueSameIds][0];
+
+    const approvalsAfterSame = await human1.listOperationApprovals();
+    assert.equal(approvalsAfterSame.length, 1);
+    assert.equal(approvalsAfterSame[0].id, sharedApprovalId);
+
+    // 2. Promise.all 5x same idempotencyKey + DIFFERENT params -> exactly 1 succeeds (202), 4 get 409 idempotency_conflict
+    const diffResults = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        execOp<Task>(daemon1.baseUrl, agentToken, {
+          operationId: 'worktree.create',
+          targetId: taskId,
+          params: { branch: `qa-diff-${idx}` },
+          idempotencyKey: 'same-diff-params',
+        }),
+      ),
+    );
+    const createdDiff = diffResults.filter((r) => r.status === 202);
+    const conflictedDiff = diffResults.filter((r) => r.status === 409);
+    assert.equal(createdDiff.length, 1, 'exactly 1 request must win the idempotency key');
+    assert.equal(conflictedDiff.length, 4, 'all 4 conflicting concurrent requests must receive 409');
+    for (const c of conflictedDiff) {
+      assert.equal(c.json.code, 'idempotency_conflict');
+    }
+
+    const approvalsAfterDiff = await human1.listOperationApprovals();
+    assert.equal(approvalsAfterDiff.length, 2, 'only 1 ticket for same and 1 ticket for same-diff-params');
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // 3. Restart Daemon -> retrying same key + same params returns exact same ticket; diff params returns 409
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon2 = await startTestDaemonServer({ store: store2, port: 0, worktreesRoot });
+  try {
+    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+
+    const retrySame = await execOp<Task>(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskId,
+      params: { branch: 'qa-one' },
+      idempotencyKey: 'same',
+    });
+    assert.equal(retrySame.status, 202);
+    assert.equal(retrySame.json.deduplicated, true);
+    assert.equal(retrySame.json.approval?.id, sharedApprovalId);
+
+    const retryTampered = await execOp<Task>(daemon2.baseUrl, agentToken, {
+      operationId: 'worktree.create',
+      targetId: taskId,
+      params: { branch: 'qa-tampered' },
+      idempotencyKey: 'same',
+    });
+    assert.equal(retryTampered.status, 409);
+    assert.equal(retryTampered.json.code, 'idempotency_conflict');
+
+    const approvalsAfterRestart = await human2.listOperationApprovals();
+    assert.equal(approvalsAfterRestart.length, 2);
+  } finally {
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

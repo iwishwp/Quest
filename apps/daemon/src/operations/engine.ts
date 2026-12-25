@@ -62,6 +62,10 @@ export class QuestOperationEngine {
   private readonly handlers = new Map<OperationId, OperationHandler>();
   private readonly approvalBindingResolvers = new Map<OperationId, ApprovalBindingResolver>();
   private readonly inFlight = new Map<string, { fingerprint: string; promise: Promise<unknown> }>();
+  private readonly inFlightApprovals = new Map<
+    string,
+    { fingerprint: string; promise: Promise<{ ticket: OperationApprovalTicket }> }
+  >();
 
   constructor(private readonly store: QuestStore) {}
 
@@ -364,6 +368,63 @@ export class QuestOperationEngine {
       }
 
       if (!approvalId) {
+        if (scopedIdemKey) {
+          const activeApproval = this.inFlightApprovals.get(scopedIdemKey);
+          if (activeApproval) {
+            if (activeApproval.fingerprint !== fingerprint) {
+              const audit = this.recordAudit({
+                operationId: def.id,
+                actorKind: req.caller.kind,
+                actorId: req.caller.principalId,
+                entry: req.caller.entry,
+                scopeKind: def.scopeKind,
+                ...(targetId ? { targetId } : {}),
+                decision: 'deny',
+                outcome: 'denied',
+                reasonCode: 'idempotency_conflict',
+                idempotencyKey,
+                ...(paramsSummary ? { paramsSummary } : {}),
+              });
+              throw new OperationError(
+                409,
+                'idempotency_conflict',
+                'idempotency_conflict: 相同 idempotencyKey 正在被不同参数的审批申请使用',
+                audit.id,
+              );
+            }
+            const { ticket: sharedTicket } = await activeApproval.promise;
+            const audit = this.recordAudit({
+              operationId: def.id,
+              actorKind: req.caller.kind,
+              actorId: req.caller.principalId,
+              entry: req.caller.entry,
+              scopeKind: def.scopeKind,
+              ...(targetId ? { targetId } : {}),
+              decision: 'require_approval',
+              outcome: 'pending_approval',
+              reasonCode:
+                sharedTicket.status === 'approved'
+                  ? 'approval_already_approved'
+                  : 'approval_still_pending',
+              approvalId: sharedTicket.id,
+              idempotencyKey,
+              ...(sharedTicket.paramsSummary
+                ? { paramsSummary: sharedTicket.paramsSummary }
+                : paramsSummary
+                  ? { paramsSummary }
+                  : {}),
+            });
+            return {
+              operationId: def.id,
+              decision: 'require_approval',
+              outcome: 'pending_approval',
+              approval: sharedTicket,
+              deduplicated: true,
+              auditId: audit.id,
+            };
+          }
+        }
+
         if (boundTicket) {
           if (boundTicket.status === 'pending' || boundTicket.status === 'approved') {
             const audit = this.recordAudit({
@@ -420,36 +481,67 @@ export class QuestOperationEngine {
           );
         }
 
-        const existingPending = !scopedIdemKey
-          ? this.store.findPendingApprovalByFingerprint(
-              req.caller.principalId,
-              def.id,
-              fingerprint,
-            )
-          : undefined;
-        let resolvedBinding: ApprovalBindingResult | undefined;
-        let ticketSummary = paramsSummary;
-        if (!existingPending && bindingResolver) {
-          resolvedBinding = await bindingResolver({
-            caller: req.caller,
-            targetId,
-            params,
-          });
-          if (resolvedBinding.summary) {
-            const redactedSummary = redactParamsForAudit(
-              resolvedBinding.summary,
-              def.sensitiveFields ?? [],
-              req.secretsToRedact ?? [],
-            );
-            ticketSummary = {
-              ...(paramsSummary ?? {}),
-              ...(redactedSummary ?? {}),
+        const createOrReuseTicket = async (): Promise<{
+          ticket: OperationApprovalTicket;
+          ticketSummary?: Record<string, unknown>;
+          deduplicated: boolean;
+        }> => {
+          const existingPending = !scopedIdemKey
+            ? this.store.findPendingApprovalByFingerprint(
+                req.caller.principalId,
+                def.id,
+                fingerprint,
+              )
+            : undefined;
+          if (existingPending) {
+            return {
+              ticket: existingPending,
+              ticketSummary: existingPending.paramsSummary ?? paramsSummary,
+              deduplicated: true,
             };
           }
-        }
-        const ticket =
-          existingPending ??
-          this.store.createOperationApproval({
+
+          let resolvedBinding: ApprovalBindingResult | undefined;
+          let ticketSummary = paramsSummary;
+          if (bindingResolver) {
+            resolvedBinding = await bindingResolver({
+              caller: req.caller,
+              targetId,
+              params,
+            });
+            if (resolvedBinding.summary) {
+              const redactedSummary = redactParamsForAudit(
+                resolvedBinding.summary,
+                def.sensitiveFields ?? [],
+                req.secretsToRedact ?? [],
+              );
+              ticketSummary = {
+                ...(paramsSummary ?? {}),
+                ...(redactedSummary ?? {}),
+              };
+            }
+          }
+
+          // Re-check persisted binding after async resolver before inserting to prevent duplicate rows.
+          if (scopedIdemKey) {
+            const raced = this.store.getOperationApprovalByIdempotencyKey(scopedIdemKey);
+            if (raced) {
+              if (raced.paramsFingerprint !== fingerprint) {
+                throw new OperationError(
+                  409,
+                  'idempotency_conflict',
+                  'idempotency_conflict: 相同 idempotencyKey 已绑定不同参数的审批申请',
+                );
+              }
+              return {
+                ticket: raced,
+                ticketSummary: raced.paramsSummary ?? ticketSummary,
+                deduplicated: true,
+              };
+            }
+          }
+
+          const created = this.store.createOperationApproval({
             operationId: def.id,
             requesterKind: req.caller.kind,
             requesterId: req.caller.principalId,
@@ -461,6 +553,30 @@ export class QuestOperationEngine {
             ...(resolvedBinding ? { binding: resolvedBinding.binding } : {}),
             ...(scopedIdemKey ? { scopedIdempotencyKey: scopedIdemKey } : {}),
           });
+          return { ticket: created, ticketSummary, deduplicated: false };
+        };
+
+        let createdResult: {
+          ticket: OperationApprovalTicket;
+          ticketSummary?: Record<string, unknown>;
+          deduplicated: boolean;
+        };
+        if (scopedIdemKey) {
+          const pendingPromise = createOrReuseTicket();
+          this.inFlightApprovals.set(scopedIdemKey, {
+            fingerprint,
+            promise: pendingPromise,
+          });
+          try {
+            createdResult = await pendingPromise;
+          } finally {
+            this.inFlightApprovals.delete(scopedIdemKey);
+          }
+        } else {
+          createdResult = await createOrReuseTicket();
+        }
+
+        const { ticket, ticketSummary, deduplicated } = createdResult;
         const audit = this.recordAudit({
           operationId: def.id,
           actorKind: req.caller.kind,
@@ -470,7 +586,7 @@ export class QuestOperationEngine {
           ...(targetId ? { targetId } : {}),
           decision: 'require_approval',
           outcome: 'pending_approval',
-          reasonCode: 'human_approval_required',
+          reasonCode: deduplicated ? 'approval_still_pending' : 'human_approval_required',
           approvalId: ticket.id,
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(ticketSummary ? { paramsSummary: ticketSummary } : {}),
@@ -480,8 +596,32 @@ export class QuestOperationEngine {
           decision: 'require_approval',
           outcome: 'pending_approval',
           approval: ticket,
+          ...(deduplicated ? { deduplicated: true } : {}),
           auditId: audit.id,
         };
+      }
+
+      if (scopedIdemKey && this.inFlightApprovals.has(scopedIdemKey)) {
+        const audit = this.recordAudit({
+          operationId: def.id,
+          actorKind: req.caller.kind,
+          actorId: req.caller.principalId,
+          entry: req.caller.entry,
+          scopeKind: def.scopeKind,
+          ...(targetId ? { targetId } : {}),
+          decision: 'deny',
+          outcome: 'denied',
+          reasonCode: 'idempotency_conflict',
+          approvalId,
+          idempotencyKey,
+          ...(paramsSummary ? { paramsSummary } : {}),
+        });
+        throw new OperationError(
+          409,
+          'idempotency_conflict',
+          'idempotency_conflict: 相同 idempotencyKey 的审批申请正在创建中',
+          audit.id,
+        );
       }
 
       const ticket = this.store.getOperationApproval(approvalId);

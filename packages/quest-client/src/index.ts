@@ -1,22 +1,34 @@
 import type {
   AddTaskMemberInput,
   AgentGroup,
+  AgentOperationGrantView,
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
   ChannelMessage,
+  CreateAgentGrantInput,
+  CreateAgentGrantResponse,
   CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
+  ExecuteOperationInput,
+  ExecuteOperationResponse,
   FileContentResponse,
   FileTreeNode,
   GitLabProviderConfigView,
+  LocalBootstrapExchangeInput,
+  LocalBootstrapExchangeResponse,
+  OperationApprovalStatus,
+  OperationApprovalTicket,
+  OperationAuditRecord,
+  OperationDefinition,
   PostReviewCommentInput,
   QuestEvent,
   ReconcileDeliveryInput,
   ReopenSessionInput,
   ResolveApprovalInput,
+  ResolveOperationApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
   Snapshot,
@@ -353,6 +365,86 @@ export class QuestClient {
       `/api/tasks/${encodeURIComponent(taskId)}/gitlab/approve-merge`,
       payload,
     );
+  }
+
+  static async exchangeLocalBootstrap(
+    baseUrl: string,
+    input: LocalBootstrapExchangeInput,
+    fetchImpl?: typeof fetch,
+  ): Promise<LocalBootstrapExchangeResponse> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const doFetch = fetchImpl ?? globalThis.fetch.bind(globalThis);
+    const res = await doFetch(`${cleanBase}/api/local-bootstrap/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Quest bootstrap exchange failed (${res.status}): ${errText}`);
+    }
+    return (await res.json()) as LocalBootstrapExchangeResponse;
+  }
+
+  async listOperations(): Promise<OperationDefinition[]> {
+    return this.request<OperationDefinition[]>('GET', '/api/operations');
+  }
+
+  async executeOperation<T = unknown>(
+    input: ExecuteOperationInput,
+  ): Promise<ExecuteOperationResponse<T>> {
+    return this.request<ExecuteOperationResponse<T>>('POST', '/api/operations/execute', input);
+  }
+
+  async listOperationAudit(opts?: {
+    operationId?: string;
+    targetId?: string;
+    limit?: number;
+  }): Promise<OperationAuditRecord[]> {
+    const params = new URLSearchParams();
+    if (opts?.operationId) params.set('operationId', opts.operationId);
+    if (opts?.targetId) params.set('targetId', opts.targetId);
+    if (typeof opts?.limit === 'number') params.set('limit', String(Math.trunc(opts.limit)));
+    const qs = params.toString();
+    return this.request<OperationAuditRecord[]>(
+      'GET',
+      `/api/operations/audit${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  async listOperationApprovals(status?: OperationApprovalStatus): Promise<OperationApprovalTicket[]> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request<OperationApprovalTicket[]>('GET', `/api/operation-approvals${qs}`);
+  }
+
+  async resolveOperationApproval(
+    approvalId: string,
+    input: ResolveOperationApprovalInput,
+  ): Promise<OperationApprovalTicket> {
+    return this.request<OperationApprovalTicket>(
+      'POST',
+      `/api/operation-approvals/${encodeURIComponent(approvalId)}/resolve`,
+      input,
+    );
+  }
+
+  async listAgentGrants(): Promise<AgentOperationGrantView[]> {
+    return this.request<AgentOperationGrantView[]>('GET', '/api/auth/grants');
+  }
+
+  async createAgentGrant(input: CreateAgentGrantInput): Promise<CreateAgentGrantResponse> {
+    return this.request<CreateAgentGrantResponse>('POST', '/api/auth/grants', input);
+  }
+
+  async revokeAgentGrant(grantId: string): Promise<{ revoked: boolean }> {
+    return this.request<{ revoked: boolean }>(
+      'DELETE',
+      `/api/auth/grants/${encodeURIComponent(grantId)}`,
+    );
+  }
+
+  async revokeCurrentSession(): Promise<{ revoked: boolean }> {
+    return this.request<{ revoked: boolean }>('POST', '/api/auth/sessions/revoke');
   }
 
   connect(): void {

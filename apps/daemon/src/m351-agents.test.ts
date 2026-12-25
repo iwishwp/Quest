@@ -575,3 +575,135 @@ test('M3.5.1 review M1: per-role availability sequencing prevents stale overwrit
     store.close();
   }
 });
+
+test('M3.5.1 review round-1 addendum: read-only agent.list_availability cannot trigger active recheck, model cache clear, or WS broadcast', async () => {
+  const probeCounts = new Map<string, number>();
+  let modelFetchCount = 0;
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start() {
+          throw new Error('not used');
+        },
+        async listModels() {
+          modelFetchCount += 1;
+          return [{ id: `gpt-5-v${modelFetchCount}`, displayName: `GPT-5 v${modelFetchCount}`, isDefault: true }];
+        },
+      },
+    },
+    probeAvailability: async (role) => {
+      probeCounts.set(role.id, (probeCounts.get(role.id) ?? 0) + 1);
+      return makeAvail(role, 'available', `${role.name} count=${probeCounts.get(role.id)}`);
+    },
+  });
+
+  try {
+    const humanClient = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+    // Create an agent grant with ONLY read-only agent.list_availability (NO agent.recheck_availability)
+    const { token: readOnlyToken } = await humanClient.createAgentGrant({
+      label: 'readonly-avail-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['agent.list_availability'],
+    });
+    const readOnlyAgent = new QuestClient({ baseUrl: daemon.baseUrl, token: readOnlyToken });
+
+    // Populate model cache once
+    const initialModels = await humanClient.getRoleModels('role-codex');
+    assert.equal(initialModels.models[0]?.id, 'gpt-5-v1');
+    assert.equal(modelFetchCount, 1);
+
+    const wsEvents: QuestEvent[] = [];
+    const ws = new WebSocket(`${daemon.wsUrl}?token=${daemon.token}&afterSeq=0`);
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.on('message', (data) => {
+      wsEvents.push(JSON.parse(String(data)) as QuestEvent);
+    });
+
+    // 1. Cold-start read-only list populates cache once per enabled role, with 0 WS broadcasts and 0 model cache invalidation
+    const coldRes = await readOnlyAgent.executeOperation<AgentAvailability[]>({
+      operationId: 'agent.list_availability',
+    });
+    assert.equal(coldRes.outcome, 'succeeded');
+    assert.equal(coldRes.result?.length, 3);
+    assert.equal(probeCounts.get('role-codex'), 1);
+    assert.equal(probeCounts.get('role-agy-coder'), 1);
+    assert.equal(probeCounts.get('role-pi-reviewer'), 1);
+
+    // 2. Subsequent read-only list (both full and filtered by roleId) MUST hit cache with 0 new probes
+    const warmFull = await readOnlyAgent.executeOperation<AgentAvailability[]>({
+      operationId: 'agent.list_availability',
+    });
+    assert.equal(warmFull.result?.length, 3);
+    const warmFiltered = await readOnlyAgent.executeOperation<AgentAvailability[]>({
+      operationId: 'agent.list_availability',
+      params: { roleId: 'role-codex' },
+    });
+    assert.equal(warmFiltered.result?.length, 1);
+    assert.equal(warmFiltered.result?.[0]?.roleId, 'role-codex');
+    assert.equal(probeCounts.get('role-codex'), 1, 'warm filtered list must NOT trigger new probe');
+
+    // 3. Attempting refresh: true via read-only agent.list_availability MUST be denied (403) with 0 new probes
+    await assert.rejects(
+      () =>
+        readOnlyAgent.executeOperation({
+          operationId: 'agent.list_availability',
+          params: { refresh: true },
+        }),
+      /403|recheck_not_granted/,
+    );
+    await assert.rejects(
+      () =>
+        readOnlyAgent.executeOperation({
+          operationId: 'agent.list_availability',
+          params: { refresh: true, roleId: 'role-codex' },
+        }),
+      /403|recheck_not_granted/,
+    );
+    assert.equal(probeCounts.get('role-codex'), 1);
+
+    // 4. Direct agent.recheck_availability without grant MUST be denied (403) with 0 new probes
+    await assert.rejects(
+      () =>
+        readOnlyAgent.executeOperation({
+          operationId: 'agent.recheck_availability',
+          params: { roleId: 'role-codex' },
+        }),
+      /403|operation_not_granted/,
+    );
+    assert.equal(probeCounts.get('role-codex'), 1);
+
+    // Model cache must still be untouched and 0 agent_availability.updated WS events broadcast
+    const stillCachedModels = await humanClient.getRoleModels('role-codex');
+    assert.equal(stillCachedModels.models[0]?.id, 'gpt-5-v1');
+    assert.equal(modelFetchCount, 1);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      wsEvents.filter((e) => e.type === 'agent_availability.updated').length,
+      0,
+      'read-only queries must never broadcast agent_availability.updated',
+    );
+
+    // 5. Authorized recheck DOES probe again, invalidates model cache, and broadcasts WS update
+    await humanClient.recheckAgentAvailability('role-codex');
+    assert.equal(probeCounts.get('role-codex'), 2);
+    const refreshedModels = await humanClient.getRoleModels('role-codex');
+    assert.equal(refreshedModels.models[0]?.id, 'gpt-5-v2');
+    assert.equal(modelFetchCount, 2);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      wsEvents.filter((e) => e.type === 'agent_availability.updated').length,
+      1,
+    );
+    ws.close();
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

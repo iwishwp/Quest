@@ -420,6 +420,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       if (!targetRole) {
         throw new HttpError(404, `role_not_found: ${targetRoleId}`);
       }
+      if (!refresh) {
+        const cached = availabilityCache.get(targetRole.id);
+        if (cached) {
+          return [cached];
+        }
+        if (availabilityInFlight) {
+          await availabilityInFlight;
+          const afterInFlight = availabilityCache.get(targetRole.id);
+          if (afterInFlight) {
+            return [afterInFlight];
+          }
+        }
+      }
       const seq = (availabilityRoleSeq.get(targetRole.id) ?? 0) + 1;
       availabilityRoleSeq.set(targetRole.id, seq);
       if (refresh) {
@@ -428,11 +441,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       const result = await probeRole(targetRole);
       if (!serverClosed && availabilityRoleSeq.get(targetRole.id) === seq) {
         availabilityCache.set(targetRole.id, result);
-        const list = getCachedAvailabilityList();
-        if (options?.broadcastUpdate) {
-          broadcast(store.recordEvent({ type: 'agent_availability.updated', availability: list }));
+        if (refresh && options?.broadcastUpdate) {
+          broadcast(
+            store.recordEvent({
+              type: 'agent_availability.updated',
+              availability: getCachedAvailabilityList(),
+            }),
+          );
         }
-        return list;
+      }
+      if (!refresh) {
+        const latest = availabilityCache.get(targetRole.id);
+        return latest ? [latest] : [result];
       }
       return getCachedAvailabilityList();
     }
@@ -1735,9 +1755,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   });
 
   operationEngine.registerHandler('agent.list_availability', async ({ params }) => {
-    const refresh = Boolean(params.refresh);
+    if (params.refresh === true) {
+      throw new OperationError(
+        403,
+        'recheck_not_granted',
+        'recheck_not_granted: agent.list_availability 仅支持只读查询，主动重检请调用 agent.recheck_availability',
+      );
+    }
     const roleId = typeof params.roleId === 'string' ? params.roleId : undefined;
-    return probeAndCacheAvailability({ refresh, roleId, broadcastUpdate: refresh });
+    return probeAndCacheAvailability({ refresh: false, roleId, broadcastUpdate: false });
   });
 
   operationEngine.registerHandler('agent.recheck_availability', async ({ params }) => {
@@ -2625,7 +2651,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const opRes = await operationEngine.execute<AgentAvailability[]>({
           caller: humanCaller!,
           operationId: refresh ? 'agent.recheck_availability' : 'agent.list_availability',
-          params: { refresh, ...(roleId ? { roleId } : {}) },
+          params: roleId ? { roleId } : {},
           secretsToRedact: [token, initialBootstrapCode],
         });
         sendJson(res, 200, opRes.result ?? []);

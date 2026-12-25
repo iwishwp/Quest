@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { resolveDesktopConfig, resolvePlatformAppDataRoot } from './config.js';
+import { DaemonManager, extractActiveTasksFromSnapshot, type ActiveTasksReport } from './daemon-manager.js';
+import { DesktopLifecycleController } from './lifecycle.js';
+import {
+  buildInitialWindowUrl,
+  isAllowedDesktopNavigation,
+  isSafeExternalUrl,
+} from './navigation-guard.js';
+import { buildSafeDaemonEnv, redactSensitiveText, terminateProcessTree } from './process-utils.js';
+import { startUiBridgeServer } from './ui-bridge-server.js';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('resolveDesktopConfig isolates dev instances from stable across Linux, macOS, and Windows paths', () => {
+  const linuxAppData = resolvePlatformAppDataRoot('linux', { XDG_CONFIG_HOME: '/tmp/xdg cfg' }, '/home/tester');
+  assert.equal(linuxAppData, '/tmp/xdg cfg');
+
+  const macAppData = resolvePlatformAppDataRoot('darwin', {}, '/Users/tester');
+  assert.equal(macAppData, path.join('/Users/tester', 'Library', 'Application Support'));
+
+  const winAppData = resolvePlatformAppDataRoot('win32', { APPDATA: 'C:\\Users\\Tester\\AppData\\Roaming' }, 'C:\\Users\\Tester');
+  assert.equal(winAppData, 'C:\\Users\\Tester\\AppData\\Roaming');
+
+  const worktreeA = '/tmp/工作区 A/quest main';
+  const worktreeB = '/tmp/工作区 B/quest feature';
+  const home = '/tmp/fake-home-dir';
+
+  const stableCfg = resolveDesktopConfig({
+    platform: 'linux',
+    env: { QUEST_DESKTOP_MODE: 'stable' },
+    argv: [],
+    homeDir: home,
+    repoRoot: worktreeA,
+    isPackaged: true,
+  });
+  const devCfgA = resolveDesktopConfig({
+    platform: 'linux',
+    env: { QUEST_DESKTOP_MODE: 'dev' },
+    argv: [],
+    homeDir: home,
+    repoRoot: worktreeA,
+    isPackaged: false,
+  });
+  const devCfgB = resolveDesktopConfig({
+    platform: 'linux',
+    env: { QUEST_DESKTOP_MODE: 'dev' },
+    argv: [],
+    homeDir: home,
+    repoRoot: worktreeB,
+    isPackaged: false,
+  });
+
+  assert.equal(stableCfg.mode, 'stable');
+  assert.equal(stableCfg.daemonPort, 4317);
+  assert.equal(devCfgA.mode, 'dev');
+  assert.equal(devCfgA.daemonPort, 0);
+  assert.notEqual(devCfgA.userDataDir, stableCfg.userDataDir);
+  assert.notEqual(devCfgA.dbPath, stableCfg.dbPath);
+  assert.notEqual(devCfgA.userDataDir, devCfgB.userDataDir);
+  assert.notEqual(devCfgA.dbPath, devCfgB.dbPath);
+  assert.notEqual(devCfgA.profile, devCfgB.profile);
+});
+
+test('redactSensitiveText and buildSafeDaemonEnv prevent credential leakage', () => {
+  const raw =
+    '[quest-daemon] one-time bootstrap code: qboot_abc123XYZ and Bearer qhs_secret999 url=http://127.0.0.1:4317/#token=qhs_hash999';
+  const redacted = redactSensitiveText(raw);
+  assert.equal(redacted.includes('qboot_abc123XYZ'), false);
+  assert.equal(redacted.includes('qhs_secret999'), false);
+  assert.equal(redacted.includes('qhs_hash999'), false);
+  assert.equal(redacted.includes('[REDACTED]'), true);
+
+  const safeEnv = buildSafeDaemonEnv(
+    {
+      PATH: '/usr/bin',
+      QUEST_PAIRING_TOKEN: 'secret-pairing-token',
+      QUEST_WEB_ORIGIN: 'http://evil.example',
+      ELECTRON_RUN_AS_NODE: '1',
+    },
+    {
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: '/tmp/quest-test/quest.sqlite',
+    },
+  );
+  assert.equal(safeEnv.QUEST_PAIRING_TOKEN, undefined);
+  assert.equal(safeEnv.QUEST_WEB_ORIGIN, undefined);
+  assert.equal(safeEnv.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(safeEnv.QUEST_HOST, '127.0.0.1');
+  assert.equal(safeEnv.QUEST_PORT, '0');
+  assert.equal(safeEnv.QUEST_DB_PATH, '/tmp/quest-test/quest.sqlite');
+});
+
+test('navigation guard enforces same-origin navigation and safe external URLs', () => {
+  const origin = 'http://127.0.0.1:51234';
+  assert.equal(isAllowedDesktopNavigation('http://127.0.0.1:51234/', origin), true);
+  assert.equal(isAllowedDesktopNavigation('http://127.0.0.1:51234/tasks/1#token=abc', origin), true);
+  assert.equal(isAllowedDesktopNavigation('http://127.0.0.1:9999/', origin), false);
+  assert.equal(isAllowedDesktopNavigation('https://example.com/', origin), false);
+  assert.equal(isAllowedDesktopNavigation('file:///etc/passwd', origin), false);
+  assert.equal(isAllowedDesktopNavigation('javascript:alert(1)', origin), false);
+
+  assert.equal(isSafeExternalUrl('https://github.com/iwishwp/Quest'), true);
+  assert.equal(isSafeExternalUrl('http://127.0.0.1:4317/'), true);
+  assert.equal(isSafeExternalUrl('file:///etc/passwd'), false);
+  assert.equal(isSafeExternalUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeExternalUrl('data:text/html,<h1>x</h1>'), false);
+
+  assert.equal(buildInitialWindowUrl(origin), 'http://127.0.0.1:51234/');
+  assert.equal(
+    buildInitialWindowUrl(origin, 'qhs_token+1'),
+    'http://127.0.0.1:51234/#token=qhs_token%2B1',
+  );
+});
+
+test('lifecycle controller keeps tasks running on window close, restores on second instance, and allows cancelling quit', async () => {
+  let visible = true;
+  let shutdownCalled = 0;
+  let exitCalled = 0;
+  let promptCalls = 0;
+  let confirmResult = false;
+  let activeReport: ActiveTasksReport = {
+    activeCount: 1,
+    activeTaskTitles: ['实现桌面外壳'],
+    checkFailed: false,
+  };
+
+  const controller = new DesktopLifecycleController({
+    showWindow: () => {
+      visible = true;
+    },
+    hideWindow: () => {
+      visible = false;
+    },
+    checkActiveTasks: async () => activeReport,
+    confirmQuitWithActiveTasks: async () => {
+      promptCalls += 1;
+      return confirmResult;
+    },
+    shutdown: async () => {
+      shutdownCalled += 1;
+    },
+    exitApp: () => {
+      exitCalled += 1;
+    },
+  });
+
+  // Closing window hides to background instead of quitting.
+  const closeDecision = controller.handleWindowClose();
+  assert.equal(closeDecision.preventDefault, true);
+  assert.equal(visible, false);
+  assert.equal(shutdownCalled, 0);
+
+  // Second instance / tray click restores window.
+  controller.handleActivateOrSecondInstance();
+  assert.equal(visible, true);
+
+  // Explicit quit while tasks are running -> user cancels -> tasks keep running.
+  confirmResult = false;
+  const cancelledQuit = await controller.requestQuit();
+  assert.deepEqual(cancelledQuit, { allowed: false, reason: 'cancelled_by_user' });
+  assert.equal(promptCalls, 1);
+  assert.equal(shutdownCalled, 0);
+  assert.equal(exitCalled, 0);
+  assert.equal(controller.getIsQuitting(), false);
+
+  // Check-failed state also prompts rather than silently killing tasks.
+  activeReport = { activeCount: 0, activeTaskTitles: [], checkFailed: true, error: 'timeout' };
+  const cancelledUnknown = await controller.requestQuit();
+  assert.deepEqual(cancelledUnknown, { allowed: false, reason: 'cancelled_by_user' });
+  assert.equal(promptCalls, 2);
+  assert.equal(shutdownCalled, 0);
+
+  // User confirms quit -> shuts down daemon and exits cleanly.
+  confirmResult = true;
+  const confirmedQuit = await controller.requestQuit();
+  assert.deepEqual(confirmedQuit, { allowed: true });
+  assert.equal(promptCalls, 3);
+  assert.equal(shutdownCalled, 1);
+  assert.equal(exitCalled, 1);
+  assert.equal(controller.getIsQuitting(), true);
+  assert.equal(controller.handleWindowClose().preventDefault, false);
+});
+
+test('extractActiveTasksFromSnapshot detects working sessions and queued/delivering messages', () => {
+  const summary = extractActiveTasksFromSnapshot({
+    tasks: [
+      { id: 't1', title: '任务一' },
+      { id: 't2', title: '任务二' },
+      { id: 't3', title: '空闲任务' },
+    ],
+    sessions: [
+      { taskId: 't1', status: 'working', activeTurnId: 'turn-1' },
+      { taskId: 't3', status: 'idle' },
+    ],
+    messagesByTask: {
+      t2: [{ deliveries: [{ status: 'queued' }] }],
+      t3: [{ deliveries: [{ status: 'delivered' }] }],
+    },
+  });
+  assert.equal(summary.activeCount, 2);
+  assert.deepEqual(summary.activeTaskTitles.sort(), ['任务一', '任务二'].sort());
+});
+
+test('DaemonManager + UiBridgeServer: spawns isolated standalone Node daemon with spaces/Chinese path, pairs securely, proxies Web UI/API/WS, and cleans up process tree', async () => {
+  const rootTmp = makeTempDir('quest-m352-测试 空间-');
+  const tmpHome = path.join(rootTmp, '临时 HOME');
+  const devDataDirA = path.join(rootTmp, '开发实例 A 数据');
+  const devDataDirB = path.join(rootTmp, '开发实例 B 数据');
+  fs.mkdirSync(tmpHome, { recursive: true });
+
+  const cfgA = resolveDesktopConfig({
+    env: {
+      HOME: tmpHome,
+      QUEST_DESKTOP_MODE: 'dev',
+      QUEST_DESKTOP_PROFILE: 'dev-a',
+      QUEST_DESKTOP_USER_DATA_DIR: path.join(devDataDirA, 'userData'),
+      QUEST_DESKTOP_DATA_DIR: path.join(devDataDirA, 'data'),
+    },
+    argv: [],
+    homeDir: tmpHome,
+  });
+
+  const cfgB = resolveDesktopConfig({
+    env: {
+      HOME: tmpHome,
+      QUEST_DESKTOP_MODE: 'dev',
+      QUEST_DESKTOP_PROFILE: 'dev-b',
+      QUEST_DESKTOP_USER_DATA_DIR: path.join(devDataDirB, 'userData'),
+      QUEST_DESKTOP_DATA_DIR: path.join(devDataDirB, 'data'),
+    },
+    argv: [],
+    homeDir: tmpHome,
+  });
+
+  const daemonA = new DaemonManager({ config: cfgA, env: { ...process.env, HOME: tmpHome } });
+  const daemonB = new DaemonManager({ config: cfgB, env: { ...process.env, HOME: tmpHome } });
+  let bridgeA: Awaited<ReturnType<typeof startUiBridgeServer>> | null = null;
+
+  try {
+    const [startedA, startedB] = await Promise.all([daemonA.start(), daemonB.start()]);
+    assert.equal(startedA.managed, true);
+    assert.equal(startedB.managed, true);
+    assert.ok(startedA.sessionToken?.startsWith('qhs_'));
+    assert.ok(startedB.sessionToken?.startsWith('qhs_'));
+    assert.notEqual(startedA.baseUrl, startedB.baseUrl);
+    assert.equal(fs.existsSync(cfgA.dbPath), true);
+    assert.equal(fs.existsSync(cfgB.dbPath), true);
+
+    // Logs must never retain plaintext bootstrap codes or human session tokens.
+    const joinedLogs = daemonA.getRecentLogs().join('\n');
+    assert.equal(/qboot_[a-zA-Z0-9_-]+/.test(joinedLogs), false);
+    assert.equal(joinedLogs.includes(startedA.sessionToken!), false);
+
+    // Pairing security must NOT be relaxed.
+    const openBootRes = await fetch(`${startedA.baseUrl}/api/local-bootstrap`);
+    assert.equal(openBootRes.status, 403);
+    const unauthSnapRes = await fetch(`${startedA.baseUrl}/api/snapshot`);
+    assert.equal(unauthSnapRes.status, 401);
+
+    // UI bridge serves existing built Web UI and proxies /api and /ws.
+    bridgeA = await startUiBridgeServer({
+      daemonBaseUrl: startedA.baseUrl,
+      webDistDir: cfgA.webDistDir,
+    });
+
+    const htmlRes = await fetch(`${bridgeA.baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.equal(html.includes('<div id="root">'), true);
+
+    // Path traversal attempt is blocked.
+    const traversalRes = await fetch(`${bridgeA.baseUrl}/..%2f..%2fpackage.json`);
+    assert.ok(traversalRes.status === 400 || traversalRes.status === 404);
+
+    // API proxy forwards Authorization header and returns snapshot.
+    const proxiedSnapRes = await fetch(`${bridgeA.baseUrl}/api/snapshot`, {
+      headers: { Authorization: `Bearer ${startedA.sessionToken}` },
+    });
+    assert.equal(proxiedSnapRes.status, 200);
+    const proxiedSnap = (await proxiedSnapRes.json()) as { tasks: unknown[]; seq: number };
+    assert.equal(Array.isArray(proxiedSnap.tasks), true);
+
+    // WebSocket upgrade proxy connects cleanly to daemon /ws and forwards live events.
+    const wsUrl =
+      bridgeA.baseUrl.replace(/^http/, 'ws') +
+      `/ws?token=${encodeURIComponent(startedA.sessionToken!)}&afterSeq=0`;
+    const liveEventPromise = new Promise<{ type?: string; task?: { title?: string } }>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error('WebSocket proxy timed out waiting for task.created event'));
+      }, 5000);
+      ws.addEventListener('open', () => {
+        void fetch(`${bridgeA!.baseUrl}/api/tasks`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${startedA.sessionToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            title: '桌面桥接实时事件验证',
+            description: 'verify ws proxy',
+            tags: ['桌面'],
+            members: [{ roleId: 'role-demo-bot' }],
+            clientMsgId: 'desktop-ws-test-1',
+          }),
+        });
+      });
+      ws.addEventListener('message', (ev) => {
+        const parsed = JSON.parse(String(ev.data)) as { type?: string; task?: { title?: string } };
+        if (parsed.type === 'task.upserted' && parsed.task?.title === '桌面桥接实时事件验证') {
+          clearTimeout(timer);
+          ws.close();
+          resolve(parsed);
+        }
+      });
+      ws.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error('WebSocket proxy error'));
+      });
+    });
+    const liveEvent = await liveEventPromise;
+    assert.equal(liveEvent.type, 'task.upserted');
+    assert.equal(liveEvent.task?.title, '桌面桥接实时事件验证');
+
+    // Active task report works via desktop session token.
+    const activeReport = await daemonA.checkActiveTasks();
+    assert.equal(activeReport.checkFailed, false);
+    assert.equal(activeReport.activeCount, 0);
+
+    // Stopping dev instance A must NOT disturb dev instance B.
+    await daemonA.stop();
+    const healthB = await fetch(`${startedB.baseUrl}/api/health`);
+    assert.equal(healthB.status, 200);
+    await assert.rejects(() => fetch(`${startedA.baseUrl}/api/health`));
+  } finally {
+    if (bridgeA) await bridgeA.close();
+    await daemonA.stop();
+    await daemonB.stop();
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('terminateProcessTree stops a spawned child process cleanly', async () => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+    stdio: 'ignore',
+    detached: process.platform !== 'win32',
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(child.exitCode, null);
+
+  await terminateProcessTree(child, {
+    platform: process.platform,
+    detached: process.platform !== 'win32',
+    gracefulTimeoutMs: 1000,
+  });
+  assert.ok(child.exitCode !== null || child.signalCode !== null);
+});

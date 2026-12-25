@@ -1688,7 +1688,7 @@ test('M3.5.3 review B1/B2/B3: failed required worktree blocks execution across r
     );
     assert.equal(executedTurns.length, 0);
 
-    // Semantic mismatch on same clientMsgId -> 409 idempotency_conflict
+    // Semantic mismatch on same clientMsgId -> 409 idempotency_conflict (title, omitted projectId vs explicit null, model)
     await assert.rejects(
       () =>
         human2.spawnDownstreamTask(parentTaskId, {
@@ -1698,6 +1698,46 @@ test('M3.5.3 review B1/B2/B3: failed required worktree blocks execution across r
           createWorktree: true,
         }),
       /idempotency_conflict/,
+    );
+    await assert.rejects(
+      () =>
+        human2.spawnDownstreamTask(parentTaskId, {
+          clientMsgId: 'idem-spawn-b123',
+          projectId: null,
+          title: '派生隔离任务',
+          roleId: 'role-codex',
+          createWorktree: true,
+        }),
+      /idempotency_conflict/,
+    );
+    await assert.rejects(
+      () =>
+        human2.spawnDownstreamTask(parentTaskId, {
+          clientMsgId: 'idem-spawn-b123',
+          title: '派生隔离任务',
+          roleId: 'role-codex',
+          model: 'gpt-5-changed',
+          createWorktree: true,
+        }),
+      /idempotency_conflict/,
+    );
+
+    // Cross-route collision guard while spawn is persisted pending-retry (across restart):
+    // sending a note to parent with the SAME clientMsgId must be rejected with 409 & zero side effects!
+    const parentMsgsBefore = (await human2.getSnapshot()).messagesByTask[parentTaskId]?.length ?? 0;
+    await assert.rejects(
+      () =>
+        human2.sendMessage(parentTaskId, {
+          clientMsgId: 'idem-spawn-b123',
+          content: '不应占用派生请求的 clientMsgId',
+          targetRoleIds: [],
+        }),
+      /idempotency_conflict/,
+    );
+    assert.equal(
+      (await human2.getSnapshot()).messagesByTask[parentTaskId]?.length ?? 0,
+      parentMsgsBefore,
+      'cross-route 409 must leave zero messages',
     );
 
     // Fix setup.sh condition and retry SAME clientMsgId -> reuses exact same task, link, session & preserves user-keep.txt!
@@ -1729,6 +1769,19 @@ test('M3.5.3 review B1/B2/B3: failed required worktree blocks execution across r
       'must still have exactly 1 codex session on child',
     );
 
+    // After spawn completed, changing omitted projectId -> explicit projectId:null with same clientMsgId must still 409
+    await assert.rejects(
+      () =>
+        human2.spawnDownstreamTask(parentTaskId, {
+          clientMsgId: 'idem-spawn-b123',
+          projectId: null,
+          title: '派生隔离任务',
+          roleId: 'role-codex',
+          createWorktree: true,
+        }),
+      /idempotency_conflict/,
+    );
+
     // Now execution is unlocked and runs strictly inside the Worktree!
     await human2.sendMessage(childTaskId, {
       content: '@Codex 重试成功后在 Worktree 执行',
@@ -1752,6 +1805,16 @@ test('M3.5.3 review B1/B2/B3: failed required worktree blocks execution across r
       createWorktree: true,
     });
     await enteredC.promise;
+    // Cross-route collision guard while spawn is in-flight: sendMessage with same clientMsgId -> 409!
+    await assert.rejects(
+      () =>
+        human2.sendMessage(parentTaskId, {
+          clientMsgId: 'idem-spawn-concurrent',
+          content: '进行中不应被备注占用',
+          targetRoleIds: [],
+        }),
+      /idempotency_conflict/,
+    );
     const p2 = human2.spawnDownstreamTask(parentTaskId, {
       clientMsgId: 'idem-spawn-concurrent',
       title: '并发同请求派生',

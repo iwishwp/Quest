@@ -621,13 +621,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     op: string,
     scopeId?: string,
     semantic?: Record<string, unknown>,
+    opts?: { allowInFlightSpawn?: boolean },
   ): { hit: true; response: T; fingerprint: string } | { hit: false; fingerprint: string } => {
     const fingerprint = computeIdempotencyFingerprint(
       semantic !== undefined
         ? { op, scopeId: scopeId ?? null, semantic }
         : { op, scopeId: scopeId ?? null },
     );
-    if (inFlightIdempotency.has(clientMsgId)) {
+    if (
+      inFlightIdempotency.has(clientMsgId) ||
+      (!opts?.allowInFlightSpawn && inFlightSpawnIdempotency.has(clientMsgId))
+    ) {
       throw new HttpError(409, 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用');
     }
     const entry = store.getIdempotentEntry<T>(clientMsgId);
@@ -3207,7 +3211,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           op: 'task.create.marker',
           actorId: humanCaller!.principalId,
         });
-        if (inFlightIdempotency.has(body.clientMsgId)) {
+        if (inFlightIdempotency.has(body.clientMsgId) || inFlightSpawnIdempotency.has(body.clientMsgId)) {
           sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
           return;
         }
@@ -3253,21 +3257,42 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const spawnSemantic = {
           title: body.title.trim(),
           description: body.description?.trim() ?? '',
-          tags: body.tags ?? ['开发'],
-          projectId: body.projectId === null ? null : body.projectId?.trim() || null,
+          tags: (body.tags ?? ['开发']).map((t) => t.trim()).filter(Boolean),
+          projectIdMode:
+            body.projectId === undefined
+              ? 'inherit'
+              : body.projectId === null
+                ? 'standalone'
+                : 'explicit',
+          projectId:
+            typeof body.projectId === 'string' && body.projectId.trim()
+              ? body.projectId.trim()
+              : null,
           relation: body.relation ?? 'spawns',
           createWorktree: Boolean(body.createWorktree),
-          roleId: body.roleId ?? null,
-          agentGroupId: body.agentGroupId ?? null,
+          roleId: body.roleId?.trim() || null,
+          model: body.model?.trim() || null,
+          reasoningEffort: body.reasoningEffort?.trim() || null,
+          agentGroupId: body.agentGroupId?.trim() || null,
           members: body.members ?? null,
         };
-        const idem = resolveScopedRouteIdempotent(
-          body.clientMsgId,
-          'task.spawn',
-          fromTaskId,
-          spawnSemantic,
-        );
-        if (idem.hit) {
+        const idem = resolveScopedRouteIdempotent<
+          { task: Task; link: TaskLink } | { __questPendingSpawn: true; taskId: string; linkId: string }
+        >(body.clientMsgId, 'task.spawn', fromTaskId, spawnSemantic, {
+          allowInFlightSpawn: true,
+        });
+        const isPendingSpawnRecord = (
+          val: unknown,
+        ): val is { __questPendingSpawn: true; taskId: string; linkId: string } =>
+          Boolean(
+            val &&
+              typeof val === 'object' &&
+              (val as Record<string, unknown>).__questPendingSpawn === true &&
+              typeof (val as Record<string, unknown>).taskId === 'string' &&
+              typeof (val as Record<string, unknown>).linkId === 'string',
+          );
+
+        if (idem.hit && !isPendingSpawnRecord(idem.response)) {
           sendJson(res, 200, idem.response);
           return;
         }
@@ -3310,22 +3335,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
         const runSpawn = async (): Promise<{ status: number; body: unknown }> => {
           const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
-          const pendingKey = `spawn_pending:${body.clientMsgId}`;
-          const pendingEntry = store.getIdempotentEntry<{ taskId: string; linkId: string }>(pendingKey);
+          const pendingRecord =
+            idem.hit && isPendingSpawnRecord(idem.response) ? idem.response : undefined;
 
           let task: Task | undefined;
           let link: TaskLink | undefined;
           let isRetryOfExisting = false;
 
-          if (pendingEntry) {
-            if (pendingEntry.fingerprint !== idem.fingerprint) {
-              return {
-                status: 409,
-                body: { error: 'idempotency_conflict: clientMsgId 已绑定不同参数的派生请求' },
-              };
-            }
-            const existingTask = store.getTask(pendingEntry.response.taskId);
-            const existingLink = store.getLinks().find((l) => l.id === pendingEntry.response.linkId);
+          if (pendingRecord) {
+            const existingTask = store.getTask(pendingRecord.taskId);
+            const existingLink = store.getLinks().find((l) => l.id === pendingRecord.linkId);
             if (existingTask && existingLink) {
               task = existingTask;
               link = existingLink;
@@ -3364,11 +3383,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             task = createdTask.task;
             link = createdLink.link;
 
-            // Persist pending binding BEFORE any async worktree creation so retry / restart
-            // with the same clientMsgId always reuses this exact task, link, and sessions.
+            // Reserve the exact clientMsgId directly in SQLite (no internal prefix key) BEFORE
+            // any async worktree creation so other routes get 409 and retries/restarts reuse this task.
             store.saveIdempotent(
-              pendingKey,
-              { taskId: task.id, linkId: link.id },
+              body.clientMsgId,
+              { __questPendingSpawn: true, taskId: task.id, linkId: link.id },
               idem.fingerprint,
             );
 
@@ -4217,6 +4236,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 200, latest);
           return;
         }
+        if (inFlightSpawnIdempotency.has(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
+          return;
+        }
         const inflight = inFlightIdempotency.get(body.clientMsgId);
         if (inflight) {
           if (inflight.fingerprint !== requestFingerprint) {
@@ -4539,6 +4562,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           const latest = store.getMessage(cachedEntry.response.id) ?? cachedEntry.response;
           sendJson(res, 200, latest);
+          return;
+        }
+        if (inFlightSpawnIdempotency.has(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
           return;
         }
         const inflight = inFlightIdempotency.get(body.clientMsgId);

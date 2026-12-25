@@ -19,12 +19,12 @@
   - 提供面向已开放能力的子命令：`project`（`list` / `read` / `bind` / `clone` / `rename` / `remove`）、`task`（`context` / `steps` / `status` / `update-steps` / `assign-project` / `create`）、`agent`（`availability` / `recheck`）。
   - 提供前向兼容入口 `task list`、`worktree`（`read` / `create` / `archive`）及通用执行 `quest exec <operationId>`；当当前 Daemon 尚未开放对应操作时，如实提示未受支持并返回退出码 `5`，引导使用 `quest ops` 核对当前可用操作。
 - **凭据与传输安全**：
-  - Agent 仅使用可撤销的 Agent Grant 令牌（如 `qag_...`），支持通过环境变量 `QUEST_AGENT_TOKEN`、`--token-file <path>` 或 `--token-stdin` 提供。
-  - 明确拒绝 `--token` 命令行参数，避免令牌进入进程列表、Shell 历史或日志；所有错误输出自动脱敏。
+  - Agent 仅使用可撤销的 Agent Grant 令牌（`qag_...`），支持通过环境变量 `QUEST_AGENT_TOKEN`、`--token-file <path>` 或 `--token-stdin` 提供；三种来源均在发包前拒绝人类会话（`qhs_...`）、一次性引导码（`qboot_...`）或配对令牌等非 Agent Grant 凭据，且不回显原文。
+  - 明确拒绝 `--token` 命令行参数，避免令牌进入进程列表、Shell 历史或日志；发送前校验操作参数中的敏感字段名与敏感值（含嵌套字段、Bearer/令牌原文与含凭据的 Git URL）并直接拒绝（退出码 `2`），所有错误输出自动脱敏。
   - 默认仅允许连接本机回环地址（`127.0.0.1`、`localhost`、`[::1]`），拒绝 URL 内嵌凭据并禁止跟随 HTTP 重定向；连接非回环地址必须使用 `https://` 且命中 `QUEST_ALLOWED_HOSTS` 白名单。
 - **写入幂等与审批安全续办**：
   - 写入操作支持 `--idempotency-key <key>`；首次提交需幂等操作未传键时自动生成稳定键并在返回中回显。
-  - 当操作需要人类审批时返回退出码 `10`，输出审批票据 ID、操作与参数摘要、幂等键及续办指引；可选 `--save-request <path>` 保存不含凭据的请求回执。
+  - 当操作需要人类审批时返回退出码 `10`，输出审批票据 ID、操作与参数摘要、幂等键及续办指引；可选 `--save-request <path>` 在发包前预检目标路径（拒绝覆盖非回执文件或符号链接），保存不含凭据的请求回执；若服务端已建票据但本地写回执失败，仍返回退出码 `10` 并保留票据 ID、幂等键与告警。
   - 人类批准后，Agent 使用原参数、原 `--idempotency-key` 与 `--approval-id`（或 `quest resume <path> --approval-id <id>`）安全续办；参数漂移、缺失原幂等键或审批被拒绝时明确报错（退出码 `2` 或 `6`），不盲目重放。
 - **三平台兼容**：使用跨平台 Node.js API 处理路径、标准流与文件读写，兼容 Windows、Linux 和 macOS。
 

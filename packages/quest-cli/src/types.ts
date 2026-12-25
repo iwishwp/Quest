@@ -64,6 +64,7 @@ export interface CliResumeInfo {
   idempotencyKey?: string;
   approvalId: string;
   savedRequestPath?: string;
+  saveRequestError?: string;
   hint: string;
 }
 
@@ -101,6 +102,7 @@ export type CliOutput<T = unknown> =
   | CliErrorOutput;
 
 export interface PendingRequestReceipt {
+  kind?: 'quest-cli-pending-receipt';
   version: 1;
   operationId: string;
   targetId?: string;

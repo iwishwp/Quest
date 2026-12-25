@@ -1,9 +1,12 @@
 export { runCli } from './commands.js';
 export { QuestCliClient, type GenericExecuteInput, type QuestCliClientOptions } from './client.js';
 export {
+  assertNoSensitiveParams,
   DEFAULT_QUEST_URL,
   isLoopbackHostname,
+  isSensitiveKeyName,
   loadPendingReceipt,
+  preflightSaveRequestPath,
   resolveAgentToken,
   savePendingReceipt,
   scrubSecrets,

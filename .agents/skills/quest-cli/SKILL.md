@@ -24,8 +24,8 @@ quest ops --json
 
 ## 鉴权与安全边界（ADR 0007）
 
-- **仅使用可撤销的 Agent Grant 令牌**（`qag_...`），通过环境变量 `QUEST_AGENT_TOKEN`、`--token-file <path>` 或 `--token-stdin` 传入。
-- **严禁使用 `--token` 命令行参数**（CLI 会直接以退出码 `2` 拒绝），避免凭据进入进程列表、Shell 历史或日志。
+- **仅使用可撤销的 Agent Grant 令牌**（`qag_...`），通过环境变量 `QUEST_AGENT_TOKEN`、`--token-file <path>` 或 `--token-stdin` 传入；CLI 会在发包前拒绝人类会话（`qhs_...`）、引导码（`qboot_...`）或配对令牌（退出码 `3`）。
+- **严禁使用 `--token` 命令行参数或在操作参数中携带凭据**（CLI 会在发包前以退出码 `2` 拒绝含敏感字段名/值或带密码 Git URL 的参数），避免凭据进入进程列表、Shell 历史、回执或日志。
 - **严禁将令牌发送到不受信 URL**：默认仅允许本机回环地址（`127.0.0.1` / `localhost` / `[::1]`）；非回环地址必须使用 `https://` 且显式配置 `QUEST_ALLOWED_HOSTS`。CLI 永不跟随重定向。
 - **严禁模拟人类、自批或直接读 SQLite 数据库**：遇到人类独占操作或越权拒绝（退出码 `4`），向人类说明缺失的授权范围并等待人工授权。
 

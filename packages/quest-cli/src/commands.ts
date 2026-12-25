@@ -4,7 +4,9 @@ import path from 'node:path';
 import type { ExecuteOperationResponse, OperationDefinition } from '@quest/protocol';
 import { QuestCliClient } from './client.js';
 import {
+  assertNoSensitiveParams,
   loadPendingReceipt,
+  preflightSaveRequestPath,
   resolveAgentToken,
   savePendingReceipt,
   scrubSecrets,
@@ -326,9 +328,68 @@ function formatPendingApprovalHuman(out: CliPendingApprovalOutput): string {
   if (out.resume.savedRequestPath) {
     lines.push(`Saved Receipt:   ${out.resume.savedRequestPath}`);
   }
+  if (out.resume.saveRequestError) {
+    lines.push(`Receipt Warning: ${out.resume.saveRequestError}`);
+  }
   lines.push('');
   lines.push(`Next step: ${out.resume.hint}`);
   return lines.join('\n');
+}
+
+async function executeAndEmitOperation(opts: {
+  client: QuestCliClient;
+  io: CliRuntimeIO;
+  jsonMode: boolean;
+  command: string;
+  operationId: string;
+  targetId?: string;
+  params: Record<string, unknown>;
+  idempotencyKey?: string;
+  approvalId?: string;
+  saveRequestPath?: string;
+  secrets: readonly string[];
+}): Promise<ExitCode> {
+  const {
+    client,
+    io,
+    jsonMode,
+    command,
+    operationId,
+    targetId,
+    params,
+    idempotencyKey,
+    approvalId,
+    saveRequestPath,
+    secrets,
+  } = opts;
+
+  // B2: Reject sensitive credential keys/values BEFORE sending to Daemon.
+  assertNoSensitiveParams(params);
+  // B1: Pre-flight receipt target BEFORE creating any server-side approval ticket.
+  if (saveRequestPath !== undefined) {
+    await preflightSaveRequestPath(saveRequestPath, io.cwd);
+  }
+
+  const response = await client.executeOperation({
+    operationId,
+    ...(targetId ? { targetId } : {}),
+    params,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(approvalId ? { approvalId } : {}),
+  });
+
+  return await emitOperationResponse({
+    io,
+    jsonMode,
+    command,
+    operationId,
+    targetId,
+    params,
+    idempotencyKey,
+    saveRequestPath,
+    secrets,
+    response,
+  });
 }
 
 async function emitOperationResponse(opts: {
@@ -340,26 +401,34 @@ async function emitOperationResponse(opts: {
   params: Record<string, unknown>;
   idempotencyKey?: string;
   saveRequestPath?: string;
+  secrets: readonly string[];
   response: ExecuteOperationResponse<unknown>;
 }): Promise<ExitCode> {
-  const { io, jsonMode, command, operationId, targetId, params, idempotencyKey, saveRequestPath, response } = opts;
+  const { io, jsonMode, command, operationId, targetId, params, idempotencyKey, saveRequestPath, secrets, response } = opts;
 
   if (response.outcome === 'pending_approval' && response.approval) {
     let savedPath: string | undefined;
+    let saveRequestError: string | undefined;
     if (saveRequestPath) {
-      savedPath = await savePendingReceipt(
-        saveRequestPath,
-        {
-          version: 1,
-          operationId,
-          ...(targetId ? { targetId } : {}),
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          approvalId: response.approval.id,
-          createdAt: new Date().toISOString(),
-        },
-        io.cwd,
-      );
+      try {
+        savedPath = await savePendingReceipt(
+          saveRequestPath,
+          {
+            kind: 'quest-cli-pending-receipt',
+            version: 1,
+            operationId,
+            ...(targetId ? { targetId } : {}),
+            params,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            approvalId: response.approval.id,
+            createdAt: new Date().toISOString(),
+          },
+          io.cwd,
+        );
+      } catch (err) {
+        // B1: Server already created the approval ticket; never discard approval.id / idempotencyKey / pending_approval status.
+        saveRequestError = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+      }
     }
 
     const hint = savedPath
@@ -385,6 +454,7 @@ async function emitOperationResponse(opts: {
         ...(idempotencyKey ? { idempotencyKey } : {}),
         approvalId: response.approval.id,
         ...(savedPath ? { savedRequestPath: savedPath } : {}),
+        ...(saveRequestError ? { saveRequestError } : {}),
         hint,
       },
     };
@@ -584,14 +654,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         });
       }
       activeOperationId = receipt.operationId;
-      const response = await client.executeOperation({
-        operationId: receipt.operationId,
-        ...(receipt.targetId ? { targetId: receipt.targetId } : {}),
-        params: receipt.params,
-        ...(receipt.idempotencyKey ? { idempotencyKey: receipt.idempotencyKey } : {}),
-        approvalId,
-      });
-      return await emitOperationResponse({
+      return await executeAndEmitOperation({
+        client,
         io,
         jsonMode,
         command: commandLabel,
@@ -599,7 +663,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         targetId: receipt.targetId,
         params: receipt.params,
         idempotencyKey: receipt.idempotencyKey,
-        response,
+        approvalId,
+        secrets: activeSecrets,
       });
     }
 
@@ -617,14 +682,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         approvalId,
         autoGenerateIfRequired: true,
       });
-      const response = await client.executeOperation({
-        operationId,
-        ...(targetId ? { targetId } : {}),
-        params,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        ...(approvalId ? { approvalId } : {}),
-      });
-      return await emitOperationResponse({
+      return await executeAndEmitOperation({
+        client,
         io,
         jsonMode,
         command: commandLabel,
@@ -632,8 +691,9 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         targetId,
         params,
         idempotencyKey,
+        approvalId,
         saveRequestPath: getStringFlag(flags, 'save-request'),
-        response,
+        secrets: activeSecrets,
       });
     }
 
@@ -652,32 +712,29 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
 
       if (sub === 'list') {
         activeOperationId = 'project.list';
-        const response = await client.executeOperation({ operationId: 'project.list' });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'project.list',
           params: {},
-          response,
+          secrets: activeSecrets,
         });
       }
 
       if (sub === 'read') {
         activeOperationId = 'project.read';
         const projectId = requirePositional(positionals, 2, 'projectId');
-        const response = await client.executeOperation({
-          operationId: 'project.read',
-          targetId: projectId,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'project.read',
           targetId: projectId,
           params: {},
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -694,21 +751,17 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           approvalId,
           autoGenerateIfRequired: true,
         });
-        const response = await client.executeOperation({
-          operationId: 'project.bind',
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(approvalId ? { approvalId } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'project.bind',
           params,
           idempotencyKey,
+          approvalId,
           saveRequestPath: getStringFlag(flags, 'save-request'),
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -737,21 +790,17 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           approvalId,
           autoGenerateIfRequired: true,
         });
-        const response = await client.executeOperation({
-          operationId: 'project.clone',
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(approvalId ? { approvalId } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'project.clone',
           params,
           idempotencyKey,
+          approvalId,
           saveRequestPath: getStringFlag(flags, 'save-request'),
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -761,13 +810,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         const name = requireStringFlag(flags, 'name');
         const params: Record<string, unknown> = { name };
         const idempotencyKey = getStringFlag(flags, 'idempotency-key')?.trim() || undefined;
-        const response = await client.executeOperation({
-          operationId: 'project.rename',
-          targetId: projectId,
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -775,7 +819,7 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: projectId,
           params,
           idempotencyKey,
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -789,14 +833,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           approvalId,
           autoGenerateIfRequired: true,
         });
-        const response = await client.executeOperation({
-          operationId: 'project.remove',
-          targetId: projectId,
-          params: {},
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(approvalId ? { approvalId } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -804,8 +842,9 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: projectId,
           params: {},
           idempotencyKey,
+          approvalId,
           saveRequestPath: getStringFlag(flags, 'save-request'),
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -840,35 +879,29 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           ...(projectId ? { projectId } : {}),
           ...(status ? { status } : {}),
         };
-        const response = await client.executeOperation({
-          operationId: 'task.list',
-          params,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'task.list',
           params,
-          response,
+          secrets: activeSecrets,
         });
       }
 
       if (sub === 'context' || sub === 'read') {
         activeOperationId = 'task.read_context';
         const taskId = requirePositional(positionals, 2, 'taskId');
-        const response = await client.executeOperation({
-          operationId: 'task.read_context',
-          targetId: taskId,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'task.read_context',
           targetId: taskId,
           params: {},
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -881,19 +914,15 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           ...(stepId ? { stepId } : {}),
           ...(query ? { query } : {}),
         };
-        const response = await client.executeOperation({
-          operationId: 'task.read_steps',
-          targetId: taskId,
-          params,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'task.read_steps',
           targetId: taskId,
           params,
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -910,13 +939,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         }
         const params: Record<string, unknown> = { status };
         const idempotencyKey = getStringFlag(flags, 'idempotency-key')?.trim() || undefined;
-        const response = await client.executeOperation({
-          operationId: 'task.update_status',
-          targetId: taskId,
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -924,7 +948,7 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: taskId,
           params,
           idempotencyKey,
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -934,13 +958,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         const steps = await parseJsonArrayOption(flags, 'steps', 'steps-file', io.cwd);
         const params: Record<string, unknown> = { steps };
         const idempotencyKey = getStringFlag(flags, 'idempotency-key')?.trim() || undefined;
-        const response = await client.executeOperation({
-          operationId: 'task.update_steps',
-          targetId: taskId,
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -948,7 +967,7 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: taskId,
           params,
           idempotencyKey,
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -967,13 +986,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
         const projectId = clear || rawProj === 'none' || rawProj === 'null' ? null : rawProj;
         const params: Record<string, unknown> = { projectId };
         const idempotencyKey = getStringFlag(flags, 'idempotency-key')?.trim() || undefined;
-        const response = await client.executeOperation({
-          operationId: 'task.assign_project',
-          targetId: taskId,
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -981,7 +995,7 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: taskId,
           params,
           idempotencyKey,
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -1025,21 +1039,17 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           approvalId,
           autoGenerateIfRequired: true,
         });
-        const response = await client.executeOperation({
-          operationId: 'task.create',
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(approvalId ? { approvalId } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'task.create',
           params,
           idempotencyKey,
+          approvalId,
           saveRequestPath: getStringFlag(flags, 'save-request'),
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -1067,18 +1077,15 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
       if (sub === 'read') {
         activeOperationId = 'worktree.read';
         const taskId = requirePositional(positionals, 2, 'taskId');
-        const response = await client.executeOperation({
-          operationId: 'worktree.read',
-          targetId: taskId,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'worktree.read',
           targetId: taskId,
           params: {},
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -1100,14 +1107,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           approvalId,
           autoGenerateIfRequired: true,
         });
-        const response = await client.executeOperation({
-          operationId: 'worktree.create',
-          targetId: taskId,
-          params,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(approvalId ? { approvalId } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -1115,8 +1116,9 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: taskId,
           params,
           idempotencyKey,
+          approvalId,
           saveRequestPath: getStringFlag(flags, 'save-request'),
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -1130,14 +1132,8 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           approvalId,
           autoGenerateIfRequired: true,
         });
-        const response = await client.executeOperation({
-          operationId: 'worktree.archive',
-          targetId: taskId,
-          params: {},
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          ...(approvalId ? { approvalId } : {}),
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
@@ -1145,8 +1141,9 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
           targetId: taskId,
           params: {},
           idempotencyKey,
+          approvalId,
           saveRequestPath: getStringFlag(flags, 'save-request'),
-          response,
+          secrets: activeSecrets,
         });
       }
 
@@ -1175,33 +1172,27 @@ export async function runCli(argv: string[], partialIo?: Partial<CliRuntimeIO>):
 
       if (sub === 'availability') {
         activeOperationId = 'agent.list_availability';
-        const response = await client.executeOperation({
-          operationId: 'agent.list_availability',
-          params,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'agent.list_availability',
           params,
-          response,
+          secrets: activeSecrets,
         });
       }
 
       if (sub === 'recheck') {
         activeOperationId = 'agent.recheck_availability';
-        const response = await client.executeOperation({
-          operationId: 'agent.recheck_availability',
-          params,
-        });
-        return await emitOperationResponse({
+        return await executeAndEmitOperation({
+          client,
           io,
           jsonMode,
           command: commandLabel,
           operationId: 'agent.recheck_availability',
           params,
-          response,
+          secrets: activeSecrets,
         });
       }
 

@@ -40,7 +40,7 @@ npm run test:desktop    # 运行桌面端单元与集成测试（仅用临时 HO
 
 - **路径策略**：Linux 使用 `${XDG_CONFIG_HOME:-~/.config}`，macOS 使用 `~/Library/Application Support`，Windows 使用 `%APPDATA%`；全程使用跨平台 `node:path`，支持含空格与中文路径。
 - **进程回收**：Linux/macOS 通过独立进程组 `SIGTERM` 优雅退出并持续检查整个进程组（含父进程先退出后的后代），超时升级 `SIGKILL`；Windows 通过 `taskkill /pid <pid> /T` 优雅终止整棵树并在超时后升级 `taskkill /pid <pid> /T /F`；仅回收自身托管的进程树，保留外部非托管 Daemon。
-- **验证覆盖**：已在 Linux 完成单元测试、独立 Daemon + UI 桥接集成测试（含同 `HOME` 凭据隔离与后代进程树回收回归）以及真实 Electron 正/负例最小闭环验证；Windows 与 macOS 路径、启动器与进程回收逻辑已完成代码实现与单元测试，仍待实机/CI 验证。
+- **验证覆盖**：已在 Linux 完成单元测试、独立 Daemon + UI 桥接集成测试（含同 `HOME` 凭据隔离与 POSIX 后代进程树回收回归）以及真实 Electron 正/负例最小闭环验证；Windows 与 macOS 的路径解析与跨平台 `dev` 启动器已完成单元测试，但 Windows `taskkill` 进程树回收与 macOS 进程组回收仅完成代码实现、尚未在对应平台或 CI 上执行验证。
 
 ## 依赖与后续缺口（待 M3.5.1 合入及跨工作区协调）
 

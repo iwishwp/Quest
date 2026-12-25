@@ -350,45 +350,81 @@ test('DaemonManager + UiBridgeServer: spawns isolated standalone Node daemon wit
     assert.equal(Array.isArray(proxiedSnap.tasks), true);
 
     // WebSocket upgrade proxy connects cleanly to daemon /ws and forwards live events.
+    // Use members: [] so the test never depends on demo roles or triggers real CLI discovery.
     const wsUrl =
       bridgeA.baseUrl.replace(/^http/, 'ws') +
       `/ws?token=${encodeURIComponent(startedA.sessionToken!)}&afterSeq=0`;
-    const liveEventPromise = new Promise<{ type?: string; task?: { title?: string } }>((resolve, reject) => {
+    const liveEventPromise = new Promise<{
+      postStatus: number;
+      event: { type?: string; task?: { title?: string } };
+    }>((resolve, reject) => {
       const ws = new WebSocket(wsUrl);
-      const timer = setTimeout(() => {
+      let settled = false;
+      let postStatus = 0;
+      let receivedEvent: { type?: string; task?: { title?: string } } | null = null;
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         ws.close();
-        reject(new Error('WebSocket proxy timed out waiting for task.created event'));
+        reject(err);
+      };
+
+      const maybeFinish = () => {
+        if (settled || !receivedEvent || postStatus === 0) return;
+        settled = true;
+        clearTimeout(timer);
+        ws.close();
+        resolve({ postStatus, event: receivedEvent });
+      };
+
+      const timer = setTimeout(() => {
+        fail(new Error('WebSocket proxy timed out waiting for task.upserted event'));
       }, 5000);
+
       ws.addEventListener('open', () => {
-        void fetch(`${bridgeA!.baseUrl}/api/tasks`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${startedA.sessionToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            title: '桌面桥接实时事件验证',
-            description: 'verify ws proxy',
-            tags: ['桌面'],
-            members: [{ roleId: 'role-demo-bot' }],
-            clientMsgId: 'desktop-ws-test-1',
-          }),
-        });
+        void (async () => {
+          try {
+            const res = await fetch(`${bridgeA!.baseUrl}/api/tasks`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${startedA.sessionToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                title: '桌面桥接实时事件验证',
+                description: 'verify ws proxy',
+                tags: ['桌面'],
+                members: [],
+                clientMsgId: 'desktop-ws-test-1',
+              }),
+            });
+            if (!res.ok) {
+              const body = await res.text().catch(() => '');
+              fail(new Error(`POST /api/tasks failed (${res.status}): ${body}`));
+              return;
+            }
+            postStatus = res.status;
+            maybeFinish();
+          } catch (err) {
+            fail(err instanceof Error ? err : new Error(String(err)));
+          }
+        })();
       });
       ws.addEventListener('message', (ev) => {
         const parsed = JSON.parse(String(ev.data)) as { type?: string; task?: { title?: string } };
         if (parsed.type === 'task.upserted' && parsed.task?.title === '桌面桥接实时事件验证') {
-          clearTimeout(timer);
-          ws.close();
-          resolve(parsed);
+          receivedEvent = parsed;
+          maybeFinish();
         }
       });
       ws.addEventListener('error', () => {
-        clearTimeout(timer);
-        reject(new Error('WebSocket proxy error'));
+        fail(new Error('WebSocket proxy error'));
       });
     });
-    const liveEvent = await liveEventPromise;
+    const { postStatus, event: liveEvent } = await liveEventPromise;
+    assert.ok(postStatus === 200 || postStatus === 201);
     assert.equal(liveEvent.type, 'task.upserted');
     assert.equal(liveEvent.task?.title, '桌面桥接实时事件验证');
 

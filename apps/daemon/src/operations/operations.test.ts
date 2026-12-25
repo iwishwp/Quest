@@ -12,6 +12,9 @@ import type {
   Task,
 } from '@quest/protocol';
 import { QuestChannelMcpServer } from '../channel/mcp-server.js';
+import { AcpAgentRuntime } from '../runtime/acp.js';
+import { CodexRuntime } from '../runtime/codex.js';
+import { PiRpcAgentRuntime } from '../runtime/pi-rpc.js';
 import { startDaemonServer } from '../server.js';
 import { QuestStore } from '../store.js';
 
@@ -334,8 +337,9 @@ test('M3.5.0: Approval-gated operation survives restart, binds exact params, blo
   const tmpDir = makeTempDir('quest-m350-apr-');
   const dbPath = path.join(tmpDir, 'quest.sqlite');
 
-  const store1 = new QuestStore({ dbPath, seedDemo: false, pairingToken: 'synth_pairing_m350_apr' });
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
   const daemon1 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store1 });
+  const humanToken = daemon1.token;
 
   let agentToken = '';
   let grantId = '';
@@ -399,11 +403,11 @@ test('M3.5.0: Approval-gated operation survives restart, binds exact params, blo
   }
 
   // 3. Restart Daemon on same DB: pending approval and grant survive
-  const store2 = new QuestStore({ dbPath, seedDemo: false, pairingToken: 'synth_pairing_m350_apr' });
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
   const daemon2 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store2 });
 
   try {
-    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: humanToken });
     const pendingList = await human2.listOperationApprovals('pending');
     assert.ok(pendingList.some((t) => t.id === approvalId));
 
@@ -964,6 +968,369 @@ test('M3.5.0 review regressions (M2 & M3): strict task.create idempotency, persi
       ),
       'post-consume sync failure must be audited with approvalId',
     );
+  } finally {
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.0 round-2 review B1: strips Quest credentials from Codex/ACP/Pi start & listModels env and restricts explicit pairing credential to exchange only', async () => {
+  const tmpDir = makeTempDir('quest-m350-r2-b1-');
+  const envLogPath = path.join(tmpDir, 'env-probe.jsonl');
+  const fakeScriptPath = path.join(tmpDir, 'fake-runtime.mjs');
+
+  fs.writeFileSync(
+    fakeScriptPath,
+    `import fs from 'node:fs';
+import readline from 'node:readline';
+
+const mode = process.argv[2] || 'codex';
+const logPath = process.argv[3];
+const leaked = Object.keys(process.env).filter((k) =>
+  /^QUEST_.*(TOKEN|SECRET|CREDENTIAL|BOOTSTRAP)$/i.test(k),
+);
+fs.appendFileSync(logPath, JSON.stringify({ mode, leaked }) + '\\n');
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try { msg = JSON.parse(trimmed); } catch { return; }
+  if (mode === 'pi') {
+    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, success: true, data: {} }) + '\\n');
+    return;
+  }
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'thread/start') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-1' } } }) + '\\n');
+  } else if (msg.method === 'model/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { data: [{ id: 'm1', displayName: 'M1' }] } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-1', models: { availableModels: [{ modelId: 'm1', name: 'M1' }] } } }) + '\\n');
+  } else if (msg.id !== undefined) {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+  }
+});
+`,
+    'utf8',
+  );
+
+  const prevPairingEnv = process.env.QUEST_PAIRING_TOKEN;
+  const prevToolEnv = process.env.QUEST_TOOL_TOKEN;
+  const synthEnvVal = ['synth', 'env', 'probe', '1'].join('_');
+  process.env.QUEST_PAIRING_TOKEN = synthEnvVal;
+  process.env.QUEST_TOOL_TOKEN = synthEnvVal;
+
+  const explicitCode = ['synth', 'exchange', 'only', 'code'].join('_');
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false, pairingToken: explicitCode });
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store });
+
+  try {
+    // 1. Verify runtime start + model discovery across Codex, ACP, and Pi never inherit QUEST_*_TOKEN
+    const dummyTask: Task = {
+      id: 'task-env-probe',
+      code: '#901',
+      tags: [],
+      title: 'Env Probe',
+      description: '',
+      status: 'todo',
+      cwd: tmpDir,
+      participants: [],
+      steps: [],
+      artifacts: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const noopCb = {
+      onStatus: () => {},
+      onDelta: () => {},
+      onProcess: () => {},
+      onApprovalRequest: async () => false,
+      onExternalSessionId: () => {},
+    };
+
+    const codex = new CodexRuntime();
+    const codexRole = {
+      id: 'role-codex-probe',
+      name: 'Codex Probe',
+      runtimeKind: 'codex' as const,
+      command: process.execPath,
+      args: [fakeScriptPath, 'codex', envLogPath],
+    };
+    const codexHandle = await codex.start(dummyTask, codexRole, noopCb);
+    codexHandle.stop();
+    await codex.listModels(codexRole, tmpDir);
+
+    const acp = new AcpAgentRuntime();
+    const acpRole = {
+      id: 'role-acp-probe',
+      name: 'ACP Probe',
+      runtimeKind: 'acp' as const,
+      command: process.execPath,
+      args: [fakeScriptPath, 'acp', envLogPath],
+    };
+    const acpHandle = await acp.start(dummyTask, acpRole, noopCb);
+    acpHandle.stop();
+    await acp.listModels(acpRole, tmpDir);
+
+    const pi = new PiRpcAgentRuntime();
+    const piRole = {
+      id: 'role-pi-probe',
+      name: 'Pi Probe',
+      runtimeKind: 'pi-rpc' as const,
+      command: process.execPath,
+      args: [fakeScriptPath, 'pi', envLogPath],
+    };
+    const piHandle = await pi.start(dummyTask, piRole, noopCb);
+    // Wait briefly for the Pi subprocess to write its env probe line before stopping it
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 2000) {
+      const lines = fs.existsSync(envLogPath)
+        ? fs.readFileSync(envLogPath, 'utf8').trim().split('\n').filter(Boolean)
+        : [];
+      if (lines.length >= 5) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    piHandle.stop();
+
+    const probeLines = fs
+      .readFileSync(envLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { mode: string; leaked: string[] });
+    assert.equal(probeLines.length, 5, 'must probe Codex start/listModels, ACP start/listModels, and Pi start');
+    for (const entry of probeLines) {
+      assert.deepEqual(entry.leaked, [], `runtime ${entry.mode} must not inherit Quest credential env vars`);
+    }
+
+    // 2. Explicit pairing code is exchange-only: NEVER accepted as direct HTTP or WS Bearer
+    assert.notEqual(daemon.token, explicitCode);
+    assert.ok(daemon.token.startsWith('qhs_'), 'daemon.token must be an independent revocable human session');
+
+    const directHttpRes = await fetch(`${daemon.baseUrl}/api/snapshot`, {
+      headers: { Authorization: `Bearer ${explicitCode}` },
+    });
+    assert.equal(directHttpRes.status, 401, 'explicit pairing credential must not work as direct HTTP Bearer');
+
+    const directWs = new WebSocket(`${daemon.wsUrl}?token=${encodeURIComponent(explicitCode)}`);
+    const directWsCode = await new Promise<number>((resolve) => {
+      directWs.once('close', (code) => resolve(code));
+    });
+    assert.equal(directWsCode, 4001, 'explicit pairing credential must not work as direct WS token');
+
+    // 3. Exchange explicit pairing code -> gets revocable human session, and daemon.token is also revocable
+    const exchanged = await QuestClient.exchangeLocalBootstrap(daemon.baseUrl, {
+      code: explicitCode,
+      label: 'explicit-exchange-test',
+    });
+    assert.ok(exchanged.token.startsWith('qhs_'));
+    const exchangedClient = new QuestClient({ baseUrl: daemon.baseUrl, token: exchanged.token });
+    await exchangedClient.getSnapshot();
+    assert.equal((await exchangedClient.revokeCurrentSession()).revoked, true);
+
+    const daemonClient = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    assert.equal((await daemonClient.revokeCurrentSession()).revoked, true);
+    const revokedDaemonRes = await fetch(`${daemon.baseUrl}/api/snapshot`, {
+      headers: { Authorization: `Bearer ${daemon.token}` },
+    });
+    assert.equal(revokedDaemonRes.status, 401);
+  } finally {
+    if (prevPairingEnv === undefined) delete process.env.QUEST_PAIRING_TOKEN;
+    else process.env.QUEST_PAIRING_TOKEN = prevPairingEnv;
+    if (prevToolEnv === undefined) delete process.env.QUEST_TOOL_TOKEN;
+    else process.env.QUEST_TOOL_TOKEN = prevToolEnv;
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempotency key and cross-route clientMsgId conflicts bidirectionally across restart', async () => {
+  const tmpDir = makeTempDir('quest-m350-r2-m2-');
+  const dbPath = path.join(tmpDir, 'quest.sqlite');
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store1 });
+  const humanToken = daemon1.token;
+
+  let agentToken = '';
+  let approvalId = '';
+  let createdTaskXId = '';
+  const aprParams = {
+    title: 'M2a 审批任务',
+    description: '验证审批票据反向核对原幂等键',
+    tags: ['开发'],
+    roleId: 'role-demo-bot',
+  };
+
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: humanToken });
+
+    // M2a setup: request approval with key-A, human approves
+    const grant = await human1.createAgentGrant({
+      label: 'm2a-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['task.create'],
+    });
+    agentToken = grant.token;
+
+    const reqA = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: aprParams,
+        idempotencyKey: 'm2a-key-A',
+      }),
+    });
+    assert.equal(reqA.status, 202);
+    approvalId = ((await reqA.json()) as ExecuteOperationResponse).approval!.id;
+    await human1.resolveOperationApproval(approvalId, { approved: true });
+
+    // M2b setup (Order 1): POST /api/tasks with key X -> 201, then POST /api/agent-groups with same key X -> 409
+    const taskXRes = await fetch(`${daemon1.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-X',
+        title: 'Task X',
+        description: 'bidirectional conflict test',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(taskXRes.status, 201);
+    createdTaskXId = ((await taskXRes.json()) as Task).id;
+
+    const groupWithX = await fetch(`${daemon1.baseUrl}/api/agent-groups`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-X',
+        name: 'Conflict Group',
+        members: [{ roleId: 'role-demo-bot' }],
+      }),
+    });
+    assert.equal(groupWithX.status, 409, 'POST /api/agent-groups reusing POST /api/tasks clientMsgId must return 409');
+
+    // M2b reverse order (Order 2): POST /api/agent-groups with key Z -> 201, then POST /api/tasks with key Z -> 409
+    const groupZ = await fetch(`${daemon1.baseUrl}/api/agent-groups`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-Z',
+        name: 'Group Z',
+        members: [{ roleId: 'role-demo-bot' }],
+      }),
+    });
+    assert.equal(groupZ.status, 201);
+
+    const taskWithZ = await fetch(`${daemon1.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-Z',
+        title: 'Task Z Conflict',
+        description: 'must conflict',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(taskWithZ.status, 409, 'POST /api/tasks reusing POST /api/agent-groups clientMsgId must return 409');
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // Restart Daemon to verify BOTH M2a and M2b across restart!
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon2 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store2 });
+
+  try {
+    // M2a: Submitting approved ticket with UNUSED key-B MUST fail 409 WITHOUT consuming ticket
+    const wrongKeyRes = await fetch(`${daemon2.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: aprParams,
+        idempotencyKey: 'm2a-key-B-unused',
+        approvalId,
+      }),
+    });
+    assert.equal(wrongKeyRes.status, 409, 'wrong idempotencyKey with approved ticket must return 409');
+    assert.equal(
+      store2.getOperationApproval(approvalId)?.status,
+      'approved',
+      'rejected wrong-key attempt must NOT consume the approved ticket',
+    );
+
+    // Original key-A executes cleanly (200) and subsequent retry returns the same deduplicated result (200)
+    const execKeyA = await fetch(`${daemon2.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: aprParams,
+        idempotencyKey: 'm2a-key-A',
+        approvalId,
+      }),
+    });
+    assert.equal(execKeyA.status, 200);
+    const execBodyA = (await execKeyA.json()) as ExecuteOperationResponse<Task>;
+    assert.equal(execBodyA.outcome, 'succeeded');
+
+    const retryKeyA = await fetch(`${daemon2.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: aprParams,
+        idempotencyKey: 'm2a-key-A',
+      }),
+    });
+    assert.equal(retryKeyA.status, 200);
+    const retryBodyA = (await retryKeyA.json()) as ExecuteOperationResponse<Task>;
+    assert.equal(retryBodyA.outcome, 'deduplicated');
+    assert.equal(retryBodyA.result?.id, execBodyA.result?.id);
+
+    // M2b across restart: agent-groups still 409 on X, original Task X retry still 200, mutated Task Y still 409
+    const groupWithXAfterRestart = await fetch(`${daemon2.baseUrl}/api/agent-groups`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-X',
+        name: 'Conflict Group After Restart',
+        members: [{ roleId: 'role-demo-bot' }],
+      }),
+    });
+    assert.equal(groupWithXAfterRestart.status, 409);
+
+    const retryTaskX = await fetch(`${daemon2.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-X',
+        title: 'Task X',
+        description: 'bidirectional conflict test',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(retryTaskX.status, 200);
+    assert.equal(((await retryTaskX.json()) as Task).id, createdTaskXId);
+
+    const mutatedTaskX = await fetch(`${daemon2.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${humanToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMsgId: 'm2b-key-X',
+        title: 'Task X Mutated',
+        description: 'bidirectional conflict test',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(mutatedTaskX.status, 409, 'mutated params on POST /api/tasks after restart must still 409');
   } finally {
     await daemon2.close();
     store2.close();

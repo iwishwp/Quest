@@ -358,8 +358,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const host = opts.host ?? '127.0.0.1';
   const requestedPort = opts.port ?? 4317;
   const store = opts.store;
-  const explicitPairingToken = store.getExplicitPairingToken();
-  const token = explicitPairingToken ?? store.createHumanSession('daemon-local').token;
+  // B1: Always issue an independent revocable human session for daemon.token (even when
+  // an explicit pairingToken is configured for bootstrap exchange).
+  const token = store.createHumanSession('daemon-local').token;
   const initialBootstrapCode = `qboot_${randomBytes(16).toString('hex')}`;
   let pendingBootstrapCodeHash: string | null = hashSecret(initialBootstrapCode);
   const operationEngine = new QuestOperationEngine(store);
@@ -1247,6 +1248,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const authenticateHumanBearer = (presented: string): CallerIdentity | null => {
     if (!presented) return null;
+    // B1: Normal HTTP/WS endpoints ONLY accept revocable human sessions (with grantId).
+    // Explicit pairingToken is strictly limited to POST /api/local-bootstrap/exchange.
     const activeSession = store.findActiveHumanSessionByToken(presented);
     if (activeSession) {
       return {
@@ -1255,16 +1258,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         displayName: '你',
         entry: 'web',
         grantId: activeSession.id,
-        scope: { kind: 'quest' },
-        isolationBoundary: 'controlled_tool',
-      };
-    }
-    if (store.verifyExplicitPairingToken(presented)) {
-      return {
-        kind: 'human',
-        principalId: 'human:explicit-pairing',
-        displayName: '你',
-        entry: 'web',
         scope: { kind: 'quest' },
         isolationBoundary: 'controlled_tool',
       };
@@ -2569,8 +2562,20 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'title and clientMsgId are required' });
           return;
         }
-        // Reject cross-route reuse of clientMsgId occupied by another operation (e.g. send_message)
-        if (inFlightIdempotency.has(body.clientMsgId) || store.getIdempotentEntry(body.clientMsgId)) {
+        // M2b: Bidirectional cross-route idempotency guard without regressing to coarse caching.
+        // The raw clientMsgId marker reserves the key for task.create by this caller so other routes
+        // (e.g. POST /api/agent-groups, sendMessage) reject reuse with 409, while full actor+params
+        // verification still runs inside operationEngine.execute.
+        const taskCreateMarker = computeIdempotencyFingerprint({
+          op: 'task.create.marker',
+          actorId: humanCaller!.principalId,
+        });
+        if (inFlightIdempotency.has(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
+          return;
+        }
+        const rawEntry = store.getIdempotentEntry(body.clientMsgId);
+        if (rawEntry && rawEntry.fingerprint !== taskCreateMarker) {
           sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 已被其他任务或操作占用' });
           return;
         }
@@ -2583,6 +2588,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           idempotencyKey: clientMsgId,
           secretsToRedact: [token, initialBootstrapCode],
         });
+        if (!rawEntry) {
+          store.saveIdempotent(
+            body.clientMsgId,
+            { op: 'task.create', taskId: opRes.result!.id },
+            taskCreateMarker,
+          );
+        }
         sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
         return;
       }

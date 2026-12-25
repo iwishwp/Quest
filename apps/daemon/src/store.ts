@@ -957,6 +957,13 @@ export class QuestStore {
     return row ? this.mapApprovalRow(row) : undefined;
   }
 
+  getOperationApprovalScopedIdempotencyKey(approvalId: string): string | null {
+    const row = this.db
+      .prepare('SELECT scoped_idempotency_key FROM operation_approvals WHERE id = ?')
+      .get(approvalId) as { scoped_idempotency_key: string | null } | undefined;
+    return row?.scoped_idempotency_key ?? null;
+  }
+
   getOperationApprovalByIdempotencyKey(scopedIdempotencyKey: string): OperationApprovalTicket | undefined {
     if (!scopedIdempotencyKey) return undefined;
     const row = this.db

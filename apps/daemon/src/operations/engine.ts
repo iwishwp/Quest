@@ -544,6 +544,33 @@ export class QuestOperationEngine {
         );
       }
 
+      // M2a: Reverse-check persisted scoped_idempotency_key before consuming the approved ticket so
+      // submitting an approved ticket with a different/unused idempotencyKey is rejected cleanly
+      // without consuming the ticket or breaking retries with the original key.
+      const ticketScopedKey = this.store.getOperationApprovalScopedIdempotencyKey(ticket.id);
+      if (ticketScopedKey && ticketScopedKey !== scopedIdemKey) {
+        const audit = this.recordAudit({
+          operationId: def.id,
+          actorKind: req.caller.kind,
+          actorId: req.caller.principalId,
+          entry: req.caller.entry,
+          scopeKind: def.scopeKind,
+          ...(targetId ? { targetId } : {}),
+          decision: 'deny',
+          outcome: 'denied',
+          reasonCode: 'idempotency_conflict',
+          approvalId: ticket.id,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(paramsSummary ? { paramsSummary } : {}),
+        });
+        throw new OperationError(
+          409,
+          'idempotency_conflict',
+          'idempotency_conflict: 审批票据已绑定原幂等键，必须使用原 idempotencyKey 执行',
+          audit.id,
+        );
+      }
+
       // Atomically claim the approved ticket so concurrent retries cannot execute twice.
       const claimed = this.store.consumeOperationApproval(ticket.id);
       if (!claimed) {

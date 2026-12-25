@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { OperationApprovalTicket, Project, Task } from '@quest/protocol';
+import {
+  formatApprovalParamsSummary,
+  getApprovalStatusMeta,
+  getApprovalsForTask,
+  getCredentialGuidance,
+  getOperationDisplayMeta,
+  isAlreadyResolvedApprovalError,
+  isCredentialRelatedFailure,
+  redactSensitiveText,
+  resolveApprovalTargetSummary,
+  sortOperationApprovals,
+} from './operationApprovals';
+
+function makeTicket(overrides: Partial<OperationApprovalTicket> = {}): OperationApprovalTicket {
+  return {
+    id: 'apr_1',
+    operationId: 'project.clone',
+    requesterKind: 'external_agent',
+    requesterId: 'agent_1',
+    requesterName: 'Synthesized Agent',
+    scopeKind: 'quest',
+    paramsFingerprint: 'abcdef1234567890',
+    paramsSummary: {
+      remoteUrl: 'https://example.com/org/repo.git',
+      targetPath: '/tmp/work/repo',
+      name: 'demo-repo',
+    },
+    status: 'pending',
+    createdAt: 1000,
+    ...overrides,
+  };
+}
+
+const sampleProjects: Project[] = [
+  {
+    id: 'proj_1',
+    name: 'Quest Core',
+    rootPath: '/tmp/quest-core',
+    isGitRepo: true,
+    createdAt: 100,
+    updatedAt: 100,
+  },
+];
+
+const sampleTasks: Task[] = [
+  {
+    id: 'task_1',
+    code: 'Q-01',
+    projectId: 'proj_1',
+    tags: ['需求'],
+    title: '审批交互验证',
+    description: '',
+    status: 'in_progress',
+    participants: [],
+    steps: [],
+    artifacts: [],
+    createdAt: 200,
+    updatedAt: 200,
+  },
+  {
+    id: 'task_2',
+    code: 'Q-02',
+    tags: [],
+    title: '独立任务',
+    description: '',
+    status: 'todo',
+    participants: [],
+    steps: [],
+    artifacts: [],
+    createdAt: 300,
+    updatedAt: 300,
+  },
+];
+
+test('distinguishes approved (awaiting execution) from consumed (executed) and failed', () => {
+  const pending = getApprovalStatusMeta('pending');
+  const approved = getApprovalStatusMeta('approved');
+  const consumed = getApprovalStatusMeta('consumed');
+  const rejected = getApprovalStatusMeta('rejected');
+  const failed = getApprovalStatusMeta('failed');
+
+  assert.equal(pending.isActionable, true);
+  assert.equal(approved.isActionable, false);
+  assert.match(approved.label, /已批准/);
+  assert.match(approved.detail, /尚未执行/);
+  assert.match(consumed.label, /已执行/);
+  assert.match(rejected.label, /已拒绝/);
+  assert.match(failed.label, /执行失败/);
+});
+
+test('redacts sensitive keys, tokens, and URL credentials in params summary and text', () => {
+  const formatted = formatApprovalParamsSummary({
+    remoteUrl: 'https://alice:super_secret_pw@git.example.com/org/private.git',
+    password: 'plain-password',
+    personalPat: 'glpat-1234567890abcdef',
+    targetPath: '/tmp/repo',
+    note: 'token qhs_abcdef123456 and ghp_1234567890abcdef',
+  });
+
+  const byKey = Object.fromEntries(formatted.map((entry) => [entry.key, entry]));
+  assert.equal(byKey.password.value, '[已脱敏]');
+  assert.equal(byKey.password.redacted, true);
+  assert.equal(byKey.personalPat.value, '[已脱敏]');
+  assert.equal(byKey.remoteUrl.value, 'https://[已脱敏]@git.example.com/org/private.git');
+  assert.equal(byKey.remoteUrl.redacted, true);
+  assert.equal(byKey.targetPath.value, '/tmp/repo');
+  assert.equal(byKey.targetPath.redacted, false);
+  assert.ok(!byKey.note.value.includes('qhs_abcdef123456'));
+  assert.ok(!byKey.note.value.includes('ghp_1234567890abcdef'));
+  assert.equal(
+    redactSensitiveText('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----'),
+    '[已脱敏]',
+  );
+});
+
+test('matches approvals to the right task without leaking across tasks and flags taskless project requests', () => {
+  const taskTicket = makeTicket({
+    id: 'apr_task',
+    operationId: 'task.update_status',
+    scopeKind: 'task',
+    targetId: 'task_1',
+    paramsSummary: { status: 'done' },
+  });
+  const projectTicket = makeTicket({
+    id: 'apr_proj',
+    operationId: 'project.remove',
+    scopeKind: 'project',
+    targetId: 'proj_1',
+    paramsSummary: {},
+  });
+  const questCloneTicket = makeTicket({
+    id: 'apr_clone',
+    operationId: 'project.clone',
+    scopeKind: 'quest',
+    paramsSummary: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/a' },
+  });
+
+  const all = [taskTicket, projectTicket, questCloneTicket];
+  const forTask1 = getApprovalsForTask(all, sampleTasks[0]);
+  const forTask2 = getApprovalsForTask(all, sampleTasks[1]);
+
+  assert.deepEqual(
+    forTask1.map((t) => t.id),
+    ['apr_task', 'apr_proj'],
+  );
+  assert.deepEqual(forTask2, []);
+
+  const taskSummary = resolveApprovalTargetSummary(taskTicket, sampleTasks, sampleProjects);
+  assert.equal(taskSummary.isTaskless, false);
+  assert.equal(taskSummary.targetLabel, 'Q-01 审批交互验证');
+
+  const projectSummary = resolveApprovalTargetSummary(projectTicket, sampleTasks, sampleProjects);
+  assert.equal(projectSummary.isTaskless, true);
+  assert.equal(projectSummary.targetLabel, 'Quest Core');
+
+  const cloneSummary = resolveApprovalTargetSummary(questCloneTicket, sampleTasks, sampleProjects);
+  assert.equal(cloneSummary.isTaskless, true);
+  assert.equal(cloneSummary.targetLabel, '/tmp/a');
+});
+
+test('sorts pending approvals first, then approved, failed, rejected, consumed', () => {
+  const tickets = [
+    makeTicket({ id: 'c', status: 'consumed', createdAt: 500 }),
+    makeTicket({ id: 'p1', status: 'pending', createdAt: 100 }),
+    makeTicket({ id: 'a', status: 'approved', createdAt: 400 }),
+    makeTicket({ id: 'p2', status: 'pending', createdAt: 300 }),
+    makeTicket({ id: 'r', status: 'rejected', createdAt: 600 }),
+    makeTicket({ id: 'f', status: 'failed', createdAt: 200 }),
+  ];
+
+  assert.deepEqual(
+    sortOperationApprovals(tickets).map((t) => t.id),
+    ['p2', 'p1', 'a', 'f', 'r', 'c'],
+  );
+});
+
+test('detects already-resolved errors, credential failures, and platform credential guidance', () => {
+  assert.equal(
+    isAlreadyResolvedApprovalError(
+      new Error('Quest API POST /api/operation-approvals/apr_1/resolve failed (404): {"error":"approval_not_found_or_already_resolved"}'),
+    ),
+    true,
+  );
+  assert.equal(isAlreadyResolvedApprovalError(new Error('network timeout')), false);
+
+  assert.equal(isCredentialRelatedFailure('fatal: could not read Username for https://github.com'), true);
+  assert.equal(isCredentialRelatedFailure('Permission denied (publickey).'), true);
+  assert.equal(isCredentialRelatedFailure('targetPath already exists'), false);
+
+  const meta = getOperationDisplayMeta('project.clone');
+  assert.equal(meta.mayRequireCredentials, true);
+
+  const winGuidance = getCredentialGuidance({
+    platform: 'win32',
+    encryptionAvailable: true,
+    providerLabel: 'Windows DPAPI',
+    detail: 'available',
+  });
+  assert.equal(winGuidance.platformLabel, 'Windows');
+  assert.equal(winGuidance.available, true);
+
+  const linuxFallback = getCredentialGuidance({
+    platform: 'linux',
+    encryptionAvailable: false,
+    providerLabel: 'Linux Secret Service',
+    detail: 'unavailable',
+  });
+  assert.equal(linuxFallback.platformLabel, 'Linux');
+  assert.equal(linuxFallback.available, false);
+  assert.match(linuxFallback.summary, /不提供明文密码/);
+});

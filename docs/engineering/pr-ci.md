@@ -115,4 +115,4 @@ node scripts/ci/check-pr-gitleaks.mjs \
 
 - **无私有词表**：CI 仅做通用 Gitleaks 密钥扫描；仓库外私有词表仍由[本地 Git 守卫](git-guards.md)负责。
 - **不替代产品验收**：CI 不包含真实 CLI Runtime 调用或浏览器实机验收，相关结果仍须按[交付检查](definition-of-done.md)如实记录。
-- **平台覆盖**：工作流包含 Ubuntu / macOS / Windows 矩阵，推送到 GitHub 后需在远端首次实跑确认三平台表现。
+- **平台覆盖**：工作流包含 Ubuntu / macOS / Windows 矩阵，每次提交以该版本的 CI 结果为准，桌面实机验收另行记录。

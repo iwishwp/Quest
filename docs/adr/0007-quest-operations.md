@@ -17,8 +17,8 @@ Daemon 统一处理业务规则、权限、审批、去重和审计。Web 和桌
 
 ## M3.5.0 落地范围与隔离限制
 
-- **收紧本地引导与凭据持久化**：禁用无鉴权回环 `GET /api/local-bootstrap`（固定返回 `403`），改为通过一次性引导码或配对凭据调用 `POST /api/local-bootstrap/exchange` 换取可撤销人类会话；SQLite 仅保存令牌 SHA-256 哈希，自动清理历史明文 `pairing_token`，并支持人类会话与 Agent 授权即时撤销（含断开活跃 WebSocket）。
-- **最小统一操作引擎与纵向打通**：建立操作定义表、策略决策（`allow` / `require_approval` / `deny`）、按身份+操作+目标+参数绑定的持久化审批票据、作用域幂等去重及脱敏持久化审计；用 `task.read_context`、`task.read_steps`、`task.update_status`、`task.update_steps`、`task.create`（Agent 需人类审批）纵向打通人与 Agent 入口，并对 `task.resolve_approval`、`provider.gitlab.save_config`、`auth.manage_grants` 强制人类独占拒绝路径。
-- **未宣称的系统级隔离边界**：上述边界可阻断本机 Agent 通过回环接口、客户端标记/提示词或 SQLite 明文令牌取得人类 API 权限，并拒绝向 Agent 授予需隔离边界的管理能力；但对于以**同一 OS 用户**直接执行任意 Shell 的本机进程，M3.5.0 **尚未**建立 OS 级用户/容器/沙箱文件系统隔离（例如同 OS 用户下的本地文件如 `~/.quest/credentials.json` 仍需后续系统凭据托管与运行环境隔离）。
+- **收紧本地引导与凭据生命周期**：禁用无鉴权回环 `GET /api/local-bootstrap`（固定返回 `403`），改为通过一次性引导码（`qboot_...`，Daemon 启动时仅在内存生成、终端不硬编码 5173 端口链接以避免端口冲突时误导至其他应用）或显式受信配置经 `POST /api/local-bootstrap/exchange` 换取可撤销人类会话（`qhs_...`，SQLite 仅存 SHA-256 哈希）。升级打开旧库时**彻底作废并删除**历史自动生成的明文 `pairing_token` / `pairing_token_hash`，不再继续作为全权人类凭据或换票依据。撤销人类会话时立即断开 WebSocket（`4001`），前端停止重连、清空会话与敏感界面状态并提示重新配对；普通网络断线仍保持重连恢复。
+- **最小统一操作引擎、幂等与脱敏审计**：建立操作定义表、策略决策（`allow` / `require_approval` / `deny`）、从首次申请起按`身份+操作+目标+参数+幂等键`持久绑定的审批票据（含冲突拒绝、已拒绝不重复建票、消费后同步/异步执行失败转确定 `failed` 态）及脱敏持久化审计；用 `task.read_context`、`task.read_steps`、`task.update_status`、`task.update_steps`、`task.create`（Agent 需人类审批）纵向打通人与 Agent 入口，并对 `task.resolve_approval`、`provider.gitlab.save_config`、`auth.manage_grants` 强制人类独占拒绝路径与正确操作归因。
+- **三平台适配与未宣称的系统级隔离边界**：核心认证、哈希、SQLite 与 MCP 入口均使用跨平台 Node.js API（无平台专属 Shell 假设），Web 配对输入兼顾中文 IME（`isComposing`）与明暗主题；当前已在 Linux 完成自动化与真实 Chrome + Vite StrictMode 回归，Windows 与 macOS 仍待实机/CI 验证。上述边界可阻断本机 Agent 通过回环接口、客户端标记/提示词或 SQLite 明文令牌取得人类 API 权限，并拒绝向 Agent 授予需隔离边界的管理能力；但对于以**同一 OS 用户**直接执行任意 Shell 的本机进程，M3.5.0 **尚未**建立 OS 级用户/容器/沙箱文件系统隔离（例如同 OS 用户下的本地文件如 `~/.quest/credentials.json` 仍需后续系统凭据托管与运行环境隔离）。
 
 验收时从界面创建项目（M3.5.3 交付前先以现有 Task 操作验收），用授权工具查询并修改状态/步骤，界面应实时同步；更换为无权限或仅有其他 Task 权限的调用者，同一修改请求须被拒绝，原状态保持不变。

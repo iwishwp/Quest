@@ -65,31 +65,48 @@ test('M3.5.0: local-bootstrap rejects open loopback access, migrates plaintext D
     });
     assert.equal(replay.status, 401);
 
-    // 4. Verify SQLite contains NO raw plaintext pairing_token and NO raw human session token.
+    // 4. Verify SQLite contains NO raw plaintext pairing_token, NO legacy pairing_token_hash,
+    // and legacy plaintext token is permanently revoked (both Bearer and exchange -> 401).
+    const legacyBearerRes = await fetch(`${daemon1.baseUrl}/api/snapshot`, {
+      headers: { Authorization: `Bearer ${legacySyntheticSecret}` },
+    });
+    assert.equal(legacyBearerRes.status, 401, 'legacy pairing_token must be revoked for Bearer auth');
+
+    const legacyExchangeRes = await fetch(`${daemon1.baseUrl}/api/local-bootstrap/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: legacySyntheticSecret }),
+    });
+    assert.equal(legacyExchangeRes.status, 401, 'legacy pairing_token must be revoked for bootstrap exchange');
+
     const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
-    const legacyRow = inspectDb
-      .prepare("SELECT value FROM meta WHERE key = 'pairing_token'")
-      .get();
-    assert.equal(legacyRow, undefined, 'plaintext pairing_token must be scrubbed from SQLite');
-    const hashRow = inspectDb
-      .prepare("SELECT value FROM meta WHERE key = 'pairing_token_hash'")
-      .get() as { value: string } | undefined;
-    assert.ok(hashRow && hashRow.value.length === 64 && hashRow.value !== legacySyntheticSecret);
+    const legacyRows = inspectDb
+      .prepare("SELECT key, value FROM meta WHERE key IN ('pairing_token', 'pairing_token_hash')")
+      .all();
+    assert.equal(legacyRows.length, 0, 'legacy pairing_token and pairing_token_hash must be removed from SQLite');
     const sessionRows = inspectDb
       .prepare('SELECT id, token_hash FROM human_sessions')
       .all() as Array<{ id: string; token_hash: string }>;
-    assert.equal(sessionRows.length, 1);
-    assert.notEqual(sessionRows[0].token_hash, exchanged.token);
-    assert.equal(sessionRows[0].token_hash.length, 64);
+    assert.ok(sessionRows.length >= 1);
+    for (const row of sessionRows) {
+      assert.notEqual(row.token_hash, exchanged.token);
+      assert.equal(row.token_hash.length, 64);
+    }
     inspectDb.close();
 
-    // 5. Restart daemon on same SQLite DB: human session survives restart (Web session recovery).
+    // 5. Restart daemon on same SQLite DB: human session survives restart (Web session recovery),
+    // while legacy plaintext token remains permanently invalid after restart.
     await daemon1.close();
     store1.close();
 
     const store2 = new QuestStore({ dbPath, seedDemo: false });
     const daemon2 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store2 });
     try {
+      const legacyAfterRestart = await fetch(`${daemon2.baseUrl}/api/snapshot`, {
+        headers: { Authorization: `Bearer ${legacySyntheticSecret}` },
+      });
+      assert.equal(legacyAfterRestart.status, 401, 'legacy token must remain revoked after restart');
+
       const humanClient = new QuestClient({
         baseUrl: daemon2.baseUrl,
         wsUrl: daemon2.wsUrl,
@@ -99,21 +116,30 @@ test('M3.5.0: local-bootstrap rejects open loopback access, migrates plaintext D
       const snap = await humanClient.getSnapshot();
       assert.ok(typeof snap.seq === 'number');
 
-      // Open WS connection with human session token
-      const ws = new WebSocket(`${daemon2.wsUrl}?token=${encodeURIComponent(exchanged.token)}`);
-      await new Promise<void>((resolve, reject) => {
-        ws.once('open', () => resolve());
-        ws.once('error', reject);
+      // M1: Connect QuestClient WS, listen for unauthorized, and verify 4001 stops reconnect
+      const unauthorizedReasons: string[] = [];
+      humanClient.onUnauthorized((reason) => unauthorizedReasons.push(reason));
+      const connectedPromise = new Promise<void>((resolve) => {
+        const unsub = humanClient.onConnectionState((state) => {
+          if (state === 'connected') {
+            unsub();
+            resolve();
+          }
+        });
       });
+      humanClient.connect();
+      await connectedPromise;
 
-      const wsClosed = new Promise<number>((resolve) => {
-        ws.once('close', (code) => resolve(code));
-      });
-
-      // 6. Revoke human session: active WS closes with 4001 and subsequent HTTP fails with 401.
+      // 6. Revoke human session: WS closes with 4001, client fires onUnauthorized and stops reconnecting.
       const revokeRes = await humanClient.revokeCurrentSession();
       assert.equal(revokeRes.revoked, true);
-      assert.equal(await wsClosed, 4001);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(unauthorizedReasons.length >= 1, 'QuestClient must emit onUnauthorized on 4001');
+      assert.equal(humanClient.getConnectionState(), 'disconnected');
+
+      // Confirm client stays disconnected and does not reconnect
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(humanClient.getConnectionState(), 'disconnected');
 
       const afterRevoke = await fetch(`${daemon2.baseUrl}/api/snapshot`, {
         headers: { Authorization: `Bearer ${exchanged.token}` },
@@ -668,6 +694,279 @@ test('M3.5.0: Denies unisolated management capabilities to Agents, ignores spoof
   } finally {
     await daemon.close();
     store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.0 review regressions (M2 & M3): strict task.create idempotency, persistent approval-key binding, sync throw audit, post-consume failure state, and approval denial attribution', async () => {
+  const tmpDir = makeTempDir('quest-m350-m2m3-');
+  const dbPath = path.join(tmpDir, 'quest.sqlite');
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store1 });
+  const humanToken = daemon1.token;
+
+  let agentToken = '';
+  let ticket1Id = '';
+  let ticket2Id = '';
+  let badTitleTicketId = '';
+
+  const paramsA = {
+    title: '审批任务 A',
+    description: '首次参数',
+    tags: ['开发'],
+    roleId: 'role-demo-bot',
+  };
+  const paramsB = {
+    title: '审批任务 B',
+    description: '篡改参数',
+    tags: ['开发'],
+    roleId: 'role-demo-bot',
+  };
+
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+
+    // M2 #1: POST /api/tasks with same clientMsgId & different title MUST return 409 idempotency_conflict
+    const createA = await fetch(`${daemon1.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemon1.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        clientMsgId: 'human-create-key-1',
+        title: '人类任务 A',
+        description: 'desc A',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(createA.status, 201);
+    const taskA = (await createA.json()) as Task;
+
+    const createConflict = await fetch(`${daemon1.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemon1.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        clientMsgId: 'human-create-key-1',
+        title: '人类任务 B',
+        description: 'desc A',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(createConflict.status, 409, 'same clientMsgId with different title must return 409');
+
+    const createRetrySame = await fetch(`${daemon1.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemon1.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        clientMsgId: 'human-create-key-1',
+        title: '人类任务 A',
+        description: 'desc A',
+        roleId: 'role-demo-bot',
+      }),
+    });
+    assert.equal(createRetrySame.status, 200);
+    const taskARetry = (await createRetrySame.json()) as Task;
+    assert.equal(taskARetry.id, taskA.id);
+
+    // M3 #1: Synchronous handler throw (invalid status) MUST still write a failed audit record
+    const badStatusRes = await fetch(`${daemon1.baseUrl}/api/tasks/${encodeURIComponent(taskA.id)}/status`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${daemon1.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ status: 'not_a_real_status' }),
+    });
+    assert.equal(badStatusRes.status, 400);
+    const auditsAfterBadStatus = await human1.listOperationAudit({
+      operationId: 'task.update_status',
+      targetId: taskA.id,
+      limit: 10,
+    });
+    assert.ok(
+      auditsAfterBadStatus.some(
+        (a) => a.outcome === 'failed' && a.reasonCode === 'invalid_task_status',
+      ),
+      'synchronous handler throw must be recorded in operation_audit_log',
+    );
+
+    // Issue quest-scoped Agent grant for task.create
+    const grant = await human1.createAgentGrant({
+      label: 'm2m3-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['task.create'],
+    });
+    agentToken = grant.token;
+
+    // M2 #2: Agent requests task.create with key-1 + paramsA -> 202 pending ticket1
+    const r1 = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: paramsA,
+        idempotencyKey: 'agent-apr-key-1',
+      }),
+    });
+    assert.equal(r1.status, 202);
+    const b1 = (await r1.json()) as ExecuteOperationResponse;
+    ticket1Id = b1.approval!.id;
+
+    // Same key-1 with mutated paramsB while pending -> 409 idempotency_conflict (NO second ticket)
+    const rConflictPending = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: paramsB,
+        idempotencyKey: 'agent-apr-key-1',
+      }),
+    });
+    assert.equal(rConflictPending.status, 409);
+
+    // Same key-1 with same paramsA while pending -> returns same ticket1 (deduplicated)
+    const rSamePending = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: paramsA,
+        idempotencyKey: 'agent-apr-key-1',
+      }),
+    });
+    assert.equal(rSamePending.status, 202);
+    const bSamePending = (await rSamePending.json()) as ExecuteOperationResponse;
+    assert.equal(bSamePending.approval!.id, ticket1Id);
+    assert.equal(bSamePending.deduplicated, true);
+
+    // M3 #2: Agent trying /api/operation-approvals/:id/resolve MUST be audited as task.resolve_approval
+    const selfApproveRes = await fetch(
+      `${daemon1.baseUrl}/api/operation-approvals/${encodeURIComponent(ticket1Id)}/resolve`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      },
+    );
+    assert.equal(selfApproveRes.status, 401);
+    const resolveAudits = await human1.listOperationAudit({
+      operationId: 'task.resolve_approval',
+      limit: 10,
+    });
+    assert.ok(
+      resolveAudits.some(
+        (a) =>
+          a.actorKind === 'external_agent' &&
+          a.decision === 'deny' &&
+          a.reasonCode === 'human_endpoint_agent_denied',
+      ),
+      'denied /api/operation-approvals/:id/resolve must be attributed to task.resolve_approval',
+    );
+
+    // Create a second distinct request (key-2) that human will REJECT
+    const r2 = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: { ...paramsA, title: '将被拒绝的任务' },
+        idempotencyKey: 'agent-apr-key-2',
+      }),
+    });
+    assert.equal(r2.status, 202);
+    ticket2Id = ((await r2.json()) as ExecuteOperationResponse).approval!.id;
+
+    // Create a third request (key-3) with empty title to test post-consume synchronous failure
+    const r3 = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: { title: '   ', description: 'will fail synchronously after consume' },
+        idempotencyKey: 'agent-apr-key-3',
+      }),
+    });
+    assert.equal(r3.status, 202);
+    badTitleTicketId = ((await r3.json()) as ExecuteOperationResponse).approval!.id;
+
+    // Human approves ticket1 & badTitleTicket, rejects ticket2
+    await human1.resolveOperationApproval(ticket1Id, { approved: true });
+    await human1.resolveOperationApproval(ticket2Id, { approved: false, note: '不需要' });
+    await human1.resolveOperationApproval(badTitleTicketId, { approved: true });
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // Restart daemon to verify persistence across restarts
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon2 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store2 });
+
+  try {
+    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: humanToken });
+
+    // M2 #3: Retrying key-1 WITHOUT approvalId after ticket1 is approved MUST return ticket1 (status=approved), NOT create a new pending ticket!
+    const retryApprovedNoId = await fetch(`${daemon2.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: paramsA,
+        idempotencyKey: 'agent-apr-key-1',
+      }),
+    });
+    assert.equal(retryApprovedNoId.status, 202);
+    const retryApprovedBody = (await retryApprovedNoId.json()) as ExecuteOperationResponse;
+    assert.equal(retryApprovedBody.approval?.id, ticket1Id);
+    assert.equal(retryApprovedBody.approval?.status, 'approved');
+    assert.equal(retryApprovedBody.deduplicated, true);
+
+    // M2 #4: Retrying rejected key-2 WITHOUT approvalId MUST return 409 approval_rejected (never creates new pending ticket)
+    const retryRejected = await fetch(`${daemon2.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: { ...paramsA, title: '将被拒绝的任务' },
+        idempotencyKey: 'agent-apr-key-2',
+      }),
+    });
+    assert.equal(retryRejected.status, 409);
+    const retryRejectedBody = (await retryRejected.json()) as { code: string };
+    assert.equal(retryRejectedBody.code, 'approval_rejected');
+
+    // M3 #3: Executing approved badTitleTicket fails synchronously -> ticket transitions to 'failed' (not stuck in 'consumed') and records failed audit!
+    const execBadTitle = await fetch(`${daemon2.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'task.create',
+        params: { title: '   ', description: 'will fail synchronously after consume' },
+        idempotencyKey: 'agent-apr-key-3',
+        approvalId: badTitleTicketId,
+      }),
+    });
+    assert.equal(execBadTitle.status, 400);
+    const failedTicket = store2.getOperationApproval(badTitleTicketId);
+    assert.equal(failedTicket?.status, 'failed', 'post-consume sync failure must mark approval ticket failed');
+    const failedAudits = await human2.listOperationAudit({ operationId: 'task.create', limit: 20 });
+    assert.ok(
+      failedAudits.some(
+        (a) => a.approvalId === badTitleTicketId && a.outcome === 'failed' && a.reasonCode === 'invalid_arguments',
+      ),
+      'post-consume sync failure must be audited with approvalId',
+    );
+  } finally {
+    await daemon2.close();
+    store2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

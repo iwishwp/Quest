@@ -4,13 +4,21 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentGroup,
+  AgentOperationGrantView,
   AgentRole,
   AgentSession,
   ApprovalRequest,
+  CallerKind,
   ChannelBridgeInfo,
   ChannelMessage,
   ChannelMessageDelivery,
   GitLabProviderConfigView,
+  IsolationBoundary,
+  OperationApprovalStatus,
+  OperationApprovalTicket,
+  OperationAuditRecord,
+  OperationId,
+  OperationScopeKind,
   QuestEvent,
   QuestEventPayload,
   Snapshot,
@@ -21,6 +29,7 @@ import type {
   TaskParticipant,
   TaskStatus,
 } from '@quest/protocol';
+import { hashSecret, verifySecretHash } from './operations/registry.js';
 
 export const DEFAULT_MAX_AUTO_HANDOFFS = 5;
 
@@ -53,6 +62,18 @@ export function normalizeTaskCollaboration(
 export interface StoreOptions {
   dbPath: string;
   seedDemo?: boolean;
+  pairingToken?: string;
+}
+
+export interface StoredHumanSession {
+  id: string;
+  label: string;
+  createdAt: number;
+  revokedAt?: number;
+}
+
+export interface StoredAgentGrant extends AgentOperationGrantView {
+  tokenHash: string;
 }
 
 const DAEMON_VERSION = '0.2.0';
@@ -61,6 +82,7 @@ const CURRENT_SCHEMA_VERSION = 1;
 
 export class QuestStore {
   private readonly db: DatabaseSync;
+  private ephemeralPairingToken = '';
 
   constructor(opts: StoreOptions) {
     if (opts.dbPath !== ':memory:') {
@@ -69,7 +91,7 @@ export class QuestStore {
     this.db = new DatabaseSync(opts.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.initSchema();
-    this.ensureDefaults(opts.seedDemo ?? false);
+    this.ensureDefaults(opts.seedDemo ?? false, opts.pairingToken);
   }
 
   close(): void {
@@ -136,12 +158,67 @@ export class QuestStore {
         updated_at INTEGER NOT NULL,
         json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS human_sessions (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS operation_grants (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        scope_kind TEXT NOT NULL,
+        task_id TEXT,
+        allowed_operations_json TEXT NOT NULL,
+        isolation_boundary TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS operation_approvals (
+        id TEXT PRIMARY KEY,
+        operation_id TEXT NOT NULL,
+        requester_kind TEXT NOT NULL,
+        requester_id TEXT NOT NULL,
+        requester_name TEXT NOT NULL,
+        scope_kind TEXT NOT NULL,
+        target_id TEXT,
+        params_fingerprint TEXT NOT NULL,
+        params_summary_json TEXT,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        resolved_by TEXT,
+        note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS operation_audit_log (
+        id TEXT PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        operation_id TEXT NOT NULL,
+        actor_kind TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        entry TEXT NOT NULL,
+        scope_kind TEXT NOT NULL,
+        target_id TEXT,
+        decision TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        reason_code TEXT,
+        approval_id TEXT,
+        idempotency_key TEXT,
+        params_summary_json TEXT
+      );
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
       CREATE INDEX IF NOT EXISTS idx_links_from ON task_links(from_task_id);
       CREATE INDEX IF NOT EXISTS idx_links_to ON task_links(to_task_id);
       CREATE INDEX IF NOT EXISTS idx_deliveries_task_status ON message_deliveries(task_id, status, seq_order);
       CREATE INDEX IF NOT EXISTS idx_deliveries_message ON message_deliveries(message_id);
+      CREATE INDEX IF NOT EXISTS idx_operation_grants_hash ON operation_grants(token_hash);
+      CREATE INDEX IF NOT EXISTS idx_human_sessions_hash ON human_sessions(token_hash);
+      CREATE INDEX IF NOT EXISTS idx_operation_approvals_lookup ON operation_approvals(requester_id, operation_id, status);
+      CREATE INDEX IF NOT EXISTS idx_operation_audit_ts ON operation_audit_log(ts DESC);
     `);
 
     const idemCols = this.db.prepare('PRAGMA table_info(idempotency)').all() as Array<{ name: string }>;
@@ -245,13 +322,36 @@ export class QuestStore {
     }
   }
 
-  private ensureDefaults(seedDemo: boolean): void {
-    const tokenRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as
+  private ensureDefaults(seedDemo: boolean, explicitPairingToken?: string): void {
+    // Migrate any legacy plaintext pairing_token out of SQLite into a SHA-256 hash only.
+    const legacyTokenRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as
       | { value: string }
       | undefined;
-    if (!tokenRow) {
-      const token = randomBytes(24).toString('hex');
-      this.db.prepare("INSERT INTO meta (key, value) VALUES ('pairing_token', ?)").run(token);
+    const hashRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token_hash'").get() as
+      | { value: string }
+      | undefined;
+
+    if (legacyTokenRow) {
+      if (!hashRow) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('pairing_token_hash', ?)")
+          .run(hashSecret(legacyTokenRow.value));
+      }
+      this.ephemeralPairingToken = explicitPairingToken ?? legacyTokenRow.value;
+      this.db.prepare("DELETE FROM meta WHERE key = 'pairing_token'").run();
+    } else if (!hashRow) {
+      const freshToken = explicitPairingToken ?? randomBytes(24).toString('hex');
+      this.ephemeralPairingToken = freshToken;
+      this.db
+        .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('pairing_token_hash', ?)")
+        .run(hashSecret(freshToken));
+    } else {
+      this.ephemeralPairingToken = explicitPairingToken ?? randomBytes(24).toString('hex');
+      if (explicitPairingToken) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('pairing_token_hash', ?)")
+          .run(hashSecret(explicitPairingToken));
+      }
     }
 
     const seqRow = this.db.prepare("SELECT value FROM meta WHERE key = 'seq'").get() as
@@ -612,8 +712,395 @@ export class QuestStore {
   }
 
   getPairingToken(): string {
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as { value: string };
-    return row.value;
+    return this.ephemeralPairingToken;
+  }
+
+  verifyPairingToken(presented: string): boolean {
+    if (!presented) return false;
+    if (this.ephemeralPairingToken && verifySecretHash(presented, hashSecret(this.ephemeralPairingToken))) {
+      return true;
+    }
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token_hash'").get() as
+      | { value: string }
+      | undefined;
+    return row ? verifySecretHash(presented, row.value) : false;
+  }
+
+  createHumanSession(label = 'local-web'): { session: StoredHumanSession; token: string } {
+    const id = `hsess-${randomUUID().slice(0, 10)}`;
+    const token = `qhs_${randomBytes(24).toString('hex')}`;
+    const createdAt = Date.now();
+    this.db
+      .prepare('INSERT INTO human_sessions (id, label, token_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, NULL)')
+      .run(id, label, hashSecret(token), createdAt);
+    return { session: { id, label, createdAt }, token };
+  }
+
+  findActiveHumanSessionByToken(rawToken: string): StoredHumanSession | undefined {
+    if (!rawToken) return undefined;
+    const row = this.db
+      .prepare('SELECT id, label, created_at, revoked_at FROM human_sessions WHERE token_hash = ?')
+      .get(hashSecret(rawToken)) as
+      | { id: string; label: string; created_at: number; revoked_at: number | null }
+      | undefined;
+    if (!row || row.revoked_at !== null) return undefined;
+    return {
+      id: row.id,
+      label: row.label,
+      createdAt: row.created_at,
+    };
+  }
+
+  revokeHumanSession(sessionId: string): boolean {
+    const res = this.db
+      .prepare('UPDATE human_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(Date.now(), sessionId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  createOperationGrant(input: {
+    label: string;
+    scopeKind: 'quest' | 'task';
+    taskId?: string;
+    allowedOperations: OperationId[];
+    isolationBoundary: IsolationBoundary;
+    expiresAt?: number;
+  }): { grant: AgentOperationGrantView; token: string } {
+    const id = `grant-${randomUUID().slice(0, 10)}`;
+    const token = `qag_${randomBytes(24).toString('hex')}`;
+    const createdAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO operation_grants
+         (id, label, token_hash, scope_kind, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.label,
+        hashSecret(token),
+        input.scopeKind,
+        input.taskId ?? null,
+        JSON.stringify(input.allowedOperations),
+        input.isolationBoundary,
+        createdAt,
+        input.expiresAt ?? null,
+      );
+    return {
+      grant: {
+        id,
+        label: input.label,
+        scopeKind: input.scopeKind,
+        ...(input.taskId ? { taskId: input.taskId } : {}),
+        allowedOperations: input.allowedOperations,
+        isolationBoundary: input.isolationBoundary,
+        createdAt,
+        ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
+      },
+      token,
+    };
+  }
+
+  listOperationGrants(): AgentOperationGrantView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, label, scope_kind, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at
+         FROM operation_grants ORDER BY created_at DESC`,
+      )
+      .all() as Array<{
+      id: string;
+      label: string;
+      scope_kind: OperationScopeKind;
+      task_id: string | null;
+      allowed_operations_json: string;
+      isolation_boundary: IsolationBoundary;
+      created_at: number;
+      expires_at: number | null;
+      revoked_at: number | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      scopeKind: r.scope_kind,
+      ...(r.task_id ? { taskId: r.task_id } : {}),
+      allowedOperations: JSON.parse(r.allowed_operations_json) as OperationId[],
+      isolationBoundary: r.isolation_boundary,
+      createdAt: r.created_at,
+      ...(r.expires_at !== null ? { expiresAt: r.expires_at } : {}),
+      ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
+    }));
+  }
+
+  findOperationGrantByToken(rawToken: string): (AgentOperationGrantView & { status: 'active' | 'revoked' | 'expired' }) | undefined {
+    if (!rawToken) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT id, label, scope_kind, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at
+         FROM operation_grants WHERE token_hash = ?`,
+      )
+      .get(hashSecret(rawToken)) as
+      | {
+          id: string;
+          label: string;
+          scope_kind: OperationScopeKind;
+          task_id: string | null;
+          allowed_operations_json: string;
+          isolation_boundary: IsolationBoundary;
+          created_at: number;
+          expires_at: number | null;
+          revoked_at: number | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    const status: 'active' | 'revoked' | 'expired' =
+      row.revoked_at !== null
+        ? 'revoked'
+        : row.expires_at !== null && row.expires_at <= Date.now()
+          ? 'expired'
+          : 'active';
+    return {
+      id: row.id,
+      label: row.label,
+      scopeKind: row.scope_kind,
+      ...(row.task_id ? { taskId: row.task_id } : {}),
+      allowedOperations: JSON.parse(row.allowed_operations_json) as OperationId[],
+      isolationBoundary: row.isolation_boundary,
+      createdAt: row.created_at,
+      ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
+      ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
+      status,
+    };
+  }
+
+  revokeOperationGrant(grantId: string): boolean {
+    const res = this.db
+      .prepare('UPDATE operation_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(Date.now(), grantId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  createOperationApproval(input: {
+    operationId: OperationId;
+    requesterKind: CallerKind;
+    requesterId: string;
+    requesterName: string;
+    scopeKind: OperationScopeKind;
+    targetId?: string;
+    paramsFingerprint: string;
+    paramsSummary?: Record<string, unknown>;
+  }): OperationApprovalTicket {
+    const ticket: OperationApprovalTicket = {
+      id: `opapr-${randomUUID().slice(0, 10)}`,
+      operationId: input.operationId,
+      requesterKind: input.requesterKind,
+      requesterId: input.requesterId,
+      requesterName: input.requesterName,
+      scopeKind: input.scopeKind,
+      ...(input.targetId ? { targetId: input.targetId } : {}),
+      paramsFingerprint: input.paramsFingerprint,
+      ...(input.paramsSummary ? { paramsSummary: input.paramsSummary } : {}),
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO operation_approvals
+         (id, operation_id, requester_kind, requester_id, requester_name, scope_kind, target_id, params_fingerprint, params_summary_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ticket.id,
+        ticket.operationId,
+        ticket.requesterKind,
+        ticket.requesterId,
+        ticket.requesterName,
+        ticket.scopeKind,
+        ticket.targetId ?? null,
+        ticket.paramsFingerprint,
+        ticket.paramsSummary ? JSON.stringify(ticket.paramsSummary) : null,
+        ticket.status,
+        ticket.createdAt,
+      );
+    return ticket;
+  }
+
+  private mapApprovalRow(row: {
+    id: string;
+    operation_id: OperationId;
+    requester_kind: CallerKind;
+    requester_id: string;
+    requester_name: string;
+    scope_kind: OperationScopeKind;
+    target_id: string | null;
+    params_fingerprint: string;
+    params_summary_json: string | null;
+    status: OperationApprovalStatus;
+    created_at: number;
+    resolved_at: number | null;
+    resolved_by: string | null;
+    note: string | null;
+  }): OperationApprovalTicket {
+    return {
+      id: row.id,
+      operationId: row.operation_id,
+      requesterKind: row.requester_kind,
+      requesterId: row.requester_id,
+      requesterName: row.requester_name,
+      scopeKind: row.scope_kind,
+      ...(row.target_id ? { targetId: row.target_id } : {}),
+      paramsFingerprint: row.params_fingerprint,
+      ...(row.params_summary_json
+        ? { paramsSummary: JSON.parse(row.params_summary_json) as Record<string, unknown> }
+        : {}),
+      status: row.status,
+      createdAt: row.created_at,
+      ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
+      ...(row.resolved_by ? { resolvedBy: row.resolved_by } : {}),
+      ...(row.note ? { note: row.note } : {}),
+    };
+  }
+
+  getOperationApproval(approvalId: string): OperationApprovalTicket | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM operation_approvals WHERE id = ?')
+      .get(approvalId) as Parameters<QuestStore['mapApprovalRow']>[0] | undefined;
+    return row ? this.mapApprovalRow(row) : undefined;
+  }
+
+  findPendingApprovalByFingerprint(
+    requesterId: string,
+    operationId: OperationId,
+    paramsFingerprint: string,
+  ): OperationApprovalTicket | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM operation_approvals
+         WHERE requester_id = ? AND operation_id = ? AND params_fingerprint = ? AND status = 'pending'
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(requesterId, operationId, paramsFingerprint) as
+      | Parameters<QuestStore['mapApprovalRow']>[0]
+      | undefined;
+    return row ? this.mapApprovalRow(row) : undefined;
+  }
+
+  listOperationApprovals(status?: OperationApprovalStatus): OperationApprovalTicket[] {
+    const rows = (
+      status
+        ? this.db
+            .prepare('SELECT * FROM operation_approvals WHERE status = ? ORDER BY created_at DESC')
+            .all(status)
+        : this.db.prepare('SELECT * FROM operation_approvals ORDER BY created_at DESC').all()
+    ) as Array<Parameters<QuestStore['mapApprovalRow']>[0]>;
+    return rows.map((r) => this.mapApprovalRow(r));
+  }
+
+  resolveOperationApproval(
+    approvalId: string,
+    approved: boolean,
+    resolvedBy: string,
+    note?: string,
+  ): OperationApprovalTicket | null {
+    const nextStatus: OperationApprovalStatus = approved ? 'approved' : 'rejected';
+    const resolvedAt = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = ?, resolved_at = ?, resolved_by = ?, note = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(nextStatus, resolvedAt, resolvedBy, note ?? null, approvalId);
+    if (!Number(res.changes ?? 0)) return null;
+    return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  consumeOperationApproval(approvalId: string): OperationApprovalTicket | null {
+    const res = this.db
+      .prepare("UPDATE operation_approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'")
+      .run(approvalId);
+    if (!Number(res.changes ?? 0)) return null;
+    return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  appendOperationAudit(record: OperationAuditRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO operation_audit_log
+         (id, ts, operation_id, actor_kind, actor_id, entry, scope_kind, target_id, decision, outcome, reason_code, approval_id, idempotency_key, params_summary_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.ts,
+        record.operationId,
+        record.actorKind,
+        record.actorId,
+        record.entry,
+        record.scopeKind,
+        record.targetId ?? null,
+        record.decision,
+        record.outcome,
+        record.reasonCode ?? null,
+        record.approvalId ?? null,
+        record.idempotencyKey ?? null,
+        record.paramsSummary ? JSON.stringify(record.paramsSummary) : null,
+      );
+  }
+
+  listOperationAudit(opts?: {
+    operationId?: string;
+    targetId?: string;
+    limit?: number;
+  }): OperationAuditRecord[] {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    if (opts?.operationId) {
+      clauses.push('operation_id = ?');
+      args.push(opts.operationId);
+    }
+    if (opts?.targetId) {
+      clauses.push('target_id = ?');
+      args.push(opts.targetId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, Math.trunc(opts?.limit ?? 50)));
+    args.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM operation_audit_log ${where} ORDER BY ts DESC LIMIT ?`)
+      .all(...args) as Array<{
+      id: string;
+      ts: number;
+      operation_id: OperationId;
+      actor_kind: CallerKind;
+      actor_id: string;
+      entry: OperationAuditRecord['entry'];
+      scope_kind: OperationScopeKind;
+      target_id: string | null;
+      decision: OperationAuditRecord['decision'];
+      outcome: OperationAuditRecord['outcome'];
+      reason_code: string | null;
+      approval_id: string | null;
+      idempotency_key: string | null;
+      params_summary_json: string | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      ts: r.ts,
+      operationId: r.operation_id,
+      actorKind: r.actor_kind,
+      actorId: r.actor_id,
+      entry: r.entry,
+      scopeKind: r.scope_kind,
+      ...(r.target_id ? { targetId: r.target_id } : {}),
+      decision: r.decision,
+      outcome: r.outcome,
+      ...(r.reason_code ? { reasonCode: r.reason_code } : {}),
+      ...(r.approval_id ? { approvalId: r.approval_id } : {}),
+      ...(r.idempotency_key ? { idempotencyKey: r.idempotency_key } : {}),
+      ...(r.params_summary_json
+        ? { paramsSummary: JSON.parse(r.params_summary_json) as Record<string, unknown> }
+        : {}),
+    }));
   }
 
   getCurrentSeq(): number {

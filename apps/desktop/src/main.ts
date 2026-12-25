@@ -1,0 +1,461 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  shell,
+  Tray,
+  type IpcMainInvokeEvent,
+} from 'electron';
+import { resolveDesktopConfig, type DesktopConfig } from './config.js';
+import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
+import { DesktopLifecycleController } from './lifecycle.js';
+import {
+  buildInitialWindowUrl,
+  isAllowedDesktopNavigation,
+  isSafeExternalUrl,
+} from './navigation-guard.js';
+import { startUiBridgeServer, type RunningUiBridgeServer } from './ui-bridge-server.js';
+
+const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PRELOAD_PATH = path.join(CURRENT_DIR, 'preload.cjs');
+
+// 16x16 minimal Quest tray icon (PNG data URL, avoids external binary asset dependencies).
+const TRAY_ICON_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAWElEQVR42mNgGGjACOQ/gPgjEJuR0A5GIGbEpxcZ/EdmM+LT/5+BjQ2f/v9MbGz49P9nYGP7j8wmoR3MwMzMzPD///9BbxmQ7Y1vACjN8J+NjQ2v/iEHAMu2EwJ59jX5AAAAAElFTkSuQmCC';
+
+const config: DesktopConfig = resolveDesktopConfig({
+  isPackaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+});
+
+// Isolate userData BEFORE requesting the single-instance lock so dev instances
+// and the stable installation each own an independent lock and storage directory (ADR 0008).
+fs.mkdirSync(config.userDataDir, { recursive: true });
+app.setPath('userData', config.userDataDir);
+
+if (config.headless) {
+  app.disableHardwareAcceleration();
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let daemonManager: DaemonManager | null = null;
+let uiBridge: RunningUiBridgeServer | null = null;
+let lifecycle: DesktopLifecycleController | null = null;
+let shuttingDown = false;
+
+function isTrustedSender(event: IpcMainInvokeEvent): boolean {
+  if (!uiBridge) return false;
+  const senderUrl = event.senderFrame?.url ?? '';
+  return isAllowedDesktopNavigation(senderUrl, uiBridge.baseUrl);
+}
+
+function registerNarrowIpcHandlers(): void {
+  ipcMain.handle('quest:runtime-info', (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return {
+      mode: config.mode,
+      profile: config.profile,
+      platform: config.platform,
+    };
+  });
+
+  ipcMain.handle(
+    'quest:select-directory',
+    async (event, rawOptions?: { title?: unknown; defaultPath?: unknown }) => {
+      if (!isTrustedSender(event)) {
+        throw new Error('Untrusted IPC sender');
+      }
+      const title =
+        typeof rawOptions?.title === 'string' && rawOptions.title.trim()
+          ? rawOptions.title.trim().slice(0, 120)
+          : '选择项目目录';
+      const defaultPath =
+        typeof rawOptions?.defaultPath === 'string' && rawOptions.defaultPath.trim()
+          ? rawOptions.defaultPath.trim().slice(0, 1024)
+          : undefined;
+
+      const owner = BrowserWindow.fromWebContents(event.sender) ?? mainWindow ?? undefined;
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title,
+        defaultPath,
+        properties: ['openDirectory', 'createDirectory'],
+      };
+      const result = owner
+        ? await dialog.showOpenDialog(owner, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts);
+      if (result.canceled || result.filePaths.length === 0) {
+        return null;
+      }
+      return result.filePaths[0];
+    },
+  );
+}
+
+function buildQuitPromptDetail(report: ActiveTasksReport): string {
+  if (report.checkFailed) {
+    return '当前无法确认后台是否有正在执行的 Agent 任务。确认退出将停止本桌面端托管的 Quest 服务。';
+  }
+  const preview = report.activeTaskTitles.slice(0, 5).map((t) => `• ${t}`).join('\n');
+  const extra =
+    report.activeTaskTitles.length > 5
+      ? `\n… 以及另外 ${report.activeTaskTitles.length - 5} 个任务`
+      : '';
+  return `当前有 ${report.activeCount} 个任务正在后台执行：\n${preview}${extra}\n\n确认退出将停止本桌面端托管的 Quest 服务并中断执行中的回合。`;
+}
+
+async function confirmQuitDialog(report: ActiveTasksReport): Promise<boolean> {
+  const options: Electron.MessageBoxOptions = {
+    type: 'warning',
+    title: '确认退出 Quest',
+    message: report.checkFailed
+      ? '无法确认后台任务状态，是否仍要退出 Quest？'
+      : `仍有 ${report.activeCount} 个任务正在运行，是否退出 Quest？`,
+    detail: buildQuitPromptDetail(report),
+    buttons: ['取消（保持后台运行）', '确认退出'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  const result = owner
+    ? await dialog.showMessageBox(owner, options)
+    : await dialog.showMessageBox(options);
+  return result.response === 1;
+}
+
+function ensureMainWindow(): BrowserWindow {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    return mainWindow;
+  }
+  if (!uiBridge || !daemonManager) {
+    throw new Error('Desktop services are not initialized');
+  }
+
+  const win = new BrowserWindow({
+    width: 1320,
+    height: 860,
+    minWidth: 960,
+    minHeight: 640,
+    show: !config.headless,
+    title: config.mode === 'dev' ? `Quest (Dev · ${config.profile})` : 'Quest',
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      navigateOnDragDrop: false,
+    },
+  });
+
+  const allowedOrigin = uiBridge.baseUrl;
+
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedDesktopNavigation(targetUrl, allowedOrigin)) {
+      event.preventDefault();
+      if (isSafeExternalUrl(targetUrl)) {
+        void shell.openExternal(targetUrl);
+      }
+    }
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.on('close', (event) => {
+    const decision = lifecycle?.handleWindowClose();
+    if (decision?.preventDefault) {
+      event.preventDefault();
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
+
+  const initialUrl = buildInitialWindowUrl(uiBridge.baseUrl, daemonManager.getSessionToken());
+  void win.loadURL(initialUrl);
+
+  mainWindow = win;
+  return win;
+}
+
+function showAndFocusMainWindow(): void {
+  const win = ensureMainWindow();
+  if (win.isMinimized()) {
+    win.restore();
+  }
+  win.show();
+  win.focus();
+}
+
+function setupTrayAndMenus(): void {
+  const menuTemplate: Electron.MenuItemConstructorOptions[] = [
+    ...(process.platform === 'darwin'
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              {
+                label: '打开 Quest',
+                click: () => lifecycle?.handleActivateOrSecondInstance(),
+              },
+              { type: 'separator' as const },
+              {
+                label: '退出 Quest',
+                accelerator: 'CommandOrControl+Q',
+                click: () => {
+                  void lifecycle?.requestQuit();
+                },
+              },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: '文件',
+      submenu: [
+        {
+          label: '打开主窗口',
+          click: () => lifecycle?.handleActivateOrSecondInstance(),
+        },
+        {
+          label: '隐藏到后台',
+          accelerator: 'CommandOrControl+W',
+          click: () => mainWindow?.hide(),
+        },
+        { type: 'separator' },
+        {
+          label: '退出 Quest',
+          accelerator: 'CommandOrControl+Q',
+          click: () => {
+            void lifecycle?.requestQuit();
+          },
+        },
+      ],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: '视图',
+      submenu: [
+        { role: 'reload' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        ...(config.mode === 'dev' ? [{ role: 'toggleDevTools' as const }] : []),
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate));
+
+  if (config.headless) {
+    return;
+  }
+
+  try {
+    const icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
+    tray = new Tray(icon);
+    tray.setToolTip(config.mode === 'dev' ? `Quest Dev (${config.profile})` : 'Quest');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: '打开 Quest',
+          click: () => lifecycle?.handleActivateOrSecondInstance(),
+        },
+        { type: 'separator' },
+        {
+          label: '退出 Quest',
+          click: () => {
+            void lifecycle?.requestQuit();
+          },
+        },
+      ]),
+    );
+    tray.on('click', () => {
+      lifecycle?.handleActivateOrSecondInstance();
+    });
+  } catch {
+    // Tray may be unavailable in minimal Linux desktop environments; window menu remains functional.
+    tray = null;
+  }
+}
+
+async function shutdownAll(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
+  if (uiBridge) {
+    await uiBridge.close().catch(() => {});
+    uiBridge = null;
+  }
+  if (daemonManager) {
+    await daemonManager.stop().catch(() => {});
+    daemonManager = null;
+  }
+}
+
+async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
+  const smokeFile = process.env.QUEST_DESKTOP_SMOKE_FILE?.trim();
+  if (!smokeFile) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Smoke check timed out waiting for page load')), 15000);
+    const finish = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (!win.webContents.isLoading()) {
+      finish();
+    } else {
+      win.webContents.once('did-finish-load', finish);
+    }
+  });
+
+  // Wait briefly for React to hydrate, consume #token, and fetch initial snapshot from the standalone daemon.
+  const deadline = Date.now() + 12000;
+  let report: Record<string, unknown> = {};
+  while (Date.now() < deadline) {
+    report = (await win.webContents.executeJavaScript(`(() => {
+      const text = document.body ? document.body.innerText : '';
+      return {
+        title: document.title,
+        origin: window.location.origin,
+        hashCleared: window.location.hash === '',
+        hasRequire: typeof window.require !== 'undefined',
+        hasProcess: typeof window.process !== 'undefined',
+        hasDesktopBridge: Boolean(window.questDesktop && window.questDesktop.isDesktop === true),
+        bridgePlatform: window.questDesktop ? window.questDesktop.platform : null,
+        hasPairingPrompt: text.includes('连接本地 Quest Daemon'),
+        bodyLength: text.length,
+        hasQuestUi: text.includes('新建任务') || text.includes('Quest'),
+      };
+    })()`)) as Record<string, unknown>;
+    if (report.hasQuestUi && !report.hasPairingPrompt && report.hashCleared) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  const finalPayload = {
+    mode: config.mode,
+    profile: config.profile,
+    daemonManaged: daemonManager?.isManaged() ?? false,
+    daemonConnected: Boolean(daemonManager?.getBaseUrl()),
+    dbIsolated: path.resolve(config.dbPath) !== path.resolve(path.join(app.getPath('home'), '.quest', 'quest.sqlite')),
+    renderer: report,
+  };
+  fs.mkdirSync(path.dirname(smokeFile), { recursive: true });
+  fs.writeFileSync(smokeFile, JSON.stringify(finalPayload, null, 2), 'utf8');
+
+  await shutdownAll();
+  app.exit(0);
+}
+
+if (gotSingleInstanceLock) {
+  app.on('second-instance', () => {
+    lifecycle?.handleActivateOrSecondInstance();
+  });
+
+  app.on('activate', () => {
+    lifecycle?.handleActivateOrSecondInstance();
+  });
+
+  app.on('window-all-closed', () => {
+    // Keep app running in background while daemon/tasks remain active (ADR 0008).
+    // Explicit quit goes through `before-quit` -> `lifecycle.requestQuit()`.
+  });
+
+  app.on('before-quit', (event) => {
+    if (!lifecycle || lifecycle.getIsQuitting()) {
+      return;
+    }
+    event.preventDefault();
+    void lifecycle.requestQuit();
+  });
+
+  const handleSignalShutdown = () => {
+    void shutdownAll().finally(() => {
+      app.exit(0);
+    });
+  };
+  process.on('SIGINT', handleSignalShutdown);
+  process.on('SIGTERM', handleSignalShutdown);
+
+  void app
+    .whenReady()
+    .then(async () => {
+      registerNarrowIpcHandlers();
+
+      daemonManager = new DaemonManager({ config });
+      const started = await daemonManager.start();
+
+      uiBridge = await startUiBridgeServer({
+        daemonBaseUrl: started.baseUrl,
+        webDistDir: config.webDistDir,
+        webDevUrl: config.webDevUrl,
+      });
+
+      lifecycle = new DesktopLifecycleController({
+        showWindow: () => showAndFocusMainWindow(),
+        hideWindow: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.hide();
+          }
+        },
+        checkActiveTasks: () => daemonManager!.checkActiveTasks(),
+        confirmQuitWithActiveTasks: (report) => confirmQuitDialog(report),
+        shutdown: () => shutdownAll(),
+        exitApp: () => app.exit(0),
+      });
+
+      setupTrayAndMenus();
+      const win = ensureMainWindow();
+      await runOptionalSmokeCheck(win);
+    })
+    .catch(async (err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!config.headless) {
+        dialog.showErrorBox('Quest 启动失败', message);
+      } else {
+        console.error(`[quest-desktop] startup failed: ${message}`);
+      }
+      await shutdownAll();
+      app.exit(1);
+    });
+}

@@ -27,7 +27,7 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 | M3.5.3 | [项目](specs/projects.md)支持本地绑定、克隆与任务归属，验证 GUI 和 Agent 调用 |
 | M3.5.4 | 提供 Quest CLI 与 Skill，逐步覆盖任务、工作树和进度管理，保留 MCP |
 | M3.5.5 | [审批与凭据请求](specs/operation-approval.md)统一呈现，验证重启和跨端处理 |
-| M3.6 | [个人助理](specs/personal-assistant.md)支持默认对话、专题、委派和侧栏待处理事项 |
+| M3.6 | 先按 [ADR 0006](adr/0006-agent-profile.md) 完成助理所需的身份迁移并验证历史归属，再让[个人助理](specs/personal-assistant.md)支持默认对话、专题、委派和侧栏待处理事项 |
 | M3.4 | 根据实际使用完善执行管理、并行隔离和异常处理 |
 
 在审批或隔离条件就绪前，拒绝需要这些保护的操作。M3.5.4 起先用 Herdr 中的 Agent 试用已开放的能力，保留人工接管路径。

@@ -1,0 +1,435 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DesktopConfig } from './config.js';
+import { buildSafeDaemonEnv, redactSensitiveText, terminateProcessTree } from './process-utils.js';
+
+export interface ActiveTasksReport {
+  activeCount: number;
+  activeTaskTitles: string[];
+  checkFailed: boolean;
+  error?: string;
+}
+
+export interface DaemonStartResult {
+  baseUrl: string;
+  managed: boolean;
+  sessionToken?: string;
+  sessionId?: string;
+}
+
+export interface DaemonManagerOptions {
+  config: DesktopConfig;
+  fetchImpl?: typeof fetch;
+  startupTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface SnapshotLike {
+  tasks?: Array<{ id?: string; title?: string }>;
+  sessions?: Array<{ taskId?: string; status?: string; activeTurnId?: string }>;
+  messagesByTask?: Record<
+    string,
+    Array<{
+      deliveries?: Array<{ status?: string }>;
+    }>
+  >;
+}
+
+const LISTENING_REGEX = /\[quest-daemon\]\s+listening on\s+(https?:\/\/[^\s]+)/;
+const BOOTSTRAP_CODE_REGEX = /\[quest-daemon\]\s+one-time bootstrap code:\s+(qboot_[a-zA-Z0-9_-]+)/;
+
+export function extractActiveTasksFromSnapshot(snapshot: SnapshotLike): {
+  activeCount: number;
+  activeTaskTitles: string[];
+} {
+  const titleById = new Map<string, string>();
+  for (const task of snapshot.tasks ?? []) {
+    if (typeof task.id === 'string') {
+      titleById.set(task.id, typeof task.title === 'string' && task.title.trim() ? task.title.trim() : task.id);
+    }
+  }
+
+  const activeTaskIds = new Set<string>();
+  for (const session of snapshot.sessions ?? []) {
+    const isWorking = session.status === 'working' || Boolean(session.activeTurnId);
+    if (isWorking && typeof session.taskId === 'string') {
+      activeTaskIds.add(session.taskId);
+    }
+  }
+
+  for (const [taskId, messages] of Object.entries(snapshot.messagesByTask ?? {})) {
+    for (const message of messages ?? []) {
+      for (const delivery of message.deliveries ?? []) {
+        if (delivery.status === 'delivering' || delivery.status === 'queued') {
+          activeTaskIds.add(taskId);
+        }
+      }
+    }
+  }
+
+  const activeTaskTitles = [...activeTaskIds].map((id) => titleById.get(id) ?? id);
+  return {
+    activeCount: activeTaskIds.size,
+    activeTaskTitles,
+  };
+}
+
+export function resolveStandaloneNodeCommand(
+  config: DesktopConfig,
+  execPath: string = process.execPath,
+  isElectronRuntime: boolean = Boolean((process.versions as Record<string, string | undefined>).electron),
+): { command: string; useElectronAsNode: boolean } {
+  if (config.nodeBinary) {
+    return { command: config.nodeBinary, useElectronAsNode: false };
+  }
+  const base = path.basename(execPath).toLowerCase();
+  if (!isElectronRuntime && (base === 'node' || base === 'node.exe')) {
+    return { command: execPath, useElectronAsNode: false };
+  }
+  return { command: 'node', useElectronAsNode: false };
+}
+
+export class DaemonManager {
+  private readonly config: DesktopConfig;
+  private readonly fetchImpl: typeof fetch;
+  private readonly startupTimeoutMs: number;
+  private readonly baseEnv: NodeJS.ProcessEnv;
+
+  private child: ChildProcess | null = null;
+  private detached = false;
+  private managed = false;
+  private baseUrl: string | null = null;
+  private sessionToken: string | undefined;
+  private sessionId: string | undefined;
+  private readonly recentLogs: string[] = [];
+  private stopPromise: Promise<void> | null = null;
+
+  constructor(opts: DaemonManagerOptions) {
+    this.config = opts.config;
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.startupTimeoutMs = opts.startupTimeoutMs ?? 15000;
+    this.baseEnv = opts.env ?? process.env;
+  }
+
+  getBaseUrl(): string | null {
+    return this.baseUrl;
+  }
+
+  isManaged(): boolean {
+    return this.managed;
+  }
+
+  getSessionToken(): string | undefined {
+    return this.sessionToken;
+  }
+
+  getRecentLogs(): string[] {
+    return [...this.recentLogs];
+  }
+
+  private pushLog(line: string): void {
+    const redacted = redactSensitiveText(line.trimEnd());
+    if (!redacted) return;
+    this.recentLogs.push(redacted);
+    if (this.recentLogs.length > 100) {
+      this.recentLogs.shift();
+    }
+  }
+
+  private async isHealthy(baseUrl: string, timeoutMs = 1500): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref();
+    try {
+      const res = await this.fetchImpl(`${baseUrl}/api/health`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!res.ok) return false;
+      const body = (await res.json()) as { ok?: unknown };
+      return body.ok === true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async waitForHealth(baseUrl: string, deadlineMs: number): Promise<void> {
+    while (Date.now() < deadlineMs) {
+      if (await this.isHealthy(baseUrl, 1000)) {
+        return;
+      }
+      if (this.child && (this.child.exitCode !== null || this.child.signalCode !== null)) {
+        throw new Error(
+          `Quest Daemon exited before becoming healthy (code=${this.child.exitCode}, signal=${this.child.signalCode}). Logs:\n${this.recentLogs.slice(-15).join('\n')}`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`Timed out waiting for Quest Daemon health at ${baseUrl}`);
+  }
+
+  private async exchangeBootstrapCode(
+    baseUrl: string,
+    code: string,
+  ): Promise<{ sessionId: string; token: string }> {
+    const res = await this.fetchImpl(`${baseUrl}/api/local-bootstrap/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code,
+        label: `desktop-${this.config.profile}`,
+      }),
+    });
+    if (!res.ok) {
+      const text = redactSensitiveText(await res.text().catch(() => ''));
+      throw new Error(`Desktop bootstrap exchange failed (${res.status}): ${text}`);
+    }
+    const payload = (await res.json()) as { sessionId?: string; token?: string };
+    if (!payload.token || !payload.sessionId) {
+      throw new Error('Desktop bootstrap exchange returned an invalid payload');
+    }
+    return { sessionId: payload.sessionId, token: payload.token };
+  }
+
+  private spawnDaemonProcess(command: string, useElectronAsNode: boolean): ChildProcess {
+    const env = buildSafeDaemonEnv(this.baseEnv, {
+      host: this.config.daemonHost,
+      port: this.config.daemonPort,
+      dbPath: this.config.dbPath,
+      credentialsPath: this.config.credentialsPath,
+      electronRunAsNode: useElectronAsNode,
+    });
+
+    this.detached = this.config.platform !== 'win32';
+    return spawn(command, [this.config.daemonEntryPath], {
+      cwd: this.config.repoRoot,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: this.detached,
+      windowsHide: true,
+    });
+  }
+
+  async start(): Promise<DaemonStartResult> {
+    const deadlineMs = Date.now() + this.startupTimeoutMs;
+
+    // 1. Explicit external daemon URL: attach without spawning or bypassing pairing.
+    if (this.config.externalDaemonUrl) {
+      await this.waitForHealth(this.config.externalDaemonUrl, deadlineMs);
+      this.baseUrl = this.config.externalDaemonUrl;
+      this.managed = false;
+      this.sessionToken = undefined;
+      this.sessionId = undefined;
+      return { baseUrl: this.baseUrl, managed: false };
+    }
+
+    // 2. Stable mode: if a healthy daemon is already running on the configured port, attach to it
+    //    instead of fighting over the same SQLite database (ADR 0008).
+    if (this.config.mode === 'stable' && this.config.daemonPort > 0) {
+      const candidateUrl = `http://${this.config.daemonHost}:${this.config.daemonPort}`;
+      if (await this.isHealthy(candidateUrl, 800)) {
+        this.baseUrl = candidateUrl;
+        this.managed = false;
+        this.sessionToken = undefined;
+        this.sessionId = undefined;
+        return { baseUrl: candidateUrl, managed: false };
+      }
+    }
+
+    // 3. Spawn standalone Node.js daemon process.
+    if (!fs.existsSync(this.config.daemonEntryPath)) {
+      throw new Error(
+        `Quest Daemon entry not found at "${this.config.daemonEntryPath}". Run "npm run build" first.`,
+      );
+    }
+    fs.mkdirSync(path.dirname(this.config.dbPath), { recursive: true });
+
+    const { command, useElectronAsNode } = resolveStandaloneNodeCommand(this.config);
+    let child = this.spawnDaemonProcess(command, useElectronAsNode);
+    this.child = child;
+    this.managed = true;
+
+    const startupState: {
+      baseUrl: string | null;
+      bootstrapCode: string | null;
+      spawnError: Error | null;
+    } = {
+      baseUrl: null,
+      bootstrapCode: null,
+      spawnError: null,
+    };
+
+    const attachOutputParsers = (proc: ChildProcess) => {
+      let stdoutBuf = '';
+      let stderrBuf = '';
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          const listenMatch = LISTENING_REGEX.exec(line);
+          if (listenMatch?.[1]) {
+            startupState.baseUrl = listenMatch[1].replace(/\/+$/, '');
+          }
+          const bootMatch = BOOTSTRAP_CODE_REGEX.exec(line);
+          if (bootMatch?.[1]) {
+            startupState.bootstrapCode = bootMatch[1];
+          }
+          this.pushLog(line);
+        }
+      });
+
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        stderrBuf += chunk.toString('utf8');
+        const lines = stderrBuf.split(/\r?\n/);
+        stderrBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          this.pushLog(line);
+        }
+      });
+
+      proc.on('error', (err) => {
+        startupState.spawnError = err;
+      });
+    };
+
+    attachOutputParsers(child);
+
+    // Wait for spawn or fallback to ELECTRON_RUN_AS_NODE if system `node` is missing.
+    while (Date.now() < deadlineMs) {
+      if (startupState.spawnError) {
+        const err = startupState.spawnError;
+        const errCode = (err as NodeJS.ErrnoException).code;
+        if (errCode === 'ENOENT' && command === 'node' && !useElectronAsNode) {
+          startupState.spawnError = null;
+          child = this.spawnDaemonProcess(process.execPath, true);
+          this.child = child;
+          attachOutputParsers(child);
+          continue;
+        }
+        throw new Error(`Failed to spawn Quest Daemon: ${err.message}`);
+      }
+
+      if (startupState.baseUrl && startupState.bootstrapCode) {
+        break;
+      }
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(
+          `Quest Daemon exited during startup (code=${child.exitCode}, signal=${child.signalCode}). Logs:\n${this.recentLogs.slice(-15).join('\n')}`,
+        );
+      }
+
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    if (!startupState.baseUrl || !startupState.bootstrapCode) {
+      await this.stop();
+      throw new Error(
+        `Timed out waiting for Quest Daemon startup handshake. Logs:\n${this.recentLogs.slice(-15).join('\n')}`,
+      );
+    }
+
+    const discoveredBaseUrl = startupState.baseUrl;
+    const discoveredBootstrapCode = startupState.bootstrapCode;
+    // Drop one-time bootstrap code from state immediately.
+    startupState.bootstrapCode = null;
+
+    try {
+      await this.waitForHealth(discoveredBaseUrl, deadlineMs);
+      const exchanged = await this.exchangeBootstrapCode(discoveredBaseUrl, discoveredBootstrapCode);
+
+      this.baseUrl = discoveredBaseUrl;
+      this.sessionToken = exchanged.token;
+      this.sessionId = exchanged.sessionId;
+
+      return {
+        baseUrl: discoveredBaseUrl,
+        managed: true,
+        sessionToken: exchanged.token,
+        sessionId: exchanged.sessionId,
+      };
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+  }
+
+  async checkActiveTasks(): Promise<ActiveTasksReport> {
+    // Unmanaged external daemon is not killed when desktop quits.
+    if (!this.managed) {
+      return { activeCount: 0, activeTaskTitles: [], checkFailed: false };
+    }
+    if (!this.baseUrl || !this.sessionToken) {
+      return {
+        activeCount: 0,
+        activeTaskTitles: [],
+        checkFailed: true,
+        error: 'No active desktop session available to inspect running tasks',
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    timer.unref();
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/api/snapshot`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${this.sessionToken}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return {
+          activeCount: 0,
+          activeTaskTitles: [],
+          checkFailed: true,
+          error: `Snapshot check failed with HTTP ${res.status}`,
+        };
+      }
+      const snapshot = (await res.json()) as SnapshotLike;
+      const summary = extractActiveTasksFromSnapshot(snapshot);
+      return {
+        activeCount: summary.activeCount,
+        activeTaskTitles: summary.activeTaskTitles,
+        checkFailed: false,
+      };
+    } catch (err) {
+      return {
+        activeCount: 0,
+        activeTaskTitles: [],
+        checkFailed: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = (async () => {
+      const proc = this.child;
+      this.child = null;
+      this.sessionToken = undefined;
+      this.sessionId = undefined;
+      if (this.managed && proc) {
+        await terminateProcessTree(proc, {
+          platform: this.config.platform,
+          detached: this.detached,
+        });
+      }
+      this.managed = false;
+    })();
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
+  }
+}

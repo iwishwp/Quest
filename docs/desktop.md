@@ -1,0 +1,51 @@
+# Quest 桌面端（M3.5.2 Electron 外壳）
+
+Quest 桌面端采用 Electron 外壳复用现有 Web UI（`apps/web`）并托管独立的 Node.js Daemon（`apps/daemon`），遵守 [ADR 0008](adr/0008-desktop.md)、[ADR 0007](adr/0007-quest-operations.md) 与 [ADR 0004](adr/0004-remote-relay-ready-protocol.md)。Web 端与原有界面保持不变。
+
+## 核心架构与安全边界
+
+- **复用现有 Web UI**：主进程启动仅监听 `127.0.0.1` 的本地 UI 网关（`src/ui-bridge-server.ts`），直接提供 `apps/web/dist` 静态产物（或按需代理到 Vite 开发服务），并将 `/api/*` 与 `/ws` 透明反向代理到独立的 Quest Daemon。
+- **独立 Node Daemon 启动与配对**：`src/daemon-manager.ts` 启动独立的 Node.js Daemon 进程，仅在内存中捕获一次性引导码 `qboot_*`，通过 `POST /api/local-bootstrap/exchange` 换取可撤销人类会话 `qhs_*`。不放宽配对鉴权，日志与错误输出自动脱敏。
+- **渲染进程最小权限**：`BrowserWindow` 强制 `nodeIntegration: false`、`contextIsolation: true`、`sandbox: true`、`webSecurity: true`；`src/preload.cts` 仅暴露 `window.questDesktop` 窄接口（运行时只读信息与受控目录选择 `selectDirectory`），不提供任意文件读写、命令执行或凭据访问；导航锁定到本地 UI 网关同源，外部链接仅允许 `http:`/`https:` 交由系统浏览器打开。
+
+## 生命周期与实例隔离
+
+- **单实例**：在调用 `app.requestSingleInstanceLock()` 前先按运行模式设置独立的 `userData` 目录。重复启动同一实例时自动聚焦已有窗口，避免并发操作同一 SQLite 数据库。
+- **关闭窗口后台继续**：关闭主窗口默认隐藏到后台，Daemon 与会话继续运行；可通过托盘、应用菜单、macOS Dock 或再次启动恢复窗口。
+- **退出提醒与取消**：明确退出时主进程查询托管 Daemon 中的活跃会话与排队投递；存在运行中任务（或状态无法确认）时弹窗提醒，默认选项为「取消（保持后台运行）」。确认退出后按平台回收 Daemon 进程树。
+- **开发实例隔离**：开发模式（`npm run dev:desktop` 或 `QUEST_DESKTOP_MODE=dev`）通过跨平台启动器 `apps/desktop/scripts/dev.mjs` 启动，按工作树路径哈希生成独立 `profile`，使用独立的 `userData`、单实例锁、SQLite 数据库、独立凭据文件（经 `QUEST_CREDENTIALS_PATH` 传入 Daemon）和动态空闲端口（`0`），并拒绝指向稳定版默认数据库或凭据路径；重启开发实例不会打断稳定版任务。
+
+## 常用命令
+
+需先在仓库根目录构建依赖与前端/Daemon 产物：
+
+```text
+npm run build
+npm run dev:desktop     # 启动隔离的开发实例
+npm run start:desktop   # 启动桌面端
+npm run test:desktop    # 运行桌面端单元与集成测试（仅用临时 HOME/DB/端口）
+```
+
+常用环境变量：
+
+- `QUEST_DESKTOP_MODE=dev|stable`：指定开发或稳定模式（未打包默认 `dev`）。
+- `QUEST_DESKTOP_PROFILE=<name>`：自定义开发实例标识。
+- `QUEST_DESKTOP_USER_DATA_DIR` / `QUEST_DESKTOP_DATA_DIR` / `QUEST_DB_PATH` / `QUEST_CREDENTIALS_PATH`：覆盖数据、数据库与凭据路径（开发模式拒绝指向稳定版默认路径）。
+- `QUEST_PORT`：覆盖 Daemon 端口（稳定版默认 `4317`，开发实例默认 `0` 动态分配）。
+- `QUEST_DESKTOP_DAEMON_URL`：连接外部已有 Daemon（不托管子进程，也不绕过 UI 配对流程）。
+- `QUEST_DESKTOP_WEB_URL`：开发时将前端静态请求代理到指定 Vite 地址。
+- `QUEST_NODE_BIN`：指定独立 Node.js 可执行文件路径。
+
+## 三平台支持与当前验证状态
+
+- **路径策略**：Linux 使用 `${XDG_CONFIG_HOME:-~/.config}`，macOS 使用 `~/Library/Application Support`，Windows 使用 `%APPDATA%`；全程使用跨平台 `node:path`，支持含空格与中文路径。
+- **进程回收**：Linux/macOS 通过独立进程组 `SIGTERM` 优雅退出并持续检查整个进程组（含父进程先退出后的后代），超时升级 `SIGKILL`；Windows 通过 `taskkill /pid <pid> /T` 优雅终止整棵树并在超时后升级 `taskkill /pid <pid> /T /F`；仅回收自身托管的进程树，保留外部非托管 Daemon。
+- **验证覆盖**：已在 Linux 完成单元测试、独立 Daemon + UI 桥接集成测试（含同 `HOME` 凭据隔离与 POSIX 后代进程树回收回归）以及真实 Electron 正/负例最小闭环验证；Windows 与 macOS 的路径解析与跨平台 `dev` 启动器已完成单元测试，但 Windows `taskkill` 进程树回收与 macOS 进程组回收仅完成代码实现、尚未在对应平台或 CI 上执行验证。
+
+## 依赖与后续缺口（待后续里程碑与跨工作区协调）
+
+1. **Web UI 窄接口接入**：桌面端已通过 `window.questDesktop.selectDirectory()` 提供目录选择能力，`apps/web` 本次未修改，待后续项目管理界面（M3.5.3）按需接入。
+2. **真实 Agent 与打包后 MCP 联调**：M3.5.1 已通过 PR #4 合入 `main`，后续需在打包产物中联调本机 Git、真实 Agent CLI 发现与打包后的 MCP 启动。
+3. **安装包构建与三平台 CI**：本次交付可运行的 Electron 外壳与最小闭环，未引入安装包打包工具（如 `electron-builder` / `electron-forge`）及 CI 流水线变更。
+
+> 更新时机：变更桌面端启动方式、安全边界、隔离策略或补齐上述缺口时同步更新本文档。

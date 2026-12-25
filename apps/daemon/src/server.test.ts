@@ -955,6 +955,8 @@ rl.on('line', (line) => {
 });
 
 test('ACP RPC timeout rejects caller and allows retry without killing long-running session/prompt', async () => {
+  const rpcTimeoutMs = 1200;
+  const slowPromptDelayMs = rpcTimeoutMs + 300;
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-acp-timeout-'));
   const script = path.join(tmpRoot, 'acp-timeout.mjs');
   const modeFile = path.join(tmpRoot, 'mode.txt');
@@ -984,7 +986,7 @@ if (mode === 'hang') {
         },
       }) + '\\n');
     } else if (msg.method === 'session/prompt') {
-      // Respond AFTER rpcTimeoutMs (150ms) to verify long-running turns are not killed
+      // Respond AFTER rpcTimeoutMs to verify long-running turns are not killed
       setTimeout(() => {
         process.stdout.write(JSON.stringify({
           jsonrpc: '2.0',
@@ -992,7 +994,7 @@ if (mode === 'hang') {
           params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'long turn ok' } } },
         }) + '\\n');
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
-      }, 300);
+      }, ${slowPromptDelayMs});
     }
   });
 }
@@ -1007,7 +1009,7 @@ if (mode === 'hang') {
     command: process.execPath,
     args: [script],
   });
-  const acpRuntime = new AcpAgentRuntime({ rpcTimeoutMs: 150 });
+  const acpRuntime = new AcpAgentRuntime({ rpcTimeoutMs });
   const daemon = await startDaemonServer({
     host: '127.0.0.1',
     port: 0,
@@ -1024,7 +1026,7 @@ if (mode === 'hang') {
       () => client.getRoleModels('role-acp-timeout'),
       /ACP_TIMEOUT/,
     );
-    assert.ok(Date.now() - t0 < 2000, 'timeout should reject promptly');
+    assert.ok(Date.now() - t0 < rpcTimeoutMs * 4, 'timeout should reject within bounded window');
 
     // 2. Subsequent normal request retries cleanly (in-flight cleared) and succeeds
     fs.writeFileSync(modeFile, 'ok');

@@ -17,7 +17,7 @@ import type {
   AgentRuntime,
   LiveAgentHandle,
 } from '../runtime/types.js';
-import { startDaemonServer } from '../server.js';
+import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
@@ -226,7 +226,7 @@ test('M3.3: actual step owner resolution per task (independent of AgentGroup edi
 
     // Mutate the original AgentGroup after task creation
     await client.updateAgentGroup(devReviewGroup.id, {
-      members: [{ roleId: 'role-demo-bot', responsibility: '演示' }],
+      members: [{ roleId: 'role-pi-reviewer', responsibility: '演示' }],
     });
 
     const toolsTask1 = daemon.issueAgentToolContext(task1.id, 'role-agy-coder');
@@ -1137,9 +1137,9 @@ test('M3.3 review B2: user pause or disable blocks already-queued auto-handoffs 
         wokenRoles.push('role-agy-coder');
         return 'Antigravity 已启动';
       }),
-      mock: createScriptedRuntime('mock', async () => {
-        wokenRoles.push('role-demo-bot');
-        return 'Demo Bot 人类消息正常执行';
+      'pi-rpc': createScriptedRuntime('pi-rpc', async () => {
+        wokenRoles.push('role-pi-reviewer');
+        return 'Pi 人类消息正常执行';
       }),
     },
   });
@@ -1152,7 +1152,7 @@ test('M3.3 review B2: user pause or disable blocks already-queued auto-handoffs 
       members: [
         { roleId: 'role-codex', responsibility: '开发' },
         { roleId: 'role-agy-coder', responsibility: '审查' },
-        { roleId: 'role-demo-bot', responsibility: '人类测试' },
+        { roleId: 'role-pi-reviewer', responsibility: '人类测试' },
       ],
     });
     await client.updateTaskCollaboration(task.id, { autoHandoffEnabled: true, maxAutoHandoffs: 3 });
@@ -1161,16 +1161,16 @@ test('M3.3 review B2: user pause or disable blocks already-queued auto-handoffs 
     await client.sendMessage(task.id, { content: 'case-user-pause', targetRoleIds: ['role-codex'] });
     await handoffQueued;
 
-    // While Codex is still running: user pauses collaboration AND sends a human message to Demo Bot
+    // While Codex is still running: user pauses collaboration AND sends a human message to Pi
     const pausedTask = await client.updateTaskCollaboration(task.id, { paused: true });
     assert.equal(pausedTask.collaboration?.paused, true);
     assert.equal(pausedTask.collaboration?.pauseSource, 'user');
 
-    await client.sendMessage(task.id, { content: '人类消息仍应执行', targetRoleIds: ['role-demo-bot'] });
+    await client.sendMessage(task.id, { content: '人类消息仍应执行', targetRoleIds: ['role-pi-reviewer'] });
 
     // Now finish Codex turn
     releaseRef.fn?.();
-    await waitFor(() => wokenRoles.includes('role-demo-bot'), 4000);
+    await waitFor(() => wokenRoles.includes('role-pi-reviewer'), 4000);
     await new Promise((r) => setTimeout(r, 80));
 
     // Antigravity MUST NOT have started; human message to Demo Bot MUST have run

@@ -1,4 +1,5 @@
 import type {
+  AgentAvailability,
   AgentGroup,
   AgentGroupMember,
   AgentRole,
@@ -6,10 +7,14 @@ import type {
 } from '@quest/protocol';
 import { Plus, Trash2, Users, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { pickDefaultNewMembers } from '../utils/agentDisplay';
 import { MemberListEditor } from './MemberListEditor';
 
 interface AgentGroupsModalProps {
   roles: AgentRole[];
+  agentAvailability: AgentAvailability[];
+  recheckingAvailability?: boolean;
+  onRecheckAvailability?: () => Promise<void>;
   groups: AgentGroup[];
   modelsByRole: Record<string, AgentRoleModelsResponse>;
   loadingModelsByRole: Record<string, boolean>;
@@ -30,6 +35,9 @@ interface AgentGroupsModalProps {
 
 export function AgentGroupsModal({
   roles,
+  agentAvailability,
+  recheckingAvailability = false,
+  onRecheckAvailability,
   groups,
   modelsByRole,
   loadingModelsByRole,
@@ -40,12 +48,16 @@ export function AgentGroupsModal({
   onDeleteGroup,
   onClose,
 }: AgentGroupsModalProps) {
+  const availabilityByRole = Object.fromEntries(agentAvailability.map((a) => [a.roleId, a]));
+  const pickInitial = () => {
+    const picked = pickDefaultNewMembers(roles, agentAvailability);
+    if (picked.length > 0) return [{ ...picked[0], responsibility: '开发' }];
+    return roles[0] ? [{ roleId: roles[0].id, responsibility: '开发' }] : [];
+  };
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [members, setMembers] = useState<AgentGroupMember[]>(() =>
-    roles[0] ? [{ roleId: roles[0].id, responsibility: '开发' }] : [],
-  );
+  const [members, setMembers] = useState<AgentGroupMember[]>(pickInitial);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -64,7 +76,7 @@ export function AgentGroupsModal({
     setEditingId(null);
     setName('');
     setDescription('');
-    setMembers(roles[0] ? [{ roleId: roles[0].id, responsibility: '开发' }] : []);
+    setMembers(pickInitial());
     setError('');
   };
 
@@ -246,6 +258,9 @@ export function AgentGroupsModal({
                 loadingModelsByRole={loadingModelsByRole}
                 modelErrorByRole={modelErrorByRole}
                 onLoadRoleModels={onLoadRoleModels}
+                availabilityByRole={availabilityByRole}
+                recheckingAvailability={recheckingAvailability}
+                onRecheckAvailability={onRecheckAvailability}
               />
             </div>
 

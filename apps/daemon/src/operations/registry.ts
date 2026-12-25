@@ -110,6 +110,42 @@ export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
       human: 'POST /api/tasks/:taskId/approvals/:messageId',
     },
   },
+  'agent.list_availability': {
+    id: 'agent.list_availability',
+    description: '查询本机 BaseAgent（Codex、Antigravity、Pi）的可用性状态',
+    scopeKind: 'quest',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/agents/availability | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'agent.recheck_availability': {
+    id: 'agent.recheck_availability',
+    description: '重新检测本机 BaseAgent 可用性并同步状态',
+    scopeKind: 'quest',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'POST /api/agents/availability/recheck | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'maintenance.cleanup_legacy_demo': {
+    id: 'maintenance.cleanup_legacy_demo',
+    description: '安全清理可明确识别的旧版演示任务与未被引用的 Demo Bot（严格仅限人类执行）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: false,
+    humanOnly: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'POST /api/maintenance/legacy-demo/cleanup | POST /api/operations/execute',
+    },
+  },
   'provider.gitlab.save_config': {
     id: 'provider.gitlab.save_config',
     description: '保存本地 GitLab 集成配置与凭据（人类独占且需隔离管理边界）',

@@ -1,4 +1,9 @@
-import type { AgentRole } from '@quest/protocol';
+import type {
+  AgentAvailability,
+  AgentAvailabilityStatus,
+  AgentGroupMember,
+  AgentRole,
+} from '@quest/protocol';
 
 const LEGACY_DEFAULT_AGENT_NAMES = new Set([
   'Quest Coder',
@@ -16,6 +21,37 @@ const LEGACY_PROTOCOL_BADGES = new Set([
   'codex',
   'mock',
 ]);
+
+export function getAvailabilityMeta(status: AgentAvailabilityStatus | undefined): {
+  label: string;
+  dotClass: string;
+  textClass: string;
+} {
+  switch (status) {
+    case 'available':
+      return { label: '可用', dotClass: 'bg-success', textClass: 'text-success' };
+    case 'unverified':
+      return { label: '状态待确认', dotClass: 'bg-accent', textClass: 'text-accent' };
+    case 'unavailable':
+      return { label: '无法启动', dotClass: 'bg-danger', textClass: 'text-danger' };
+    case 'not_found':
+    default:
+      return { label: '未找到', dotClass: 'bg-content-tertiary', textClass: 'text-content-tertiary' };
+  }
+}
+
+export function pickDefaultNewMembers(
+  roles: AgentRole[],
+  availability: AgentAvailability[],
+): AgentGroupMember[] {
+  if (roles.length === 0) return [];
+  const byId = new Map(availability.map((a) => [a.roleId, a]));
+  const ready = roles.find((r) => byId.get(r.id)?.status === 'available');
+  if (ready) return [{ roleId: ready.id }];
+  const unverified = roles.find((r) => byId.get(r.id)?.status === 'unverified');
+  if (unverified) return [{ roleId: unverified.id }];
+  return [];
+}
 
 /**
  * Always resolves the current Agent display name for a roleId (used for sessions & consensus).

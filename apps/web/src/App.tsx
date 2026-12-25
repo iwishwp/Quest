@@ -1,5 +1,6 @@
 import { QuestClient, type ConnectionState } from '@quest/client';
 import type {
+  AgentAvailability,
   AgentGroup,
   AgentGroupMember,
   AgentRole,
@@ -9,6 +10,7 @@ import type {
   ChannelDeliveryMode,
   ChannelMessage,
   GitLabProviderConfigView,
+  LegacyDemoDataSummary,
   QuestEvent,
   ReconcileDeliveryAction,
   Task,
@@ -37,6 +39,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
+import { pickDefaultNewMembers } from './utils/agentDisplay';
 
 const ACTIVE_TASK_STORAGE_KEY = 'quest.activeTaskId';
 const HUMAN_TOKEN_STORAGE_KEY = 'quest.humanToken';
@@ -139,6 +142,11 @@ export function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [links, setLinks] = useState<TaskLink[]>([]);
   const [roles, setRoles] = useState<AgentRole[]>([]);
+  const [agentAvailability, setAgentAvailability] = useState<AgentAvailability[]>([]);
+  const [recheckingAvailability, setRecheckingAvailability] = useState(false);
+  const [legacyDemoData, setLegacyDemoData] = useState<LegacyDemoDataSummary | null>(null);
+  const [cleaningLegacyDemo, setCleaningLegacyDemo] = useState(false);
+  const [legacyDemoNotice, setLegacyDemoNotice] = useState<string | null>(null);
   const [agentGroups, setAgentGroups] = useState<AgentGroup[]>([]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [bridges, setBridges] = useState<ChannelBridgeInfo[]>([]);
@@ -159,7 +167,7 @@ export function App() {
   const [newTags, setNewTags] = useState<string[]>(['需求']);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
-  const [newMembers, setNewMembers] = useState<AgentGroupMember[]>([{ roleId: 'role-demo-bot' }]);
+  const [newMembers, setNewMembers] = useState<AgentGroupMember[]>([]);
   const [newTaskError, setNewTaskError] = useState('');
   const [modelsByRole, setModelsByRole] = useState<Record<string, AgentRoleModelsResponse>>({});
   const [loadingModelsByRole, setLoadingModelsByRole] = useState<Record<string, boolean>>({});
@@ -229,12 +237,21 @@ export function App() {
       setTasks(ev.snapshot.tasks);
       setLinks(ev.snapshot.links);
       setRoles(ev.snapshot.roles);
+      setAgentAvailability(ev.snapshot.agentAvailability ?? []);
+      setLegacyDemoData(ev.snapshot.legacyDemoData ?? null);
       setAgentGroups(ev.snapshot.agentGroups ?? []);
       setSessions(ev.snapshot.sessions);
       setBridges(ev.snapshot.bridges);
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
+      return;
+    }
+    if (ev.type === 'agent_availability.updated') {
+      setAgentAvailability(ev.availability);
+      for (const item of ev.availability) {
+        modelsLoadedRef.current.delete(item.roleId);
+      }
       return;
     }
     if (ev.type === 'agent_group.upserted') {
@@ -363,6 +380,9 @@ export function App() {
     setTasks([]);
     setLinks([]);
     setRoles([]);
+    setAgentAvailability([]);
+    setLegacyDemoData(null);
+    setLegacyDemoNotice(null);
     setAgentGroups([]);
     setSessions([]);
     setBridges([]);
@@ -410,6 +430,8 @@ export function App() {
       setTasks(snap.tasks);
       setLinks(snap.links);
       setRoles(snap.roles);
+      setAgentAvailability(snap.agentAvailability ?? []);
+      setLegacyDemoData(snap.legacyDemoData ?? null);
       setAgentGroups(snap.agentGroups ?? []);
       setSessions(snap.sessions);
       setBridges(snap.bridges);
@@ -492,16 +514,69 @@ export function App() {
     }
   };
 
+  const handleRecheckAvailability = useCallback(async () => {
+    if (!clientRef.current) return;
+    setRecheckingAvailability(true);
+    try {
+      const updated = await clientRef.current.recheckAgentAvailability();
+      setAgentAvailability(updated);
+      for (const item of updated) {
+        modelsLoadedRef.current.delete(item.roleId);
+      }
+    } finally {
+      setRecheckingAvailability(false);
+    }
+  }, []);
+
+  const handleCleanupLegacyDemo = useCallback(async () => {
+    if (!clientRef.current) {
+      throw new Error('Not connected');
+    }
+    setCleaningLegacyDemo(true);
+    setLegacyDemoNotice(null);
+    try {
+      const res = await clientRef.current.cleanupLegacyDemoData();
+      const snap = await clientRef.current.getSnapshot();
+      setTasks(snap.tasks);
+      setLinks(snap.links);
+      setRoles(snap.roles);
+      setAgentAvailability(snap.agentAvailability ?? []);
+      setLegacyDemoData(snap.legacyDemoData ?? null);
+      setSessions(snap.sessions);
+      setMessagesByTask(snap.messagesByTask);
+      const summaryParts = [`已安全清理 ${res.removedTaskIds.length} 个未修改的旧演示任务`];
+      if (res.removedDemoRole) summaryParts.push('已移除未被引用的 Demo Bot');
+      if (res.retainedTasks.length > 0) {
+        summaryParts.push(`已保留 ${res.retainedTasks.length} 个含真实修改或对话的任务`);
+      }
+      setLegacyDemoNotice(summaryParts.join('；'));
+      return res;
+    } finally {
+      setCleaningLegacyDemo(false);
+    }
+  }, []);
+
+  const openNewTaskModal = useCallback(() => {
+    setNewTaskError('');
+    setNewMembers(pickDefaultNewMembers(roles, agentAvailability));
+    setShowNewModal(true);
+  }, [roles, agentAvailability]);
+
+  const availabilityByRole = Object.fromEntries(agentAvailability.map((a) => [a.roleId, a]));
+  const allAgentsUnavailable =
+    agentAvailability.length > 0 &&
+    agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
+
   useEffect(() => {
     if (clientReady && showNewModal) {
       for (const m of newMembers) {
-        if (m.roleId) void loadRoleModels(m.roleId);
+        if (m.roleId && roles.some((r) => r.id === m.roleId)) void loadRoleModels(m.roleId);
       }
     }
-  }, [clientReady, showNewModal, newMembers, loadRoleModels]);
+  }, [clientReady, showNewModal, newMembers, roles, loadRoleModels]);
 
   const handleCreateTask = async () => {
-    if (!clientRef.current || !newTitle.trim() || newMembers.length === 0) return;
+    if (!clientRef.current || !newTitle.trim() || (!allAgentsUnavailable && newMembers.length === 0)) return;
     setNewTaskError('');
     try {
       const created = await clientRef.current.createTask({
@@ -513,7 +588,7 @@ export function App() {
       setNewTitle('');
       setNewDesc('');
       setNewTags(['需求']);
-      setNewMembers([{ roleId: 'role-demo-bot' }]);
+      setNewMembers(pickDefaultNewMembers(roles, agentAvailability));
       setShowNewModal(false);
       setActiveTaskId(created.id);
     } catch (err) {
@@ -598,9 +673,10 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => setShowNewModal(true)}
+              onClick={openNewTaskModal}
               className="w-8 h-8 rounded-btn bg-brand text-white flex items-center justify-center hover:opacity-90"
               title="新任务"
+              aria-label="新任务"
             >
               <Plus className="w-4 h-4" />
             </button>
@@ -641,7 +717,7 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setShowNewModal(true)}
+              onClick={openNewTaskModal}
               className="w-full bg-brand text-white rounded-btn py-1.5 px-3 text-sm font-medium flex items-center justify-center gap-1.5 hover:opacity-90"
             >
               <Plus className="w-4 h-4" />
@@ -775,9 +851,18 @@ export function App() {
           tasks={tasks}
           links={links}
           roles={roles}
+          agentAvailability={agentAvailability}
+          recheckingAvailability={recheckingAvailability}
+          onRecheckAvailability={handleRecheckAvailability}
+          legacyDemoData={legacyDemoData}
+          cleaningLegacyDemo={cleaningLegacyDemo}
+          onCleanupLegacyDemo={async () => {
+            await handleCleanupLegacyDemo();
+          }}
+          legacyDemoNotice={legacyDemoNotice}
           sessions={sessions}
           onSelectTask={(id) => setActiveTaskId(id)}
-          onOpenNewTask={() => setShowNewModal(true)}
+          onOpenNewTask={openNewTaskModal}
         />
 
         {/* Centered Floating Task Panel (nearly Quest size) */}
@@ -795,6 +880,9 @@ export function App() {
                 allTasks={tasks}
                 links={links}
                 roles={roles}
+                agentAvailability={agentAvailability}
+                recheckingAvailability={recheckingAvailability}
+                onRecheckAvailability={handleRecheckAvailability}
                 agentGroups={agentGroups}
                 sessions={sessions.filter((s) => s.taskId === activeTask.id)}
                 modelsByRole={modelsByRole}
@@ -888,9 +976,15 @@ export function App() {
         ) : null}
       </main>
 
-      {/* Settings Modal (ChannelBridges & GitLab Bot Credentials) */}
+      {/* Settings Modal (BaseAgents, ChannelBridges & GitLab Bot Credentials) */}
       {showSettings ? (
         <SettingsModal
+          agentAvailability={agentAvailability}
+          recheckingAvailability={recheckingAvailability}
+          onRecheckAvailability={handleRecheckAvailability}
+          legacyDemoData={legacyDemoData}
+          cleaningLegacyDemo={cleaningLegacyDemo}
+          onCleanupLegacyDemo={handleCleanupLegacyDemo}
           bridges={bridges}
           gitlabConfig={gitlabConfig}
           onSaveGitLab={async (input) => {
@@ -906,6 +1000,9 @@ export function App() {
       {showGroupsModal ? (
         <AgentGroupsModal
           roles={roles}
+          agentAvailability={agentAvailability}
+          recheckingAvailability={recheckingAvailability}
+          onRecheckAvailability={handleRecheckAvailability}
           groups={agentGroups}
           modelsByRole={modelsByRole}
           loadingModelsByRole={loadingModelsByRole}
@@ -978,8 +1075,12 @@ export function App() {
                 loadingModelsByRole={loadingModelsByRole}
                 modelErrorByRole={modelErrorByRole}
                 onLoadRoleModels={loadRoleModels}
+                availabilityByRole={availabilityByRole}
+                recheckingAvailability={recheckingAvailability}
+                onRecheckAvailability={handleRecheckAvailability}
                 agentGroups={agentGroups}
                 onOpenManageGroups={() => setShowGroupsModal(true)}
+                minMembers={allAgentsUnavailable ? 0 : 1}
               />
             </div>
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -992,7 +1093,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                disabled={!newTitle.trim() || newMembers.length === 0}
+                disabled={!newTitle.trim() || (!allAgentsUnavailable && newMembers.length === 0)}
                 onClick={() => void handleCreateTask()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >

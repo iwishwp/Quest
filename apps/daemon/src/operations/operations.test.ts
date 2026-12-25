@@ -15,7 +15,7 @@ import { QuestChannelMcpServer } from '../channel/mcp-server.js';
 import { AcpAgentRuntime } from '../runtime/acp.js';
 import { CodexRuntime } from '../runtime/codex.js';
 import { PiRpcAgentRuntime } from '../runtime/pi-rpc.js';
-import { startDaemonServer } from '../server.js';
+import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
 
 function makeTempDir(prefix: string): string {
@@ -183,13 +183,13 @@ test('M3.5.0: Human GUI and scoped Agent share task operations with strict task 
       clientMsgId: 'm350-create-a',
       title: '任务 A',
       description: '验证同权共享操作',
-      roleId: 'role-demo-bot',
+      roleId: 'role-codex',
     });
     const taskB = await humanClient.createTask({
       clientMsgId: 'm350-create-b',
       title: '任务 B',
       description: '验证跨任务隔离',
-      roleId: 'role-demo-bot',
+      roleId: 'role-codex',
     });
 
     // Subscribe human GUI WebSocket to observe real-time sync from Agent operation
@@ -257,8 +257,8 @@ test('M3.5.0: Human GUI and scoped Agent share task operations with strict task 
         targetId: taskA.id,
         params: {
           steps: [
-            { title: '实现统一操作引擎', status: 'done', ownerRoleId: 'role-demo-bot' },
-            { title: '执行安全验收', status: 'in_progress', ownerRoleId: 'role-demo-bot' },
+            { title: '实现统一操作引擎', status: 'done', ownerRoleId: 'role-codex' },
+            { title: '执行安全验收', status: 'in_progress', ownerRoleId: 'role-codex' },
           ],
         },
       }),
@@ -286,7 +286,7 @@ test('M3.5.0: Human GUI and scoped Agent share task operations with strict task 
     assert.equal(store.getTask(taskB.id)?.status, 'todo', 'Task B must remain unmodified');
 
     // 6. MCP tool visibility does NOT expand permissions: default channel-only session token cannot call quest_update_task_status
-    const defaultSessionCtx = daemon.issueAgentToolContext(taskA.id, 'role-demo-bot');
+    const defaultSessionCtx = daemon.issueAgentToolContext(taskA.id, 'role-codex');
     const mcpDefault = new QuestChannelMcpServer(defaultSessionCtx.adapter, [defaultSessionCtx.toolToken]);
     const toolsList = (await mcpDefault.handleMessage({
       jsonrpc: '2.0',
@@ -309,7 +309,7 @@ test('M3.5.0: Human GUI and scoped Agent share task operations with strict task 
     assert.equal(store.getTask(taskA.id)?.status, 'waiting_human');
 
     // 7. Explicitly granting task.update_status to agent_session allows MCP quest_update_task_status
-    const grantedSessionCtx = daemon.issueAgentToolContext(taskA.id, 'role-demo-bot', {
+    const grantedSessionCtx = daemon.issueAgentToolContext(taskA.id, 'role-codex', {
       allowedOperations: ['task.read_context', 'task.update_status'],
     });
     const mcpGranted = new QuestChannelMcpServer(grantedSessionCtx.adapter, [grantedSessionCtx.toolToken]);
@@ -349,7 +349,7 @@ test('M3.5.0: Approval-gated operation survives restart, binds exact params, blo
     title: '审批通过后创建的任务',
     description: '验证参数绑定与重启恢复',
     tags: ['开发'],
-    roleId: 'role-demo-bot',
+    roleId: 'role-codex',
   };
 
   try {
@@ -552,7 +552,7 @@ test('M3.5.0: Denies unisolated management capabilities to Agents, ignores spoof
       clientMsgId: 'm350-sec-task',
       title: '安全边界验证任务',
       description: '验证拒绝路径与脱敏审计',
-      roleId: 'role-demo-bot',
+      roleId: 'role-codex',
     });
 
     // 1. Even human cannot grant humanOnly or requiresIsolatedManagementBoundary operations to an Agent
@@ -719,13 +719,13 @@ test('M3.5.0 review regressions (M2 & M3): strict task.create idempotency, persi
     title: '审批任务 A',
     description: '首次参数',
     tags: ['开发'],
-    roleId: 'role-demo-bot',
+    roleId: 'role-codex',
   };
   const paramsB = {
     title: '审批任务 B',
     description: '篡改参数',
     tags: ['开发'],
-    roleId: 'role-demo-bot',
+    roleId: 'role-codex',
   };
 
   try {
@@ -742,7 +742,7 @@ test('M3.5.0 review regressions (M2 & M3): strict task.create idempotency, persi
         clientMsgId: 'human-create-key-1',
         title: '人类任务 A',
         description: 'desc A',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(createA.status, 201);
@@ -758,7 +758,7 @@ test('M3.5.0 review regressions (M2 & M3): strict task.create idempotency, persi
         clientMsgId: 'human-create-key-1',
         title: '人类任务 B',
         description: 'desc A',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(createConflict.status, 409, 'same clientMsgId with different title must return 409');
@@ -773,7 +773,7 @@ test('M3.5.0 review regressions (M2 & M3): strict task.create idempotency, persi
         clientMsgId: 'human-create-key-1',
         title: '人类任务 A',
         description: 'desc A',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(createRetrySame.status, 200);
@@ -1163,7 +1163,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
     title: 'M2a 审批任务',
     description: '验证审批票据反向核对原幂等键',
     tags: ['开发'],
-    roleId: 'role-demo-bot',
+    roleId: 'role-codex',
   };
 
   try {
@@ -1198,7 +1198,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
         clientMsgId: 'm2b-key-X',
         title: 'Task X',
         description: 'bidirectional conflict test',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(taskXRes.status, 201);
@@ -1210,7 +1210,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
       body: JSON.stringify({
         clientMsgId: 'm2b-key-X',
         name: 'Conflict Group',
-        members: [{ roleId: 'role-demo-bot' }],
+        members: [{ roleId: 'role-codex' }],
       }),
     });
     assert.equal(groupWithX.status, 409, 'POST /api/agent-groups reusing POST /api/tasks clientMsgId must return 409');
@@ -1222,7 +1222,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
       body: JSON.stringify({
         clientMsgId: 'm2b-key-Z',
         name: 'Group Z',
-        members: [{ roleId: 'role-demo-bot' }],
+        members: [{ roleId: 'role-codex' }],
       }),
     });
     assert.equal(groupZ.status, 201);
@@ -1234,7 +1234,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
         clientMsgId: 'm2b-key-Z',
         title: 'Task Z Conflict',
         description: 'must conflict',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(taskWithZ.status, 409, 'POST /api/tasks reusing POST /api/agent-groups clientMsgId must return 409');
@@ -1302,7 +1302,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
       body: JSON.stringify({
         clientMsgId: 'm2b-key-X',
         name: 'Conflict Group After Restart',
-        members: [{ roleId: 'role-demo-bot' }],
+        members: [{ roleId: 'role-codex' }],
       }),
     });
     assert.equal(groupWithXAfterRestart.status, 409);
@@ -1314,7 +1314,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
         clientMsgId: 'm2b-key-X',
         title: 'Task X',
         description: 'bidirectional conflict test',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(retryTaskX.status, 200);
@@ -1327,7 +1327,7 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
         clientMsgId: 'm2b-key-X',
         title: 'Task X Mutated',
         description: 'bidirectional conflict test',
-        roleId: 'role-demo-bot',
+        roleId: 'role-codex',
       }),
     });
     assert.equal(mutatedTaskX.status, 409, 'mutated params on POST /api/tasks after restart must still 409');

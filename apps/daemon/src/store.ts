@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AgentAvailability,
   AgentGroup,
   AgentOperationGrantView,
   AgentRole,
@@ -14,6 +15,9 @@ import type {
   ChannelMessageDelivery,
   GitLabProviderConfigView,
   IsolationBoundary,
+  LegacyDemoCleanupResult,
+  LegacyDemoDataSummary,
+  LegacyDemoTaskItem,
   OperationApprovalStatus,
   OperationApprovalTicket,
   OperationAuditRecord,
@@ -61,8 +65,397 @@ export function normalizeTaskCollaboration(
 
 export interface StoreOptions {
   dbPath: string;
+  /** Test-only: seed legacy demo tasks & role-demo-bot for migration/compatibility tests. Never enable in production. */
   seedDemo?: boolean;
   pairingToken?: string;
+}
+
+const LEGACY_DEMO_LINK_ID = 'link-101-102';
+const LEGACY_DEMO_ROLE_ID = 'role-demo-bot';
+
+const LEGACY_PARTICIPANT_NAME_ALIASES: Record<string, string> = {
+  'Quest Coder (agy)': 'Antigravity',
+  'Quest Coder': 'Antigravity',
+  'Quest Reviewer (pi)': 'Pi',
+  'Quest Reviewer': 'Pi',
+  'Demo Bot (本地模拟)': 'Demo Bot',
+};
+
+const LEGACY_PROTOCOL_BADGE_ALIASES = new Set([
+  'agy · acp',
+  'pi · rpc',
+  'acp',
+  'pi-rpc',
+  'codex',
+  'mock',
+]);
+
+interface LegacyDemoFixtures {
+  tasks: Task[];
+  links: TaskLink[];
+  sessions: AgentSession[];
+  messages: ChannelMessage[];
+}
+
+function buildLegacyDemoSeedFixtures(now: number, cwd: string): LegacyDemoFixtures {
+  const t101: Task = {
+    id: 'task-101',
+    code: '#101',
+    tags: ['需求'],
+    title: '确定报表导出功能完整 Spec 与交互 Demo',
+    description:
+      '与团队成员和产品 AI 一起明确报表导出的边界条件（CSV/XLSX 格式、超 10 万行流式分片、时间戳文件名与进度条 Demo），确认后派生下游开发任务。',
+    status: 'done',
+    cwd,
+    participants: [
+      { type: 'human', id: 'human-a', name: '你 (发起人)' },
+      { type: 'human', id: 'human-b', name: '人B (评审)' },
+      { type: 'agent_role', id: 'role-demo-bot', name: '产品 AI', badge: 'spec' },
+    ],
+    steps: [
+      { id: 's1', title: 'AI 补全需求方案与交互 Demo', status: 'done', updatedAt: now - 600_000 },
+      { id: 's2', title: '团队评审并收敛边界条件', status: 'done', updatedAt: now - 480_000 },
+      { id: 's3', title: '锁定意图并派生下游开发任务 #102', status: 'done', updatedAt: now - 400_000 },
+    ],
+    artifacts: [
+      {
+        id: 'art-101-spec',
+        taskId: 'task-101',
+        kind: 'markdown',
+        label: 'GLOSSARY.md',
+        path: 'GLOSSARY.md',
+        createdAt: now - 450_000,
+      },
+    ],
+    createdAt: now - 700_000,
+    updatedAt: now - 400_000,
+  };
+
+  const t102: Task = {
+    id: 'task-102',
+    code: '#102',
+    tags: ['开发', '多模型'],
+    title: '报表导出功能全流程开发与跨模型 Review',
+    description:
+      '基于上游 #101 锁定的 Spec 与 Demo，由多厂家模型完成架构互审、编码、测试与 MR !52 Review，最终由你审阅工作总结并决定合入。',
+    status: 'waiting_human',
+    cwd,
+    participants: [
+      { type: 'human', id: 'human-a', name: '你 (验收)' },
+      { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
+      { type: 'agent_role', id: 'role-pi-reviewer', name: 'Pi' },
+    ],
+    workItem: {
+      providerId: 'gitlab',
+      kind: 'mr',
+      externalId: '52',
+      number: '!52',
+      title: '报表异步流式导出实现',
+    },
+    steps: [
+      { id: 's1', title: '多厂家模型架构互审（达成共识）', status: 'done', updatedAt: now - 300_000 },
+      { id: 's2', title: 'Antigravity 完成开发并跑通 24 单测', status: 'done', updatedAt: now - 180_000 },
+      { id: 's3', title: 'Pi 完成 Code Review', status: 'done', updatedAt: now - 90_000 },
+      { id: 's4', title: '等待你审阅总结并用个人 PAT 合入 MR !52', status: 'blocked', updatedAt: now - 30_000 },
+    ],
+    artifacts: [
+      {
+        id: 'art-102-glossary',
+        taskId: 'task-102',
+        kind: 'markdown',
+        label: 'GLOSSARY.md (继承)',
+        path: 'GLOSSARY.md',
+        createdAt: now - 390_000,
+      },
+      {
+        id: 'art-102-adr',
+        taskId: 'task-102',
+        kind: 'markdown',
+        label: 'ADR 0003',
+        path: 'docs/adr/0003-structured-bot-runtime-over-terminal-pty.md',
+        createdAt: now - 120_000,
+      },
+    ],
+    createdAt: now - 390_000,
+    updatedAt: now - 30_000,
+  };
+
+  const t118: Task = {
+    id: 'task-118',
+    code: '#118',
+    tags: ['开发'],
+    title: '实现 ACP 会话断线恢复与 session ID 持久化',
+    description: '通过 agy acp --stdio 保持结构化会话流，并在 Daemon 重启后使用 externalSessionId 自动恢复上下文。',
+    status: 'in_progress',
+    cwd,
+    participants: [
+      { type: 'human', id: 'human-a', name: '你' },
+      { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
+    ],
+    steps: [
+      { id: 's1', title: '实现 ACP JSON-RPC 2.0 握手', status: 'done', updatedAt: now - 200_000 },
+      { id: 's2', title: '接入 session/update 流式增量输出', status: 'in_progress', updatedAt: now - 40_000 },
+      { id: 's3', title: '补充端到端单测验证', status: 'pending', updatedAt: now - 40_000 },
+    ],
+    artifacts: [],
+    createdAt: now - 240_000,
+    updatedAt: now - 40_000,
+  };
+
+  const t131: Task = {
+    id: 'task-131',
+    code: '#131',
+    tags: ['需求', 'ToolView'],
+    title: 'Declarative ToolView 版本回滚与 GitLab 工作台方案',
+    description: '明确 GitLab 收件箱作为首个持久化生成式 UI 的组件目录、自定义迭代交互与 schemaHash 迁移提示。',
+    status: 'todo',
+    cwd,
+    participants: [
+      { type: 'human', id: 'human-a', name: '你' },
+      { type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot' },
+    ],
+    steps: [
+      { id: 's1', title: '定义 View Registry 数据结构', status: 'pending', updatedAt: now },
+      { id: 's2', title: '确认 Declarative 组件目录', status: 'pending', updatedAt: now },
+    ],
+    artifacts: [],
+    createdAt: now - 120_000,
+    updatedAt: now - 120_000,
+  };
+
+  const link: TaskLink = {
+    id: LEGACY_DEMO_LINK_ID,
+    fromTaskId: 'task-101',
+    toTaskId: 'task-102',
+    relation: 'spawns',
+    createdAt: now - 390_000,
+  };
+
+  const s1: AgentSession = {
+    id: 'sess-102-coder',
+    taskId: 'task-102',
+    roleId: 'role-agy-coder',
+    roleName: 'Antigravity',
+    runtimeKind: 'acp',
+    status: 'blocked',
+    statusDetail: '等待个人账号确认合并 MR !52',
+    updatedAt: now - 30_000,
+  };
+  const s2: AgentSession = {
+    id: 'sess-118-coder',
+    taskId: 'task-118',
+    roleId: 'role-agy-coder',
+    roleName: 'Antigravity',
+    runtimeKind: 'acp',
+    status: 'idle',
+    updatedAt: now - 40_000,
+  };
+
+  const messages: ChannelMessage[] = [
+    {
+      id: 'msg-101-1',
+      taskId: 'task-101',
+      channelId: 'ch-task-101',
+      authorId: 'role-demo-bot',
+      authorName: '产品 AI',
+      authorRole: 'spec',
+      kind: 'agent',
+      content:
+        '已根据讨论整理出报表导出功能完整 Spec（CSV/XLSX 异步流式导出、峰值内存 ≤ 64MB、文件名带时间戳），团队确认无异议后即可派生下游开发任务。',
+      createdAt: now - 450_000,
+    },
+    {
+      id: 'msg-102-1',
+      taskId: 'task-102',
+      channelId: 'ch-task-102',
+      authorId: 'system',
+      authorName: '跨模型架构互审',
+      kind: 'consensus',
+      content: '2/2 模型在 2 轮互审后达成架构共识，可进入开发实现。',
+      consensus: {
+        id: 'cons-demo-102',
+        topic: '报表异步流式导出架构与背压控制',
+        status: 'reached',
+        participants: [
+          { roleId: 'role-agy-coder', roleName: 'Antigravity', modelVendor: 'Google' },
+          { roleId: 'role-pi-reviewer', roleName: 'Pi', modelVendor: 'Pi' },
+        ],
+        rounds: [
+          {
+            round: 1,
+            roleId: 'role-agy-coder',
+            roleName: 'Antigravity',
+            modelVendor: 'Google',
+            verdict: 'approve',
+            summary: '提议采用分片队列 + 临时文件流式导出，支持 CSV/XLSX。',
+            createdAt: now - 220_000,
+          },
+          {
+            round: 1,
+            roleId: 'role-pi-reviewer',
+            roleName: 'Pi',
+            modelVendor: 'Pi',
+            verdict: 'revise',
+            summary: '指出大文件导出可能 OOM，建议改为背压流式写入并限制峰值内存 ≤ 64MB。',
+            createdAt: now - 205_000,
+          },
+          {
+            round: 2,
+            roleId: 'role-agy-coder',
+            roleName: 'Antigravity',
+            modelVendor: 'Google',
+            verdict: 'approve',
+            summary: '已采纳背压流式写入方案，并在文件名加入时间戳。',
+            createdAt: now - 190_000,
+          },
+          {
+            round: 2,
+            roleId: 'role-pi-reviewer',
+            roleName: 'Pi',
+            modelVendor: 'Pi',
+            verdict: 'approve',
+            summary: '方案风险已闭环，同意进入开发实现（APPROVE）。',
+            createdAt: now - 180_000,
+          },
+        ],
+        conclusion: '2/2 模型在 2 轮互审后达成架构共识：采用背压流式写入（峰值内存 ≤ 64MB）并附带时间戳文件名。',
+        createdAt: now - 180_000,
+      },
+      createdAt: now - 180_000,
+    },
+    {
+      id: 'msg-102-2',
+      taskId: 'task-102',
+      channelId: 'ch-task-102',
+      authorId: 'role-agy-coder',
+      authorName: 'Antigravity',
+      kind: 'agent',
+      content:
+        'AI 交付工作总结：\n1. 需求核对：100% 覆盖上游 #101 锁定的 Spec 清单；\n2. 架构要点：采纳跨模型审稿意见，改用背压流式写入控制峰值内存；\n3. 质量背书：24 项自动化测试全部通过，Pi 已审核 MR !52 且零阻塞项。',
+      createdAt: now - 90_000,
+    },
+    {
+      id: 'msg-102-3',
+      taskId: 'task-102',
+      channelId: 'ch-task-102',
+      authorId: 'role-agy-coder',
+      authorName: 'Antigravity',
+      kind: 'approval',
+      content: 'MR !52 已通过审核与流水线检查，等待你使用个人账号确认合并。',
+      approval: {
+        id: 'appr-mr-52',
+        title: '等待你的个人账号确认合并 MR !52',
+        description: '点击确认后将使用你的个人 GitLab PAT 执行 Approve 并合并到 main。',
+        trustTier: 'external',
+        status: 'pending',
+      },
+      createdAt: now - 30_000,
+    },
+  ];
+
+  return {
+    tasks: [t101, t102, t118, t131],
+    links: [link],
+    sessions: [s1, s2],
+    messages,
+  };
+}
+
+function normalizeParticipantForSeedCheck(p: TaskParticipant): Record<string, unknown> {
+  const name = p.type === 'agent_role' ? (LEGACY_PARTICIPANT_NAME_ALIASES[p.name] ?? p.name) : p.name;
+  const rawBadge = p.badge?.trim();
+  const badge =
+    rawBadge && !(p.type === 'agent_role' && LEGACY_PROTOCOL_BADGE_ALIASES.has(rawBadge.toLowerCase()))
+      ? rawBadge
+      : undefined;
+  return {
+    type: p.type,
+    id: p.id,
+    name,
+    ...(badge ? { badge } : {}),
+    ...(p.responsibility ? { responsibility: p.responsibility } : {}),
+  };
+}
+
+function normalizeStepsForSeedCheck(steps: Task['steps']): Array<Record<string, unknown>> {
+  return steps.map((s) => ({
+    id: s.id,
+    title: s.title,
+    status: s.status,
+    ...(s.ownerRoleId ? { ownerRoleId: s.ownerRoleId } : {}),
+    ...(s.collaboratorRoleIds && s.collaboratorRoleIds.length > 0
+      ? { collaboratorRoleIds: s.collaboratorRoleIds }
+      : {}),
+  }));
+}
+
+function normalizeArtifactsForSeedCheck(artifacts: Task['artifacts']): Array<Record<string, unknown>> {
+  return artifacts.map((a) => ({
+    id: a.id,
+    taskId: a.taskId,
+    kind: a.kind,
+    label: a.label,
+    ...(a.path ? { path: a.path } : {}),
+    ...(a.url ? { url: a.url } : {}),
+    ...(a.toolViewKey ? { toolViewKey: a.toolViewKey } : {}),
+    ...(a.payload !== undefined ? { payload: a.payload } : {}),
+  }));
+}
+
+function normalizeSessionForSeedCheck(s: AgentSession): Record<string, unknown> {
+  return {
+    id: s.id,
+    taskId: s.taskId,
+    roleId: s.roleId,
+    runtimeKind: s.runtimeKind,
+    status: s.status,
+    ...(s.statusDetail ? { statusDetail: s.statusDetail } : {}),
+    ...(s.model ? { model: s.model } : {}),
+    ...(s.reasoningEffort ? { reasoningEffort: s.reasoningEffort } : {}),
+    ...(s.responsibility ? { responsibility: s.responsibility } : {}),
+    ...(s.externalSessionId ? { externalSessionId: s.externalSessionId } : {}),
+    ...(s.activeTurnId ? { activeTurnId: s.activeTurnId } : {}),
+    ...(s.recoveryError ? { recoveryError: s.recoveryError } : {}),
+  };
+}
+
+function normalizeMessageForSeedCheck(m: ChannelMessage): Record<string, unknown> {
+  return {
+    id: m.id,
+    taskId: m.taskId,
+    channelId: m.channelId,
+    authorId: m.authorId,
+    authorName: LEGACY_PARTICIPANT_NAME_ALIASES[m.authorName] ?? m.authorName,
+    ...(m.authorRole ? { authorRole: m.authorRole } : {}),
+    kind: m.kind,
+    content: m.content,
+    ...(m.targetRoleIds && m.targetRoleIds.length > 0 ? { targetRoleIds: m.targetRoleIds } : {}),
+    ...(m.quotes && m.quotes.length > 0 ? { quotes: m.quotes } : {}),
+    ...(m.deliveries && m.deliveries.length > 0 ? { deliveries: m.deliveries } : {}),
+    ...(m.approval
+      ? {
+          approval: {
+            id: m.approval.id,
+            title: m.approval.title,
+            description: m.approval.description,
+            trustTier: m.approval.trustTier,
+            status: m.approval.status,
+            ...(m.approval.note ? { note: m.approval.note } : {}),
+          },
+        }
+      : {}),
+    ...(m.consensus
+      ? {
+          consensus: {
+            id: m.consensus.id,
+            topic: m.consensus.topic,
+            status: m.consensus.status,
+            conclusion: m.consensus.conclusion,
+            roundsCount: m.consensus.rounds.length,
+          },
+        }
+      : {}),
+  };
 }
 
 export interface StoredHumanSession {
@@ -393,14 +786,6 @@ export class QuestStore {
             gitEmail: 'quest-reviewer@noreply.local',
           },
         },
-        {
-          id: 'role-demo-bot',
-          name: 'Demo Bot',
-          runtimeKind: 'mock',
-          command: 'mock',
-          args: [],
-          modelVendor: 'Local Mock',
-        },
       ];
       const stmt = this.db.prepare('INSERT INTO roles (id, json) VALUES (?, ?)');
       for (const r of defaultRoles) stmt.run(r.id, JSON.stringify(r));
@@ -455,250 +840,35 @@ export class QuestStore {
   }
 
   private seedDemoData(): void {
-    const now = Date.now();
-    const t101: Task = {
-      id: 'task-101',
-      code: '#101',
-      tags: ['需求'],
-      title: '确定报表导出功能完整 Spec 与交互 Demo',
-      description:
-        '与团队成员和产品 AI 一起明确报表导出的边界条件（CSV/XLSX 格式、超 10 万行流式分片、时间戳文件名与进度条 Demo），确认后派生下游开发任务。',
-      status: 'done',
-      cwd: process.cwd(),
-      participants: [
-        { type: 'human', id: 'human-a', name: '你 (发起人)' },
-        { type: 'human', id: 'human-b', name: '人B (评审)' },
-        { type: 'agent_role', id: 'role-demo-bot', name: '产品 AI', badge: 'spec' },
-      ],
-      steps: [
-        { id: 's1', title: 'AI 补全需求方案与交互 Demo', status: 'done', updatedAt: now - 600_000 },
-        { id: 's2', title: '团队评审并收敛边界条件', status: 'done', updatedAt: now - 480_000 },
-        { id: 's3', title: '锁定意图并派生下游开发任务 #102', status: 'done', updatedAt: now - 400_000 },
-      ],
-      artifacts: [
-        { id: 'art-101-spec', taskId: 'task-101', kind: 'markdown', label: 'GLOSSARY.md', path: 'GLOSSARY.md', createdAt: now - 450_000 },
-      ],
-      createdAt: now - 700_000,
-      updatedAt: now - 400_000,
-    };
-
-    const t102: Task = {
-      id: 'task-102',
-      code: '#102',
-      tags: ['开发', '多模型'],
-      title: '报表导出功能全流程开发与跨模型 Review',
-      description:
-        '基于上游 #101 锁定的 Spec 与 Demo，由多厂家模型完成架构互审、编码、测试与 MR !52 Review，最终由你审阅工作总结并决定合入。',
-      status: 'waiting_human',
-      cwd: process.cwd(),
-      participants: [
-        { type: 'human', id: 'human-a', name: '你 (验收)' },
-        { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
-        { type: 'agent_role', id: 'role-pi-reviewer', name: 'Pi' },
-      ],
-      workItem: {
-        providerId: 'gitlab',
-        kind: 'mr',
-        externalId: '52',
-        number: '!52',
-        title: '报表异步流式导出实现',
-      },
-      steps: [
-        { id: 's1', title: '多厂家模型架构互审（达成共识）', status: 'done', updatedAt: now - 300_000 },
-        { id: 's2', title: 'Antigravity 完成开发并跑通 24 单测', status: 'done', updatedAt: now - 180_000 },
-        { id: 's3', title: 'Pi 完成 Code Review', status: 'done', updatedAt: now - 90_000 },
-        { id: 's4', title: '等待你审阅总结并用个人 PAT 合入 MR !52', status: 'blocked', updatedAt: now - 30_000 },
-      ],
-      artifacts: [
-        { id: 'art-102-glossary', taskId: 'task-102', kind: 'markdown', label: 'GLOSSARY.md (继承)', path: 'GLOSSARY.md', createdAt: now - 390_000 },
-        { id: 'art-102-adr', taskId: 'task-102', kind: 'markdown', label: 'ADR 0003', path: 'docs/adr/0003-structured-bot-runtime-over-terminal-pty.md', createdAt: now - 120_000 },
-      ],
-      createdAt: now - 390_000,
-      updatedAt: now - 30_000,
-    };
-
-    const t118: Task = {
-      id: 'task-118',
-      code: '#118',
-      tags: ['开发'],
-      title: '实现 ACP 会话断线恢复与 session ID 持久化',
-      description: '通过 agy acp --stdio 保持结构化会话流，并在 Daemon 重启后使用 externalSessionId 自动恢复上下文。',
-      status: 'in_progress',
-      cwd: process.cwd(),
-      participants: [
-        { type: 'human', id: 'human-a', name: '你' },
-        { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity' },
-      ],
-      steps: [
-        { id: 's1', title: '实现 ACP JSON-RPC 2.0 握手', status: 'done', updatedAt: now - 200_000 },
-        { id: 's2', title: '接入 session/update 流式增量输出', status: 'in_progress', updatedAt: now - 40_000 },
-        { id: 's3', title: '补充端到端单测验证', status: 'pending', updatedAt: now - 40_000 },
-      ],
-      artifacts: [],
-      createdAt: now - 240_000,
-      updatedAt: now - 40_000,
-    };
-
-    const t131: Task = {
-      id: 'task-131',
-      code: '#131',
-      tags: ['需求', 'ToolView'],
-      title: 'Declarative ToolView 版本回滚与 GitLab 工作台方案',
-      description: '明确 GitLab 收件箱作为首个持久化生成式 UI 的组件目录、自定义迭代交互与 schemaHash 迁移提示。',
-      status: 'todo',
-      cwd: process.cwd(),
-      participants: [
-        { type: 'human', id: 'human-a', name: '你' },
-        { type: 'agent_role', id: 'role-demo-bot', name: 'Demo Bot' },
-      ],
-      steps: [
-        { id: 's1', title: '定义 View Registry 数据结构', status: 'pending', updatedAt: now },
-        { id: 's2', title: '确认 Declarative 组件目录', status: 'pending', updatedAt: now },
-      ],
-      artifacts: [],
-      createdAt: now - 120_000,
-      updatedAt: now - 120_000,
-    };
-
-    for (const t of [t101, t102, t118, t131]) {
-      this.db.prepare('INSERT INTO tasks (id, json, updated_at) VALUES (?, ?, ?)').run(t.id, JSON.stringify(t), t.updatedAt);
-    }
-
-    const link: TaskLink = {
-      id: 'link-101-102',
-      fromTaskId: 'task-101',
-      toTaskId: 'task-102',
-      relation: 'spawns',
-      createdAt: now - 390_000,
+    const demoRole: AgentRole = {
+      id: LEGACY_DEMO_ROLE_ID,
+      name: 'Demo Bot',
+      runtimeKind: 'mock',
+      command: 'mock',
+      args: [],
+      modelVendor: 'Local Mock',
     };
     this.db
-      .prepare('INSERT INTO task_links (id, from_task_id, to_task_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(link.id, link.fromTaskId, link.toTaskId, link.relation, link.createdAt);
+      .prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)')
+      .run(demoRole.id, JSON.stringify(demoRole));
 
-    const s1: AgentSession = {
-      id: 'sess-102-coder',
-      taskId: 'task-102',
-      roleId: 'role-agy-coder',
-      roleName: 'Antigravity',
-      runtimeKind: 'acp',
-      status: 'blocked',
-      statusDetail: '等待个人账号确认合并 MR !52',
-      updatedAt: now - 30_000,
-    };
-    const s2: AgentSession = {
-      id: 'sess-118-coder',
-      taskId: 'task-118',
-      roleId: 'role-agy-coder',
-      roleName: 'Antigravity',
-      runtimeKind: 'acp',
-      status: 'idle',
-      updatedAt: now - 40_000,
-    };
-    for (const s of [s1, s2]) {
-      this.db.prepare('INSERT INTO sessions (id, task_id, json) VALUES (?, ?, ?)').run(s.id, s.taskId, JSON.stringify(s));
+    const fixtures = buildLegacyDemoSeedFixtures(Date.now(), process.cwd());
+    for (const t of fixtures.tasks) {
+      this.db
+        .prepare('INSERT INTO tasks (id, json, updated_at) VALUES (?, ?, ?)')
+        .run(t.id, JSON.stringify(t), t.updatedAt);
     }
-
-    const demoMsgs: ChannelMessage[] = [
-      {
-        id: 'msg-101-1',
-        taskId: 'task-101',
-        channelId: 'ch-task-101',
-        authorId: 'role-demo-bot',
-        authorName: '产品 AI',
-        authorRole: 'spec',
-        kind: 'agent',
-        content: '已根据讨论整理出报表导出功能完整 Spec（CSV/XLSX 异步流式导出、峰值内存 ≤ 64MB、文件名带时间戳），团队确认无异议后即可派生下游开发任务。',
-        createdAt: now - 450_000,
-      },
-      {
-        id: 'msg-102-1',
-        taskId: 'task-102',
-        channelId: 'ch-task-102',
-        authorId: 'system',
-        authorName: '跨模型架构互审',
-        kind: 'consensus',
-        content: '2/2 模型在 2 轮互审后达成架构共识，可进入开发实现。',
-        consensus: {
-          id: 'cons-demo-102',
-          topic: '报表异步流式导出架构与背压控制',
-          status: 'reached',
-          participants: [
-            { roleId: 'role-agy-coder', roleName: 'Antigravity', modelVendor: 'Google' },
-            { roleId: 'role-pi-reviewer', roleName: 'Pi', modelVendor: 'Pi' },
-          ],
-          rounds: [
-            {
-              round: 1,
-              roleId: 'role-agy-coder',
-              roleName: 'Antigravity',
-              modelVendor: 'Google',
-              verdict: 'approve',
-              summary: '提议采用分片队列 + 临时文件流式导出，支持 CSV/XLSX。',
-              createdAt: now - 220_000,
-            },
-            {
-              round: 1,
-              roleId: 'role-pi-reviewer',
-              roleName: 'Pi',
-              modelVendor: 'Pi',
-              verdict: 'revise',
-              summary: '指出大文件导出可能 OOM，建议改为背压流式写入并限制峰值内存 ≤ 64MB。',
-              createdAt: now - 205_000,
-            },
-            {
-              round: 2,
-              roleId: 'role-agy-coder',
-              roleName: 'Antigravity',
-              modelVendor: 'Google',
-              verdict: 'approve',
-              summary: '已采纳背压流式写入方案，并在文件名加入时间戳。',
-              createdAt: now - 190_000,
-            },
-            {
-              round: 2,
-              roleId: 'role-pi-reviewer',
-              roleName: 'Pi',
-              modelVendor: 'Pi',
-              verdict: 'approve',
-              summary: '方案风险已闭环，同意进入开发实现（APPROVE）。',
-              createdAt: now - 180_000,
-            },
-          ],
-          conclusion: '2/2 模型在 2 轮互审后达成架构共识：采用背压流式写入（峰值内存 ≤ 64MB）并附带时间戳文件名。',
-          createdAt: now - 180_000,
-        },
-        createdAt: now - 180_000,
-      },
-      {
-        id: 'msg-102-2',
-        taskId: 'task-102',
-        channelId: 'ch-task-102',
-        authorId: 'role-agy-coder',
-        authorName: 'Antigravity',
-        kind: 'agent',
-        content:
-          'AI 交付工作总结：\n1. 需求核对：100% 覆盖上游 #101 锁定的 Spec 清单；\n2. 架构要点：采纳跨模型审稿意见，改用背压流式写入控制峰值内存；\n3. 质量背书：24 项自动化测试全部通过，Pi 已审核 MR !52 且零阻塞项。',
-        createdAt: now - 90_000,
-      },
-      {
-        id: 'msg-102-3',
-        taskId: 'task-102',
-        channelId: 'ch-task-102',
-        authorId: 'role-agy-coder',
-        authorName: 'Antigravity',
-        kind: 'approval',
-        content: 'MR !52 已通过审核与流水线检查，等待你使用个人账号确认合并。',
-        approval: {
-          id: 'appr-mr-52',
-          title: '等待你的个人账号确认合并 MR !52',
-          description: '点击确认后将使用你的个人 GitLab PAT 执行 Approve 并合并到 main。',
-          trustTier: 'external',
-          status: 'pending',
-        },
-        createdAt: now - 30_000,
-      },
-    ];
-    for (const m of demoMsgs) {
+    for (const link of fixtures.links) {
+      this.db
+        .prepare('INSERT INTO task_links (id, from_task_id, to_task_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(link.id, link.fromTaskId, link.toTaskId, link.relation, link.createdAt);
+    }
+    for (const s of fixtures.sessions) {
+      this.db
+        .prepare('INSERT INTO sessions (id, task_id, json) VALUES (?, ?, ?)')
+        .run(s.id, s.taskId, JSON.stringify(s));
+    }
+    for (const m of fixtures.messages) {
       this.db
         .prepare('INSERT INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
         .run(m.id, m.taskId, m.createdAt, JSON.stringify(m));
@@ -1278,7 +1448,262 @@ export class QuestStore {
     return row ? (JSON.parse(row.json) as ChannelMessage) : undefined;
   }
 
+  inspectLegacyDemoData(): LegacyDemoDataSummary {
+    const fixtures = buildLegacyDemoSeedFixtures(0, '');
+    const seedTaskById = new Map(fixtures.tasks.map((t) => [t.id, t]));
+    const seedSessionsByTask = new Map<string, AgentSession[]>();
+    for (const s of fixtures.sessions) {
+      const list = seedSessionsByTask.get(s.taskId) ?? [];
+      list.push(s);
+      seedSessionsByTask.set(s.taskId, list);
+    }
+    const seedMessagesByTask = new Map<string, ChannelMessage[]>();
+    for (const m of fixtures.messages) {
+      const list = seedMessagesByTask.get(m.taskId) ?? [];
+      list.push(m);
+      seedMessagesByTask.set(m.taskId, list);
+    }
+    const defaultCollabJson = JSON.stringify(normalizeTaskCollaboration());
+
+    const tasks = this.getTasks();
+    const links = this.getLinks();
+    const groups = this.getAgentGroups();
+    const removableTasks: LegacyDemoTaskItem[] = [];
+    const retainedTasks: LegacyDemoTaskItem[] = [];
+    const removableTaskIdSet = new Set<string>();
+    const demoTaskById = new Map<string, Task>();
+
+    for (const task of tasks) {
+      const expected = seedTaskById.get(task.id);
+      if (!expected) continue;
+      demoTaskById.set(task.id, task);
+
+      const reasons: string[] = [];
+      if (
+        task.code !== expected.code ||
+        task.title !== expected.title ||
+        task.description !== expected.description ||
+        task.status !== expected.status ||
+        JSON.stringify(task.tags) !== JSON.stringify(expected.tags) ||
+        JSON.stringify(task.workItem ?? null) !== JSON.stringify(expected.workItem ?? null)
+      ) {
+        reasons.push('任务标题、描述、状态、标签或关联工作项已被修改');
+      }
+      if (task.worktree) {
+        reasons.push('已关联本地 Worktree');
+      }
+      if (JSON.stringify(normalizeTaskCollaboration(task.collaboration)) !== defaultCollabJson) {
+        reasons.push('已修改任务协作配置或产生自动交接记录');
+      }
+      if (
+        JSON.stringify(task.participants.map(normalizeParticipantForSeedCheck)) !==
+        JSON.stringify(expected.participants.map(normalizeParticipantForSeedCheck))
+      ) {
+        reasons.push('任务参与者或分工已被修改');
+      }
+      if (
+        JSON.stringify(normalizeStepsForSeedCheck(task.steps)) !==
+        JSON.stringify(normalizeStepsForSeedCheck(expected.steps))
+      ) {
+        reasons.push('任务步骤已被修改');
+      }
+      if (
+        JSON.stringify(normalizeArtifactsForSeedCheck(task.artifacts)) !==
+        JSON.stringify(normalizeArtifactsForSeedCheck(expected.artifacts))
+      ) {
+        reasons.push('任务产物列表已被修改');
+      }
+
+      const actualSessions = this.getTaskSessions(task.id)
+        .map(normalizeSessionForSeedCheck)
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const expectedSessions = (seedSessionsByTask.get(task.id) ?? [])
+        .map(normalizeSessionForSeedCheck)
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      if (JSON.stringify(actualSessions) !== JSON.stringify(expectedSessions)) {
+        reasons.push('包含真实 Agent 会话、配置或状态变更');
+      }
+
+      const actualMessages = this.getTaskMessages(task.id)
+        .map(normalizeMessageForSeedCheck)
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const expectedMessages = (seedMessagesByTask.get(task.id) ?? [])
+        .map(normalizeMessageForSeedCheck)
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const deliveryCount = (
+        this.db.prepare('SELECT COUNT(*) as c FROM message_deliveries WHERE task_id = ?').get(task.id) as {
+          c: number;
+        }
+      ).c;
+      if (deliveryCount > 0 || JSON.stringify(actualMessages) !== JSON.stringify(expectedMessages)) {
+        reasons.push('包含非预设的真实对话、审批处理或投递记录');
+      }
+
+      const unexpectedLinks = links.filter(
+        (l) =>
+          (l.fromTaskId === task.id || l.toTaskId === task.id) &&
+          !(l.id === LEGACY_DEMO_LINK_ID && l.fromTaskId === 'task-101' && l.toTaskId === 'task-102' && l.relation === 'spawns'),
+      );
+      if (unexpectedLinks.length > 0) {
+        reasons.push('已关联到其他任务或包含自定义任务链关系');
+      }
+
+      if (reasons.length > 0) {
+        retainedTasks.push({
+          taskId: task.id,
+          code: task.code,
+          title: task.title,
+          reason: reasons.join('；'),
+        });
+      } else {
+        removableTasks.push({
+          taskId: task.id,
+          code: task.code,
+          title: task.title,
+        });
+        removableTaskIdSet.add(task.id);
+      }
+    }
+
+    // Protect referential integrity: any demo task linked to a retained/non-removable task MUST also be retained
+    // so cleanup never deletes an upstream/downstream neighbor or leaves a dangling TaskLink.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const taskId of [...removableTaskIdSet]) {
+        const linkedToRetained = links.some(
+          (l) =>
+            (l.fromTaskId === taskId && !removableTaskIdSet.has(l.toTaskId)) ||
+            (l.toTaskId === taskId && !removableTaskIdSet.has(l.fromTaskId)),
+        );
+        if (linkedToRetained) {
+          removableTaskIdSet.delete(taskId);
+          const idx = removableTasks.findIndex((t) => t.taskId === taskId);
+          if (idx !== -1) removableTasks.splice(idx, 1);
+          const t = demoTaskById.get(taskId);
+          if (t) {
+            retainedTasks.push({
+              taskId: t.id,
+              code: t.code,
+              title: t.title,
+              reason: '与保留任务存在上下游关联（为保护任务链完整性已保留）',
+            });
+          }
+          changed = true;
+        }
+      }
+    }
+
+    const demoRole = this.getRole(LEGACY_DEMO_ROLE_ID);
+    const demoRolePresent = Boolean(demoRole);
+    let removableDemoRole = false;
+    let demoRoleRetainedReason: string | undefined;
+
+    if (demoRolePresent) {
+      const refReasons: string[] = [];
+      const remainingTasks = tasks.filter((t) => !removableTaskIdSet.has(t.id));
+      const refTaskCodes = remainingTasks
+        .filter((t) => t.participants.some((p) => p.type === 'agent_role' && p.id === LEGACY_DEMO_ROLE_ID))
+        .map((t) => t.code);
+      if (refTaskCodes.length > 0) {
+        refReasons.push(`任务 ${refTaskCodes.join('、')} 仍引用该历史成员`);
+      }
+      const remainingSessions = this.getSessions().filter((s) => !removableTaskIdSet.has(s.taskId));
+      if (remainingSessions.some((s) => s.roleId === LEGACY_DEMO_ROLE_ID)) {
+        refReasons.push('仍有保留任务包含该历史会话');
+      }
+      const refGroupNames = groups
+        .filter((g) => g.members.some((m) => m.roleId === LEGACY_DEMO_ROLE_ID))
+        .map((g) => g.name);
+      if (refGroupNames.length > 0) {
+        refReasons.push(`协作组预设「${refGroupNames.join('、')}」仍包含该成员`);
+      }
+      if (refReasons.length === 0) {
+        removableDemoRole = true;
+      } else {
+        demoRoleRetainedReason = `${refReasons.join('；')}（历史记录与预设已保留，但正式环境已禁止继续运行 Mock）`;
+      }
+    }
+
+    const hasLegacyDemoData =
+      removableTasks.length > 0 || retainedTasks.length > 0 || demoRolePresent;
+
+    return {
+      hasLegacyDemoData,
+      removableTasks,
+      retainedTasks,
+      removableDemoRole,
+      demoRolePresent,
+      ...(demoRoleRetainedReason ? { demoRoleRetainedReason } : {}),
+    };
+  }
+
+  cleanupLegacyDemoData(): LegacyDemoCleanupResult {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const inspection = this.inspectLegacyDemoData();
+      const removableTaskIds = inspection.removableTasks.map((t) => t.taskId);
+      const removedSessionIds: string[] = [];
+      const removedMessageIds: string[] = [];
+      const removedLinkIds: string[] = [];
+
+      for (const taskId of removableTaskIds) {
+        const sessions = this.getTaskSessions(taskId);
+        for (const s of sessions) removedSessionIds.push(s.id);
+        const messages = this.getTaskMessages(taskId);
+        for (const m of messages) removedMessageIds.push(m.id);
+
+        this.db.prepare('DELETE FROM message_deliveries WHERE task_id = ?').run(taskId);
+        this.db.prepare('DELETE FROM messages WHERE task_id = ?').run(taskId);
+        this.db.prepare('DELETE FROM sessions WHERE task_id = ?').run(taskId);
+        this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+      }
+
+      if (removableTaskIds.length > 0) {
+        const idSet = new Set(removableTaskIds);
+        const links = this.getLinks();
+        for (const link of links) {
+          if (
+            link.id === LEGACY_DEMO_LINK_ID ||
+            idSet.has(link.fromTaskId) ||
+            idSet.has(link.toTaskId)
+          ) {
+            if (idSet.has(link.fromTaskId) && idSet.has(link.toTaskId)) {
+              this.db.prepare('DELETE FROM task_links WHERE id = ?').run(link.id);
+              removedLinkIds.push(link.id);
+            }
+          }
+        }
+      }
+
+      let removedDemoRole = false;
+      if (inspection.removableDemoRole) {
+        const res = this.db.prepare('DELETE FROM roles WHERE id = ?').run(LEGACY_DEMO_ROLE_ID);
+        removedDemoRole = Number(res.changes ?? 0) > 0;
+      }
+
+      this.db.exec('COMMIT;');
+      return {
+        removedTaskIds: removableTaskIds,
+        removedLinkIds,
+        removedSessionIds,
+        removedMessageIds,
+        removedDemoRole,
+        retainedTasks: inspection.retainedTasks,
+        ...(inspection.demoRoleRetainedReason
+          ? { demoRoleRetainedReason: inspection.demoRoleRetainedReason }
+          : {}),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
   getSnapshot(extras?: {
+    roles?: AgentRole[];
+    agentAvailability?: AgentAvailability[];
+    legacyDemoData?: LegacyDemoDataSummary;
     bridges?: ChannelBridgeInfo[];
     gitlabConfig?: GitLabProviderConfigView;
   }): Snapshot {
@@ -1292,7 +1717,9 @@ export class QuestStore {
       daemonVersion: DAEMON_VERSION,
       tasks,
       links: this.getLinks(),
-      roles: this.getRoles(),
+      roles: extras?.roles ?? this.getRoles(),
+      agentAvailability: extras?.agentAvailability ?? [],
+      ...(extras?.legacyDemoData ? { legacyDemoData: extras.legacyDemoData } : {}),
       agentGroups: this.getAgentGroups(),
       sessions: this.getSessions(),
       bridges: extras?.bridges ?? [],

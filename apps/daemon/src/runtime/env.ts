@@ -14,9 +14,10 @@ const SENSITIVE_QUEST_ENV_PATTERN = /^QUEST_.*(?:TOKEN|SECRET|CREDENTIAL|BOOTSTR
 
 export function buildSanitizedRuntimeEnv(
   extra?: Record<string, string>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
     if (SENSITIVE_QUEST_ENV_KEYS.has(key) || SENSITIVE_QUEST_ENV_PATTERN.test(key)) {
       continue;

@@ -466,9 +466,32 @@ export interface AddTaskMemberInput {
 }
 
 export interface CreateWorktreeInput {
+  clientMsgId?: string;
   repoPath?: string;
   branch?: string;
   baseRef?: string;
+}
+
+export interface TaskListFilterInput {
+  projectId?: string;
+  status?: TaskStatus;
+  tag?: string;
+  query?: string;
+}
+
+export interface TaskWorktreeInfo {
+  taskId: string;
+  code: string;
+  projectId?: string;
+  baseCwd: string;
+  effectiveCwd: string;
+  isGitRepo: boolean;
+  worktree: WorktreeRef | null;
+  worktreeRequired: boolean;
+  worktreeError?: string;
+  hasSetupScript: boolean;
+  dirty?: boolean;
+  dirtyFiles?: string[];
 }
 
 export interface SendMessageInput {
@@ -674,6 +697,7 @@ export type OperationId =
   | 'project.clone'
   | 'project.rename'
   | 'project.remove'
+  | 'task.list'
   | 'task.read_context'
   | 'task.read_steps'
   | 'task.read_messages'
@@ -683,6 +707,9 @@ export type OperationId =
   | 'task.assign_project'
   | 'task.create'
   | 'task.resolve_approval'
+  | 'worktree.read'
+  | 'worktree.create'
+  | 'worktree.archive'
   | 'agent.list_availability'
   | 'agent.recheck_availability'
   | 'maintenance.cleanup_legacy_demo'

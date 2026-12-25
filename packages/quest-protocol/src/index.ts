@@ -82,6 +82,47 @@ export interface AgentRoleModelsResponse {
   defaultReasoningEffort?: string;
 }
 
+export type AgentAvailabilityStatus = 'available' | 'unverified' | 'not_found' | 'unavailable';
+
+export interface AgentAvailability {
+  roleId: string;
+  roleName: string;
+  runtimeKind: AgentRuntimeKind;
+  command: string;
+  status: AgentAvailabilityStatus;
+  reasonCode?: string;
+  detail: string;
+  resolvedPath?: string;
+  version?: string;
+  checkedAt: number;
+}
+
+export interface LegacyDemoTaskItem {
+  taskId: string;
+  code: string;
+  title: string;
+  reason?: string;
+}
+
+export interface LegacyDemoDataSummary {
+  hasLegacyDemoData: boolean;
+  removableTasks: LegacyDemoTaskItem[];
+  retainedTasks: LegacyDemoTaskItem[];
+  removableDemoRole: boolean;
+  demoRolePresent: boolean;
+  demoRoleRetainedReason?: string;
+}
+
+export interface LegacyDemoCleanupResult {
+  removedTaskIds: string[];
+  removedLinkIds: string[];
+  removedSessionIds: string[];
+  removedMessageIds: string[];
+  removedDemoRole: boolean;
+  retainedTasks: LegacyDemoTaskItem[];
+  demoRoleRetainedReason?: string;
+}
+
 export interface AgentSession {
   id: string;
   taskId: string;
@@ -309,6 +350,8 @@ export interface Snapshot {
   tasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
+  agentAvailability: AgentAvailability[];
+  legacyDemoData?: LegacyDemoDataSummary;
   agentGroups: AgentGroup[];
   sessions: AgentSession[];
   bridges: ChannelBridgeInfo[];
@@ -321,6 +364,7 @@ export type QuestEventPayload =
   | { type: 'link.created'; link: TaskLink }
   | { type: 'agent_group.upserted'; group: AgentGroup }
   | { type: 'agent_group.deleted'; groupId: string }
+  | { type: 'agent_availability.updated'; availability: AgentAvailability[] }
   | { type: 'session.upserted'; session: AgentSession }
   | { type: 'message.appended'; message: ChannelMessage }
   | { type: 'message.updated'; message: ChannelMessage }
@@ -593,6 +637,9 @@ export type OperationId =
   | 'task.update_steps'
   | 'task.create'
   | 'task.resolve_approval'
+  | 'agent.list_availability'
+  | 'agent.recheck_availability'
+  | 'maintenance.cleanup_legacy_demo'
   | 'provider.gitlab.save_config'
   | 'auth.manage_grants';
 

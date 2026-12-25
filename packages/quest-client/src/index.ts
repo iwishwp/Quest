@@ -1,5 +1,6 @@
 import type {
   AddTaskMemberInput,
+  AgentAvailability,
   AgentGroup,
   AgentOperationGrantView,
   AgentRoleModelsResponse,
@@ -17,6 +18,8 @@ import type {
   FileContentResponse,
   FileTreeNode,
   GitLabProviderConfigView,
+  LegacyDemoCleanupResult,
+  LegacyDemoDataSummary,
   LocalBootstrapExchangeInput,
   LocalBootstrapExchangeResponse,
   OperationApprovalStatus,
@@ -139,6 +142,29 @@ export class QuestClient {
       'GET',
       `/api/roles/${encodeURIComponent(roleId)}/models${suffix}`,
     );
+  }
+
+  async getAgentAvailability(refresh = false): Promise<AgentAvailability[]> {
+    const suffix = refresh ? '?refresh=1' : '';
+    return this.request<AgentAvailability[]>('GET', `/api/agents/availability${suffix}`);
+  }
+
+  async recheckAgentAvailability(roleId?: string): Promise<AgentAvailability[]> {
+    return this.request<AgentAvailability[]>(
+      'POST',
+      '/api/agents/availability/recheck',
+      roleId ? { roleId } : {},
+    );
+  }
+
+  async getLegacyDemoData(): Promise<LegacyDemoDataSummary> {
+    return this.request<LegacyDemoDataSummary>('GET', '/api/maintenance/legacy-demo');
+  }
+
+  async cleanupLegacyDemoData(): Promise<LegacyDemoCleanupResult> {
+    return this.request<LegacyDemoCleanupResult>('POST', '/api/maintenance/legacy-demo/cleanup', {
+      confirm: true,
+    });
   }
 
   async updateSessionConfig(taskId: string, input: UpdateSessionConfigInput): Promise<AgentSession> {

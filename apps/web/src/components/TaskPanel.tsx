@@ -89,6 +89,7 @@ interface TaskPanelProps {
   onCollapse: () => void;
   onSelectTask: (taskId: string) => void;
   onSpawnDownstream: (input: {
+    clientMsgId?: string;
     title: string;
     description?: string;
     tags: string[];
@@ -312,6 +313,8 @@ export function TaskPanel({
     agentAvailability.length > 0 &&
     agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
   const [spawnWorktree, setSpawnWorktree] = useState(false);
+  const [spawnError, setSpawnError] = useState<string | null>(null);
+  const spawnClientMsgIdRef = useRef<string | null>(null);
   const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -634,21 +637,39 @@ export function TaskPanel({
     }
   };
 
+  const resetSpawnAttemptKey = () => {
+    spawnClientMsgIdRef.current = null;
+    setSpawnError(null);
+  };
+
   const handleSpawn = async () => {
     if (!spawnTitle.trim() || (!allAgentsUnavailable && spawnMembers.length === 0) || busyAction) return;
     setBusyAction(true);
+    setSpawnError(null);
+    if (!spawnClientMsgIdRef.current) {
+      spawnClientMsgIdRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `spawn-${crypto.randomUUID()}`
+          : `spawn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
     try {
       await onSpawnDownstream({
+        clientMsgId: spawnClientMsgIdRef.current,
         title: spawnTitle.trim(),
         description: spawnDesc.trim() || undefined,
         tags: spawnTags,
         members: spawnMembers,
         createWorktree: spawnWorktree,
       });
+      spawnClientMsgIdRef.current = null;
+      setSpawnError(null);
       setSpawnTitle('');
       setSpawnDesc('');
       setSpawnMembers(pickDefaultNewMembers(roles, agentAvailability));
       setShowSpawnModal(false);
+    } catch (error) {
+      // Preserve form inputs and clientMsgId so retrying reuses the exact same request
+      setSpawnError(formatControlError(error));
     } finally {
       setBusyAction(false);
     }
@@ -751,7 +772,10 @@ export function TaskPanel({
         <div
           className="fixed inset-0 z-50 bg-content-primary/25 flex items-center justify-center p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowSpawnModal(false);
+            if (e.target === e.currentTarget && !busyAction) {
+              resetSpawnAttemptKey();
+              setShowSpawnModal(false);
+            }
           }}
         >
           <div className="w-full max-w-xl max-h-[88vh] overflow-y-auto bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-3.5">
@@ -759,9 +783,13 @@ export function TaskPanel({
               <h3 className="text-base font-medium text-content-primary">派生下游任务</h3>
               <button
                 type="button"
+                disabled={busyAction}
                 aria-label="关闭派生下游任务"
-                onClick={() => setShowSpawnModal(false)}
-                className="text-content-secondary hover:text-content-primary p-1"
+                onClick={() => {
+                  resetSpawnAttemptKey();
+                  setShowSpawnModal(false);
+                }}
+                className="text-content-secondary hover:text-content-primary p-1 disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -769,15 +797,32 @@ export function TaskPanel({
             <p className="text-xs text-content-secondary">
               将自动与上游 <span className="font-mono text-content-primary">{task.code}</span> 建立任务链表关联，并继承其产物与上下文。
             </p>
+            {spawnError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger break-words"
+              >
+                {spawnError}
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">标签（可多选或自定义）</label>
-              <TagPicker tags={spawnTags} onChange={setSpawnTags} />
+              <TagPicker
+                tags={spawnTags}
+                onChange={(next) => {
+                  resetSpawnAttemptKey();
+                  setSpawnTags(next);
+                }}
+              />
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">下游任务标题</label>
               <input
                 value={spawnTitle}
-                onChange={(e) => setSpawnTitle(e.target.value)}
+                onChange={(e) => {
+                  resetSpawnAttemptKey();
+                  setSpawnTitle(e.target.value);
+                }}
                 placeholder="例如：实现报表异步流式导出"
                 className="border border-divider rounded-md px-3 py-1.5 text-sm bg-surface-bg text-content-primary focus:outline-none focus:ring-1 focus:ring-content-primary/20"
               />
@@ -787,7 +832,10 @@ export function TaskPanel({
               <textarea
                 rows={2}
                 value={spawnDesc}
-                onChange={(e) => setSpawnDesc(e.target.value)}
+                onChange={(e) => {
+                  resetSpawnAttemptKey();
+                  setSpawnDesc(e.target.value);
+                }}
                 placeholder="可选：补充本阶段的具体目标或约束…"
                 className="border border-divider rounded-md px-3 py-1.5 text-sm bg-surface-bg text-content-primary focus:outline-none focus:ring-1 focus:ring-content-primary/20"
               />
@@ -797,7 +845,10 @@ export function TaskPanel({
               <MemberListEditor
                 roles={roles}
                 members={spawnMembers}
-                onChange={setSpawnMembers}
+                onChange={(next) => {
+                  resetSpawnAttemptKey();
+                  setSpawnMembers(next);
+                }}
                 modelsByRole={modelsByRole}
                 loadingModelsByRole={loadingModelsByRole}
                 modelErrorByRole={modelErrorByRole}
@@ -814,15 +865,22 @@ export function TaskPanel({
               <input
                 type="checkbox"
                 checked={spawnWorktree}
-                onChange={(e) => setSpawnWorktree(e.target.checked)}
+                onChange={(e) => {
+                  resetSpawnAttemptKey();
+                  setSpawnWorktree(e.target.checked);
+                }}
               />
               <span>自动为此任务创建独立 Git Worktree</span>
             </label>
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setShowSpawnModal(false)}
-                className="border border-divider rounded-btn px-3.5 py-1.5 text-sm text-content-secondary hover:text-content-primary"
+                disabled={busyAction}
+                onClick={() => {
+                  resetSpawnAttemptKey();
+                  setShowSpawnModal(false);
+                }}
+                className="border border-divider rounded-btn px-3.5 py-1.5 text-sm text-content-secondary hover:text-content-primary disabled:opacity-40"
               >
                 取消
               </button>
@@ -832,7 +890,7 @@ export function TaskPanel({
                 onClick={() => void handleSpawn()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >
-                确认派生并进入
+                {busyAction ? '正在派生…' : spawnError ? '重试派生' : '确认派生并进入'}
               </button>
             </div>
           </div>
@@ -1883,6 +1941,15 @@ export function TaskPanel({
               {isNonGitProject ? (
                 <div className="text-[11px] text-content-tertiary">
                   当前项目为普通非 Git 目录，不支持创建 Worktree 或查看 Git Diff；文件树与 Markdown 浏览正常可用。
+                </div>
+              ) : null}
+              {task.worktreeRequired && (!task.worktree || task.worktree.archived) ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5 text-[11px] text-danger"
+                >
+                  {task.worktreeError ||
+                    '该任务要求独立 Worktree 隔离，当前尚未就绪，已阻止回退至原目录执行；请点击「创建 Worktree」重试。'}
                 </div>
               ) : null}
               {worktreeError ? (

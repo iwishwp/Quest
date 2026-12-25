@@ -1499,3 +1499,281 @@ test('M3.5.3 review M1 reverse-race & B1 spawn/retry-resume: cross-platform per-
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.3 review B1/B2/B3: failed required worktree blocks execution across restart, idempotent retry & concurrent spawn keep single task/link/session & preserve worktree files, and errors redact raw stderr', async () => {
+  const root = makeTempDir('quest-m353-b123-');
+  const dbPath = path.join(root, 'quest.db');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const repoDir = path.join(root, 'real-repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Real Repo\n', 'utf8');
+  if (process.platform !== 'win32') {
+    fs.mkdirSync(path.join(repoDir, '.quest'), { recursive: true });
+    // Real setup.sh that fails on first run (when flag file absent) and prints a private marker to stderr
+    const allowFlag = path.join(root, 'allow-setup');
+    fs.writeFileSync(
+      path.join(repoDir, '.quest', 'setup.sh'),
+      `#!/usr/bin/env bash\nif [ ! -f ${JSON.stringify(allowFlag)} ]; then\n  echo "SYNTHETIC_PRIVATE_NOTE_REAL_STDERR" >&2\n  exit 1\nfi\nexit 0\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+  }
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init real-repo'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+
+  const executedTurns: Array<{ taskId: string; cwd?: string }> = [];
+  const makeStubRuntime = (): AgentRuntime => ({
+    kind: 'codex',
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+      const boundCwd =
+        task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
+      return {
+        isAlive: () => true,
+        async sendTurn() {
+          executedTurns.push({ taskId: task.id, cwd: boundCwd });
+          callbacks.onStatus('working', 'running', 'turn-b123');
+          callbacks.onDelta('ok');
+          callbacks.onStatus('idle', undefined, undefined);
+          return 'ok';
+        },
+        stop() {},
+      };
+    },
+  });
+
+  // 1. First daemon instance: spawn(createWorktree:true) fails after real git worktree add
+  let failOnWindows = process.platform === 'win32';
+  const createWtHook1: typeof createTaskWorktree = async (opts) => {
+    if (failOnWindows) {
+      // Simulate git worktree already created, then setup failed with sensitive stderr
+      await createTaskWorktree(opts);
+      throw new Error('SYNTHETIC_PRIVATE_NOTE_REAL_STDERR');
+    }
+    return createTaskWorktree(opts);
+  };
+
+  const store1 = new QuestStore({ dbPath });
+  const daemon1 = await startTestDaemonServer({
+    store: store1,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: makeStubRuntime() },
+    createWorktree: createWtHook1,
+  });
+  const human1 = new QuestClient({ baseUrl: `http://127.0.0.1:${daemon1.port}`, token: daemon1.token });
+
+  let parentTaskId = '';
+  let childTaskId = '';
+  let originalLinkId = '';
+  let expectedWtPath = '';
+
+  try {
+    const proj = await human1.bindProject({ rootPath: repoDir, name: 'Real Git Project' });
+    const parent = await human1.createTask({
+      projectId: proj.id,
+      title: '上游任务',
+      description: '验证失败隔离、幂等重试与错误脱敏',
+      roleId: 'role-codex',
+    });
+    parentTaskId = parent.id;
+
+    // Attempt 1: spawn with createWorktree:true fails -> 422, redacted error!
+    let spawnErrText = '';
+    try {
+      await human1.spawnDownstreamTask(parent.id, {
+        clientMsgId: 'idem-spawn-b123',
+        title: '派生隔离任务',
+        roleId: 'role-codex',
+        createWorktree: true,
+      });
+    } catch (err) {
+      spawnErrText = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(spawnErrText.includes('422'), `expected 422 on failed setup, got: ${spawnErrText}`);
+    assert.equal(
+      spawnErrText.includes('SYNTHETIC_PRIVATE_NOTE'),
+      false,
+      'HTTP 422 error must not leak raw setup stderr',
+    );
+
+    // Check store.getEventsAfter(0) has zero leak of SYNTHETIC_PRIVATE_NOTE
+    const allEvents = store1.getEventsAfter(0).events;
+    assert.equal(
+      JSON.stringify(allEvents).includes('SYNTHETIC_PRIVATE_NOTE'),
+      false,
+      'persisted events must not leak raw setup stderr',
+    );
+
+    const snapAfterFail = await human1.getSnapshot();
+    const children = snapAfterFail.tasks.filter((t) => t.id !== parent.id);
+    assert.equal(children.length, 1, 'exactly 1 child task exists');
+    assert.equal(snapAfterFail.links.length, 1, 'exactly 1 link exists');
+    childTaskId = children[0].id;
+    originalLinkId = snapAfterFail.links[0].id;
+    assert.equal(children[0].worktreeRequired, true);
+    assert.equal(children[0].worktree, undefined);
+
+    // Verify manual createWorktree error is ALSO redacted
+    let manualErrText = '';
+    try {
+      await human1.createWorktree(childTaskId);
+    } catch (err) {
+      manualErrText = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(manualErrText.includes('422'));
+    assert.equal(
+      manualErrText.includes('SYNTHETIC_PRIVATE_NOTE'),
+      false,
+      'manual createWorktree error must not leak raw stderr',
+    );
+
+    // Put a user file inside the real git worktree created before setup.sh failed -> must be preserved!
+    expectedWtPath = path.join(worktreesRoot, path.basename(repoDir), childTaskId);
+    assert.equal(fs.existsSync(expectedWtPath), true, 'real git worktree should already exist on disk');
+    const userKeepFile = path.join(expectedWtPath, 'user-keep.txt');
+    fs.writeFileSync(userKeepFile, 'KEEP_MY_WORKTREE_FILE', 'utf8');
+
+    // B1: Sending message to failed-worktree child must be rejected with 409 (never run in original dir!)
+    await assert.rejects(
+      () =>
+        human1.sendMessage(childTaskId, {
+          content: '@Codex 不应在原目录执行',
+          targetRoleIds: ['role-codex'],
+        }),
+      /worktree_required_not_ready/,
+    );
+    assert.equal(executedTurns.length, 0, 'must never execute in original dir when required worktree failed');
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // 2. Restart Daemon on same DB -> child is STILL blocked from running in original dir!
+  failOnWindows = false;
+  let onConcurrentWtEnter: (() => void) | null = null;
+  let concurrentWtGate: Promise<void> | null = null;
+  const createWtHook2: typeof createTaskWorktree = async (opts) => {
+    onConcurrentWtEnter?.();
+    if (concurrentWtGate) await concurrentWtGate;
+    return createTaskWorktree(opts);
+  };
+
+  const store2 = new QuestStore({ dbPath });
+  const daemon2 = await startTestDaemonServer({
+    store: store2,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: makeStubRuntime() },
+    createWorktree: createWtHook2,
+  });
+  const human2 = new QuestClient({ baseUrl: `http://127.0.0.1:${daemon2.port}`, token: daemon2.token });
+
+  try {
+    // Still blocked after restart!
+    await assert.rejects(
+      () =>
+        human2.sendMessage(childTaskId, {
+          content: '@Codex 重启后仍不应在原目录执行',
+          targetRoleIds: ['role-codex'],
+        }),
+      /worktree_required_not_ready/,
+    );
+    assert.equal(executedTurns.length, 0);
+
+    // Semantic mismatch on same clientMsgId -> 409 idempotency_conflict
+    await assert.rejects(
+      () =>
+        human2.spawnDownstreamTask(parentTaskId, {
+          clientMsgId: 'idem-spawn-b123',
+          title: '不同的标题',
+          roleId: 'role-codex',
+          createWorktree: true,
+        }),
+      /idempotency_conflict/,
+    );
+
+    // Fix setup.sh condition and retry SAME clientMsgId -> reuses exact same task, link, session & preserves user-keep.txt!
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(path.join(root, 'allow-setup'), 'ok\n', 'utf8');
+    }
+    const retried = await human2.spawnDownstreamTask(parentTaskId, {
+      clientMsgId: 'idem-spawn-b123',
+      title: '派生隔离任务',
+      roleId: 'role-codex',
+      createWorktree: true,
+    });
+    assert.equal(retried.task.id, childTaskId, 'retry must reuse the exact same child task ID');
+    assert.equal(retried.link.id, originalLinkId, 'retry must reuse the exact same link ID');
+    assert.ok(retried.task.worktree);
+    assert.equal(retried.task.worktree.path, expectedWtPath);
+    assert.equal(
+      fs.readFileSync(path.join(expectedWtPath, 'user-keep.txt'), 'utf8'),
+      'KEEP_MY_WORKTREE_FILE',
+      'existing files inside registered worktree must never be deleted on retry',
+    );
+
+    const snapAfterRetry = await human2.getSnapshot();
+    assert.equal(snapAfterRetry.tasks.length, 2, 'must still have exactly 1 parent + 1 child task');
+    assert.equal(snapAfterRetry.links.length, 1, 'must still have exactly 1 link');
+    assert.equal(
+      store2.getTaskSessions(childTaskId).filter((s) => s.roleId === 'role-codex').length,
+      1,
+      'must still have exactly 1 codex session on child',
+    );
+
+    // Now execution is unlocked and runs strictly inside the Worktree!
+    await human2.sendMessage(childTaskId, {
+      content: '@Codex 重试成功后在 Worktree 执行',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(executedTurns.length, 1);
+    assert.equal(executedTurns[0].taskId, childTaskId);
+    assert.equal(executedTurns[0].cwd, expectedWtPath);
+
+    // 3. Concurrent duplicate spawn with SAME clientMsgId during slow worktree setup -> 1 task, 1 link, 1 session!
+    const enteredC = createDeferred();
+    const releaseC = createDeferred();
+    onConcurrentWtEnter = () => enteredC.resolve();
+    concurrentWtGate = releaseC.promise;
+
+    const p1 = human2.spawnDownstreamTask(parentTaskId, {
+      clientMsgId: 'idem-spawn-concurrent',
+      title: '并发同请求派生',
+      roleId: 'role-codex',
+      createWorktree: true,
+    });
+    await enteredC.promise;
+    const p2 = human2.spawnDownstreamTask(parentTaskId, {
+      clientMsgId: 'idem-spawn-concurrent',
+      title: '并发同请求派生',
+      roleId: 'role-codex',
+      createWorktree: true,
+    });
+    releaseC.resolve();
+    const [res1, res2] = await Promise.all([p1, p2]);
+    assert.equal(res1.task.id, res2.task.id, 'concurrent duplicate spawn must return same task ID');
+    assert.equal(res1.link.id, res2.link.id, 'concurrent duplicate spawn must return same link ID');
+
+    const snapFinal = await human2.getSnapshot();
+    assert.equal(snapFinal.tasks.length, 3, 'exactly 1 parent + 2 unique children (no duplicates)');
+    assert.equal(snapFinal.links.length, 2, 'exactly 2 unique links (no duplicates)');
+    assert.equal(
+      store2.getTaskSessions(res1.task.id).filter((s) => s.roleId === 'role-codex').length,
+      1,
+      'exactly 1 session on concurrently spawned child',
+    );
+  } finally {
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

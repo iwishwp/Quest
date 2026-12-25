@@ -624,3 +624,223 @@ test('M3.5.3: agent project.remove requires approval (reject keeps project), ret
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.3 review B1: staged clone isolates cleanup, preserves external writes in empty/new targets, guards concurrent duplicate targets, and validates name before git', async () => {
+  const root = makeTempDir('quest-m353-b1-');
+  const bareRoot = path.join(root, 'remotes');
+  createSyntheticBareRepo(bareRoot, path.join('team', 'demo-repo.git'));
+
+  const gitConfigFile = path.join(root, 'gitconfig');
+  const bareUrlPrefix = `file://${bareRoot.replace(/\\/g, '/')}/`;
+  fs.writeFileSync(
+    gitConfigFile,
+    `[url "${bareUrlPrefix}"]\n\tinsteadOf = https://synthetic.example.test/\n`,
+    'utf8',
+  );
+
+  // Locate real git binary before overriding PATH with a controllable fake git wrapper
+  const realGit = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['git'], {
+    encoding: 'utf8',
+  })
+    .split(/\r?\n/)[0]
+    .trim();
+
+  const fakeBinDir = path.join(root, 'fake-bin');
+  fs.mkdirSync(fakeBinDir, { recursive: true });
+  const gitInvokedMarker = path.join(root, 'git-invoked.log');
+  const fakeGitScript = path.join(fakeBinDir, 'git');
+  fs.writeFileSync(
+    fakeGitScript,
+    `#!${process.execPath}
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const mode = process.env.QUEST_FAKE_GIT_MODE || 'passthrough';
+const delayMs = Number(process.env.QUEST_FAKE_GIT_DELAY_MS || '0');
+const marker = process.env.QUEST_FAKE_GIT_MARKER;
+if (marker && args[0] === 'clone') {
+  fs.appendFileSync(marker, args.join(' ') + '\\n', 'utf8');
+}
+const finish = () => {
+  if (args[0] === 'clone' && mode === 'fail') {
+    process.stderr.write('fatal: simulated clone failure\\n');
+    process.exit(1);
+  }
+  const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+  process.exit(res.status ?? 1);
+};
+if (args[0] === 'clone' && delayMs > 0) {
+  setTimeout(finish, delayMs);
+} else {
+  finish();
+}
+`,
+    { encoding: 'utf8', mode: 0o755 },
+  );
+
+  const prevPath = process.env.PATH;
+  const prevGitConfig = process.env.GIT_CONFIG_GLOBAL;
+  const prevMode = process.env.QUEST_FAKE_GIT_MODE;
+  const prevDelay = process.env.QUEST_FAKE_GIT_DELAY_MS;
+  const prevMarker = process.env.QUEST_FAKE_GIT_MARKER;
+
+  process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath ?? ''}`;
+  process.env.GIT_CONFIG_GLOBAL = gitConfigFile;
+  process.env.QUEST_FAKE_GIT_MARKER = gitInvokedMarker;
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+  });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  const clonesDir = path.join(root, 'clones');
+  fs.mkdirSync(clonesDir, { recursive: true });
+
+  try {
+    // 1. Invalid project name (>120 chars) must fail BEFORE invoking git or creating staging dirs
+    process.env.QUEST_FAKE_GIT_MODE = 'passthrough';
+    process.env.QUEST_FAKE_GIT_DELAY_MS = '0';
+    await assert.rejects(
+      () =>
+        human.cloneProject({
+          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+          targetPath: path.join(clonesDir, 'invalid-name-target'),
+          name: 'x'.repeat(130),
+        }),
+      /invalid_project_name/,
+    );
+    assert.equal(fs.existsSync(gitInvokedMarker), false, 'git must not be invoked when name is invalid');
+    assert.equal(fs.existsSync(path.join(clonesDir, 'invalid-name-target')), false);
+
+    // 2. Existing empty dir + delayed failing git (400ms) + external note.txt written at 100ms
+    const emptyTarget = path.join(clonesDir, 'existing-empty');
+    fs.mkdirSync(emptyTarget, { recursive: true });
+    process.env.QUEST_FAKE_GIT_MODE = 'fail';
+    process.env.QUEST_FAKE_GIT_DELAY_MS = '400';
+
+    const notePath1 = path.join(emptyTarget, 'note.txt');
+    const writeTimer1 = setTimeout(() => {
+      fs.writeFileSync(notePath1, 'external-note-in-empty-dir', 'utf8');
+    }, 100);
+
+    await assert.rejects(
+      () =>
+        human.cloneProject({
+          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+          targetPath: emptyTarget,
+        }),
+      /git_clone_failed/,
+    );
+    clearTimeout(writeTimer1);
+    assert.equal(fs.existsSync(notePath1), true, 'external note.txt in existing empty dir must survive failed clone');
+    assert.equal(fs.readFileSync(notePath1, 'utf8'), 'external-note-in-empty-dir');
+    assert.equal((await human.listProjects()).length, 0);
+    assert.equal(
+      fs.readdirSync(clonesDir).some((n) => n.startsWith('.quest-clone-')),
+      false,
+      'no leftover staging directories',
+    );
+
+    // 3a. New non-existent target + delayed failing git + external file written to target mid-clone
+    const newTargetFail = path.join(clonesDir, 'new-target-fail');
+    const notePath2 = path.join(newTargetFail, 'note.txt');
+    const writeTimer2 = setTimeout(() => {
+      fs.mkdirSync(newTargetFail, { recursive: true });
+      fs.writeFileSync(notePath2, 'external-note-new-target-fail', 'utf8');
+    }, 100);
+
+    await assert.rejects(
+      () =>
+        human.cloneProject({
+          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+          targetPath: newTargetFail,
+        }),
+      /git_clone_failed/,
+    );
+    clearTimeout(writeTimer2);
+    assert.equal(fs.existsSync(notePath2), true, 'external file created at new target must survive failed clone');
+    assert.equal(fs.readFileSync(notePath2, 'utf8'), 'external-note-new-target-fail');
+
+    // 3b. New non-existent target + delayed SUCCEEDING git + external file written to target mid-clone
+    // Publish must detect conflict and preserve external file!
+    const newTargetPublishConflict = path.join(clonesDir, 'new-target-publish-conflict');
+    const notePath3 = path.join(newTargetPublishConflict, 'note.txt');
+    process.env.QUEST_FAKE_GIT_MODE = 'passthrough';
+    process.env.QUEST_FAKE_GIT_DELAY_MS = '350';
+    const writeTimer3 = setTimeout(() => {
+      fs.mkdirSync(newTargetPublishConflict, { recursive: true });
+      fs.writeFileSync(notePath3, 'external-note-publish-race', 'utf8');
+    }, 100);
+
+    await assert.rejects(
+      () =>
+        human.cloneProject({
+          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+          targetPath: newTargetPublishConflict,
+        }),
+      /target_path_not_empty|target_path_conflict/,
+    );
+    clearTimeout(writeTimer3);
+    assert.equal(fs.existsSync(notePath3), true, 'external file created before publish must be preserved');
+    assert.equal(fs.readFileSync(notePath3, 'utf8'), 'external-note-publish-race');
+    assert.equal((await human.listProjects()).length, 0);
+    assert.equal(
+      fs.readdirSync(clonesDir).some((n) => n.startsWith('.quest-clone-')),
+      false,
+      'no leftover staging directories after publish conflict',
+    );
+
+    // 4. Two concurrent clone requests targeting the SAME targetPath -> one succeeds, one gets 409 target_path_busy, winner intact
+    const concurrentTarget = path.join(clonesDir, 'concurrent-target');
+    process.env.QUEST_FAKE_GIT_MODE = 'passthrough';
+    process.env.QUEST_FAKE_GIT_DELAY_MS = '300';
+
+    const [r1, r2] = await Promise.allSettled([
+      human.cloneProject({
+        clientMsgId: 'concurrent-clone-a',
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: concurrentTarget,
+        name: '并发克隆 A',
+      }),
+      human.cloneProject({
+        clientMsgId: 'concurrent-clone-b',
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: concurrentTarget,
+        name: '并发克隆 B',
+      }),
+    ]);
+
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'exactly one concurrent clone should succeed');
+    assert.equal(rejected.length, 1, 'the other concurrent clone should be rejected');
+    assert.match(
+      String((rejected[0] as PromiseRejectedResult).reason),
+      /target_path_busy|project_path_already_bound|target_path_not_empty/,
+    );
+    assert.equal(fs.existsSync(path.join(concurrentTarget, 'README.md')), true, 'winner repo must remain intact');
+    assert.equal((await human.listProjects()).length, 1);
+    assert.equal(
+      fs.readdirSync(clonesDir).some((n) => n.startsWith('.quest-clone-')),
+      false,
+      'no leftover staging directories after concurrent clones',
+    );
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevGitConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prevGitConfig;
+    if (prevMode === undefined) delete process.env.QUEST_FAKE_GIT_MODE;
+    else process.env.QUEST_FAKE_GIT_MODE = prevMode;
+    if (prevDelay === undefined) delete process.env.QUEST_FAKE_GIT_DELAY_MS;
+    else process.env.QUEST_FAKE_GIT_DELAY_MS = prevDelay;
+    if (prevMarker === undefined) delete process.env.QUEST_FAKE_GIT_MARKER;
+    else process.env.QUEST_FAKE_GIT_MARKER = prevMarker;
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

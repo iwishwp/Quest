@@ -43,11 +43,23 @@ export function normalizeProjectPath(rawPath: string): string {
 }
 
 export function canonicalPathKey(resolvedPath: string): string {
-  let target = path.resolve(resolvedPath);
+  const abs = path.resolve(resolvedPath);
+  let target = abs;
   try {
-    target = fs.realpathSync.native ? fs.realpathSync.native(target) : fs.realpathSync(target);
+    target = fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
   } catch {
-    // Path may not exist yet (e.g. before clone); fall back to normalized resolved path
+    // Path may not exist yet (e.g. before clone); canonicalize parent dir if possible
+    const parent = path.dirname(abs);
+    if (parent && parent !== abs) {
+      try {
+        const realParent = fs.realpathSync.native
+          ? fs.realpathSync.native(parent)
+          : fs.realpathSync(parent);
+        target = path.join(realParent, path.basename(abs));
+      } catch {
+        target = abs;
+      }
+    }
   }
   return process.platform === 'win32' ? target.toLowerCase() : target;
 }
@@ -221,20 +233,77 @@ export async function inspectBindDirectory(rawPath: string): Promise<InspectedPr
   };
 }
 
-function cleanupPartialClone(targetPath: string, existedBefore: boolean): void {
+const activeCloneTargets = new Set<string>();
+
+function cleanupOwnedStagingDir(stagingParent: string): void {
   try {
-    if (!fs.existsSync(targetPath)) return;
-    if (!existedBefore) {
-      fs.rmSync(targetPath, { recursive: true, force: true });
-      return;
-    }
-    // Target directory already existed and was verified empty before clone:
-    // remove only entries created during the failed clone, preserving the directory itself.
-    for (const entry of fs.readdirSync(targetPath)) {
-      fs.rmSync(path.join(targetPath, entry), { recursive: true, force: true });
+    if (fs.existsSync(stagingParent)) {
+      fs.rmSync(stagingParent, { recursive: true, force: true });
     }
   } catch {
-    // Best-effort cleanup
+    // Best-effort cleanup of our own unique staging directory only
+  }
+}
+
+function assertTargetAvailableForClone(targetPath: string): { existsAsEmptyDir: boolean } {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return { existsAsEmptyDir: false };
+    }
+    throw new OperationError(
+      409,
+      'target_path_conflict',
+      `无法访问目标路径（${targetPath}），已保留原文件，请检查权限或更换保存位置后重试。`,
+    );
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new OperationError(
+      409,
+      'target_path_conflict',
+      `目标路径已存在同名文件或符号链接（${targetPath}），已保留原文件，请更换保存位置后重试。`,
+    );
+  }
+  const existingEntries = fs.readdirSync(targetPath);
+  if (existingEntries.length > 0) {
+    throw new OperationError(
+      409,
+      'target_path_not_empty',
+      `目标目录非空（${targetPath}），为保护已有文件已中止克隆，请更换空目录或新路径后重试。`,
+    );
+  }
+  return { existsAsEmptyDir: true };
+}
+
+function publishStagedClone(stagingRepoDir: string, targetPath: string): void {
+  const { existsAsEmptyDir } = assertTargetAvailableForClone(targetPath);
+  try {
+    if (existsAsEmptyDir && process.platform === 'win32') {
+      // On Windows, rmdirSync atomically refuses non-empty directories (ENOTEMPTY),
+      // ensuring any concurrent external file written to targetPath is never removed.
+      fs.rmdirSync(targetPath);
+    }
+    // On POSIX, rename(2) onto an existing empty directory succeeds atomically ONLY if
+    // the directory is still empty at syscall time, and fails with ENOTEMPTY/EEXIST/ENOTDIR
+    // if any external file was written in the meantime.
+    fs.renameSync(stagingRepoDir, targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOTEMPTY') {
+      throw new OperationError(
+        409,
+        'target_path_not_empty',
+        `克隆期间目标目录（${targetPath}）写入了外部文件，已保留外部文件并中止绑定，请更换保存位置后重试。`,
+      );
+    }
+    throw new OperationError(
+      409,
+      'target_path_conflict',
+      `克隆期间目标路径（${targetPath}）发生冲突，已保留外部文件，请更换保存位置后重试。`,
+    );
   }
 }
 
@@ -330,60 +399,67 @@ export async function cloneGitRepository(opts: {
     );
   }
 
-  let existedBefore = false;
-  if (fs.existsSync(targetPath)) {
-    const stat = fs.statSync(targetPath);
-    if (!stat.isDirectory()) {
-      throw new OperationError(
-        409,
-        'target_path_conflict',
-        `目标路径已存在同名文件（${targetPath}），已保留原文件，请更换保存位置后重试。`,
-      );
-    }
-    const existingEntries = fs.readdirSync(targetPath);
-    if (existingEntries.length > 0) {
-      throw new OperationError(
-        409,
-        'target_path_not_empty',
-        `目标目录非空（${targetPath}），为保护已有文件已中止克隆，请更换空目录或新路径后重试。`,
-      );
-    }
-    existedBefore = true;
-  }
-
-  const env = buildSanitizedRuntimeEnv({ GIT_TERMINAL_PROMPT: '0' });
-  const extraSecrets: string[] = [];
-  if (normalizedUrl !== sanitizedUrl) {
-    extraSecrets.push(normalizedUrl);
-  }
-
-  try {
-    await execFileAsync('git', ['clone', '--', normalizedUrl, targetPath], {
-      cwd: parentDir,
-      env,
-      timeout: opts.timeoutMs ?? DEFAULT_CLONE_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-  } catch (err) {
-    cleanupPartialClone(targetPath, existedBefore);
-    throw classifyGitCloneError(err, sanitizedUrl, extraSecrets);
-  }
-
-  const gitInfo = await detectGitRepository(targetPath);
-  if (!gitInfo.isGitRepo) {
-    cleanupPartialClone(targetPath, existedBefore);
+  const lockKey = canonicalPathKey(targetPath);
+  if (activeCloneTargets.has(lockKey)) {
     throw new OperationError(
-      502,
-      'git_clone_failed',
-      '克隆完成后未检测到有效的 Git 仓库，已清理临时目录，请重试。',
+      409,
+      'target_path_busy',
+      `目标路径（${targetPath}）正在执行另一个克隆任务，已保护现有操作，请稍候或更换保存位置。`,
     );
   }
 
-  return {
-    rootPath: targetPath,
-    canonicalKey: canonicalPathKey(targetPath),
-    defaultName: defaultProjectNameFromPath(targetPath),
-    isGitRepo: true,
-    remoteUrl: sanitizedUrl,
-  };
+  // Pre-check target before creating staging dir or running git
+  assertTargetAvailableForClone(targetPath);
+
+  activeCloneTargets.add(lockKey);
+  let stagingParent: string | null = null;
+
+  try {
+    // Always clone into a unique sibling staging directory owned exclusively by this request.
+    // Cleanup ONLY ever removes stagingParent, so targetPath and any external files are never touched.
+    stagingParent = fs.mkdtempSync(path.join(parentDir, '.quest-clone-'));
+    const stagingRepoDir = path.join(stagingParent, 'repo');
+
+    const env = buildSanitizedRuntimeEnv({ GIT_TERMINAL_PROMPT: '0' });
+    const extraSecrets: string[] = [];
+    if (normalizedUrl !== sanitizedUrl) {
+      extraSecrets.push(normalizedUrl);
+    }
+
+    try {
+      await execFileAsync('git', ['clone', '--', normalizedUrl, stagingRepoDir], {
+        cwd: stagingParent,
+        env,
+        timeout: opts.timeoutMs ?? DEFAULT_CLONE_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw classifyGitCloneError(err, sanitizedUrl, extraSecrets);
+    }
+
+    const gitInfo = await detectGitRepository(stagingRepoDir);
+    if (!gitInfo.isGitRepo) {
+      throw new OperationError(
+        502,
+        'git_clone_failed',
+        '克隆完成后未检测到有效的 Git 仓库，已清理临时目录，请重试。',
+      );
+    }
+
+    // Re-verify targetPath and atomically publish staged repo into targetPath
+    publishStagedClone(stagingRepoDir, targetPath);
+
+    return {
+      rootPath: targetPath,
+      canonicalKey: canonicalPathKey(targetPath),
+      defaultName: defaultProjectNameFromPath(targetPath),
+      isGitRepo: true,
+      remoteUrl: sanitizedUrl,
+    };
+  } finally {
+    if (stagingParent) {
+      cleanupOwnedStagingDir(stagingParent);
+    }
+    activeCloneTargets.delete(lockKey);
+  }
 }

@@ -1750,7 +1750,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   operationEngine.registerHandler('project.bind', async ({ params }) => {
     const rawPath = typeof params.rootPath === 'string' ? params.rootPath : '';
-    const inspected = await inspectBindDirectory(rawPath);
+    const normalizedPath = normalizeProjectPath(rawPath);
+    const name = normalizeProjectName(
+      typeof params.name === 'string' ? params.name : undefined,
+      normalizedPath,
+    );
+    const inspected = await inspectBindDirectory(normalizedPath);
     const duplicate = store
       .getProjects()
       .find((p) => canonicalPathKey(p.rootPath) === inspected.canonicalKey);
@@ -1761,10 +1766,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         `该目录已绑定为项目「${duplicate.name}」，请直接使用现有项目或选择其他目录。`,
       );
     }
-    const name = normalizeProjectName(
-      typeof params.name === 'string' ? params.name : undefined,
-      inspected.rootPath,
-    );
     const { project, event } = store.createProject({
       name,
       rootPath: inspected.rootPath,
@@ -1779,6 +1780,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const rawUrl = typeof params.remoteUrl === 'string' ? params.remoteUrl : '';
     const rawTarget = typeof params.targetPath === 'string' ? params.targetPath : '';
     const normalizedTarget = normalizeProjectPath(rawTarget);
+    // Validate project name BEFORE any Git or filesystem side effects
+    const name = normalizeProjectName(
+      typeof params.name === 'string' ? params.name : undefined,
+      normalizedTarget,
+    );
     const targetCanonical = canonicalPathKey(normalizedTarget);
     const duplicate = store
       .getProjects()
@@ -1794,10 +1800,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       remoteUrl: rawUrl,
       targetPath: normalizedTarget,
     });
-    const name = normalizeProjectName(
-      typeof params.name === 'string' ? params.name : undefined,
-      cloned.rootPath,
-    );
     const { project, event } = store.createProject({
       name,
       rootPath: cloned.rootPath,

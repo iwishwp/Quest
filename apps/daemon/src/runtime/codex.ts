@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
 import type { McpServerCommandSpec } from '../channel/mcp-server.js';
 import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import { buildSanitizedRuntimeEnv } from './env.js';
 import { SteerNotDispatchedError } from './types.js';
 
 interface CodexModelEntry {
@@ -67,9 +68,13 @@ export class CodexRuntime implements AgentRuntime {
   ) {
     const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
     if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
-    // Never inject QUEST_TOOL_TOKEN into the main Codex process environment;
+    // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into the main Codex process environment;
     // register the local MCP server via thread/start and thread/resume config instead.
-    const child = spawn(role.command, role.args, { cwd, stdio: 'pipe' });
+    const child = spawn(role.command, role.args, {
+      cwd,
+      stdio: 'pipe',
+      env: buildSanitizedRuntimeEnv(),
+    });
     const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer);
     try {
       await handle.connect(cwd, threadId);
@@ -82,7 +87,11 @@ export class CodexRuntime implements AgentRuntime {
 
   async listModels(role: AgentRole, cwd?: string): Promise<AgentModelOption[]> {
     const workdir = cwd && !cwd.startsWith('~') ? cwd : process.cwd();
-    const child = spawn(role.command, role.args, { cwd: workdir, stdio: 'pipe' });
+    const child = spawn(role.command, role.args, {
+      cwd: workdir,
+      stdio: 'pipe',
+      env: buildSanitizedRuntimeEnv(),
+    });
     const noopCb: AgentCallbacks = {
       onStatus: () => {},
       onDelta: () => {},

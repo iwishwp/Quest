@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import type { AgentModelOption, AgentReasoningEffortOption, AgentRole, Task } from '@quest/protocol';
+import { buildSanitizedRuntimeEnv } from './env.js';
 import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
 
 interface AcpConfigOptionValue {
@@ -134,22 +135,21 @@ export class AcpAgentRuntime implements AgentRuntime {
     channelTools?: AgentChannelToolContext,
   ): Promise<LiveAgentHandle> {
     const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
-    // Never inject QUEST_TOOL_TOKEN into the main ACP process environment;
-    // pass it strictly inside the local MCP server entry in session/new, session/load, and session/resume.
+    // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into the main ACP process environment;
+    // pass toolToken strictly inside the local MCP server entry in session/new, session/load, and session/resume.
     const child = spawn(role.command, role.args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        ...(role.providerBot
+      env: buildSanitizedRuntimeEnv(
+        role.providerBot
           ? {
               GIT_AUTHOR_NAME: role.providerBot.gitName,
               GIT_AUTHOR_EMAIL: role.providerBot.gitEmail,
               GIT_COMMITTER_NAME: role.providerBot.gitName,
               GIT_COMMITTER_EMAIL: role.providerBot.gitEmail,
             }
-          : {}),
-      },
+          : undefined,
+      ),
     });
 
     const mcpServers = channelTools
@@ -178,6 +178,7 @@ export class AcpAgentRuntime implements AgentRuntime {
     const child = spawn(role.command, role.args, {
       cwd: workdir,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildSanitizedRuntimeEnv(),
     });
     const noopCb: AgentCallbacks = {
       onStatus: () => {},

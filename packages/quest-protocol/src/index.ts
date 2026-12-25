@@ -566,3 +566,167 @@ export interface ChannelToolSendMessageResponse {
   notice?: string;
   deduplicated?: boolean;
 }
+
+// ============================================================================
+// M3.5.0 Unified Operations, Trusted Caller Identity, Approval & Redacted Audit
+// ============================================================================
+
+export type OperationScopeKind = 'quest' | 'project' | 'task';
+
+export type OperationDecision = 'allow' | 'require_approval' | 'deny';
+
+export type CallerKind = 'human' | 'agent_session' | 'external_agent';
+
+export type CallerEntry = 'web' | 'mcp' | 'agent_adapter' | 'agent_api' | 'system';
+
+export type IsolationBoundary =
+  | 'controlled_tool'
+  | 'same_os_user_unisolated'
+  | 'isolated_runtime';
+
+export type OperationId =
+  | 'task.read_context'
+  | 'task.read_steps'
+  | 'task.read_messages'
+  | 'task.send_message'
+  | 'task.update_status'
+  | 'task.update_steps'
+  | 'task.create'
+  | 'task.resolve_approval'
+  | 'provider.gitlab.save_config'
+  | 'auth.manage_grants';
+
+export interface CallerScope {
+  kind: OperationScopeKind;
+  taskId?: string;
+  projectId?: string;
+}
+
+export interface CallerIdentity {
+  kind: CallerKind;
+  principalId: string;
+  displayName: string;
+  entry: CallerEntry;
+  grantId?: string;
+  scope: CallerScope;
+  allowedOperations?: OperationId[];
+  isolationBoundary: IsolationBoundary;
+}
+
+export interface OperationDefinition {
+  id: OperationId;
+  description: string;
+  scopeKind: OperationScopeKind;
+  mutatesState: boolean;
+  requiresIdempotency: boolean;
+  humanOnly?: boolean;
+  requiresIsolatedManagementBoundary?: boolean;
+  agentPolicy: 'allow_if_granted' | 'require_approval' | 'deny';
+  entries: {
+    human: string;
+    agent?: string;
+  };
+  sensitiveFields?: string[];
+}
+
+export type OperationAuditOutcome =
+  | 'succeeded'
+  | 'deduplicated'
+  | 'pending_approval'
+  | 'denied'
+  | 'failed';
+
+export interface OperationAuditRecord {
+  id: string;
+  ts: number;
+  operationId: OperationId;
+  actorKind: CallerKind;
+  actorId: string;
+  entry: CallerEntry;
+  scopeKind: OperationScopeKind;
+  targetId?: string;
+  decision: OperationDecision;
+  outcome: OperationAuditOutcome;
+  reasonCode?: string;
+  approvalId?: string;
+  idempotencyKey?: string;
+  paramsSummary?: Record<string, unknown>;
+}
+
+export type OperationApprovalStatus = 'pending' | 'approved' | 'rejected' | 'consumed' | 'failed';
+
+export interface OperationApprovalTicket {
+  id: string;
+  operationId: OperationId;
+  requesterKind: CallerKind;
+  requesterId: string;
+  requesterName: string;
+  scopeKind: OperationScopeKind;
+  targetId?: string;
+  paramsFingerprint: string;
+  paramsSummary?: Record<string, unknown>;
+  status: OperationApprovalStatus;
+  createdAt: number;
+  resolvedAt?: number;
+  resolvedBy?: string;
+  note?: string;
+}
+
+export interface AgentOperationGrantView {
+  id: string;
+  label: string;
+  scopeKind: OperationScopeKind;
+  taskId?: string;
+  allowedOperations: OperationId[];
+  isolationBoundary: IsolationBoundary;
+  createdAt: number;
+  expiresAt?: number;
+  revokedAt?: number;
+}
+
+export interface CreateAgentGrantInput {
+  label: string;
+  scopeKind: 'quest' | 'task';
+  taskId?: string;
+  allowedOperations: OperationId[];
+  expiresAt?: number;
+  isolationBoundary?: 'controlled_tool' | 'same_os_user_unisolated';
+}
+
+export interface CreateAgentGrantResponse {
+  grant: AgentOperationGrantView;
+  token: string;
+}
+
+export interface ExecuteOperationInput {
+  operationId: OperationId;
+  targetId?: string;
+  params?: Record<string, unknown>;
+  idempotencyKey?: string;
+  approvalId?: string;
+}
+
+export interface ExecuteOperationResponse<T = unknown> {
+  operationId: OperationId;
+  decision: OperationDecision;
+  outcome: OperationAuditOutcome;
+  result?: T;
+  deduplicated?: boolean;
+  approval?: OperationApprovalTicket;
+  auditId: string;
+}
+
+export interface ResolveOperationApprovalInput {
+  approved: boolean;
+  note?: string;
+}
+
+export interface LocalBootstrapExchangeInput {
+  code: string;
+  label?: string;
+}
+
+export interface LocalBootstrapExchangeResponse {
+  sessionId: string;
+  token: string;
+}

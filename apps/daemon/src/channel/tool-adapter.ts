@@ -4,6 +4,8 @@ import type {
   ChannelToolSendMessageInput,
   ChannelToolSendMessageResponse,
   ChannelToolStepOwnerInfo,
+  Task,
+  TaskStatus,
 } from '@quest/protocol';
 
 export interface ReadTaskMessagesOptions {
@@ -36,6 +38,7 @@ export interface ChannelToolClient {
   }>;
   readMessages(opts?: ReadTaskMessagesOptions): Promise<ChannelToolReadMessagesResponse>;
   sendMessage(input: ChannelToolSendMessageInput): Promise<ChannelToolSendMessageResponse>;
+  updateTaskStatus?(status: TaskStatus, idempotencyKey?: string): Promise<Task>;
 }
 
 /**
@@ -116,6 +119,13 @@ export class ControlledChannelToolAdapter implements ChannelToolClient {
 
   async sendMessage(input: ChannelToolSendMessageInput): Promise<ChannelToolSendMessageResponse> {
     return this.request<ChannelToolSendMessageResponse>('POST', '/api/agent-tools/messages', input);
+  }
+
+  async updateTaskStatus(status: TaskStatus, idempotencyKey?: string): Promise<Task> {
+    return this.request<Task>('PATCH', '/api/agent-tools/status', {
+      status,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    });
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {

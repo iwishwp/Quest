@@ -1,0 +1,359 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type {
+  CallerIdentity,
+  OperationDecision,
+  OperationDefinition,
+  OperationId,
+} from '@quest/protocol';
+
+export const DEFAULT_AGENT_SESSION_OPERATIONS: readonly OperationId[] = [
+  'task.read_context',
+  'task.read_steps',
+  'task.read_messages',
+  'task.send_message',
+];
+
+export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
+  'task.read_context': {
+    id: 'task.read_context',
+    description: '读取单个 Task 的目标、成员、步骤、协作状态与产物摘要',
+    scopeKind: 'task',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/snapshot | POST /api/operations/execute',
+      agent: 'MCP quest_get_task_context | GET /api/agent-tools/context | POST /api/operations/execute',
+    },
+  },
+  'task.read_steps': {
+    id: 'task.read_steps',
+    description: '读取单个 Task 的步骤负责人与协作者',
+    scopeKind: 'task',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/snapshot | POST /api/operations/execute',
+      agent: 'MCP quest_get_step_owners | GET /api/agent-tools/steps | POST /api/operations/execute',
+    },
+  },
+  'task.read_messages': {
+    id: 'task.read_messages',
+    description: '按需读取单个 Task 频道内的历史消息',
+    scopeKind: 'task',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/snapshot',
+      agent: 'MCP quest_read_messages | GET /api/agent-tools/messages',
+    },
+  },
+  'task.send_message': {
+    id: 'task.send_message',
+    description: '向单个 Task 频道发送消息并按权限与协作策略投递',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'POST /api/tasks/:taskId/messages',
+      agent: 'MCP quest_send_message | POST /api/agent-tools/messages',
+    },
+  },
+  'task.update_status': {
+    id: 'task.update_status',
+    description: '更新单个 Task 的流转状态（todo / in_progress / waiting_human / done）',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'PATCH /api/tasks/:taskId/status | POST /api/operations/execute',
+      agent: 'MCP quest_update_task_status | POST /api/operations/execute',
+    },
+  },
+  'task.update_steps': {
+    id: 'task.update_steps',
+    description: '更新单个 Task 的步骤列表、状态与成员分工',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'PATCH /api/tasks/:taskId/steps | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'task.create': {
+    id: 'task.create',
+    description: '在 Quest 中创建新的 Task（Agent 调用须经人类批准后方可执行）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'require_approval',
+    entries: {
+      human: 'POST /api/tasks | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute (require_approval)',
+    },
+  },
+  'task.resolve_approval': {
+    id: 'task.resolve_approval',
+    description: '批准或拒绝待人类确认的审批项（严格仅限人类执行）',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: true,
+    humanOnly: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'POST /api/tasks/:taskId/approvals/:messageId',
+    },
+  },
+  'provider.gitlab.save_config': {
+    id: 'provider.gitlab.save_config',
+    description: '保存本地 GitLab 集成配置与凭据（人类独占且需隔离管理边界）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: false,
+    humanOnly: true,
+    requiresIsolatedManagementBoundary: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'PUT /api/providers/gitlab/config',
+    },
+    sensitiveFields: ['personalPat', 'roleBotTokens', 'token', 'password', 'secret'],
+  },
+  'auth.manage_grants': {
+    id: 'auth.manage_grants',
+    description: '签发、查询与撤销 Agent 作用域授权（人类独占且需隔离管理边界）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: false,
+    humanOnly: true,
+    requiresIsolatedManagementBoundary: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'GET|POST /api/auth/grants, DELETE /api/auth/grants/:grantId',
+    },
+    sensitiveFields: ['token', 'code', 'bootstrapCode', 'secret'],
+  },
+};
+
+export function listOperationDefinitions(): OperationDefinition[] {
+  return Object.values(OPERATION_DEFINITIONS);
+}
+
+export function getOperationDefinition(operationId: string): OperationDefinition | undefined {
+  return (OPERATION_DEFINITIONS as Record<string, OperationDefinition | undefined>)[operationId];
+}
+
+export function hashSecret(raw: string): string {
+  return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+export function verifySecretHash(raw: string, expectedHex: string): boolean {
+  if (!raw || !expectedHex) return false;
+  const actualBuf = Buffer.from(hashSecret(raw), 'hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  const obj = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort()) {
+    if (obj[key] !== undefined) {
+      sorted[key] = canonicalizeValue(obj[key]);
+    }
+  }
+  return sorted;
+}
+
+export function canonicalizeForHash(value: unknown): string {
+  return JSON.stringify(canonicalizeValue(value));
+}
+
+export function computeOperationFingerprint(input: {
+  actorId: string;
+  operationId: OperationId;
+  targetId?: string;
+  params?: Record<string, unknown>;
+}): string {
+  return createHash('sha256')
+    .update(
+      canonicalizeForHash({
+        actorId: input.actorId,
+        operationId: input.operationId,
+        targetId: input.targetId ?? null,
+        params: input.params ?? {},
+      }),
+      'utf8',
+    )
+    .digest('hex');
+}
+
+const DEFAULT_SENSITIVE_KEY_PATTERN =
+  /(token|pat|secret|password|passwd|authorization|apikey|api_key|credential|private[_-]?key|bootstrap[_-]?code|cookie|session[_-]?key)/i;
+
+function scrubSecretStrings(input: string, secrets: string[]): string {
+  let out = input;
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\b(?:glpat|ghp|gho|ghs|sk)-[A-Za-z0-9_-]{6,}\b/gi, '[REDACTED]');
+  return out;
+}
+
+function redactRecursive(
+  value: unknown,
+  extraSensitiveKeys: Set<string>,
+  secrets: string[],
+  depth: number,
+): unknown {
+  if (depth > 6) return '[TRUNCATED]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    const scrubbed = scrubSecretStrings(value, secrets);
+    return scrubbed.length > 240 ? `${scrubbed.slice(0, 240)}…` : scrubbed;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 30).map((item) => redactRecursive(item, extraSensitiveKeys, secrets, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (val === undefined) continue;
+      if (
+        extraSensitiveKeys.has(key.toLowerCase()) ||
+        DEFAULT_SENSITIVE_KEY_PATTERN.test(key)
+      ) {
+        out[key] = '[REDACTED]';
+      } else {
+        out[key] = redactRecursive(val, extraSensitiveKeys, secrets, depth + 1);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+export function redactParamsForAudit(
+  params: Record<string, unknown> | undefined,
+  extraSensitiveFields: string[] = [],
+  secrets: string[] = [],
+): Record<string, unknown> | undefined {
+  if (!params) return undefined;
+  const extra = new Set(extraSensitiveFields.map((k) => k.toLowerCase()));
+  return redactRecursive(params, extra, secrets, 0) as Record<string, unknown>;
+}
+
+export function validateGrantableOperations(operations: OperationId[]): {
+  ok: true;
+  normalized: OperationId[];
+} | {
+  ok: false;
+  error: string;
+} {
+  if (!Array.isArray(operations) || operations.length === 0) {
+    return { ok: false, error: 'allowedOperations must be a non-empty array' };
+  }
+  const normalized: OperationId[] = [];
+  for (const opId of operations) {
+    const def = getOperationDefinition(opId);
+    if (!def) {
+      return { ok: false, error: `unknown_operation: ${String(opId)}` };
+    }
+    if (def.humanOnly || def.requiresIsolatedManagementBoundary || def.agentPolicy === 'deny') {
+      return {
+        ok: false,
+        error: `operation_not_grantable_to_agent: ${def.id} 属于人类独占或需隔离边界的管理能力，禁止授予 Agent`,
+      };
+    }
+    if (!normalized.includes(def.id)) {
+      normalized.push(def.id);
+    }
+  }
+  return { ok: true, normalized };
+}
+
+export interface PolicyEvaluationResult {
+  decision: OperationDecision;
+  reasonCode?: string;
+}
+
+export function evaluateOperationPolicy(opts: {
+  caller: CallerIdentity;
+  definition: OperationDefinition;
+  targetId?: string;
+}): PolicyEvaluationResult {
+  const { caller, definition, targetId } = opts;
+
+  // 1. Human-only & management boundary checks (never overridable by grants or client flags)
+  if (definition.humanOnly && caller.kind !== 'human') {
+    return { decision: 'deny', reasonCode: 'human_only_operation' };
+  }
+
+  if (definition.requiresIsolatedManagementBoundary && caller.kind !== 'human') {
+    return { decision: 'deny', reasonCode: 'management_requires_isolated_boundary' };
+  }
+
+  // 2. Scope & target checks
+  if (definition.scopeKind === 'quest') {
+    if (caller.scope.kind !== 'quest') {
+      return { decision: 'deny', reasonCode: 'scope_denied_quest_required' };
+    }
+  } else if (definition.scopeKind === 'task') {
+    if (!targetId?.trim()) {
+      return { decision: 'deny', reasonCode: 'target_task_required' };
+    }
+    if (caller.scope.kind === 'task' && caller.scope.taskId !== targetId) {
+      return { decision: 'deny', reasonCode: 'cross_task_scope_denied' };
+    }
+    if (caller.scope.kind === 'project') {
+      return { decision: 'deny', reasonCode: 'project_scope_not_supported' };
+    }
+  } else if (definition.scopeKind === 'project') {
+    return { decision: 'deny', reasonCode: 'project_scope_not_supported' };
+  }
+
+  // 3. Trusted human caller
+  if (caller.kind === 'human') {
+    return { decision: 'allow' };
+  }
+
+  // 4. Agent caller: explicit operation grant is mandatory (tool visibility does NOT expand permissions)
+  const granted = caller.allowedOperations ?? [];
+  if (!granted.includes(definition.id)) {
+    return { decision: 'deny', reasonCode: 'operation_not_granted' };
+  }
+
+  // 5. Same-OS-user unisolated processes cannot access management capabilities
+  if (
+    caller.isolationBoundary === 'same_os_user_unisolated' &&
+    definition.requiresIsolatedManagementBoundary
+  ) {
+    return { decision: 'deny', reasonCode: 'unisolated_process_management_denied' };
+  }
+
+  if (definition.agentPolicy === 'deny') {
+    return { decision: 'deny', reasonCode: 'agent_operation_denied' };
+  }
+
+  if (definition.agentPolicy === 'require_approval') {
+    return { decision: 'require_approval', reasonCode: 'human_approval_required' };
+  }
+
+  return { decision: 'allow' };
+}

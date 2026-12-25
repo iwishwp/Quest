@@ -1,22 +1,34 @@
 import type {
   AddTaskMemberInput,
   AgentGroup,
+  AgentOperationGrantView,
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
   ChannelMessage,
+  CreateAgentGrantInput,
+  CreateAgentGrantResponse,
   CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
+  ExecuteOperationInput,
+  ExecuteOperationResponse,
   FileContentResponse,
   FileTreeNode,
   GitLabProviderConfigView,
+  LocalBootstrapExchangeInput,
+  LocalBootstrapExchangeResponse,
+  OperationApprovalStatus,
+  OperationApprovalTicket,
+  OperationAuditRecord,
+  OperationDefinition,
   PostReviewCommentInput,
   QuestEvent,
   ReconcileDeliveryInput,
   ReopenSessionInput,
   ResolveApprovalInput,
+  ResolveOperationApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
   Snapshot,
@@ -50,6 +62,10 @@ export interface ConnectionListener {
   (state: ConnectionState): void;
 }
 
+export interface UnauthorizedListener {
+  (reason: string): void;
+}
+
 function makeClientMsgId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -77,6 +93,7 @@ export class QuestClient {
 
   private readonly eventListeners = new Set<EventListener>();
   private readonly stateListeners = new Set<ConnectionListener>();
+  private readonly unauthorizedListeners = new Set<UnauthorizedListener>();
 
   constructor(opts: QuestClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
@@ -103,6 +120,11 @@ export class QuestClient {
     this.stateListeners.add(listener);
     listener(this.connectionState);
     return () => this.stateListeners.delete(listener);
+  }
+
+  onUnauthorized(listener: UnauthorizedListener): () => void {
+    this.unauthorizedListeners.add(listener);
+    return () => this.unauthorizedListeners.delete(listener);
   }
 
   async getSnapshot(): Promise<Snapshot> {
@@ -355,6 +377,86 @@ export class QuestClient {
     );
   }
 
+  static async exchangeLocalBootstrap(
+    baseUrl: string,
+    input: LocalBootstrapExchangeInput,
+    fetchImpl?: typeof fetch,
+  ): Promise<LocalBootstrapExchangeResponse> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const doFetch = fetchImpl ?? globalThis.fetch.bind(globalThis);
+    const res = await doFetch(`${cleanBase}/api/local-bootstrap/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Quest bootstrap exchange failed (${res.status}): ${errText}`);
+    }
+    return (await res.json()) as LocalBootstrapExchangeResponse;
+  }
+
+  async listOperations(): Promise<OperationDefinition[]> {
+    return this.request<OperationDefinition[]>('GET', '/api/operations');
+  }
+
+  async executeOperation<T = unknown>(
+    input: ExecuteOperationInput,
+  ): Promise<ExecuteOperationResponse<T>> {
+    return this.request<ExecuteOperationResponse<T>>('POST', '/api/operations/execute', input);
+  }
+
+  async listOperationAudit(opts?: {
+    operationId?: string;
+    targetId?: string;
+    limit?: number;
+  }): Promise<OperationAuditRecord[]> {
+    const params = new URLSearchParams();
+    if (opts?.operationId) params.set('operationId', opts.operationId);
+    if (opts?.targetId) params.set('targetId', opts.targetId);
+    if (typeof opts?.limit === 'number') params.set('limit', String(Math.trunc(opts.limit)));
+    const qs = params.toString();
+    return this.request<OperationAuditRecord[]>(
+      'GET',
+      `/api/operations/audit${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  async listOperationApprovals(status?: OperationApprovalStatus): Promise<OperationApprovalTicket[]> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request<OperationApprovalTicket[]>('GET', `/api/operation-approvals${qs}`);
+  }
+
+  async resolveOperationApproval(
+    approvalId: string,
+    input: ResolveOperationApprovalInput,
+  ): Promise<OperationApprovalTicket> {
+    return this.request<OperationApprovalTicket>(
+      'POST',
+      `/api/operation-approvals/${encodeURIComponent(approvalId)}/resolve`,
+      input,
+    );
+  }
+
+  async listAgentGrants(): Promise<AgentOperationGrantView[]> {
+    return this.request<AgentOperationGrantView[]>('GET', '/api/auth/grants');
+  }
+
+  async createAgentGrant(input: CreateAgentGrantInput): Promise<CreateAgentGrantResponse> {
+    return this.request<CreateAgentGrantResponse>('POST', '/api/auth/grants', input);
+  }
+
+  async revokeAgentGrant(grantId: string): Promise<{ revoked: boolean }> {
+    return this.request<{ revoked: boolean }>(
+      'DELETE',
+      `/api/auth/grants/${encodeURIComponent(grantId)}`,
+    );
+  }
+
+  async revokeCurrentSession(): Promise<{ revoked: boolean }> {
+    return this.request<{ revoked: boolean }>('POST', '/api/auth/sessions/revoke');
+  }
+
   connect(): void {
     this.closedByUser = false;
     this.openSocket();
@@ -399,8 +501,20 @@ export class QuestClient {
       }
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
       this.ws = null;
+      const closeCode = typeof (ev as CloseEvent)?.code === 'number' ? (ev as CloseEvent).code : 0;
+      const closeReason = typeof (ev as CloseEvent)?.reason === 'string' ? (ev as CloseEvent).reason : '';
+      if (closeCode === 4001) {
+        this.closedByUser = true;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.setState('disconnected');
+        this.notifyUnauthorized(closeReason || 'unauthorized');
+        return;
+      }
       this.setState('disconnected');
       if (!this.closedByUser) this.scheduleReconnect();
     });
@@ -426,6 +540,12 @@ export class QuestClient {
     for (const listener of this.stateListeners) listener(next);
   }
 
+  private notifyUnauthorized(reason: string): void {
+    for (const listener of this.unauthorizedListeners) {
+      listener(reason);
+    }
+  }
+
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
@@ -438,6 +558,10 @@ export class QuestClient {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => res.statusText);
+      if (res.status === 401) {
+        this.disconnect();
+        this.notifyUnauthorized('unauthorized');
+      }
       throw new Error(`Quest API ${method} ${path} failed (${res.status}): ${errText}`);
     }
     return (await res.json()) as T;

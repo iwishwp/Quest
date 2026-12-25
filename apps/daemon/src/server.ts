@@ -11,6 +11,8 @@ import type {
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
+  CallerEntry,
+  CallerIdentity,
   ChannelDeliveryMode,
   ChannelMessage,
   ChannelMessageDelivery,
@@ -21,21 +23,28 @@ import type {
   ChannelToolSendMessageInput,
   ChannelToolSendMessageResponse,
   ChannelToolStepOwnerInfo,
+  CreateAgentGrantInput,
   CreateAgentGroupInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
+  ExecuteOperationInput,
+  LocalBootstrapExchangeInput,
+  OperationApprovalStatus,
+  OperationId,
   PostReviewCommentInput,
   QuestEvent,
   ReconcileDeliveryInput,
   ReopenSessionInput,
   ResolveApprovalInput,
+  ResolveOperationApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
   SpawnTaskInput,
   StartConsensusInput,
   Task,
   TaskParticipant,
+  TaskStatus,
   TaskStep,
   UpdateAgentGroupInput,
   UpdateSessionConfigInput,
@@ -50,6 +59,14 @@ import { ControlledChannelToolAdapter, redactChannelToolError } from './channel/
 import { runCrossModelConsensus } from './consensus.js';
 import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
 import { GitLabCredentialStore } from './gitlab/credentials.js';
+import { OperationError, QuestOperationEngine } from './operations/engine.js';
+import {
+  DEFAULT_AGENT_SESSION_OPERATIONS,
+  listOperationDefinitions,
+  validateGrantableOperations,
+  verifySecretHash,
+  hashSecret,
+} from './operations/registry.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { MockAgentRuntime } from './runtime/mock.js';
@@ -85,7 +102,12 @@ export interface RunningDaemon {
   baseUrl: string;
   wsUrl: string;
   token: string;
-  issueAgentToolContext(taskId: string, roleId: string): AgentChannelToolContext;
+  bootstrapCode: string;
+  issueAgentToolContext(
+    taskId: string,
+    roleId: string,
+    opts?: { allowedOperations?: OperationId[] },
+  ): AgentChannelToolContext;
   revokeAgentToolToken(taskId: string, roleId: string): void;
   close(): Promise<void>;
 }
@@ -336,7 +358,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const host = opts.host ?? '127.0.0.1';
   const requestedPort = opts.port ?? 4317;
   const store = opts.store;
-  const token = store.getPairingToken();
+  // B1: Always issue an independent revocable human session for daemon.token (even when
+  // an explicit pairingToken is configured for bootstrap exchange).
+  const token = store.createHumanSession('daemon-local').token;
+  const initialBootstrapCode = `qboot_${randomBytes(16).toString('hex')}`;
+  let pendingBootstrapCodeHash: string | null = hashSecret(initialBootstrapCode);
+  const operationEngine = new QuestOperationEngine(store);
 
   const runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>> = {
     codex: new CodexRuntime(),
@@ -376,9 +403,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   let boundBaseUrl = `http://${host}:${requestedPort}`;
   const toolTokens = new Map<
     string,
-    { taskId: string; roleId: string; sessionId: string; handleRef?: LiveAgentHandle }
+    {
+      taskId: string;
+      roleId: string;
+      sessionId: string;
+      allowedOperations: OperationId[];
+      handleRef?: LiveAgentHandle;
+    }
   >();
   const sessionToolTokenByKey = new Map<string, string>();
+  const wsSessionMap = new Map<WebSocket, string | undefined>();
 
   const resolveScopedRouteIdempotent = <T>(
     clientMsgId: string,
@@ -692,13 +726,25 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const issueAgentToolContext = (
     taskId: string,
     roleId: string,
-    explicitSessionId?: string,
+    explicitSessionOrOpts?: string | { sessionId?: string; allowedOperations?: OperationId[] },
   ): AgentChannelToolContext => {
     const task = store.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
     const role = assertTaskMember(taskId, roleId);
     const key = `${taskId}:${role.id}`;
     const existingSession = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
+    const explicitSessionId =
+      typeof explicitSessionOrOpts === 'string'
+        ? explicitSessionOrOpts
+        : explicitSessionOrOpts?.sessionId;
+    const requestedOps =
+      typeof explicitSessionOrOpts === 'object' && explicitSessionOrOpts?.allowedOperations
+        ? explicitSessionOrOpts.allowedOperations
+        : [...DEFAULT_AGENT_SESSION_OPERATIONS];
+    const validatedOps = validateGrantableOperations(requestedOps);
+    if (!validatedOps.ok) {
+      throw new HttpError(403, validatedOps.error);
+    }
     const sessionId = explicitSessionId ?? existingSession?.id;
     if (!sessionId) {
       throw new HttpError(409, 'session_not_initialized: 成员会话尚未初始化');
@@ -710,7 +756,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
     const toolToken = randomBytes(24).toString('hex');
     sessionToolTokenByKey.set(key, toolToken);
-    toolTokens.set(toolToken, { taskId, roleId: role.id, sessionId });
+    toolTokens.set(toolToken, {
+      taskId,
+      roleId: role.id,
+      sessionId,
+      allowedOperations: validatedOps.normalized,
+    });
     return {
       daemonBaseUrl: boundBaseUrl,
       toolToken,
@@ -1186,6 +1237,344 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     })();
   };
 
+  // ============================================================================
+  // M3.5.0 Trusted Caller Identity & Unified Operation Handlers (ADR 0007)
+  // ============================================================================
+
+  const extractBearer = (req: IncomingMessage): string => {
+    const authHeader = req.headers.authorization ?? '';
+    return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  };
+
+  const authenticateHumanBearer = (presented: string): CallerIdentity | null => {
+    if (!presented) return null;
+    // B1: Normal HTTP/WS endpoints ONLY accept revocable human sessions (with grantId).
+    // Explicit pairingToken is strictly limited to POST /api/local-bootstrap/exchange.
+    const activeSession = store.findActiveHumanSessionByToken(presented);
+    if (activeSession) {
+      return {
+        kind: 'human',
+        principalId: `human:${activeSession.id}`,
+        displayName: '你',
+        entry: 'web',
+        grantId: activeSession.id,
+        scope: { kind: 'quest' },
+        isolationBoundary: 'controlled_tool',
+      };
+    }
+    return null;
+  };
+
+  const authenticateAgentBearer = (
+    presented: string,
+    defaultEntry: CallerEntry = 'agent_api',
+  ): { caller: CallerIdentity; toolGrant?: { taskId: string; roleId: string; sessionId: string } } | null => {
+    if (!presented) return null;
+
+    // 1. In-memory per-session agent tool token
+    const toolGrant = toolTokens.get(presented);
+    if (toolGrant) {
+      if (toolGrant.handleRef && toolGrant.handleRef.isAlive && !toolGrant.handleRef.isAlive()) {
+        revokeSpecificToolToken(presented, toolGrant.taskId, toolGrant.roleId);
+        throw new HttpError(401, 'unauthorized_tool_token: 成员运行时句柄已退出，凭证已失效');
+      }
+      const task = store.getTask(toolGrant.taskId);
+      if (!task) {
+        throw new HttpError(404, 'task_not_found');
+      }
+      const memberRoles = getTaskMemberRoles(toolGrant.taskId);
+      const callerRole = memberRoles.find((r) => r.id === toolGrant.roleId);
+      if (!callerRole) {
+        throw new HttpError(403, 'not_a_task_member: 当前成员已不在任务协作组中');
+      }
+      const activeSession = store
+        .getTaskSessions(toolGrant.taskId)
+        .find((s) => s.roleId === callerRole.id);
+      if (!activeSession || activeSession.id !== toolGrant.sessionId) {
+        throw new HttpError(401, 'unauthorized_tool_token: 会话凭证已过期或与当前成员会话不匹配');
+      }
+      return {
+        caller: {
+          kind: 'agent_session',
+          principalId: `agent_session:${toolGrant.taskId}:${callerRole.id}:${toolGrant.sessionId}`,
+          displayName: callerRole.name,
+          entry: defaultEntry,
+          scope: { kind: 'task', taskId: toolGrant.taskId },
+          allowedOperations: [...toolGrant.allowedOperations],
+          isolationBoundary: 'same_os_user_unisolated',
+        },
+        toolGrant: {
+          taskId: toolGrant.taskId,
+          roleId: callerRole.id,
+          sessionId: toolGrant.sessionId,
+        },
+      };
+    }
+
+    // 2. Persisted revocable external agent grant (hashed in SQLite)
+    const opGrant = store.findOperationGrantByToken(presented);
+    if (opGrant) {
+      if (opGrant.status === 'revoked') {
+        throw new HttpError(401, 'grant_revoked: 授权已撤销');
+      }
+      if (opGrant.status === 'expired') {
+        throw new HttpError(401, 'grant_expired: 授权已过期');
+      }
+      return {
+        caller: {
+          kind: 'external_agent',
+          principalId: `external_agent:${opGrant.id}`,
+          displayName: opGrant.label,
+          entry: defaultEntry,
+          grantId: opGrant.id,
+          scope: {
+            kind: opGrant.scopeKind,
+            ...(opGrant.taskId ? { taskId: opGrant.taskId } : {}),
+          },
+          allowedOperations: [...opGrant.allowedOperations],
+          isolationBoundary: opGrant.isolationBoundary,
+        },
+      };
+    }
+
+    return null;
+  };
+
+  const authenticateAnyBearer = (
+    presented: string,
+    agentDefaultEntry: CallerEntry = 'agent_api',
+  ): CallerIdentity | null => {
+    const human = authenticateHumanBearer(presented);
+    if (human) return human;
+    const agent = authenticateAgentBearer(presented, agentDefaultEntry);
+    return agent ? agent.caller : null;
+  };
+
+  const buildTaskContextPayload = (task: Task, callerRole?: AgentRole): ChannelToolContextResponse => {
+    const memberRoles = getTaskMemberRoles(task.id);
+    const taskSessions = store.getTaskSessions(task.id);
+    const sessionByRole = new Map(taskSessions.map((s) => [s.roleId, s]));
+    const participantByRole = new Map(
+      task.participants.filter((p) => p.type === 'agent_role').map((p) => [p.id, p]),
+    );
+    const collab = normalizeTaskCollaboration(task.collaboration);
+    const callerResp = callerRole
+      ? sessionByRole.get(callerRole.id)?.responsibility?.trim() ||
+        participantByRole.get(callerRole.id)?.responsibility?.trim() ||
+        undefined
+      : undefined;
+    return {
+      task: {
+        id: task.id,
+        code: task.code,
+        title: task.title,
+        description: task.description,
+        status: task.status,
+      },
+      caller: callerRole
+        ? {
+            roleId: callerRole.id,
+            roleName: callerRole.name,
+            ...(callerResp ? { responsibility: callerResp } : {}),
+          }
+        : {
+            roleId: 'human',
+            roleName: '你',
+          },
+      members: memberRoles.map((r) => {
+        const s = sessionByRole.get(r.id);
+        const resp =
+          s?.responsibility?.trim() ||
+          participantByRole.get(r.id)?.responsibility?.trim() ||
+          undefined;
+        return {
+          roleId: r.id,
+          name: r.name,
+          runtimeKind: r.runtimeKind,
+          ...(resp ? { responsibility: resp } : {}),
+          status: s?.status ?? 'idle',
+        };
+      }),
+      steps: buildStepOwnerInfos(task),
+      collaboration: collab,
+      artifacts: task.artifacts.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        label: a.label,
+        ...(a.path ? { path: a.path } : {}),
+        ...(a.url ? { url: a.url } : {}),
+      })),
+    };
+  };
+
+  const applyTaskStatusUpdate = (taskId: string, rawStatus: unknown): Task => {
+    const validStatuses: TaskStatus[] = ['todo', 'in_progress', 'waiting_human', 'done'];
+    if (typeof rawStatus !== 'string' || !validStatuses.includes(rawStatus as TaskStatus)) {
+      throw new OperationError(400, 'invalid_task_status', `invalid_task_status: ${String(rawStatus)}`);
+    }
+    const updated = store.updateTaskStatus(taskId, rawStatus as TaskStatus);
+    if (!updated) {
+      throw new OperationError(404, 'task_not_found', 'task_not_found');
+    }
+    broadcast(updated.event);
+    return updated.task;
+  };
+
+  const applyTaskStepsUpdate = (taskId: string, rawSteps: unknown): Task => {
+    const task = store.getTask(taskId);
+    if (!task) {
+      throw new OperationError(404, 'task_not_found', 'task_not_found');
+    }
+    if (!Array.isArray(rawSteps)) {
+      throw new OperationError(400, 'invalid_steps', 'steps must be an array');
+    }
+    const memberRoleIds = new Set(getTaskMemberRoles(taskId).map((r) => r.id));
+    const existingById = new Map(task.steps.map((s) => [s.id, s]));
+    const now = Date.now();
+    const nextSteps: TaskStep[] = [];
+    const seenStepIds = new Set<string>();
+    for (const item of rawSteps as UpdateTaskStepsInput['steps']) {
+      const title = typeof item?.title === 'string' ? item.title.trim() : '';
+      if (!title) {
+        throw new OperationError(400, 'invalid_step_title', 'step title is required');
+      }
+      const status = item.status ?? 'pending';
+      if (!['pending', 'in_progress', 'done', 'blocked'].includes(status)) {
+        throw new OperationError(400, 'invalid_step_status', `invalid_step_status: ${String(status)}`);
+      }
+      const ownerRoleId =
+        typeof item.ownerRoleId === 'string' && item.ownerRoleId.trim()
+          ? item.ownerRoleId.trim()
+          : undefined;
+      if (ownerRoleId && !memberRoleIds.has(ownerRoleId)) {
+        throw new OperationError(
+          400,
+          'role_not_in_task',
+          `role_not_in_task: 步骤负责人 ${ownerRoleId} 不是当前任务成员`,
+        );
+      }
+      const collaboratorRoleIds: string[] = [];
+      if (Array.isArray(item.collaboratorRoleIds)) {
+        for (const cId of item.collaboratorRoleIds) {
+          if (typeof cId !== 'string' || !cId.trim()) continue;
+          const trimmed = cId.trim();
+          if (!memberRoleIds.has(trimmed)) {
+            throw new OperationError(
+              400,
+              'role_not_in_task',
+              `role_not_in_task: 步骤协作者 ${trimmed} 不是当前任务成员`,
+            );
+          }
+          if (trimmed !== ownerRoleId && !collaboratorRoleIds.includes(trimmed)) {
+            collaboratorRoleIds.push(trimmed);
+          }
+        }
+      }
+      const candidateId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+      const stepId =
+        candidateId && !seenStepIds.has(candidateId)
+          ? candidateId
+          : `step-${randomUUID().slice(0, 6)}`;
+      seenStepIds.add(stepId);
+      const prev = existingById.get(stepId);
+      nextSteps.push({
+        id: stepId,
+        title,
+        status,
+        ...(ownerRoleId ? { ownerRoleId } : {}),
+        ...(collaboratorRoleIds.length > 0 ? { collaboratorRoleIds } : {}),
+        updatedAt:
+          prev && prev.title === title && prev.status === status && prev.ownerRoleId === ownerRoleId
+            ? prev.updatedAt
+            : now,
+      });
+    }
+    task.steps = nextSteps;
+    broadcast(store.upsertTask(task));
+    return task;
+  };
+
+  const applyCreateTask = (input: Omit<CreateTaskInput, 'clientMsgId'>): Task => {
+    if (!input.title?.trim()) {
+      throw new OperationError(400, 'invalid_arguments', 'title is required');
+    }
+    const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(input, 'role-demo-bot');
+    const { task, event } = store.createTask({
+      tags: input.tags ?? [],
+      title: input.title.trim(),
+      description: input.description?.trim() ?? '',
+      cwd: input.cwd,
+      participants,
+    });
+    broadcast(event);
+
+    for (const { role, member } of resolvedMembers) {
+      const session: AgentSession = {
+        id: `sess-${randomUUID().slice(0, 8)}`,
+        taskId: task.id,
+        roleId: role.id,
+        roleName: role.name,
+        runtimeKind: role.runtimeKind,
+        ...(member.model ? { model: member.model } : {}),
+        ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
+        ...(member.responsibility ? { responsibility: member.responsibility } : {}),
+        status: 'idle',
+        updatedAt: Date.now(),
+      };
+      broadcast(store.upsertSession(session));
+    }
+    return task;
+  };
+
+  // Register unified operation handlers shared by Human GUI/Client and Agent entries
+  operationEngine.registerHandler('task.read_context', ({ caller, targetId }) => {
+    const task = targetId ? store.getTask(targetId) : undefined;
+    if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    let callerRole: AgentRole | undefined;
+    if (caller.kind === 'agent_session') {
+      const parts = caller.principalId.split(':');
+      callerRole = parts[2] ? store.getRole(parts[2]) : undefined;
+    }
+    return buildTaskContextPayload(task, callerRole);
+  });
+
+  operationEngine.registerHandler('task.read_steps', ({ targetId, params }) => {
+    const task = targetId ? store.getTask(targetId) : undefined;
+    if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    const stepIdFilter = typeof params.stepId === 'string' ? params.stepId.trim() : '';
+    const queryFilter = typeof params.query === 'string' ? params.query.trim().toLowerCase() : '';
+    let steps = buildStepOwnerInfos(task);
+    if (stepIdFilter) steps = steps.filter((s) => s.stepId === stepIdFilter);
+    if (queryFilter) steps = steps.filter((s) => s.title.toLowerCase().includes(queryFilter));
+    const hasUnassigned = steps.some((s) => s.needsHumanHandling);
+    const guidance =
+      steps.length === 0
+        ? '当前任务未找到匹配步骤，请提示人工处理'
+        : hasUnassigned
+          ? '存在未指定负责人的步骤，请提示人工处理'
+          : undefined;
+    return {
+      taskId: task.id,
+      steps,
+      hasUnassigned,
+      ...(guidance ? { guidance } : {}),
+    };
+  });
+
+  operationEngine.registerHandler('task.update_status', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+    return applyTaskStatusUpdate(targetId, params.status);
+  });
+
+  operationEngine.registerHandler('task.update_steps', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+    return applyTaskStepsUpdate(targetId, params.steps);
+  });
+
+  operationEngine.registerHandler('task.create', ({ params }) => {
+    return applyCreateTask(params as Omit<CreateTaskInput, 'clientMsgId'>);
+  });
+
   const server = http.createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -1201,12 +1590,104 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      // M3.5.0: Loopback address alone is NOT sufficient to identify a human client (ADR 0007).
+      // Unauthenticated GET /api/local-bootstrap is permanently disabled so local shell processes cannot acquire human privileges.
       if (req.method === 'GET' && pathname === '/api/local-bootstrap') {
+        sendJson(res, 403, {
+          error:
+            'local_bootstrap_disabled: 本机回环地址不足以识别人类客户端，请使用一次性引导码或配对凭据通过 POST /api/local-bootstrap/exchange 交换人类会话',
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/local-bootstrap/exchange') {
         if (!isLoopbackAddress(req.socket.remoteAddress)) {
           sendJson(res, 403, { error: 'local_bootstrap_loopback_only' });
           return;
         }
-        sendJson(res, 200, { token });
+        const body = await readJsonBody<LocalBootstrapExchangeInput>(req);
+        const code = typeof body.code === 'string' ? body.code.trim() : '';
+        if (!code) {
+          sendJson(res, 401, { error: 'invalid_bootstrap_code: 缺少本地引导码或配对凭据' });
+          return;
+        }
+        let verified = false;
+        if (pendingBootstrapCodeHash && verifySecretHash(code, pendingBootstrapCodeHash)) {
+          // One-time bootstrap code: consume immediately on first valid exchange.
+          pendingBootstrapCodeHash = null;
+          verified = true;
+        } else if (store.verifyExplicitPairingToken(code)) {
+          verified = true;
+        }
+        if (!verified) {
+          sendJson(res, 401, { error: 'invalid_bootstrap_code: 无效或已失效的本地引导码' });
+          return;
+        }
+        const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 64) : 'local-web';
+        const { session, token: sessionToken } = store.createHumanSession(label);
+        sendJson(res, 200, { sessionId: session.id, token: sessionToken });
+        return;
+      }
+
+      // Unified Operations API: accepts verified Human or Agent Bearer tokens (strictly server-verified identity)
+      if (req.method === 'GET' && pathname === '/api/operations') {
+        const presented = extractBearer(req);
+        const caller = authenticateAnyBearer(presented);
+        if (!caller) {
+          sendJson(res, 401, { error: 'unauthorized' });
+          return;
+        }
+        sendJson(res, 200, listOperationDefinitions());
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/operations/execute') {
+        const presented = extractBearer(req);
+        let caller: CallerIdentity | null;
+        try {
+          caller = authenticateAnyBearer(presented, 'agent_api');
+        } catch (err) {
+          const status = err instanceof HttpError ? err.status : 401;
+          sendJson(res, status, {
+            error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+          });
+          return;
+        }
+        if (!caller) {
+          sendJson(res, 401, { error: 'unauthorized' });
+          return;
+        }
+        const body = await readJsonBody<ExecuteOperationInput>(req);
+        if (!body.operationId || typeof body.operationId !== 'string') {
+          sendJson(res, 400, { error: 'operationId is required' });
+          return;
+        }
+        try {
+          const result = await operationEngine.execute({
+            caller,
+            operationId: body.operationId,
+            targetId: body.targetId,
+            params: body.params,
+            idempotencyKey: body.idempotencyKey,
+            approvalId: body.approvalId,
+            secretsToRedact: [presented, token, initialBootstrapCode],
+          });
+          const status = result.outcome === 'pending_approval' ? 202 : 200;
+          sendJson(res, status, result);
+        } catch (err) {
+          if (err instanceof OperationError) {
+            sendJson(res, err.status, {
+              error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+              code: err.code,
+              ...(err.auditId ? { auditId: err.auditId } : {}),
+            });
+          } else {
+            const status = err instanceof HttpError ? err.status : 500;
+            sendJson(res, status, {
+              error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+            });
+          }
+        }
         return;
       }
 
@@ -1688,6 +2169,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             try {
               const result = await sendPromise;
+              operationEngine.auditExternalExecution({
+                caller: {
+                  kind: 'agent_session',
+                  principalId: `agent_session:${task.id}:${callerRole.id}:${grant.sessionId}`,
+                  displayName: callerRole.name,
+                  entry: 'mcp',
+                  scope: { kind: 'task', taskId: task.id },
+                  allowedOperations: [...grant.allowedOperations],
+                  isolationBoundary: 'same_os_user_unisolated',
+                },
+                operationId: 'task.send_message',
+                targetId: task.id,
+                decision: 'allow',
+                outcome: result.deduplicated ? 'deduplicated' : 'succeeded',
+                idempotencyKey,
+                params: { targetRoleIds: recipientRoles.map((r) => r.id) },
+                secretsToRedact: [presented, token, initialBootstrapCode],
+              });
               sendJson(res, 201, result);
             } finally {
               inFlightAgentToolIdempotency.delete(scopedIdemKey);
@@ -1695,23 +2194,238 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             return;
           }
 
+          if (req.method === 'PATCH' && pathname === '/api/agent-tools/status') {
+            const body = await readJsonBody<{ status?: string; idempotencyKey?: string }>(req);
+            const callerIdentity: CallerIdentity = {
+              kind: 'agent_session',
+              principalId: `agent_session:${task.id}:${callerRole.id}:${grant.sessionId}`,
+              displayName: callerRole.name,
+              entry: 'mcp',
+              scope: { kind: 'task', taskId: task.id },
+              allowedOperations: [...grant.allowedOperations],
+              isolationBoundary: 'same_os_user_unisolated',
+            };
+            const opRes = await operationEngine.execute<Task>({
+              caller: callerIdentity,
+              operationId: 'task.update_status',
+              targetId: task.id,
+              params: { status: body.status },
+              idempotencyKey: body.idempotencyKey,
+              secretsToRedact: [presented, token, initialBootstrapCode],
+            });
+            sendJson(res, 200, opRes.result);
+            return;
+          }
+
           sendJson(res, 404, { error: 'agent_tool_route_not_found' });
           return;
         } catch (err) {
-          const status = err instanceof HttpError ? err.status : 500;
-          const safeError = redactChannelToolError(err, [presented, token]);
+          const status =
+            err instanceof OperationError ? err.status : err instanceof HttpError ? err.status : 500;
+          const safeError = redactChannelToolError(err, [presented, token, initialBootstrapCode]);
           sendJson(res, status, { error: safeError || 'CHANNEL_TOOL_INTERNAL_ERROR' });
           return;
         }
       }
 
+      // All remaining /api/* routes are strictly HUMAN-ONLY.
+      let humanCaller: CallerIdentity | null = null;
       if (pathname.startsWith('/api/')) {
-        const authHeader = req.headers.authorization ?? '';
-        const presented = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-        if (presented !== token) {
+        const presented = extractBearer(req);
+        humanCaller = authenticateHumanBearer(presented);
+        if (!humanCaller) {
+          // If an Agent token attempted to hit a human-only route, audit the denied privilege escalation!
+          let attemptedAgent: CallerIdentity | null = null;
+          try {
+            attemptedAgent = authenticateAgentBearer(presented, 'agent_api')?.caller ?? null;
+          } catch {
+            // Revoked/expired token: still reject with 401
+          }
+          if (attemptedAgent) {
+            const auditedOp: OperationId =
+              pathname === '/api/providers/gitlab/config'
+                ? 'provider.gitlab.save_config'
+                : pathname.startsWith('/api/auth/grants') || pathname.startsWith('/api/auth/sessions')
+                  ? 'auth.manage_grants'
+                  : pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
+                    ? 'task.resolve_approval'
+                    : req.method === 'POST' && pathname === '/api/tasks'
+                      ? 'task.create'
+                      : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/status$/.test(pathname)
+                        ? 'task.update_status'
+                        : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/steps$/.test(pathname)
+                          ? 'task.update_steps'
+                          : 'task.read_context';
+            operationEngine.auditExternalExecution({
+              caller: attemptedAgent,
+              operationId: auditedOp,
+              decision: 'deny',
+              outcome: 'denied',
+              reasonCode: 'human_endpoint_agent_denied',
+              params: { method: req.method, pathname },
+              secretsToRedact: [presented, token, initialBootstrapCode],
+            });
+          }
           sendJson(res, 401, { error: 'unauthorized' });
           return;
         }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/operations/audit') {
+        const operationId = url.searchParams.get('operationId')?.trim() || undefined;
+        const targetId = url.searchParams.get('targetId')?.trim() || undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number(limitRaw) : undefined;
+        sendJson(res, 200, store.listOperationAudit({ operationId, targetId, limit }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/operation-approvals') {
+        const statusParam = url.searchParams.get('status')?.trim() as OperationApprovalStatus | undefined;
+        sendJson(res, 200, store.listOperationApprovals(statusParam || undefined));
+        return;
+      }
+
+      const opApprovalResolveMatch = pathname.match(/^\/api\/operation-approvals\/([^/]+)\/resolve$/);
+      if (req.method === 'POST' && opApprovalResolveMatch) {
+        const approvalId = decodeURIComponent(opApprovalResolveMatch[1]);
+        const body = await readJsonBody<ResolveOperationApprovalInput>(req);
+        if (typeof body.approved !== 'boolean') {
+          sendJson(res, 400, { error: 'approved (boolean) is required' });
+          return;
+        }
+        const resolved = store.resolveOperationApproval(
+          approvalId,
+          body.approved,
+          humanCaller!.principalId,
+          body.note?.trim() || undefined,
+        );
+        if (!resolved) {
+          sendJson(res, 404, { error: 'approval_not_found_or_already_resolved' });
+          return;
+        }
+        operationEngine.auditExternalExecution({
+          caller: humanCaller!,
+          operationId: 'task.resolve_approval',
+          targetId: resolved.targetId,
+          decision: 'allow',
+          outcome: 'succeeded',
+          approvalId: resolved.id,
+          params: { approved: body.approved, note: body.note },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, resolved);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/auth/grants') {
+        sendJson(res, 200, store.listOperationGrants());
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/grants') {
+        const body = await readJsonBody<CreateAgentGrantInput>(req);
+        const label = typeof body.label === 'string' ? body.label.trim() : '';
+        if (!label) {
+          sendJson(res, 400, { error: 'label is required' });
+          return;
+        }
+        if (body.scopeKind !== 'quest' && body.scopeKind !== 'task') {
+          sendJson(res, 400, { error: 'scopeKind must be quest or task' });
+          return;
+        }
+        if (body.scopeKind === 'task') {
+          const tId = body.taskId?.trim();
+          if (!tId || !store.getTask(tId)) {
+            sendJson(res, 400, { error: 'valid taskId is required for task-scoped grant' });
+            return;
+          }
+        }
+        const validated = validateGrantableOperations(body.allowedOperations);
+        if (!validated.ok) {
+          operationEngine.auditExternalExecution({
+            caller: humanCaller!,
+            operationId: 'auth.manage_grants',
+            targetId: body.taskId,
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode: 'operation_not_grantable_to_agent',
+            params: { label, scopeKind: body.scopeKind, allowedOperations: body.allowedOperations },
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 403, { error: validated.error });
+          return;
+        }
+        const isolationBoundary =
+          body.isolationBoundary === 'same_os_user_unisolated'
+            ? 'same_os_user_unisolated'
+            : 'controlled_tool';
+        const created = store.createOperationGrant({
+          label,
+          scopeKind: body.scopeKind,
+          ...(body.scopeKind === 'task' && body.taskId ? { taskId: body.taskId.trim() } : {}),
+          allowedOperations: validated.normalized,
+          isolationBoundary,
+          ...(typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
+            ? { expiresAt: body.expiresAt }
+            : {}),
+        });
+        operationEngine.auditExternalExecution({
+          caller: humanCaller!,
+          operationId: 'auth.manage_grants',
+          targetId: created.grant.id,
+          decision: 'allow',
+          outcome: 'succeeded',
+          params: {
+            action: 'create',
+            label: created.grant.label,
+            scopeKind: created.grant.scopeKind,
+            taskId: created.grant.taskId,
+            allowedOperations: created.grant.allowedOperations,
+            isolationBoundary: created.grant.isolationBoundary,
+          },
+          secretsToRedact: [created.token, token, initialBootstrapCode],
+        });
+        sendJson(res, 201, created);
+        return;
+      }
+
+      const revokeGrantMatch = pathname.match(/^\/api\/auth\/grants\/([^/]+)$/);
+      if (req.method === 'DELETE' && revokeGrantMatch) {
+        const grantId = decodeURIComponent(revokeGrantMatch[1]);
+        const revoked = store.revokeOperationGrant(grantId);
+        if (!revoked) {
+          sendJson(res, 404, { error: 'grant_not_found' });
+          return;
+        }
+        operationEngine.auditExternalExecution({
+          caller: humanCaller!,
+          operationId: 'auth.manage_grants',
+          targetId: grantId,
+          decision: 'allow',
+          outcome: 'succeeded',
+          params: { action: 'revoke', grantId },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, { revoked: true });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/sessions/revoke') {
+        if (!humanCaller?.grantId) {
+          sendJson(res, 400, { error: 'not_a_revocable_human_session' });
+          return;
+        }
+        const revoked = store.revokeHumanSession(humanCaller.grantId);
+        for (const [ws, sessionId] of wsSessionMap.entries()) {
+          if (sessionId === humanCaller.grantId) {
+            ws.close(4001, 'session_revoked');
+            sockets.delete(ws);
+            wsSessionMap.delete(ws);
+          }
+        }
+        sendJson(res, 200, { revoked });
+        return;
       }
 
       if (req.method === 'GET' && pathname === '/api/snapshot') {
@@ -1745,6 +2459,20 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       if (req.method === 'PUT' && pathname === '/api/providers/gitlab/config') {
         const body = await readJsonBody<SaveGitLabConfigInput>(req);
         gitlabCreds.update(body);
+        const secretValues = [
+          token,
+          initialBootstrapCode,
+          ...(body.personalPat ? [body.personalPat] : []),
+          ...Object.values(body.roleBotTokens ?? {}),
+        ];
+        operationEngine.auditExternalExecution({
+          caller: humanCaller!,
+          operationId: 'provider.gitlab.save_config',
+          decision: 'allow',
+          outcome: 'succeeded',
+          params: body as unknown as Record<string, unknown>,
+          secretsToRedact: secretValues,
+        });
         sendJson(res, 200, gitlabCreds.getPublicView(store.getRoles()));
         return;
       }
@@ -1834,41 +2562,40 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'title and clientMsgId are required' });
           return;
         }
-        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'task.create');
-        if (idem.hit) {
-          sendJson(res, 200, idem.response);
+        // M2b: Bidirectional cross-route idempotency guard without regressing to coarse caching.
+        // The raw clientMsgId marker reserves the key for task.create by this caller so other routes
+        // (e.g. POST /api/agent-groups, sendMessage) reject reuse with 409, while full actor+params
+        // verification still runs inside operationEngine.execute.
+        const taskCreateMarker = computeIdempotencyFingerprint({
+          op: 'task.create.marker',
+          actorId: humanCaller!.principalId,
+        });
+        if (inFlightIdempotency.has(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
+          return;
+        }
+        const rawEntry = store.getIdempotentEntry(body.clientMsgId);
+        if (rawEntry && rawEntry.fingerprint !== taskCreateMarker) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 已被其他任务或操作占用' });
           return;
         }
 
-        const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(body, 'role-demo-bot');
-
-        const { task, event } = store.createTask({
-          tags: body.tags ?? [],
-          title: body.title.trim(),
-          description: body.description?.trim() ?? '',
-          cwd: body.cwd,
-          participants,
+        const { clientMsgId, ...taskParams } = body;
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'task.create',
+          params: taskParams as unknown as Record<string, unknown>,
+          idempotencyKey: clientMsgId,
+          secretsToRedact: [token, initialBootstrapCode],
         });
-        broadcast(event);
-
-        for (const { role, member } of resolvedMembers) {
-          const session: AgentSession = {
-            id: `sess-${randomUUID().slice(0, 8)}`,
-            taskId: task.id,
-            roleId: role.id,
-            roleName: role.name,
-            runtimeKind: role.runtimeKind,
-            ...(member.model ? { model: member.model } : {}),
-            ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
-            ...(member.responsibility ? { responsibility: member.responsibility } : {}),
-            status: 'idle',
-            updatedAt: Date.now(),
-          };
-          broadcast(store.upsertSession(session));
+        if (!rawEntry) {
+          store.saveIdempotent(
+            body.clientMsgId,
+            { op: 'task.create', taskId: opRes.result!.id },
+            taskCreateMarker,
+          );
         }
-
-        store.saveIdempotent(body.clientMsgId, task, idem.fingerprint);
-        sendJson(res, 201, task);
+        sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
         return;
       }
 
@@ -2236,86 +2963,29 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       if (req.method === 'PATCH' && statusMatch) {
         const taskId = decodeURIComponent(statusMatch[1]);
         const body = await readJsonBody<UpdateTaskStatusInput>(req);
-        const updated = store.updateTaskStatus(taskId, body.status);
-        if (!updated) {
-          sendJson(res, 404, { error: 'task_not_found' });
-          return;
-        }
-        broadcast(updated.event);
-        sendJson(res, 200, updated.task);
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'task.update_status',
+          targetId: taskId,
+          params: { status: body.status },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
         return;
       }
 
       const stepsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/steps$/);
       if (req.method === 'PATCH' && stepsMatch) {
         const taskId = decodeURIComponent(stepsMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task) {
-          sendJson(res, 404, { error: 'task_not_found' });
-          return;
-        }
         const body = await readJsonBody<UpdateTaskStepsInput>(req);
-        if (!Array.isArray(body.steps)) {
-          sendJson(res, 400, { error: 'steps must be an array' });
-          return;
-        }
-        const memberRoleIds = new Set(getTaskMemberRoles(taskId).map((r) => r.id));
-        const existingById = new Map(task.steps.map((s) => [s.id, s]));
-        const now = Date.now();
-        const nextSteps: TaskStep[] = [];
-        const seenStepIds = new Set<string>();
-        for (const item of body.steps) {
-          const title = typeof item.title === 'string' ? item.title.trim() : '';
-          if (!title) {
-            sendJson(res, 400, { error: 'step title is required' });
-            return;
-          }
-          const status = item.status ?? 'pending';
-          if (!['pending', 'in_progress', 'done', 'blocked'].includes(status)) {
-            sendJson(res, 400, { error: `invalid_step_status: ${String(status)}` });
-            return;
-          }
-          const ownerRoleId =
-            typeof item.ownerRoleId === 'string' && item.ownerRoleId.trim()
-              ? item.ownerRoleId.trim()
-              : undefined;
-          if (ownerRoleId && !memberRoleIds.has(ownerRoleId)) {
-            sendJson(res, 400, { error: `role_not_in_task: 步骤负责人 ${ownerRoleId} 不是当前任务成员` });
-            return;
-          }
-          const collaboratorRoleIds: string[] = [];
-          if (Array.isArray(item.collaboratorRoleIds)) {
-            for (const cId of item.collaboratorRoleIds) {
-              if (typeof cId !== 'string' || !cId.trim()) continue;
-              const trimmed = cId.trim();
-              if (!memberRoleIds.has(trimmed)) {
-                sendJson(res, 400, { error: `role_not_in_task: 步骤协作者 ${trimmed} 不是当前任务成员` });
-                return;
-              }
-              if (trimmed !== ownerRoleId && !collaboratorRoleIds.includes(trimmed)) {
-                collaboratorRoleIds.push(trimmed);
-              }
-            }
-          }
-          const candidateId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
-          const stepId =
-            candidateId && !seenStepIds.has(candidateId)
-              ? candidateId
-              : `step-${randomUUID().slice(0, 6)}`;
-          seenStepIds.add(stepId);
-          const prev = existingById.get(stepId);
-          nextSteps.push({
-            id: stepId,
-            title,
-            status,
-            ...(ownerRoleId ? { ownerRoleId } : {}),
-            ...(collaboratorRoleIds.length > 0 ? { collaboratorRoleIds } : {}),
-            updatedAt: prev && prev.title === title && prev.status === status && prev.ownerRoleId === ownerRoleId ? prev.updatedAt : now,
-          });
-        }
-        task.steps = nextSteps;
-        broadcast(store.upsertTask(task));
-        sendJson(res, 200, task);
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'task.update_steps',
+          targetId: taskId,
+          params: { steps: body.steps },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
         return;
       }
 
@@ -3253,13 +3923,30 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
 
         store.saveIdempotent(body.clientMsgId, updated.message, idem.fingerprint);
+        operationEngine.auditExternalExecution({
+          caller: humanCaller!,
+          operationId: 'task.resolve_approval',
+          targetId: taskId,
+          decision: 'allow',
+          outcome: 'succeeded',
+          approvalId: messageId,
+          idempotencyKey: body.clientMsgId,
+          params: { approved: body.approved, note: body.note },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
         sendJson(res, 200, updated.message);
         return;
       }
 
       sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
-      if (err instanceof HttpError) {
+      if (err instanceof OperationError) {
+        sendJson(res, err.status, {
+          error: err.message,
+          code: err.code,
+          ...(err.auditId ? { auditId: err.auditId } : {}),
+        });
+      } else if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
       } else {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -3271,13 +3958,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url ?? '/ws', `http://${host}`);
     const presented = url.searchParams.get('token') ?? '';
-    if (presented !== token) {
+    const wsHuman = authenticateHumanBearer(presented);
+    if (!wsHuman) {
       ws.close(4001, 'unauthorized');
       return;
     }
 
     sockets.add(ws);
-    ws.on('close', () => sockets.delete(ws));
+    wsSessionMap.set(ws, wsHuman.grantId);
+    ws.on('close', () => {
+      sockets.delete(ws);
+      wsSessionMap.delete(ws);
+    });
 
     const afterSeqParam = url.searchParams.get('afterSeq');
     if (afterSeqParam !== null) {
@@ -3316,12 +4008,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     baseUrl: boundBaseUrl,
     wsUrl: `ws://${host}:${actualPort}/ws`,
     token,
+    bootstrapCode: initialBootstrapCode,
     issueAgentToolContext,
     revokeAgentToolToken,
     async close() {
       clearInterval(heartbeatTimer);
       toolTokens.clear();
       sessionToolTokenByKey.clear();
+      wsSessionMap.clear();
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
       for (const ws of sockets) ws.close();

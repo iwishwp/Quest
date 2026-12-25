@@ -94,6 +94,27 @@ export const QUEST_CHANNEL_MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'quest_update_task_status',
+    description:
+      '更新当前 Task 的状态（todo / in_progress / waiting_human / done）。需要明确授予 task.update_status 权限；工具可见本身不授予权限。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['todo', 'in_progress', 'waiting_human', 'done'],
+          description: '目标任务状态',
+        },
+        idempotencyKey: {
+          type: 'string',
+          description: '可选：幂等键，用于去重重试',
+        },
+      },
+      required: ['status'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export interface McpServerCommandSpec {
@@ -256,6 +277,19 @@ export class QuestChannelMcpServer {
             ? args.quoteMessageIds.filter((x): x is string => typeof x === 'string')
             : undefined,
         });
+      }
+      case 'quest_update_task_status': {
+        if (!this.client.updateTaskStatus) {
+          throw new Error('operation_not_supported: 当前适配器不支持更新任务状态');
+        }
+        const status = typeof args.status === 'string' ? args.status : '';
+        if (!['todo', 'in_progress', 'waiting_human', 'done'].includes(status)) {
+          throw new Error('invalid_arguments: status 必须为 todo / in_progress / waiting_human / done');
+        }
+        return this.client.updateTaskStatus(
+          status as 'todo' | 'in_progress' | 'waiting_human' | 'done',
+          typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined,
+        );
       }
       default:
         throw new Error(`unknown_tool: ${name}`);

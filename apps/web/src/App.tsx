@@ -39,6 +39,7 @@ import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 
 const ACTIVE_TASK_STORAGE_KEY = 'quest.activeTaskId';
+const HUMAN_TOKEN_STORAGE_KEY = 'quest.humanToken';
 
 function readStoredActiveTaskId(): string | null {
   try {
@@ -55,6 +56,80 @@ function writeStoredActiveTaskId(taskId: string | null): void {
   } catch {
     // Ignore storage quota/privacy mode errors
   }
+}
+
+function readStoredHumanToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(HUMAN_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredHumanToken(token: string | null): void {
+  try {
+    if (token) window.sessionStorage.setItem(HUMAN_TOKEN_STORAGE_KEY, token);
+    else window.sessionStorage.removeItem(HUMAN_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
+
+function consumeHashCredentials(): { bootstrapCode?: string; token?: string } {
+  const hash = window.location.hash.replace(/^#/, '');
+  if (!hash) return {};
+  const params = new URLSearchParams(hash);
+  const bootstrapCode = params.get('bootstrap')?.trim() || undefined;
+  const token = params.get('token')?.trim() || undefined;
+  if (bootstrapCode || token) {
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch {
+      // Ignore history API errors
+    }
+  }
+  return { bootstrapCode, token };
+}
+
+// B1: Module-level single-flight bootstrap so React.StrictMode double-invoking effects
+// does not consume a one-time #bootstrap code on mount #1 and discard the exchanged session.
+let initialBootstrapPromise: Promise<{ token?: string; error?: string; isAuthError?: boolean }> | null =
+  null;
+
+function resolveInitialHumanToken(): Promise<{
+  token?: string;
+  error?: string;
+  isAuthError?: boolean;
+}> {
+  if (initialBootstrapPromise) return initialBootstrapPromise;
+
+  const promise = (async () => {
+    const fromHash = consumeHashCredentials();
+    if (fromHash.bootstrapCode) {
+      try {
+        const exchanged = await QuestClient.exchangeLocalBootstrap(window.location.origin, {
+          code: fromHash.bootstrapCode,
+          label: 'local-web',
+        });
+        writeStoredHumanToken(exchanged.token);
+        return { token: exchanged.token };
+      } catch (err) {
+        initialBootstrapPromise = null;
+        writeStoredHumanToken(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        return { error: msg, isAuthError: true };
+      }
+    }
+    if (fromHash.token) {
+      writeStoredHumanToken(fromHash.token);
+      return { token: fromHash.token };
+    }
+    const stored = readStoredHumanToken();
+    return stored ? { token: stored } : {};
+  })();
+
+  initialBootstrapPromise = promise;
+  return promise;
 }
 
 export function App() {
@@ -91,6 +166,10 @@ export function App() {
   const [modelErrorByRole, setModelErrorByRole] = useState<Record<string, string>>({});
   const [clientReady, setClientReady] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [needsPairing, setNeedsPairing] = useState(false);
+  const [pairingCodeInput, setPairingCodeInput] = useState('');
+  const [pairingSubmitting, setPairingSubmitting] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
 
   const clientRef = useRef<QuestClient | null>(null);
   const modelsLoadedRef = useRef<Set<string>>(new Set());
@@ -274,47 +353,112 @@ export function App() {
     }
   }, []);
 
+  const resetSessionAndShowPairing = useCallback((message: string) => {
+    initialBootstrapPromise = null;
+    clientRef.current?.disconnect();
+    clientRef.current = null;
+    writeStoredHumanToken(null);
+    writeStoredActiveTaskId(null);
+    setConnectionState('disconnected');
+    setTasks([]);
+    setLinks([]);
+    setRoles([]);
+    setAgentGroups([]);
+    setSessions([]);
+    setBridges([]);
+    setGitlabConfig({
+      baseUrl: '',
+      projectId: '',
+      hasPersonalPat: false,
+      roleBots: [],
+    });
+    setMessagesByTask({});
+    setStreamingByTask({});
+    setActiveTaskId(null);
+    setShowSettings(false);
+    setShowGroupsModal(false);
+    setShowNewModal(false);
+    setClientReady(false);
+    setErrorBanner(null);
+    setNeedsPairing(true);
+    setPairingError(message);
+  }, []);
+
+  const connectWithHumanToken = useCallback(
+    async (token: string, isCancelled: () => boolean) => {
+      clientRef.current?.disconnect();
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const client = new QuestClient({
+        baseUrl: window.location.origin,
+        wsUrl: `${wsProto}//${window.location.host}/ws`,
+        token,
+      });
+      clientRef.current = client;
+      client.onConnectionState(setConnectionState);
+      client.onEvent(applyEvent);
+      client.onUnauthorized(() => {
+        if (clientRef.current !== client) return;
+        resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
+      });
+
+      const snap = await client.getSnapshot();
+      if (isCancelled()) {
+        client.disconnect();
+        return;
+      }
+      writeStoredHumanToken(token);
+      setTasks(snap.tasks);
+      setLinks(snap.links);
+      setRoles(snap.roles);
+      setAgentGroups(snap.agentGroups ?? []);
+      setSessions(snap.sessions);
+      setBridges(snap.bridges);
+      setGitlabConfig(snap.gitlabConfig);
+      setMessagesByTask(snap.messagesByTask);
+      const restoredTaskId = readStoredActiveTaskId();
+      if (restoredTaskId && snap.tasks.some((t) => t.id === restoredTaskId)) {
+        setActiveTaskId(restoredTaskId);
+      }
+      setNeedsPairing(false);
+      setPairingError(null);
+      setClientReady(true);
+      setErrorBanner(null);
+      client.connect();
+    },
+    [applyEvent, resetSessionAndShowPairing],
+  );
+
   useEffect(() => {
     let cancelled = false;
+    const isCancelled = () => cancelled;
     (async () => {
       try {
-        const bootRes = await fetch('/api/local-bootstrap');
-        if (!bootRes.ok) throw new Error(`bootstrap failed (${bootRes.status})`);
-        const { token } = (await bootRes.json()) as { token: string };
+        const boot = await resolveInitialHumanToken();
         if (cancelled) return;
-
-        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const client = new QuestClient({
-          baseUrl: window.location.origin,
-          wsUrl: `${wsProto}//${window.location.host}/ws`,
-          token,
-        });
-        clientRef.current = client;
-        client.onConnectionState(setConnectionState);
-        client.onEvent(applyEvent);
-
-        const snap = await client.getSnapshot();
-        if (cancelled) return;
-        setTasks(snap.tasks);
-        setLinks(snap.links);
-        setRoles(snap.roles);
-        setAgentGroups(snap.agentGroups ?? []);
-        setSessions(snap.sessions);
-        setBridges(snap.bridges);
-        setGitlabConfig(snap.gitlabConfig);
-        setMessagesByTask(snap.messagesByTask);
-        const restoredTaskId = readStoredActiveTaskId();
-        if (restoredTaskId && snap.tasks.some((t) => t.id === restoredTaskId)) {
-          setActiveTaskId(restoredTaskId);
+        if (boot.error) {
+          resetSessionAndShowPairing(
+            '一次性引导码无效、已使用或已过期，请输入 Quest Daemon 终端输出的新引导码重新配对。',
+          );
+          return;
         }
-        setClientReady(true);
-        setErrorBanner(null);
-        client.connect();
+        if (boot.token) {
+          await connectWithHumanToken(boot.token, isCancelled);
+          return;
+        }
+        if (!cancelled) {
+          setNeedsPairing(true);
+          setErrorBanner(null);
+        }
       } catch (err) {
         if (!cancelled) {
-          setErrorBanner(
-            `无法连接 Quest Daemon（请先运行 npm run dev:daemon）：${err instanceof Error ? err.message : String(err)}`,
-          );
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('(401)') || msg.includes('401') || msg.includes('bootstrap exchange failed')) {
+            resetSessionAndShowPairing(
+              '本地会话凭据无效或已撤销，请输入 Quest Daemon 终端输出的一次性引导码重新配对。',
+            );
+          } else {
+            setErrorBanner(`无法连接 Quest Daemon（请先运行 npm run dev:daemon）：${msg}`);
+          }
         }
       }
     })();
@@ -323,7 +467,30 @@ export function App() {
       cancelled = true;
       clientRef.current?.disconnect();
     };
-  }, [applyEvent]);
+  }, [connectWithHumanToken, resetSessionAndShowPairing]);
+
+  const handleSubmitPairingCode = async () => {
+    const code = pairingCodeInput.trim();
+    if (!code || pairingSubmitting) return;
+    setPairingSubmitting(true);
+    setPairingError(null);
+    try {
+      const exchanged = await QuestClient.exchangeLocalBootstrap(window.location.origin, {
+        code,
+        label: 'local-web',
+      });
+      initialBootstrapPromise = Promise.resolve({ token: exchanged.token });
+      await connectWithHumanToken(exchanged.token, () => false);
+      setPairingCodeInput('');
+    } catch (err) {
+      initialBootstrapPromise = null;
+      setPairingError(
+        `配对失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setPairingSubmitting(false);
+    }
+  };
 
   useEffect(() => {
     if (clientReady && showNewModal) {
@@ -355,6 +522,58 @@ export function App() {
   };
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
+
+  if (needsPairing && !clientReady) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center p-4 bg-surface-bg text-content-primary">
+        <div className="w-full max-w-md bg-surface-card border border-divider rounded-card p-6 flex flex-col gap-4">
+          <div className="flex flex-col gap-1">
+            <h1 className="text-base font-medium text-content-primary">连接本地 Quest Daemon</h1>
+            <p className="text-xs text-content-secondary">
+              为防止本机 Agent 通过回环地址取得人类权限，请输入 Daemon 终端输出的一次性引导码或配对凭据。
+            </p>
+          </div>
+          {pairingError && (
+            <div
+              role="alert"
+              className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger"
+            >
+              {pairingError}
+            </div>
+          )}
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="quest-pairing-code" className="text-xs text-content-secondary">
+              引导码 / 配对凭据
+            </label>
+            <input
+              id="quest-pairing-code"
+              type="password"
+              value={pairingCodeInput}
+              onChange={(e) => setPairingCodeInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleSubmitPairingCode();
+                }
+              }}
+              placeholder="粘贴 qboot_... 或配对凭据"
+              className="border border-divider rounded-md px-3 py-2 text-sm bg-surface-bg text-content-primary focus:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+            />
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={!pairingCodeInput.trim() || pairingSubmitting}
+              onClick={() => void handleSubmitPairingCode()}
+              className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
+            >
+              {pairingSubmitting ? '正在验证…' : '配对并进入'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-surface-bg text-content-primary">

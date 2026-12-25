@@ -4,6 +4,7 @@ import { URL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   AddTaskMemberInput,
+  AgentAvailability,
   AgentGroup,
   AgentGroupMember,
   AgentModelOption,
@@ -29,6 +30,7 @@ import type {
   CreateTaskInput,
   CreateWorktreeInput,
   ExecuteOperationInput,
+  LegacyDemoCleanupResult,
   LocalBootstrapExchangeInput,
   OperationApprovalStatus,
   OperationId,
@@ -67,9 +69,9 @@ import {
   verifySecretHash,
   hashSecret,
 } from './operations/registry.js';
+import { probeAgentAvailability } from './runtime/availability.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
-import { MockAgentRuntime } from './runtime/mock.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
 import {
   SteerNotDispatchedError,
@@ -93,6 +95,7 @@ export interface DaemonServerOptions {
   worktreesRoot?: string;
   credentialsPath?: string;
   runtimes?: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>>;
+  probeAvailability?: (role: AgentRole) => Promise<AgentAvailability>;
 }
 
 export interface RunningDaemon {
@@ -301,6 +304,12 @@ function formatExecutionError(err: unknown, context: 'turn' | 'steer' = 'turn'):
   if (context === 'steer' && isDefiniteSteerNotDeliveredError(err)) {
     return 'TURN_NOT_ACTIVE: 当前回合已结束或不支持追加';
   }
+  if (raw.startsWith('mock_runtime_disabled:')) {
+    return raw;
+  }
+  if (raw.startsWith('runtime_not_available:')) {
+    return raw;
+  }
   if (raw.startsWith('ACP_BINARY_NOT_FOUND:') || code === 'ENOENT' || lower.includes('enoent')) {
     return 'EXECUTION_BINARY_NOT_FOUND: 未找到 Agent 可执行文件，请检查 CLI 安装与 PATH 配置';
   }
@@ -369,19 +378,119 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     codex: new CodexRuntime(),
     acp: new AcpAgentRuntime(),
     'pi-rpc': new PiRpcAgentRuntime(),
-    mock: new MockAgentRuntime(),
     ...opts.runtimes,
+  };
+
+  const isRoleEnabled = (role: AgentRole): boolean =>
+    role.runtimeKind !== 'mock' || Boolean(runtimes.mock);
+
+  const getEnabledRoles = (): AgentRole[] =>
+    store.getRoles().filter(isRoleEnabled);
+
+  const probeRole = opts.probeAvailability ?? ((role: AgentRole) => probeAgentAvailability(role));
+  const availabilityCache = new Map<string, AgentAvailability>();
+  let availabilityInFlight: Promise<AgentAvailability[]> | null = null;
+  let serverClosed = false;
+
+  const getCachedAvailabilityList = (): AgentAvailability[] => {
+    const enabled = getEnabledRoles();
+    return enabled
+      .map((role) => availabilityCache.get(role.id))
+      .filter((item): item is AgentAvailability => Boolean(item));
+  };
+
+  const probeAndCacheAvailability = async (options?: {
+    refresh?: boolean;
+    roleId?: string;
+    broadcastUpdate?: boolean;
+  }): Promise<AgentAvailability[]> => {
+    const enabled = getEnabledRoles();
+    const targetRoleId = options?.roleId?.trim() || undefined;
+    const refresh = Boolean(options?.refresh);
+
+    if (targetRoleId) {
+      const targetRole = enabled.find((r) => r.id === targetRoleId);
+      if (!targetRole) {
+        throw new HttpError(404, `role_not_found: ${targetRoleId}`);
+      }
+      if (refresh) {
+        roleModelsCache.delete(targetRole.id);
+      }
+      const result = await probeRole(targetRole);
+      if (!serverClosed) {
+        availabilityCache.set(targetRole.id, result);
+        const list = getCachedAvailabilityList();
+        if (options?.broadcastUpdate) {
+          broadcast(store.recordEvent({ type: 'agent_availability.updated', availability: list }));
+        }
+        return list;
+      }
+      return [result];
+    }
+
+    const allCached = enabled.every((r) => availabilityCache.has(r.id));
+    if (!refresh && allCached) {
+      return getCachedAvailabilityList();
+    }
+
+    if (!refresh && availabilityInFlight) {
+      return availabilityInFlight;
+    }
+
+    const run = (async () => {
+      if (refresh) {
+        for (const r of enabled) {
+          roleModelsCache.delete(r.id);
+        }
+      }
+      const results = await Promise.all(enabled.map((r) => probeRole(r)));
+      if (!serverClosed) {
+        availabilityCache.clear();
+        for (const item of results) {
+          availabilityCache.set(item.roleId, item);
+        }
+        if (options?.broadcastUpdate) {
+          broadcast(store.recordEvent({ type: 'agent_availability.updated', availability: results }));
+        }
+      }
+      return results;
+    })();
+
+    if (!refresh) {
+      availabilityInFlight = run.finally(() => {
+        if (availabilityInFlight === run) {
+          availabilityInFlight = null;
+        }
+      });
+      return availabilityInFlight;
+    }
+    return run;
+  };
+
+  const pickDefaultFallbackRoleId = (): string | undefined => {
+    const enabled = getEnabledRoles();
+    if (enabled.length === 0) return undefined;
+    const avail = enabled.find((r) => availabilityCache.get(r.id)?.status === 'available');
+    if (avail) return avail.id;
+    const unverified = enabled.find((r) => availabilityCache.get(r.id)?.status === 'unverified');
+    if (unverified) return unverified.id;
+    return enabled[0]?.id;
   };
 
   const bridgeRegistry = new ChannelBridgeRegistry();
   const gitlabCreds = new GitLabCredentialStore(opts.credentialsPath);
   const gitlabService = new GitLabService(gitlabCreds);
 
-  const buildSnapshot = () =>
-    store.getSnapshot({
+  const buildSnapshot = () => {
+    const enabledRoles = getEnabledRoles();
+    return store.getSnapshot({
+      roles: enabledRoles,
+      agentAvailability: getCachedAvailabilityList(),
+      legacyDemoData: store.inspectLegacyDemoData(),
       bridges: bridgeRegistry.listInfo(),
-      gitlabConfig: gitlabCreds.getPublicView(store.getRoles()),
+      gitlabConfig: gitlabCreds.getPublicView(enabledRoles),
     });
+  };
 
   const activeTaskRun = new Map<
     string,
@@ -524,6 +633,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       if (!role) {
         throw new HttpError(400, `unknown_role: ${roleId}`);
       }
+      if (!isRoleEnabled(role)) {
+        throw new HttpError(
+          400,
+          'mock_role_disabled: 正式环境不再提供 Demo Bot / Mock 角色，请选择真实 BaseAgent（Codex、Antigravity 或 Pi）',
+        );
+      }
       if (seenRoleIds.has(role.id) || seenBaseAgents.has(role.runtimeKind)) {
         throw new HttpError(
           400,
@@ -554,7 +669,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       reasoningEffort?: string;
       participants?: TaskParticipant[];
     },
-    fallbackRoleId: string,
+    fallbackRoleId?: string,
   ): {
     resolvedMembers: Array<{ role: AgentRole; member: AgentGroupMember }>;
     participants: TaskParticipant[];
@@ -570,7 +685,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       : [];
 
     const hasExplicitMemberSpec =
-      (Array.isArray(input.members) && input.members.length > 0) ||
+      Array.isArray(input.members) ||
       Boolean(input.agentGroupId) ||
       Boolean(input.roleId);
 
@@ -634,9 +749,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       model?: string;
       reasoningEffort?: string;
     },
-    fallbackRoleId: string,
+    fallbackRoleId?: string,
   ): Array<{ role: AgentRole; member: AgentGroupMember }> => {
-    if (Array.isArray(input.members) && input.members.length > 0) {
+    if (Array.isArray(input.members)) {
+      if (input.members.length === 0) return [];
       return validateMembers(input.members);
     }
     if (input.agentGroupId) {
@@ -646,12 +762,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }
       return validateMembers(group.members);
     }
-    const roleId = input.roleId ?? fallbackRoleId;
-    const role = store.getRole(roleId);
-    if (!role) {
-      if (input.roleId) {
-        throw new HttpError(400, `unknown_role: ${input.roleId}`);
-      }
+    if (input.roleId) {
+      return validateMembers([
+        {
+          roleId: input.roleId,
+          ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+          ...(input.reasoningEffort?.trim() ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
+        },
+      ]);
+    }
+    if (!fallbackRoleId) return [];
+    const role = store.getRole(fallbackRoleId);
+    if (!role || !isRoleEnabled(role)) {
       return [];
     }
     return [
@@ -868,8 +990,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       liveHandles.delete(key);
     }
 
-    const runtime = runtimes[role.runtimeKind] ?? runtimes.mock;
-    if (!runtime) throw new Error(`Runtime not available: ${role.runtimeKind}`);
+    const runtime = runtimes[role.runtimeKind];
+    if (!runtime) {
+      if (role.runtimeKind === 'mock') {
+        throw new Error(
+          'mock_runtime_disabled: 正式环境已禁用 Demo Bot / Mock 运行时，历史记录已保留，请改用真实 BaseAgent（Codex、Antigravity 或 Pi）',
+        );
+      }
+      throw new Error(`runtime_not_available: 运行时 ${role.runtimeKind} 不可用`);
+    }
 
     let activeStreamingMsgId: string | null = null;
     const approvals = new Set<string>();
@@ -1498,7 +1627,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     if (!input.title?.trim()) {
       throw new OperationError(400, 'invalid_arguments', 'title is required');
     }
-    const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(input, 'role-demo-bot');
+    const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(
+      input,
+      pickDefaultFallbackRoleId(),
+    );
     const { task, event } = store.createTask({
       tags: input.tags ?? [],
       title: input.title.trim(),
@@ -1573,6 +1705,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   operationEngine.registerHandler('task.create', ({ params }) => {
     return applyCreateTask(params as Omit<CreateTaskInput, 'clientMsgId'>);
+  });
+
+  operationEngine.registerHandler('agent.list_availability', async ({ params }) => {
+    const refresh = Boolean(params.refresh);
+    const roleId = typeof params.roleId === 'string' ? params.roleId : undefined;
+    return probeAndCacheAvailability({ refresh, roleId, broadcastUpdate: refresh });
+  });
+
+  operationEngine.registerHandler('agent.recheck_availability', async ({ params }) => {
+    const roleId = typeof params.roleId === 'string' ? params.roleId : undefined;
+    return probeAndCacheAvailability({ refresh: true, roleId, broadcastUpdate: true });
+  });
+
+  operationEngine.registerHandler('maintenance.cleanup_legacy_demo', () => {
+    const result = store.cleanupLegacyDemoData();
+    broadcast(store.recordEvent({ type: 'snapshot', snapshot: buildSnapshot() }));
+    return result;
   });
 
   const server = http.createServer(async (req, res) => {
@@ -2429,7 +2578,56 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }
 
       if (req.method === 'GET' && pathname === '/api/snapshot') {
+        if (availabilityCache.size === 0) {
+          await probeAndCacheAvailability({ refresh: false, broadcastUpdate: false });
+        }
         sendJson(res, 200, buildSnapshot());
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/agents/availability') {
+        const refresh = url.searchParams.get('refresh') === '1';
+        const roleId = url.searchParams.get('roleId') ?? undefined;
+        const opRes = await operationEngine.execute<AgentAvailability[]>({
+          caller: humanCaller!,
+          operationId: refresh ? 'agent.recheck_availability' : 'agent.list_availability',
+          params: { refresh, ...(roleId ? { roleId } : {}) },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result ?? []);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/availability/recheck') {
+        const body = await readJsonBody<{ roleId?: string }>(req).catch(() => ({} as { roleId?: string }));
+        const opRes = await operationEngine.execute<AgentAvailability[]>({
+          caller: humanCaller!,
+          operationId: 'agent.recheck_availability',
+          params: body.roleId ? { roleId: body.roleId } : {},
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result ?? []);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/maintenance/legacy-demo') {
+        sendJson(res, 200, store.inspectLegacyDemoData());
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/maintenance/legacy-demo/cleanup') {
+        const body = await readJsonBody<{ confirm?: boolean }>(req).catch(() => ({} as { confirm?: boolean }));
+        if (body.confirm !== true) {
+          sendJson(res, 400, { error: 'confirmation_required: 必须传入 confirm: true 以执行旧演示数据安全清理' });
+          return;
+        }
+        const opRes = await operationEngine.execute<LegacyDemoCleanupResult>({
+          caller: humanCaller!,
+          operationId: 'maintenance.cleanup_legacy_demo',
+          params: { confirm: true },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
         return;
       }
 
@@ -2439,6 +2637,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const role = store.getRole(roleId);
         if (!role) {
           sendJson(res, 404, { error: 'role_not_found' });
+          return;
+        }
+        if (!isRoleEnabled(role)) {
+          sendJson(res, 400, {
+            error: 'mock_role_disabled: 正式环境不再提供 Demo Bot / Mock 角色',
+          });
           return;
         }
         const refresh = url.searchParams.get('refresh') === '1';
@@ -2452,7 +2656,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }
 
       if (req.method === 'GET' && pathname === '/api/providers/gitlab/config') {
-        sendJson(res, 200, gitlabCreds.getPublicView(store.getRoles()));
+        sendJson(res, 200, gitlabCreds.getPublicView(getEnabledRoles()));
         return;
       }
 
@@ -2473,7 +2677,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           params: body as unknown as Record<string, unknown>,
           secretsToRedact: secretValues,
         });
-        sendJson(res, 200, gitlabCreds.getPublicView(store.getRoles()));
+        sendJson(res, 200, gitlabCreds.getPublicView(getEnabledRoles()));
         return;
       }
 
@@ -2619,7 +2823,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
-        const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(body, 'role-agy-coder');
+        const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(
+          body,
+          pickDefaultFallbackRoleId(),
+        );
 
         const { task, event: taskEv } = store.createTask({
           tags: body.tags ?? ['开发'],
@@ -4012,6 +4219,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     issueAgentToolContext,
     revokeAgentToolToken,
     async close() {
+      serverClosed = true;
       clearInterval(heartbeatTimer);
       toolTokens.clear();
       sessionToolTokenByKey.clear();

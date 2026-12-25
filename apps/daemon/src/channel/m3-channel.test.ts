@@ -159,14 +159,14 @@ test('M3.2: record-only notes never wake agents; text/code/quoted @ never trigge
     assert.equal(codexPrompts[1], '第二轮简短跟进');
 
     // 5. Adding a member changes Task context -> next wake-up includes [任务变化]
-    await client.addTaskMember(taskA.id, { roleId: 'role-demo-bot', responsibility: '测试' });
+    await client.addTaskMember(taskA.id, { roleId: 'role-pi-reviewer', responsibility: '测试' });
     await client.sendMessage(taskA.id, {
       content: '第三轮确认新成员',
       targetRoleIds: ['role-codex'],
     });
     await waitFor(() => codexPrompts.length === 3);
     assert.match(codexPrompts[2], /\[任务变化\]/);
-    assert.match(codexPrompts[2], /Demo Bot/);
+    assert.match(codexPrompts[2], /Pi/);
     assert.match(codexPrompts[2], /第三轮确认新成员/);
   } finally {
     await daemon.close();

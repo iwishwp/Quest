@@ -1,7 +1,8 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import type { AgentModelOption, AgentReasoningEffortOption, AgentRole, Task } from '@quest/protocol';
+import { spawnCli } from './availability.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
 import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
 
@@ -137,9 +138,8 @@ export class AcpAgentRuntime implements AgentRuntime {
     const cwd = task.worktree?.path && !task.worktree.path.startsWith('~') ? task.worktree.path : task.cwd ?? process.cwd();
     // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into the main ACP process environment;
     // pass toolToken strictly inside the local MCP server entry in session/new, session/load, and session/resume.
-    const child = spawn(role.command, role.args, {
+    const child = spawnCli(role.command, role.args, {
       cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
       env: buildSanitizedRuntimeEnv(
         role.providerBot
           ? {
@@ -175,9 +175,8 @@ export class AcpAgentRuntime implements AgentRuntime {
 
   async listModels(role: AgentRole, cwd?: string): Promise<AgentModelOption[]> {
     const workdir = cwd && !cwd.startsWith('~') ? cwd : process.cwd();
-    const child = spawn(role.command, role.args, {
+    const child = spawnCli(role.command, role.args, {
       cwd: workdir,
-      stdio: ['pipe', 'pipe', 'pipe'],
       env: buildSanitizedRuntimeEnv(),
     });
     const noopCb: AgentCallbacks = {

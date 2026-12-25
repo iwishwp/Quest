@@ -1,0 +1,336 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { QuestClient } from '@quest/client';
+import type { AgentAvailability, AgentRole, QuestEvent } from '@quest/protocol';
+import { WebSocket } from 'ws';
+import { startDaemonServer } from './server.js';
+import { QuestStore } from './store.js';
+
+function makeAvail(
+  role: AgentRole,
+  status: AgentAvailability['status'],
+  detail: string,
+  reasonCode?: string,
+): AgentAvailability {
+  return {
+    roleId: role.id,
+    roleName: role.name,
+    runtimeKind: role.runtimeKind,
+    command: role.command,
+    status,
+    ...(reasonCode ? { reasonCode } : {}),
+    detail,
+    checkedAt: Date.now(),
+  };
+}
+
+test('M3.5.1: fresh production startup has zero Demo Bot, zero demo tasks, no mock fallback, and handles all-unavailable cleanly', async () => {
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    probeAvailability: async (role) =>
+      makeAvail(role, 'not_found', `未在 PATH 中找到 ${role.command}`, 'binary_not_found'),
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const snap = await client.getSnapshot();
+
+    assert.equal(snap.tasks.length, 0, 'fresh production DB must not seed demo tasks');
+    assert.equal(
+      snap.roles.some((r) => r.runtimeKind === 'mock' || r.id === 'role-demo-bot'),
+      false,
+      'fresh production DB must not register Demo Bot',
+    );
+    assert.deepEqual(
+      snap.roles.map((r) => r.id).sort(),
+      ['role-agy-coder', 'role-codex', 'role-pi-reviewer'],
+    );
+    assert.equal(snap.agentAvailability.length, 3);
+    assert.ok(snap.agentAvailability.every((a) => a.status === 'not_found'));
+    assert.equal(snap.legacyDemoData?.hasLegacyDemoData, false);
+
+    // Reject creating task or group with role-demo-bot
+    await assert.rejects(
+      () =>
+        client.createTask({
+          title: 'Should reject demo bot',
+          description: '',
+          roleId: 'role-demo-bot',
+        }),
+      /unknown_role|mock_role_disabled/,
+    );
+
+    // When all BaseAgents are unavailable, user can still create a note/planning task with empty members
+    const noteTask = await client.createTask({
+      title: '纯记录任务（等待安装 CLI）',
+      description: '所有 BaseAgent 暂不可用时仍可记录任务',
+      members: [],
+    });
+    assert.equal(noteTask.participants.filter((p) => p.type === 'agent_role').length, 0);
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});
+
+test('M3.5.1: legacy DB upgrade preserves real/modified history and presets, blocks mock execution without silent fallback, and provides safe human-only cleanup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m351-legacy-'));
+  const dbPath = path.join(tmpDir, 'legacy.sqlite');
+
+  // Step 1: Create a legacy DB with seeded demo data + real user modifications + real task + preset referencing Demo Bot
+  {
+    const legacyStore = new QuestStore({ dbPath, seedDemo: true });
+    // User added a real message to task-118 -> must be retained, not deleted!
+    legacyStore.appendMessage({
+      id: 'msg-real-user-118',
+      taskId: 'task-118',
+      channelId: 'ch-task-118',
+      authorId: 'human-a',
+      authorName: '你',
+      kind: 'user',
+      content: '这是用户在旧任务上追加的真实笔记',
+      createdAt: Date.now(),
+    });
+    // User created a real task
+    legacyStore.createTask({
+      tags: ['开发'],
+      title: '用户真实任务',
+      description: '不可被清理',
+      participants: [
+        { type: 'human', id: 'human-a', name: '你' },
+        { type: 'agent_role', id: 'role-codex', name: 'Codex' },
+      ],
+    });
+    // User created a preset referencing role-demo-bot + role-codex
+    legacyStore.upsertAgentGroup({
+      id: 'group-legacy-custom',
+      name: '旧自定义预设',
+      members: [
+        { roleId: 'role-codex', responsibility: '开发' },
+        { roleId: 'role-demo-bot', responsibility: '旧演示' },
+      ],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    legacyStore.close();
+  }
+
+  // Step 2: Reopen in production mode (no seedDemo, no MockAgentRuntime)
+  const store = new QuestStore({ dbPath });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    probeAvailability: async (role) => makeAvail(role, 'available', `${role.name} 已就绪`),
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const snap = await client.getSnapshot();
+
+    // Production roles must NOT include role-demo-bot
+    assert.equal(
+      snap.roles.some((r) => r.runtimeKind === 'mock' || r.id === 'role-demo-bot'),
+      false,
+    );
+
+    // Historical tasks, messages (with original authorId 'role-demo-bot'), and presets MUST be preserved untouched
+    assert.ok(snap.tasks.some((t) => t.id === 'task-101'));
+    assert.ok(snap.tasks.some((t) => t.id === 'task-118'));
+    assert.ok(snap.tasks.some((t) => t.title === '用户真实任务'));
+    const msg101 = snap.messagesByTask['task-101']?.find((m) => m.id === 'msg-101-1');
+    assert.equal(msg101?.authorId, 'role-demo-bot', 'historical message authorId must not be reassigned');
+    assert.ok(snap.agentGroups.some((g) => g.id === 'group-legacy-custom'));
+
+    // Creating a new task with role-demo-bot or legacy mock group must be rejected (no silent fallback)
+    await assert.rejects(
+      () => client.createTask({ title: 'Try demo', description: '', roleId: 'role-demo-bot' }),
+      /mock_role_disabled/,
+    );
+    await assert.rejects(
+      () => client.createTask({ title: 'Try legacy preset', description: '', agentGroupId: 'group-legacy-custom' }),
+      /mock_role_disabled/,
+    );
+
+    // Sending a message to legacy role-demo-bot in task-131 must fail clearly without silently running MockAgentRuntime
+    await client.sendMessage('task-131', {
+      content: '尝试触发旧 Demo Bot',
+      targetRoleIds: ['role-demo-bot'],
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const t131Msgs = store.getTaskMessages('task-131');
+    assert.ok(
+      t131Msgs.some((m) => m.kind === 'system' && m.content.includes('mock_runtime_disabled')),
+      'must surface explicit mock_runtime_disabled error instead of falling back to Mock',
+    );
+    assert.equal(
+      t131Msgs.some((m) => m.kind === 'agent' && m.content.includes('收到你的指令')),
+      false,
+      'must never produce MockAgentRuntime reply in production',
+    );
+
+    // Inspect legacy demo data:
+    // task-101 & task-102 are untouched -> removable
+    // task-118 has a real user message, task-131 now has a user message -> retained with clear reasons!
+    const inspection = await client.getLegacyDemoData();
+    assert.equal(inspection.hasLegacyDemoData, true);
+    assert.deepEqual(
+      inspection.removableTasks.map((t) => t.taskId).sort(),
+      ['task-101', 'task-102'],
+    );
+    assert.deepEqual(
+      inspection.retainedTasks.map((t) => t.taskId).sort(),
+      ['task-118', 'task-131'],
+    );
+    assert.ok(inspection.retainedTasks.every((t) => Boolean(t.reason)));
+    assert.equal(inspection.demoRolePresent, true);
+    assert.equal(inspection.removableDemoRole, false, 'demo role still referenced by retained task & preset');
+    assert.ok(inspection.demoRoleRetainedReason);
+
+    // Agent grant cannot execute maintenance.cleanup_legacy_demo (human-only)
+    const { token: agentToken } = await client.createAgentGrant({
+      label: 'test-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['agent.list_availability'],
+    });
+    const agentClient = new QuestClient({ baseUrl: daemon.baseUrl, token: agentToken });
+    await assert.rejects(
+      () =>
+        agentClient.executeOperation({
+          operationId: 'maintenance.cleanup_legacy_demo',
+          params: { confirm: true },
+        }),
+      /403|human_only_operation/,
+    );
+
+    // Cleanup requires confirm: true
+    const noConfirmRes = await fetch(`${daemon.baseUrl}/api/maintenance/legacy-demo/cleanup`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(noConfirmRes.status, 400);
+
+    // Execute safe cleanup as human
+    const cleanup = await client.cleanupLegacyDemoData();
+    assert.deepEqual(cleanup.removedTaskIds.sort(), ['task-101', 'task-102']);
+    assert.deepEqual(cleanup.removedLinkIds, ['link-101-102']);
+    assert.equal(cleanup.removedDemoRole, false);
+    assert.deepEqual(
+      cleanup.retainedTasks.map((t) => t.taskId).sort(),
+      ['task-118', 'task-131'],
+    );
+
+    const snapAfter = await client.getSnapshot();
+    assert.equal(snapAfter.tasks.some((t) => t.id === 'task-101' || t.id === 'task-102'), false);
+    assert.ok(snapAfter.tasks.some((t) => t.id === 'task-118'));
+    assert.ok(snapAfter.tasks.some((t) => t.id === 'task-131'));
+    assert.ok(snapAfter.tasks.some((t) => t.title === '用户真实任务'));
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.1: availability recheck recovers missing CLI, broadcasts WS update, invalidates model cache, and preserves GUI/Agent operation parity', async () => {
+  let codexReady = false;
+  let modelFetchCount = 0;
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start() {
+          throw new Error('not used');
+        },
+        async listModels() {
+          modelFetchCount += 1;
+          if (!codexReady) {
+            throw new Error('ENOENT: codex not found');
+          }
+          return [{ id: 'gpt-5-codex', displayName: 'GPT-5 Codex', isDefault: true }];
+        },
+      },
+    },
+    probeAvailability: async (role) => {
+      if (role.id === 'role-codex') {
+        return codexReady
+          ? makeAvail(role, 'available', 'Codex CLI 已就绪')
+          : makeAvail(role, 'not_found', '未在 PATH 中找到 codex', 'binary_not_found');
+      }
+      return makeAvail(role, 'unverified', `${role.name} 状态待确认`, 'auth_unverified');
+    },
+  });
+
+  try {
+    const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const initial = await client.getAgentAvailability();
+    assert.equal(initial.find((a) => a.roleId === 'role-codex')?.status, 'not_found');
+    await assert.rejects(() => client.getRoleModels('role-codex'));
+
+    // Connect WS to verify agent_availability.updated event on recheck
+    const events: QuestEvent[] = [];
+    const ws = new WebSocket(`${daemon.wsUrl}?token=${daemon.token}&afterSeq=0`);
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.on('message', (data) => {
+      events.push(JSON.parse(String(data)) as QuestEvent);
+    });
+
+    // Authorized Agent grant for availability operations (GUI/Agent parity per ADR 0007)
+    const { token: agentToken } = await client.createAgentGrant({
+      label: 'avail-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['agent.list_availability', 'agent.recheck_availability'],
+    });
+    const agentClient = new QuestClient({ baseUrl: daemon.baseUrl, token: agentToken });
+
+    // Simulate installing & logging into Codex
+    codexReady = true;
+
+    // Agent triggers recheck via unified operation engine
+    const agentRecheck = await agentClient.executeOperation<AgentAvailability[]>({
+      operationId: 'agent.recheck_availability',
+    });
+    assert.equal(agentRecheck.outcome, 'succeeded');
+    assert.equal(
+      agentRecheck.result?.find((a) => a.roleId === 'role-codex')?.status,
+      'available',
+    );
+
+    // Human GUI sees identical updated state and receives WS broadcast
+    const humanAfter = await client.getAgentAvailability();
+    assert.equal(humanAfter.find((a) => a.roleId === 'role-codex')?.status, 'available');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === 'agent_availability.updated' &&
+          e.availability.some((a) => a.roleId === 'role-codex' && a.status === 'available'),
+      ),
+    );
+    ws.close();
+
+    // Model discovery recovers cleanly after recheck
+    const models = await client.getRoleModels('role-codex');
+    assert.equal(models.supported, true);
+    assert.equal(models.models[0]?.id, 'gpt-5-codex');
+    assert.ok(modelFetchCount >= 2);
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

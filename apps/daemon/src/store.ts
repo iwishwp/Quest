@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AgentAvailability,
   AgentGroup,
   AgentOperationGrantView,
   AgentRole,
@@ -14,6 +15,9 @@ import type {
   ChannelMessageDelivery,
   GitLabProviderConfigView,
   IsolationBoundary,
+  LegacyDemoCleanupResult,
+  LegacyDemoDataSummary,
+  LegacyDemoTaskItem,
   OperationApprovalStatus,
   OperationApprovalTicket,
   OperationAuditRecord,
@@ -61,9 +65,27 @@ export function normalizeTaskCollaboration(
 
 export interface StoreOptions {
   dbPath: string;
+  /** Test-only: seed legacy demo tasks & role-demo-bot for migration/compatibility tests. Never enable in production. */
   seedDemo?: boolean;
   pairingToken?: string;
 }
+
+const LEGACY_DEMO_TASK_SIGNATURES: Record<string, { code: string; title: string }> = {
+  'task-101': { code: '#101', title: '确定报表导出功能完整 Spec 与交互 Demo' },
+  'task-102': { code: '#102', title: '报表导出功能全流程开发与跨模型 Review' },
+  'task-118': { code: '#118', title: '实现 ACP 会话断线恢复与 session ID 持久化' },
+  'task-131': { code: '#131', title: 'Declarative ToolView 版本回滚与 GitLab 工作台方案' },
+};
+
+const LEGACY_DEMO_MESSAGE_IDS = new Set([
+  'msg-101-1',
+  'msg-102-1',
+  'msg-102-2',
+  'msg-102-3',
+]);
+
+const LEGACY_DEMO_LINK_ID = 'link-101-102';
+const LEGACY_DEMO_ROLE_ID = 'role-demo-bot';
 
 export interface StoredHumanSession {
   id: string;
@@ -393,14 +415,6 @@ export class QuestStore {
             gitEmail: 'quest-reviewer@noreply.local',
           },
         },
-        {
-          id: 'role-demo-bot',
-          name: 'Demo Bot',
-          runtimeKind: 'mock',
-          command: 'mock',
-          args: [],
-          modelVendor: 'Local Mock',
-        },
       ];
       const stmt = this.db.prepare('INSERT INTO roles (id, json) VALUES (?, ?)');
       for (const r of defaultRoles) stmt.run(r.id, JSON.stringify(r));
@@ -455,6 +469,18 @@ export class QuestStore {
   }
 
   private seedDemoData(): void {
+    const demoRole: AgentRole = {
+      id: LEGACY_DEMO_ROLE_ID,
+      name: 'Demo Bot',
+      runtimeKind: 'mock',
+      command: 'mock',
+      args: [],
+      modelVendor: 'Local Mock',
+    };
+    this.db
+      .prepare('INSERT OR IGNORE INTO roles (id, json) VALUES (?, ?)')
+      .run(demoRole.id, JSON.stringify(demoRole));
+
     const now = Date.now();
     const t101: Task = {
       id: 'task-101',
@@ -1278,7 +1304,169 @@ export class QuestStore {
     return row ? (JSON.parse(row.json) as ChannelMessage) : undefined;
   }
 
+  inspectLegacyDemoData(): LegacyDemoDataSummary {
+    const tasks = this.getTasks();
+    const links = this.getLinks();
+    const groups = this.getAgentGroups();
+    const removableTasks: LegacyDemoTaskItem[] = [];
+    const retainedTasks: LegacyDemoTaskItem[] = [];
+    const removableTaskIdSet = new Set<string>();
+
+    for (const task of tasks) {
+      const sig = LEGACY_DEMO_TASK_SIGNATURES[task.id];
+      if (!sig) continue;
+
+      const reasons: string[] = [];
+      if (task.code !== sig.code || task.title !== sig.title) {
+        reasons.push('任务编号或标题已被修改');
+      }
+      if (task.worktree) {
+        reasons.push('已关联本地 Worktree');
+      }
+      const sessions = this.getTaskSessions(task.id);
+      if (sessions.some((s) => Boolean(s.externalSessionId))) {
+        reasons.push('包含真实 Agent 外部会话记录');
+      }
+      const messages = this.getTaskMessages(task.id);
+      if (messages.some((m) => !LEGACY_DEMO_MESSAGE_IDS.has(m.id))) {
+        reasons.push('包含非预设的真实对话或系统消息');
+      }
+      const externalLinks = links.filter(
+        (l) =>
+          (l.fromTaskId === task.id && !LEGACY_DEMO_TASK_SIGNATURES[l.toTaskId]) ||
+          (l.toTaskId === task.id && !LEGACY_DEMO_TASK_SIGNATURES[l.fromTaskId]),
+      );
+      if (externalLinks.length > 0) {
+        reasons.push('已关联到其他真实任务');
+      }
+
+      if (reasons.length > 0) {
+        retainedTasks.push({
+          taskId: task.id,
+          code: task.code,
+          title: task.title,
+          reason: reasons.join('；'),
+        });
+      } else {
+        removableTasks.push({
+          taskId: task.id,
+          code: task.code,
+          title: task.title,
+        });
+        removableTaskIdSet.add(task.id);
+      }
+    }
+
+    const demoRole = this.getRole(LEGACY_DEMO_ROLE_ID);
+    const demoRolePresent = Boolean(demoRole);
+    let removableDemoRole = false;
+    let demoRoleRetainedReason: string | undefined;
+
+    if (demoRolePresent) {
+      const refReasons: string[] = [];
+      const remainingTasks = tasks.filter((t) => !removableTaskIdSet.has(t.id));
+      const refTaskCodes = remainingTasks
+        .filter((t) => t.participants.some((p) => p.type === 'agent_role' && p.id === LEGACY_DEMO_ROLE_ID))
+        .map((t) => t.code);
+      if (refTaskCodes.length > 0) {
+        refReasons.push(`任务 ${refTaskCodes.join('、')} 仍引用该历史成员`);
+      }
+      const remainingSessions = this.getSessions().filter((s) => !removableTaskIdSet.has(s.taskId));
+      if (remainingSessions.some((s) => s.roleId === LEGACY_DEMO_ROLE_ID)) {
+        refReasons.push('仍有保留任务包含该历史会话');
+      }
+      const refGroupNames = groups
+        .filter((g) => g.members.some((m) => m.roleId === LEGACY_DEMO_ROLE_ID))
+        .map((g) => g.name);
+      if (refGroupNames.length > 0) {
+        refReasons.push(`协作组预设「${refGroupNames.join('、')}」仍包含该成员`);
+      }
+      if (refReasons.length === 0) {
+        removableDemoRole = true;
+      } else {
+        demoRoleRetainedReason = `${refReasons.join('；')}（历史记录与预设已保留，但正式环境已禁止继续运行 Mock）`;
+      }
+    }
+
+    const hasLegacyDemoData =
+      removableTasks.length > 0 || retainedTasks.length > 0 || demoRolePresent;
+
+    return {
+      hasLegacyDemoData,
+      removableTasks,
+      retainedTasks,
+      removableDemoRole,
+      demoRolePresent,
+      ...(demoRoleRetainedReason ? { demoRoleRetainedReason } : {}),
+    };
+  }
+
+  cleanupLegacyDemoData(): LegacyDemoCleanupResult {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const inspection = this.inspectLegacyDemoData();
+      const removableTaskIds = inspection.removableTasks.map((t) => t.taskId);
+      const removedSessionIds: string[] = [];
+      const removedMessageIds: string[] = [];
+      const removedLinkIds: string[] = [];
+
+      for (const taskId of removableTaskIds) {
+        const sessions = this.getTaskSessions(taskId);
+        for (const s of sessions) removedSessionIds.push(s.id);
+        const messages = this.getTaskMessages(taskId);
+        for (const m of messages) removedMessageIds.push(m.id);
+
+        this.db.prepare('DELETE FROM message_deliveries WHERE task_id = ?').run(taskId);
+        this.db.prepare('DELETE FROM messages WHERE task_id = ?').run(taskId);
+        this.db.prepare('DELETE FROM sessions WHERE task_id = ?').run(taskId);
+        this.db.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
+      }
+
+      if (removableTaskIds.length > 0) {
+        const idSet = new Set(removableTaskIds);
+        const links = this.getLinks();
+        for (const link of links) {
+          if (
+            link.id === LEGACY_DEMO_LINK_ID ||
+            idSet.has(link.fromTaskId) ||
+            idSet.has(link.toTaskId)
+          ) {
+            if (idSet.has(link.fromTaskId) && idSet.has(link.toTaskId)) {
+              this.db.prepare('DELETE FROM task_links WHERE id = ?').run(link.id);
+              removedLinkIds.push(link.id);
+            }
+          }
+        }
+      }
+
+      let removedDemoRole = false;
+      if (inspection.removableDemoRole) {
+        const res = this.db.prepare('DELETE FROM roles WHERE id = ?').run(LEGACY_DEMO_ROLE_ID);
+        removedDemoRole = Number(res.changes ?? 0) > 0;
+      }
+
+      this.db.exec('COMMIT;');
+      return {
+        removedTaskIds: removableTaskIds,
+        removedLinkIds,
+        removedSessionIds,
+        removedMessageIds,
+        removedDemoRole,
+        retainedTasks: inspection.retainedTasks,
+        ...(inspection.demoRoleRetainedReason
+          ? { demoRoleRetainedReason: inspection.demoRoleRetainedReason }
+          : {}),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
   getSnapshot(extras?: {
+    roles?: AgentRole[];
+    agentAvailability?: AgentAvailability[];
+    legacyDemoData?: LegacyDemoDataSummary;
     bridges?: ChannelBridgeInfo[];
     gitlabConfig?: GitLabProviderConfigView;
   }): Snapshot {
@@ -1292,7 +1480,9 @@ export class QuestStore {
       daemonVersion: DAEMON_VERSION,
       tasks,
       links: this.getLinks(),
-      roles: this.getRoles(),
+      roles: extras?.roles ?? this.getRoles(),
+      agentAvailability: extras?.agentAvailability ?? [],
+      ...(extras?.legacyDemoData ? { legacyDemoData: extras.legacyDemoData } : {}),
       agentGroups: this.getAgentGroups(),
       sessions: this.getSessions(),
       bridges: extras?.bridges ?? [],

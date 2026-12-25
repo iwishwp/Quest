@@ -25,6 +25,15 @@ function createDeferred<T = void>() {
   return { promise, resolve, reject };
 }
 
+function canonicalRealPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
@@ -1023,7 +1032,7 @@ test('M3.5.3 review M1: consistent task working directory across file view, work
     // Worktree creation uses task.cwd (repoA), NOT projB (which is non-Git!)
     const withWt = await human.createWorktree(taskA.id);
     assert.ok(withWt.worktree);
-    assert.equal(withWt.worktree.repoPath, path.resolve(repoA));
+    assert.equal(canonicalRealPath(withWt.worktree.repoPath), canonicalRealPath(repoA));
 
     // Runtime start uses active worktree (worktree takes precedence over task.cwd)
     await human.sendMessage(taskA.id, {
@@ -1837,6 +1846,130 @@ test('M3.5.3 review B1/B2/B3: failed required worktree blocks execution across r
   } finally {
     await daemon2.close();
     store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.3 macOS CI fix: symlinked parent dir (like /var -> /private/var) allows registered worktree retry while rejecting symlink leaf & unmanaged conflicts', async () => {
+  const root = makeTempDir('quest-m353-symlink-wt-');
+  const realBase = path.join(root, 'private-var');
+  const symlinkBase = path.join(root, 'var-link');
+  fs.mkdirSync(realBase, { recursive: true });
+  fs.symlinkSync(realBase, symlinkBase, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const worktreesRoot = path.join(symlinkBase, 'worktrees');
+  const repoDir = path.join(symlinkBase, 'repo-sym');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Symlink Parent Repo\n', 'utf8');
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init symlink repo'], { cwd: repoDir, env: gitEnv, stdio: 'pipe' });
+
+  let failFirstAttempt = true;
+  const controlledCreateWt: typeof createTaskWorktree = async (opts) => {
+    const res = await createTaskWorktree(opts);
+    if (failFirstAttempt) {
+      failFirstAttempt = false;
+      throw new Error('simulated setup failure after git worktree add');
+    }
+    return res;
+  };
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    createWorktree: controlledCreateWt,
+  });
+  const human = new QuestClient({ baseUrl: `http://127.0.0.1:${daemon.port}`, token: daemon.token });
+
+  try {
+    const proj = await human.bindProject({ rootPath: repoDir, name: 'Symlink Parent Project' });
+    const parent = await human.createTask({
+      projectId: proj.id,
+      title: '符号链接父目录上游任务',
+      description: '模拟 macOS /var -> /private/var',
+      roleId: 'role-codex',
+    });
+
+    // 1. First attempt creates real git worktree under symlinkBase/worktrees/... then fails setup
+    await assert.rejects(
+      () =>
+        human.spawnDownstreamTask(parent.id, {
+          clientMsgId: 'idem-symlink-retry',
+          title: '符号链接父目录重试子任务',
+          roleId: 'role-codex',
+          createWorktree: true,
+        }),
+      /422/,
+    );
+
+    const snapFail = await human.getSnapshot();
+    const child = snapFail.tasks.find((t) => t.id !== parent.id)!;
+    const childWtPath = path.join(worktreesRoot, path.basename(repoDir), child.id);
+    assert.equal(fs.existsSync(childWtPath), true);
+    fs.writeFileSync(path.join(childWtPath, 'preserve.txt'), 'KEEP_THROUGH_SYMLINK_PARENT', 'utf8');
+
+    // 2. Retry same clientMsgId through symlinked parent -> MUST succeed (no false worktree_path_conflict) & preserve file!
+    const retried = await human.spawnDownstreamTask(parent.id, {
+      clientMsgId: 'idem-symlink-retry',
+      title: '符号链接父目录重试子任务',
+      roleId: 'role-codex',
+      createWorktree: true,
+    });
+    assert.equal(retried.task.id, child.id);
+    assert.ok(retried.task.worktree);
+    assert.equal(canonicalRealPath(retried.task.worktree.repoPath), canonicalRealPath(repoDir));
+    assert.equal(
+      fs.readFileSync(path.join(childWtPath, 'preserve.txt'), 'utf8'),
+      'KEEP_THROUGH_SYMLINK_PARENT',
+    );
+
+    // 3. Security guard: a symlink leaf at another task's wtPath pointing to the first task's registered worktree
+    //    MUST be rejected with worktree_path_conflict (never reused as a valid worktree)!
+    const taskSymLeaf = await human.createTask({
+      projectId: proj.id,
+      title: '符号链接目标冲突任务',
+      description: '验证不误把符号链接当成可复用工作树',
+      roleId: 'role-codex',
+    });
+    const fakeLeafWtPath = path.join(worktreesRoot, path.basename(repoDir), taskSymLeaf.id);
+    fs.symlinkSync(childWtPath, fakeLeafWtPath, process.platform === 'win32' ? 'junction' : 'dir');
+
+    await assert.rejects(
+      () => human.createWorktree(taskSymLeaf.id),
+      /worktree_path_conflict/,
+    );
+    assert.equal(fs.lstatSync(fakeLeafWtPath).isSymbolicLink(), true, 'symlink leaf must not be deleted');
+
+    // 4. Unmanaged directory at wtPath MUST also be rejected with worktree_path_conflict preserving its files
+    const taskUnmanaged = await human.createTask({
+      projectId: proj.id,
+      title: '非受管目录冲突任务',
+      description: '验证非受管目录拦截',
+      roleId: 'role-codex',
+    });
+    const unmanagedWtPath = path.join(worktreesRoot, path.basename(repoDir), taskUnmanaged.id);
+    fs.mkdirSync(unmanagedWtPath, { recursive: true });
+    fs.writeFileSync(path.join(unmanagedWtPath, 'external.txt'), 'DO_NOT_DELETE', 'utf8');
+
+    await assert.rejects(
+      () => human.createWorktree(taskUnmanaged.id),
+      /worktree_path_conflict/,
+    );
+    assert.equal(fs.readFileSync(path.join(unmanagedWtPath, 'external.txt'), 'utf8'), 'DO_NOT_DELETE');
+  } finally {
+    await daemon.close();
+    store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

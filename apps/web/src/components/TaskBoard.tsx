@@ -3,12 +3,24 @@ import type {
   AgentRole,
   AgentSession,
   LegacyDemoDataSummary,
+  Project,
   Task,
   TaskLink,
   TaskStatus,
 } from '@quest/protocol';
-import { GitPullRequest, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import {
+  Check,
+  Folder,
+  FolderGit2,
+  FolderPlus,
+  GitPullRequest,
+  Pencil,
+  RefreshCw,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
 import {
   getAvailabilityMeta,
   resolveParticipantDisplayName,
@@ -17,7 +29,11 @@ import {
 import { AgentIcon } from './AgentIcon';
 
 interface TaskBoardProps {
+  projects: Project[];
+  activeProject: Project | null;
+  unassignedOnly: boolean;
   tasks: Task[];
+  allTasksCount: number;
   links: TaskLink[];
   roles: AgentRole[];
   agentAvailability: AgentAvailability[];
@@ -30,6 +46,9 @@ interface TaskBoardProps {
   sessions: AgentSession[];
   onSelectTask: (taskId: string) => void;
   onOpenNewTask: () => void;
+  onOpenAddProject: () => void;
+  onRenameProject: (projectId: string, name: string) => Promise<void>;
+  onRemoveProject: (projectId: string) => Promise<void>;
 }
 
 const COLUMNS: Array<{ status: TaskStatus; title: string; dotClass: string }> = [
@@ -40,7 +59,11 @@ const COLUMNS: Array<{ status: TaskStatus; title: string; dotClass: string }> = 
 ];
 
 export function TaskBoard({
+  projects,
+  activeProject,
+  unassignedOnly,
   tasks,
+  allTasksCount,
   links,
   roles,
   agentAvailability,
@@ -53,12 +76,29 @@ export function TaskBoard({
   sessions,
   onSelectTask,
   onOpenNewTask,
+  onOpenAddProject,
+  onRenameProject,
+  onRemoveProject,
 }: TaskBoardProps) {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [projectActionBusy, setProjectActionBusy] = useState(false);
+  const [projectActionError, setProjectActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingName(false);
+    setConfirmRemove(false);
+    setProjectActionError(null);
+    setNameDraft(activeProject?.name ?? '');
+  }, [activeProject?.id, activeProject?.name]);
+
   const allAgentsUnavailable =
     agentAvailability.length > 0 &&
     agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
 
+  const projectById = new Map(projects.map((p) => [p.id, p]));
   const taskById = new Map(tasks.map((t) => [t.id, t]));
   const getChainSummary = (taskId: string): string | null => {
     const upstream = links.filter((l) => l.toTaskId === taskId).map((l) => taskById.get(l.fromTaskId)?.code).filter(Boolean);
@@ -69,11 +109,45 @@ export function TaskBoard({
     return parts.length > 0 ? parts.join(' · ') : null;
   };
 
+  const handleSaveRename = async () => {
+    if (!activeProject || !nameDraft.trim() || projectActionBusy) return;
+    setProjectActionBusy(true);
+    setProjectActionError(null);
+    try {
+      await onRenameProject(activeProject.id, nameDraft.trim());
+      setEditingName(false);
+    } catch (err) {
+      setProjectActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectActionBusy(false);
+    }
+  };
+
+  const handleConfirmRemove = async () => {
+    if (!activeProject || projectActionBusy) return;
+    setProjectActionBusy(true);
+    setProjectActionError(null);
+    try {
+      await onRemoveProject(activeProject.id);
+      setConfirmRemove(false);
+    } catch (err) {
+      setProjectActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectActionBusy(false);
+    }
+  };
+
   return (
     <div className="flex-1 h-full overflow-y-auto bg-surface-bg">
       <div className="max-w-6xl mx-auto w-full px-4 md:px-6 lg:px-8 pt-8 pb-16">
         <div className="flex flex-wrap items-center gap-3 mb-1">
-          <h2 className="text-lg font-medium text-content-primary">任务总览</h2>
+          <h2 className="text-lg font-medium text-content-primary truncate">
+            {activeProject
+              ? activeProject.name
+              : unassignedOnly
+                ? '未归属任务'
+                : '任务总览'}
+          </h2>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -101,6 +175,14 @@ export function TaskBoard({
           <div className="ml-auto flex items-center gap-2">
             <button
               type="button"
+              onClick={onOpenAddProject}
+              className="flex items-center gap-1.5 border border-divider rounded-btn px-3 py-1.5 text-sm text-content-secondary hover:text-content-primary bg-surface-bg"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>添加项目</span>
+            </button>
+            <button
+              type="button"
               onClick={onOpenNewTask}
               className="flex items-center gap-1.5 border border-divider rounded-btn px-3 py-1.5 text-sm text-content-secondary hover:text-content-primary bg-surface-bg"
             >
@@ -109,13 +191,162 @@ export function TaskBoard({
             </button>
             <span className="hidden sm:flex items-center gap-1.5 border border-divider rounded-btn px-3 py-1.5 text-xs text-content-secondary">
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>{tasks.length} 个任务</span>
+              <span>
+                {activeProject || unassignedOnly
+                  ? `${tasks.length} / ${allTasksCount} 个任务`
+                  : `${tasks.length} 个任务`}
+              </span>
             </span>
           </div>
         </div>
         <p className="text-sm text-content-secondary mb-3">
-          每个 Task 是一个人机协作组，支持通过任务链表连接上游意图与下游开发；点击卡片居中悬浮展开详情。
+          {activeProject
+            ? '切换项目不会中断任何进行中的任务；新任务默认继承本项目目录，独立 Worktree 优先于项目目录。'
+            : '每个 Task 是一个人机协作组，可归属项目或独立存在；点击卡片居中悬浮展开详情。'}
         </p>
+
+        {/* Active Project Context Header */}
+        {activeProject ? (
+          <div className="mb-4 rounded-card border border-divider bg-surface-panel px-4 py-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                {activeProject.isGitRepo ? (
+                  <FolderGit2 className="w-4 h-4 text-content-secondary shrink-0" />
+                ) : (
+                  <Folder className="w-4 h-4 text-content-secondary shrink-0" />
+                )}
+                {editingName ? (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      aria-label="项目名称"
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          void handleSaveRename();
+                        } else if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          setEditingName(false);
+                          setNameDraft(activeProject.name);
+                        }
+                      }}
+                      className="border border-divider rounded-md px-2.5 py-1 text-xs bg-surface-bg text-content-primary focus:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+                    />
+                    <button
+                      type="button"
+                      disabled={projectActionBusy || !nameDraft.trim()}
+                      onClick={() => void handleSaveRename()}
+                      aria-label="保存项目名称"
+                      className="inline-flex items-center gap-1 rounded-btn bg-content-primary text-surface-bg px-2 py-1 text-xs hover:opacity-90 disabled:opacity-40"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>保存</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={projectActionBusy}
+                      onClick={() => {
+                        setEditingName(false);
+                        setNameDraft(activeProject.name);
+                      }}
+                      aria-label="取消重命名"
+                      className="inline-flex items-center rounded-btn border border-divider bg-surface-bg px-2 py-1 text-xs text-content-secondary hover:text-content-primary"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-sm font-medium text-content-primary truncate">
+                    {activeProject.name}
+                  </span>
+                )}
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] border border-divider shrink-0 ${
+                    activeProject.isGitRepo
+                      ? 'bg-surface-card text-content-secondary'
+                      : 'bg-surface-subtle text-accent'
+                  }`}
+                >
+                  {activeProject.isGitRepo ? 'Git 仓库' : '普通目录（非 Git）'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!editingName ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameDraft(activeProject.name);
+                      setEditingName(true);
+                      setConfirmRemove(false);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>重命名</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmRemove((prev) => !prev);
+                    setEditingName(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-secondary hover:text-danger hover:bg-danger-light"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>移除项目</span>
+                </button>
+              </div>
+            </div>
+            <div className="text-xs font-mono text-content-secondary truncate" title={activeProject.rootPath}>
+              目录：{activeProject.rootPath}
+            </div>
+            {activeProject.remoteUrl ? (
+              <div className="text-xs font-mono text-content-tertiary truncate" title={activeProject.remoteUrl}>
+                远端：{activeProject.remoteUrl}
+              </div>
+            ) : null}
+            {!activeProject.isGitRepo ? (
+              <div className="text-xs text-content-secondary">
+                非 Git 目录：任务派发与文件浏览正常可用；Worktree 隔离与 Git Diff 暂不可用。
+              </div>
+            ) : null}
+            {confirmRemove ? (
+              <div className="rounded-md border border-divider bg-surface-subtle px-3 py-2 flex items-center justify-between gap-3 flex-wrap">
+                <span className="text-xs text-content-primary">
+                  确认移除「{activeProject.name}」？此操作只解除项目关联，保留本地目录文件与所有任务历史。
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={projectActionBusy}
+                    onClick={() => setConfirmRemove(false)}
+                    className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={projectActionBusy}
+                    onClick={() => void handleConfirmRemove()}
+                    className="rounded-btn bg-danger text-surface-bg px-2.5 py-1 text-xs font-medium hover:opacity-90 disabled:opacity-40"
+                  >
+                    {projectActionBusy ? '正在移除…' : '确认移除'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {projectActionError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger"
+              >
+                {projectActionError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* BaseAgent Availability Strip */}
         {agentAvailability.length > 0 ? (
@@ -279,6 +510,16 @@ export function TaskBoard({
                           </span>
                         </div>
                         <div className="text-sm font-medium text-content-primary leading-snug">{t.title}</div>
+                        {!activeProject && t.projectId && projectById.get(t.projectId) ? (
+                          <div className="inline-flex items-center gap-1 text-[11px] text-content-secondary truncate">
+                            {projectById.get(t.projectId)!.isGitRepo ? (
+                              <FolderGit2 className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <Folder className="w-3 h-3 shrink-0" />
+                            )}
+                            <span className="truncate">{projectById.get(t.projectId)!.name}</span>
+                          </div>
+                        ) : null}
                         <div className="text-[11px] text-content-secondary truncate">{memberNames}</div>
                         {chainSummary || t.worktree ? (
                           <div className="text-[11px] font-mono text-content-tertiary truncate">
@@ -319,6 +560,16 @@ export function TaskBoard({
                       </span>
                     ))}
                     <span className="text-sm font-medium text-content-primary truncate">{t.title}</span>
+                    {!activeProject && t.projectId && projectById.get(t.projectId) ? (
+                      <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] bg-surface-subtle text-content-secondary border border-divider shrink-0">
+                        {projectById.get(t.projectId)!.isGitRepo ? (
+                          <FolderGit2 className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <Folder className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>{projectById.get(t.projectId)!.name}</span>
+                      </span>
+                    ) : null}
                     {chainSummary ? (
                       <span className="hidden md:inline text-xs font-mono text-content-tertiary shrink-0">
                         {chainSummary}

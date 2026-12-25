@@ -11,6 +11,7 @@ import type {
   ChannelMessage,
   GitLabProviderConfigView,
   LegacyDemoDataSummary,
+  Project,
   QuestEvent,
   ReconcileDeliveryAction,
   Task,
@@ -20,6 +21,9 @@ import type {
 } from '@quest/protocol';
 import {
   Blocks,
+  Folder,
+  FolderGit2,
+  FolderPlus,
   GitPullRequest,
   Kanban,
   MessageSquare,
@@ -34,7 +38,9 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentGroupsModal } from './components/AgentGroupsModal';
+import { CompactSelect } from './components/CompactSelect';
 import { MemberListEditor } from './components/MemberListEditor';
+import { ProjectModal } from './components/ProjectModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
@@ -139,6 +145,9 @@ export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectFilter, setActiveProjectFilter] = useState<string>('all');
+  const [showProjectModal, setShowProjectModal] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [links, setLinks] = useState<TaskLink[]>([]);
   const [roles, setRoles] = useState<AgentRole[]>([]);
@@ -164,6 +173,7 @@ export function App() {
   >({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
+  const [newTaskProjectId, setNewTaskProjectId] = useState('');
   const [newTags, setNewTags] = useState<string[]>(['需求']);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -234,6 +244,7 @@ export function App() {
 
   const applyEvent = useCallback((ev: QuestEvent) => {
     if (ev.type === 'snapshot') {
+      setProjects(ev.snapshot.projects ?? []);
       setTasks(ev.snapshot.tasks);
       setLinks(ev.snapshot.links);
       setRoles(ev.snapshot.roles);
@@ -245,6 +256,21 @@ export function App() {
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
+      return;
+    }
+    if (ev.type === 'project.upserted') {
+      setProjects((prev) => {
+        const idx = prev.findIndex((p) => p.id === ev.project.id);
+        if (idx === -1) return [ev.project, ...prev];
+        const next = [...prev];
+        next[idx] = ev.project;
+        return next;
+      });
+      return;
+    }
+    if (ev.type === 'project.deleted') {
+      setProjects((prev) => prev.filter((p) => p.id !== ev.projectId));
+      setActiveProjectFilter((prev) => (prev === ev.projectId ? 'all' : prev));
       return;
     }
     if (ev.type === 'agent_availability.updated') {
@@ -377,6 +403,9 @@ export function App() {
     writeStoredHumanToken(null);
     writeStoredActiveTaskId(null);
     setConnectionState('disconnected');
+    setProjects([]);
+    setActiveProjectFilter('all');
+    setShowProjectModal(false);
     setTasks([]);
     setLinks([]);
     setRoles([]);
@@ -427,6 +456,7 @@ export function App() {
         return;
       }
       writeStoredHumanToken(token);
+      setProjects(snap.projects ?? []);
       setTasks(snap.tasks);
       setLinks(snap.links);
       setRoles(snap.roles);
@@ -556,11 +586,24 @@ export function App() {
     }
   }, []);
 
+  const activeProject =
+    activeProjectFilter !== 'all' && activeProjectFilter !== 'unassigned'
+      ? projects.find((p) => p.id === activeProjectFilter) ?? null
+      : null;
+
+  const visibleTasks =
+    activeProjectFilter === 'all'
+      ? tasks
+      : activeProjectFilter === 'unassigned'
+        ? tasks.filter((t) => !t.projectId)
+        : tasks.filter((t) => t.projectId === activeProjectFilter);
+
   const openNewTaskModal = useCallback(() => {
     setNewTaskError('');
+    setNewTaskProjectId(activeProject?.id ?? '');
     setNewMembers(pickDefaultNewMembers(roles, agentAvailability));
     setShowNewModal(true);
-  }, [roles, agentAvailability]);
+  }, [roles, agentAvailability, activeProject?.id]);
 
   const availabilityByRole = Object.fromEntries(agentAvailability.map((a) => [a.roleId, a]));
   const allAgentsUnavailable =
@@ -580,6 +623,7 @@ export function App() {
     setNewTaskError('');
     try {
       const created = await clientRef.current.createTask({
+        ...(newTaskProjectId ? { projectId: newTaskProjectId } : {}),
         tags: newTags,
         title: newTitle.trim(),
         description: newDesc.trim(),
@@ -727,9 +771,12 @@ export function App() {
             <nav className="flex flex-col gap-0.5">
               <button
                 type="button"
-                onClick={() => setActiveTaskId(null)}
+                onClick={() => {
+                  setActiveProjectFilter('all');
+                  setActiveTaskId(null);
+                }}
                 className={`flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm ${
-                  !activeTaskId
+                  !activeTaskId && activeProjectFilter === 'all'
                     ? 'bg-brand-subtle text-content-primary font-medium'
                     : 'text-content-secondary hover:text-content-primary'
                 }`}
@@ -770,9 +817,90 @@ export function App() {
 
             <div className="border-t border-divider" />
 
+            {/* Projects Section */}
+            <div className="flex flex-col gap-1 max-h-[34%] overflow-y-auto">
+              <div className="flex items-center justify-between px-2 py-0.5">
+                <span className="text-[11px] font-medium text-content-tertiary">项目</span>
+                <button
+                  type="button"
+                  onClick={() => setShowProjectModal(true)}
+                  aria-label="添加项目"
+                  title="打开目录或克隆仓库"
+                  className="p-0.5 rounded-btn text-content-secondary hover:text-content-primary hover:bg-surface-subtle"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {projects.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowProjectModal(true)}
+                  className="text-left px-2.5 py-1.5 rounded-btn text-xs text-content-tertiary hover:text-content-primary hover:bg-surface-subtle"
+                >
+                  + 打开目录或克隆仓库
+                </button>
+              ) : (
+                <>
+                  {projects.map((p) => {
+                    const count = tasks.filter((t) => t.projectId === p.id).length;
+                    const isSelected = activeProjectFilter === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveProjectFilter(p.id);
+                          setActiveTaskId(null);
+                        }}
+                        title={p.rootPath}
+                        className={`flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-xs min-w-0 ${
+                          isSelected
+                            ? 'bg-brand-subtle text-content-primary font-medium'
+                            : 'text-content-secondary hover:text-content-primary hover:bg-surface-subtle'
+                        }`}
+                      >
+                        {p.isGitRepo ? (
+                          <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <Folder className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{p.name}</span>
+                        <span className="ml-auto text-[11px] font-mono text-content-tertiary shrink-0">
+                          {count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {tasks.some((t) => !t.projectId) ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveProjectFilter('unassigned');
+                        setActiveTaskId(null);
+                      }}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-xs min-w-0 ${
+                        activeProjectFilter === 'unassigned'
+                          ? 'bg-brand-subtle text-content-primary font-medium'
+                          : 'text-content-tertiary hover:text-content-primary hover:bg-surface-subtle'
+                      }`}
+                    >
+                      <span className="truncate">未归属任务</span>
+                      <span className="ml-auto text-[11px] font-mono shrink-0">
+                        {tasks.filter((t) => !t.projectId).length}
+                      </span>
+                    </button>
+                  ) : null}
+                </>
+              )}
+            </div>
+
+            <div className="border-t border-divider" />
+
             <div className="flex-1 overflow-y-auto flex flex-col gap-1">
-              <div className="px-2 py-1 text-[11px] font-medium text-content-tertiary">最近任务</div>
-              {tasks.map((t) => {
+              <div className="px-2 py-1 text-[11px] font-medium text-content-tertiary">
+                {activeProject ? `${activeProject.name} · 任务` : '最近任务'}
+              </div>
+              {visibleTasks.map((t) => {
                 const dotClass =
                   t.status === 'waiting_human'
                     ? 'bg-accent'
@@ -848,7 +976,11 @@ export function App() {
         ) : null}
 
         <TaskBoard
-          tasks={tasks}
+          projects={projects}
+          activeProject={activeProject}
+          unassignedOnly={activeProjectFilter === 'unassigned'}
+          tasks={visibleTasks}
+          allTasksCount={tasks.length}
           links={links}
           roles={roles}
           agentAvailability={agentAvailability}
@@ -863,6 +995,15 @@ export function App() {
           sessions={sessions}
           onSelectTask={(id) => setActiveTaskId(id)}
           onOpenNewTask={openNewTaskModal}
+          onOpenAddProject={() => setShowProjectModal(true)}
+          onRenameProject={async (projectId, name) => {
+            if (!clientRef.current) return;
+            await clientRef.current.renameProject(projectId, { name });
+          }}
+          onRemoveProject={async (projectId) => {
+            if (!clientRef.current) return;
+            await clientRef.current.removeProject(projectId);
+          }}
         />
 
         {/* Centered Floating Task Panel (nearly Quest size) */}
@@ -877,6 +1018,11 @@ export function App() {
               <TaskPanel
                 key={activeTask.id}
                 task={activeTask}
+                projects={projects}
+                onAssignTaskProject={async (projectId) => {
+                  if (!clientRef.current) return;
+                  await clientRef.current.assignTaskProject(activeTask.id, { projectId });
+                }}
                 allTasks={tasks}
                 links={links}
                 roles={roles}
@@ -1024,6 +1170,25 @@ export function App() {
         />
       ) : null}
 
+      {/* Add Project Modal (Bind Local Directory or Clone Git Repository) */}
+      {showProjectModal ? (
+        <ProjectModal
+          onBindProject={async (input) => {
+            if (!clientRef.current) throw new Error('Not connected');
+            return clientRef.current.bindProject(input);
+          }}
+          onCloneProject={async (input) => {
+            if (!clientRef.current) throw new Error('Not connected');
+            return clientRef.current.cloneProject(input);
+          }}
+          onCreated={(created) => {
+            setActiveProjectFilter(created.id);
+            setActiveTaskId(null);
+          }}
+          onClose={() => setShowProjectModal(false)}
+        />
+      ) : null}
+
       {/* New Task Modal */}
       {showNewModal ? (
         <div
@@ -1042,6 +1207,33 @@ export function App() {
                 {newTaskError}
               </div>
             ) : null}
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-content-secondary">所属项目</label>
+              <CompactSelect
+                ariaLabel="选择任务所属项目"
+                variant="field"
+                value={newTaskProjectId}
+                displayLabel={
+                  newTaskProjectId
+                    ? projects.find((p) => p.id === newTaskProjectId)?.name ?? '独立任务（不归属项目）'
+                    : '独立任务（不归属项目）'
+                }
+                options={[
+                  { value: '', label: '独立任务（不归属项目）' },
+                  ...projects.map((p) => ({
+                    value: p.id,
+                    label: p.name,
+                    badge: p.isGitRepo ? 'Git' : '普通目录',
+                  })),
+                ]}
+                onChange={setNewTaskProjectId}
+              />
+              {newTaskProjectId && projects.find((p) => p.id === newTaskProjectId) ? (
+                <span className="text-[11px] font-mono text-content-tertiary truncate">
+                  默认继承目录：{projects.find((p) => p.id === newTaskProjectId)!.rootPath}
+                </span>
+              ) : null}
+            </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">标签（可多选或自定义）</label>
               <TagPicker tags={newTags} onChange={setNewTags} />

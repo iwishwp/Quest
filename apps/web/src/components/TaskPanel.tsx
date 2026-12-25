@@ -11,6 +11,7 @@ import type {
   ChannelMessageDelivery,
   FileContentResponse,
   FileTreeNode,
+  Project,
   ReconcileDeliveryAction,
   Task,
   TaskLink,
@@ -61,6 +62,8 @@ export interface MemberStreamingEntry {
 
 interface TaskPanelProps {
   task: Task;
+  projects: Project[];
+  onAssignTaskProject: (projectId: string | null) => Promise<void>;
   allTasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
@@ -229,6 +232,8 @@ function pickInitialRoleId(
 
 export function TaskPanel({
   task,
+  projects,
+  onAssignTaskProject,
   allTasks,
   links,
   roles,
@@ -264,6 +269,14 @@ export function TaskPanel({
   onUpdateTaskCollaboration,
   onResolveApproval,
 }: TaskPanelProps) {
+  const [worktreeError, setWorktreeError] = useState<string | null>(null);
+  const [assigningProject, setAssigningProject] = useState(false);
+  const taskProject = task.projectId ? projects.find((p) => p.id === task.projectId) ?? null : null;
+  const activeWorktreePath =
+    task.worktree && !task.worktree.archived ? task.worktree.path : undefined;
+  const effectiveDir = activeWorktreePath ?? task.cwd ?? taskProject?.rootPath;
+  const isNonGitProject = taskProject ? !taskProject.isGitRepo : false;
+
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [selectedRoleId, setSelectedRoleId] = useState<string>(() =>
@@ -1796,8 +1809,53 @@ export function TaskPanel({
               ) : null}
             </div>
 
-            {/* Worktree Controls */}
+            {/* Project & Worktree Controls */}
             <div className="border-t border-divider pt-2.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-content-tertiary shrink-0">所属项目</span>
+                <div className="min-w-0">
+                  <CompactSelect
+                    ariaLabel="任务所属项目"
+                    variant="pill"
+                    menuMinWidth="min-w-[180px]"
+                    disabled={assigningProject}
+                    value={task.projectId ?? ''}
+                    displayLabel={taskProject ? taskProject.name : '独立任务（不归属）'}
+                    options={[
+                      { value: '', label: '独立任务（不归属）' },
+                      ...projects.map((p) => ({
+                        value: p.id,
+                        label: p.name,
+                        badge: p.isGitRepo ? 'Git' : '普通目录',
+                      })),
+                    ]}
+                    onChange={async (nextProjectId) => {
+                      setAssigningProject(true);
+                      setWorktreeError(null);
+                      try {
+                        await onAssignTaskProject(nextProjectId || null);
+                      } catch (err) {
+                        setWorktreeError(formatControlError(err));
+                      } finally {
+                        setAssigningProject(false);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+              {effectiveDir ? (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-content-tertiary shrink-0">
+                    {activeWorktreePath ? '运行目录（Worktree 优先）' : '运行目录'}
+                  </span>
+                  <span
+                    className="font-mono text-content-secondary truncate max-w-[220px]"
+                    title={effectiveDir}
+                  >
+                    {effectiveDir}
+                  </span>
+                </div>
+              ) : null}
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="text-content-tertiary">Worktree</span>
                 <span className="font-mono text-content-primary truncate max-w-[230px]">
@@ -1805,9 +1863,24 @@ export function TaskPanel({
                     ? task.worktree.archived
                       ? `${task.worktree.branch} (已归档)`
                       : task.worktree.branch
-                    : '未创建（共用主目录）'}
+                    : isNonGitProject
+                      ? '不可用（非 Git 目录）'
+                      : '未创建（共用主目录）'}
                 </span>
               </div>
+              {isNonGitProject ? (
+                <div className="text-[11px] text-content-tertiary">
+                  当前项目为普通非 Git 目录，不支持创建 Worktree 或查看 Git Diff；文件树与 Markdown 浏览正常可用。
+                </div>
+              ) : null}
+              {worktreeError ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5 text-[11px] text-danger"
+                >
+                  {worktreeError}
+                </div>
+              ) : null}
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
@@ -1838,16 +1911,20 @@ export function TaskPanel({
                 {!task.worktree || task.worktree.archived ? (
                   <button
                     type="button"
-                    disabled={busyAction}
+                    disabled={busyAction || isNonGitProject}
+                    title={isNonGitProject ? '当前项目不是 Git 仓库，无法创建 Worktree' : undefined}
                     onClick={async () => {
                       setBusyAction(true);
+                      setWorktreeError(null);
                       try {
                         await onCreateWorktree();
+                      } catch (err) {
+                        setWorktreeError(formatControlError(err));
                       } finally {
                         setBusyAction(false);
                       }
                     }}
-                    className="flex items-center gap-1.5 border border-divider rounded-btn px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary bg-surface-bg"
+                    className="flex items-center gap-1.5 border border-divider rounded-btn px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary bg-surface-bg disabled:opacity-40"
                   >
                     <GitBranchPlus className="w-3.5 h-3.5" />
                     <span>创建 Worktree</span>
@@ -1858,8 +1935,11 @@ export function TaskPanel({
                     disabled={busyAction}
                     onClick={async () => {
                       setBusyAction(true);
+                      setWorktreeError(null);
                       try {
                         await onArchiveWorktree();
+                      } catch (err) {
+                        setWorktreeError(formatControlError(err));
                       } finally {
                         setBusyAction(false);
                       }

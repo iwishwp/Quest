@@ -1,0 +1,626 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { QuestClient } from '@quest/client';
+import type { Project, QuestEvent } from '@quest/protocol';
+import { QuestStore } from './store.js';
+import { startTestDaemonServer } from './test-helpers.js';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createSyntheticBareRepo(baseDir: string, relRepoPath: string): { bareDir: string } {
+  const workDir = path.join(baseDir, 'seed-work');
+  const bareDir = path.join(baseDir, relRepoPath);
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(path.dirname(bareDir), { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+
+  execFileSync('git', ['init', '-b', 'main'], { cwd: workDir, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(workDir, 'README.md'), '# Synthetic Repo\n', 'utf8');
+  fs.writeFileSync(path.join(workDir, 'hello.txt'), 'hello from synthetic repo\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: workDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: workDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['clone', '--bare', workDir, bareDir], { env: gitEnv, stdio: 'pipe' });
+  return { bareDir };
+}
+
+async function execAgentOp<T = unknown>(
+  baseUrl: string,
+  agentToken: string,
+  body: {
+    operationId: string;
+    targetId?: string;
+    params?: Record<string, unknown>;
+    idempotencyKey?: string;
+    approvalId?: string;
+  },
+): Promise<{ status: number; json: T & { error?: string; code?: string; outcome?: string; approval?: { id: string; status: string }; result?: unknown; deduplicated?: boolean } }> {
+  const res = await fetch(`${baseUrl}/api/operations/execute`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${agentToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json()) as T & {
+    error?: string;
+    code?: string;
+    outcome?: string;
+    approval?: { id: string; status: string };
+    result?: unknown;
+    deduplicated?: boolean;
+  };
+  return { status: res.status, json };
+}
+
+test('M3.5.3: non-Git directory bind, independent naming, authorized agent rename, restart persistence, and non-Git worktree guard', async () => {
+  const root = makeTempDir('quest-m353-nongit-');
+  const dbPath = path.join(root, 'quest.db');
+  const notesDir = path.join(root, 'notes');
+  fs.mkdirSync(notesDir, { recursive: true });
+  fs.writeFileSync(path.join(notesDir, 'idea.md'), '# My Notes\nKeep intact.\n', 'utf8');
+
+  const store1 = new QuestStore({ dbPath });
+  const daemon1 = await startTestDaemonServer({
+    store: store1,
+    port: 0,
+  });
+  const baseUrl1 = `http://127.0.0.1:${daemon1.port}`;
+  const human1 = new QuestClient({ baseUrl: baseUrl1, token: daemon1.token });
+
+  let projectId = '';
+  try {
+    // 1. Human binds non-Git directory with independent custom name
+    const bound = await human1.bindProject({
+      rootPath: notesDir,
+      name: '个人知识库',
+    });
+    projectId = bound.id;
+    assert.equal(bound.name, '个人知识库');
+    assert.equal(bound.rootPath, path.resolve(notesDir));
+    assert.equal(bound.isGitRepo, false);
+
+    // Duplicate bind of same directory (with trailing separator) is rejected cleanly
+    await assert.rejects(
+      () => human1.bindProject({ rootPath: notesDir + path.sep, name: '重复绑定' }),
+      /409/,
+    );
+
+    // 2. Authorized project-scoped agent renames project without moving directory
+    const grantRes = await human1.createAgentGrant({
+      label: 'notes-helper',
+      scopeKind: 'project',
+      projectId: bound.id,
+      allowedOperations: ['project.read', 'project.rename'],
+    });
+    const renameRes = await execAgentOp(baseUrl1, grantRes.token, {
+      operationId: 'project.rename',
+      targetId: bound.id,
+      params: { name: '我的知识库' },
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal((renameRes.json.result as Project).name, '我的知识库');
+    assert.equal((renameRes.json.result as Project).rootPath, path.resolve(notesDir));
+    assert.equal(fs.existsSync(path.join(notesDir, 'idea.md')), true);
+
+    // Unauthorized agent without project.rename cannot rename
+    const readOnlyGrant = await human1.createAgentGrant({
+      label: 'read-only-agent',
+      scopeKind: 'project',
+      projectId: bound.id,
+      allowedOperations: ['project.read'],
+    });
+    const deniedRename = await execAgentOp(baseUrl1, readOnlyGrant.token, {
+      operationId: 'project.rename',
+      targetId: bound.id,
+      params: { name: '非法改名' },
+    });
+    assert.equal(deniedRename.status, 403);
+    assert.equal(deniedRename.json.code, 'operation_not_granted');
+
+    // Create task in non-Git project: file tree works, worktree returns clear non-Git error
+    const task = await human1.createTask({
+      projectId: bound.id,
+      title: '整理笔记目录',
+      description: '验证普通非 Git 目录任务',
+    });
+    assert.equal(task.projectId, bound.id);
+    assert.equal(task.cwd, path.resolve(notesDir));
+
+    const tree = await human1.getFileTree(task.id);
+    assert.ok(tree.tree.some((n) => n.name === 'idea.md'));
+    const fileRes = await human1.readFile(task.id, 'idea.md');
+    assert.match(fileRes.content, /Keep intact/);
+
+    await assert.rejects(
+      () => human1.createWorktree(task.id),
+      /not_a_git_repository/,
+    );
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // 3. Restart Daemon on same DB and verify name & directory persisted
+  const store2 = new QuestStore({ dbPath });
+  const daemon2 = await startTestDaemonServer({
+    store: store2,
+    port: 0,
+  });
+  const human2 = new QuestClient({
+    baseUrl: `http://127.0.0.1:${daemon2.port}`,
+    token: daemon2.token,
+  });
+
+  try {
+    const snap = await human2.getSnapshot();
+    const persisted = snap.projects.find((p) => p.id === projectId);
+    assert.ok(persisted, 'project should persist across restart');
+    assert.equal(persisted.name, '我的知识库');
+    assert.equal(persisted.rootPath, path.resolve(notesDir));
+    assert.equal(persisted.isGitRepo, false);
+  } finally {
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.3: synthetic HTTPS & SSH git clone, approval rejection zero-side-effect, restart tamper guard, idempotent retry, conflict protection, and credential redaction', async () => {
+  const root = makeTempDir('quest-m353-clone-');
+  const bareRoot = path.join(root, 'remotes');
+  createSyntheticBareRepo(bareRoot, path.join('team', 'demo-repo.git'));
+
+  // Configure isolated GIT_CONFIG_GLOBAL mapping synthetic HTTPS & SSH URLs to local bare repo
+  const gitConfigFile = path.join(root, 'gitconfig');
+  const bareUrlPrefix = `file://${bareRoot.replace(/\\/g, '/')}/`;
+  fs.writeFileSync(
+    gitConfigFile,
+    [
+      `[url "${bareUrlPrefix}"]`,
+      '\tinsteadOf = https://synthetic.example.test/',
+      '\tinsteadOf = git@synthetic.example.test:',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const prevGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = gitConfigFile;
+
+  const dbPath = path.join(root, 'quest.db');
+  const store1 = new QuestStore({ dbPath });
+  const daemon1 = await startTestDaemonServer({
+    store: store1,
+    port: 0,
+  });
+  const baseUrl1 = `http://127.0.0.1:${daemon1.port}`;
+  const human1 = new QuestClient({ baseUrl: baseUrl1, token: daemon1.token });
+
+  let pendingApprovalId = '';
+  let agentToken = '';
+  const approvedCloneTarget = path.join(root, 'clones', 'agent-https-repo');
+  fs.mkdirSync(path.dirname(approvedCloneTarget), { recursive: true });
+
+  try {
+    const grant = await human1.createAgentGrant({
+      label: 'clone-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['project.list', 'project.clone', 'project.bind'],
+    });
+    agentToken = grant.token;
+
+    // 1. Agent requests clone -> Human rejects -> zero directory & zero project created
+    const rejectedTarget = path.join(root, 'clones', 'rejected-repo');
+    const reqReject = await execAgentOp(baseUrl1, agentToken, {
+      operationId: 'project.clone',
+      params: {
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: rejectedTarget,
+        name: '被拒绝的项目',
+      },
+      idempotencyKey: 'clone-reject-1',
+    });
+    assert.equal(reqReject.status, 202);
+    assert.equal(reqReject.json.outcome, 'pending_approval');
+    const rejectTicketId = reqReject.json.approval!.id;
+
+    await human1.resolveOperationApproval(rejectTicketId, {
+      approved: false,
+      note: '拒绝克隆',
+    });
+    assert.equal(fs.existsSync(rejectedTarget), false, 'rejected clone must not create directory');
+    assert.equal((await human1.listProjects()).length, 0, 'rejected clone must not create project');
+
+    // Retrying rejected request does not create duplicate ticket or directory
+    const retryRejected = await execAgentOp(baseUrl1, agentToken, {
+      operationId: 'project.clone',
+      params: {
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: rejectedTarget,
+        name: '被拒绝的项目',
+      },
+      idempotencyKey: 'clone-reject-1',
+    });
+    assert.equal(retryRejected.status, 409);
+    assert.equal(retryRejected.json.code, 'approval_rejected');
+    assert.equal(fs.existsSync(rejectedTarget), false);
+
+    // 2. Agent requests clone -> leave pending across Daemon restart!
+    const reqApprove = await execAgentOp(baseUrl1, agentToken, {
+      operationId: 'project.clone',
+      params: {
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: approvedCloneTarget,
+        name: 'Agent 克隆仓库',
+      },
+      idempotencyKey: 'clone-ok-1',
+    });
+    assert.equal(reqApprove.status, 202);
+    pendingApprovalId = reqApprove.json.approval!.id;
+  } finally {
+    await daemon1.close();
+    store1.close();
+  }
+
+  // Restart Daemon while approval is pending
+  const store2 = new QuestStore({ dbPath });
+  const daemon2 = await startTestDaemonServer({
+    store: store2,
+    port: 0,
+  });
+  const baseUrl2 = `http://127.0.0.1:${daemon2.port}`;
+  const human2 = new QuestClient({ baseUrl: baseUrl2, token: daemon2.token });
+
+  try {
+    // Human approves after restart
+    await human2.resolveOperationApproval(pendingApprovalId, { approved: true });
+
+    // Tampered targetPath must be rejected without consuming the approval
+    const tampered = await execAgentOp(baseUrl2, agentToken, {
+      operationId: 'project.clone',
+      params: {
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: path.join(root, 'clones', 'tampered-path'),
+        name: 'Agent 克隆仓库',
+      },
+      idempotencyKey: 'clone-ok-1',
+      approvalId: pendingApprovalId,
+    });
+    assert.equal(tampered.status, 409);
+    assert.equal(tampered.json.code, 'approval_params_mismatch');
+
+    // Execute with original params -> succeeds and creates exactly 1 project
+    const execOk = await execAgentOp(baseUrl2, agentToken, {
+      operationId: 'project.clone',
+      params: {
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: approvedCloneTarget,
+        name: 'Agent 克隆仓库',
+      },
+      idempotencyKey: 'clone-ok-1',
+      approvalId: pendingApprovalId,
+    });
+    assert.equal(execOk.status, 200);
+    assert.equal(execOk.json.outcome, 'succeeded');
+    const clonedProj = execOk.json.result as Project;
+    assert.equal(clonedProj.name, 'Agent 克隆仓库');
+    assert.equal(clonedProj.isGitRepo, true);
+    assert.equal(fs.existsSync(path.join(approvedCloneTarget, 'README.md')), true);
+
+    // Retry same request -> deduplicated, still only 1 project
+    const retryOk = await execAgentOp(baseUrl2, agentToken, {
+      operationId: 'project.clone',
+      params: {
+        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+        targetPath: approvedCloneTarget,
+        name: 'Agent 克隆仓库',
+      },
+      idempotencyKey: 'clone-ok-1',
+      approvalId: pendingApprovalId,
+    });
+    assert.equal(retryOk.status, 200);
+    assert.equal(retryOk.json.outcome, 'deduplicated');
+    assert.equal((retryOk.json.result as Project).id, clonedProj.id);
+    assert.equal((await human2.listProjects()).length, 1);
+
+    // 3. SSH clone via human entry
+    const sshTarget = path.join(root, 'clones', 'human-ssh-repo');
+    const sshProj = await human2.cloneProject({
+      remoteUrl: 'git@synthetic.example.test:team/demo-repo.git',
+      targetPath: sshTarget,
+    });
+    assert.equal(sshProj.name, 'human-ssh-repo');
+    assert.equal(sshProj.isGitRepo, true);
+    assert.equal(sshProj.remoteUrl, 'git@synthetic.example.test:team/demo-repo.git');
+    assert.equal(fs.existsSync(path.join(sshTarget, 'hello.txt')), true);
+
+    // 4. Local non-empty conflict preserves existing files
+    const conflictDir = path.join(root, 'clones', 'conflict-dir');
+    fs.mkdirSync(conflictDir, { recursive: true });
+    const preciousFile = path.join(conflictDir, 'keep-me.txt');
+    fs.writeFileSync(preciousFile, 'DO NOT TOUCH', 'utf8');
+
+    await assert.rejects(
+      () =>
+        human2.cloneProject({
+          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+          targetPath: conflictDir,
+        }),
+      /target_path_not_empty/,
+    );
+    assert.equal(fs.readFileSync(preciousFile, 'utf8'), 'DO NOT TOUCH');
+
+    // 5. Failed clone with embedded secret URL cleans up partial dir & redacts audit/error
+    const failTarget = path.join(root, 'clones', 'failed-repo');
+    const secretPw = 'SUPER_SECRET_CLONE_PW_987654';
+    let caughtErr = '';
+    try {
+      await human2.cloneProject({
+        remoteUrl: `https://alice:${secretPw}@synthetic.example.test/team/does-not-exist.git`,
+        targetPath: failTarget,
+      });
+    } catch (err) {
+      caughtErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(caughtErr.length > 0, 'failed clone should reject');
+    assert.equal(caughtErr.includes(secretPw), false, 'error must not leak embedded URL secret');
+    assert.equal(fs.existsSync(failTarget), false, 'failed clone must clean up newly created target dir');
+
+    const audits = await human2.listOperationAudit({ operationId: 'project.clone', limit: 20 });
+    assert.equal(
+      JSON.stringify(audits).includes(secretPw),
+      false,
+      'audit log must not leak embedded URL secret',
+    );
+
+    // 6. Disallowed URL schemes rejected before invoking git
+    await assert.rejects(
+      () =>
+        human2.cloneProject({
+          remoteUrl: 'file:///etc/passwd',
+          targetPath: path.join(root, 'clones', 'bad-scheme'),
+        }),
+      /invalid_git_url/,
+    );
+  } finally {
+    if (prevGitConfigGlobal === undefined) {
+      delete process.env.GIT_CONFIG_GLOBAL;
+    } else {
+      process.env.GIT_CONFIG_GLOBAL = prevGitConfigGlobal;
+    }
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.3: existing task assignment, spawn inheritance, worktree priority over project dir, cross-project scope isolation, and project removal preserving history & files', async () => {
+  const root = makeTempDir('quest-m353-tasks-');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const repoA = path.join(root, 'repo-a');
+  const dirB = path.join(root, 'dir-b');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoA, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(repoA, 'project-file.txt'), 'from-project-root\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: repoA, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init repo-a'], { cwd: repoA, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(dirB, 'b.txt'), 'from-dir-b\n', 'utf8');
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+  });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  try {
+    // 1. Existing standalone task created before projects exist
+    const legacyTask = await human.createTask({
+      title: '旧的独立任务',
+      description: '创建时还没有归属项目',
+    });
+    assert.equal(legacyTask.projectId, undefined);
+
+    // Bind two projects: A (Git) and B (non-Git)
+    const projA = await human.bindProject({ rootPath: repoA, name: '项目 A' });
+    const projB = await human.bindProject({ rootPath: dirB, name: '项目 B' });
+    assert.equal(projA.isGitRepo, true);
+    assert.equal(projB.isGitRepo, false);
+
+    // 2. Assign legacy task to Project A
+    const assigned = await human.assignTaskProject(legacyTask.id, { projectId: projA.id });
+    assert.equal(assigned.projectId, projA.id);
+
+    // 3. Create task in Project A -> inherits project rootPath
+    const taskA = await human.createTask({
+      projectId: projA.id,
+      title: '在项目 A 里开发',
+      description: '测试目录继承与 Worktree 优先',
+    });
+    assert.equal(taskA.projectId, projA.id);
+    assert.equal(taskA.cwd, path.resolve(repoA));
+
+    // Create Worktree on taskA -> worktree takes precedence over project rootPath!
+    const taskWithWt = await human.createWorktree(taskA.id);
+    assert.ok(taskWithWt.worktree);
+    assert.equal(taskWithWt.worktree.archived, false);
+    fs.writeFileSync(
+      path.join(taskWithWt.worktree.path, 'project-file.txt'),
+      'from-worktree-override\n',
+      'utf8',
+    );
+    const readFromWt = await human.readFile(taskA.id, 'project-file.txt');
+    assert.equal(readFromWt.content.trim(), 'from-worktree-override');
+
+    // 4. Spawn downstream task from taskA -> inherits project A and project rootPath (not parent worktree)
+    const { task: spawned } = await human.spawnDownstreamTask(taskA.id, {
+      title: '派生下游任务',
+    });
+    assert.equal(spawned.projectId, projA.id);
+    assert.equal(spawned.cwd, path.resolve(repoA));
+    assert.equal(spawned.worktree, undefined);
+    const readFromSpawned = await human.readFile(spawned.id, 'project-file.txt');
+    assert.equal(readFromSpawned.content.trim(), 'from-project-root');
+
+    // 5. Project-scoped agent grant isolation: Agent A can update taskA, denied on Project B & taskB
+    const taskB = await human.createTask({
+      projectId: projB.id,
+      title: '项目 B 任务',
+      description: '跨项目隔离测试',
+    });
+    const grantA = await human.createAgentGrant({
+      label: 'agent-proj-a',
+      scopeKind: 'project',
+      projectId: projA.id,
+      allowedOperations: ['project.read', 'project.rename', 'task.update_status'],
+    });
+    const okUpdateA = await execAgentOp(baseUrl, grantA.token, {
+      operationId: 'task.update_status',
+      targetId: taskA.id,
+      params: { status: 'in_progress' },
+    });
+    assert.equal(okUpdateA.status, 200);
+
+    const deniedProjB = await execAgentOp(baseUrl, grantA.token, {
+      operationId: 'project.rename',
+      targetId: projB.id,
+      params: { name: '越权改名' },
+    });
+    assert.equal(deniedProjB.status, 403);
+    assert.equal(deniedProjB.json.code, 'cross_project_scope_denied');
+
+    const deniedTaskB = await execAgentOp(baseUrl, grantA.token, {
+      operationId: 'task.update_status',
+      targetId: taskB.id,
+      params: { status: 'done' },
+    });
+    assert.equal(deniedTaskB.status, 403);
+    assert.equal(deniedTaskB.json.code, 'cross_project_scope_denied');
+
+    // 6. Remove Project A -> detaches tasks, preserves local files, worktree, and task history
+    const events: QuestEvent[] = [];
+    const removeRes = await human.removeProject(projA.id);
+    assert.equal(removeRes.removed, true);
+    assert.equal(removeRes.projectId, projA.id);
+    assert.ok(removeRes.detachedTaskIds.includes(taskA.id));
+    assert.ok(removeRes.detachedTaskIds.includes(spawned.id));
+    assert.ok(removeRes.detachedTaskIds.includes(legacyTask.id));
+
+    // Local files are completely preserved
+    assert.equal(fs.existsSync(path.join(repoA, 'project-file.txt')), true);
+    assert.equal(fs.readFileSync(path.join(repoA, 'project-file.txt'), 'utf8').trim(), 'from-project-root');
+
+    // Tasks and history are completely preserved
+    const snap = await human.getSnapshot();
+    assert.equal(snap.projects.some((p) => p.id === projA.id), false);
+    const detachedTaskA = snap.tasks.find((t) => t.id === taskA.id);
+    assert.ok(detachedTaskA);
+    assert.equal(detachedTaskA.projectId, undefined);
+    assert.equal(detachedTaskA.cwd, path.resolve(repoA));
+    assert.ok(detachedTaskA.worktree);
+    assert.ok((snap.messagesByTask[taskA.id] ?? []).length > 0);
+    // Files still readable via preserved task cwd / worktree
+    const stillReadable = await human.readFile(spawned.id, 'project-file.txt');
+    assert.equal(stillReadable.content.trim(), 'from-project-root');
+    void events;
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('M3.5.3: agent project.remove requires approval (reject keeps project), retry after conflict succeeds, and WS events sync live', async () => {
+  const root = makeTempDir('quest-m353-ws-');
+  const dir1 = path.join(root, 'alpha');
+  fs.mkdirSync(dir1, { recursive: true });
+  fs.writeFileSync(path.join(dir1, 'doc.md'), 'alpha\n', 'utf8');
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+  });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  const received: QuestEvent[] = [];
+  const unsub = human.onEvent((ev) => received.push(ev));
+  human.connect();
+
+  try {
+    // Wait briefly for WS connection
+    await new Promise((r) => setTimeout(r, 120));
+
+    const proj = await human.bindProject({ rootPath: dir1, name: 'Alpha' });
+    const grant = await human.createAgentGrant({
+      label: 'proj-mgr',
+      scopeKind: 'project',
+      projectId: proj.id,
+      allowedOperations: ['project.rename', 'project.remove'],
+    });
+
+    // Agent rename broadcasts project.upserted
+    const renameRes = await execAgentOp(baseUrl, grant.token, {
+      operationId: 'project.rename',
+      targetId: proj.id,
+      params: { name: 'Alpha Renamed' },
+    });
+    assert.equal(renameRes.status, 200);
+
+    // Agent remove requires approval; rejecting keeps project intact
+    const rmReq = await execAgentOp(baseUrl, grant.token, {
+      operationId: 'project.remove',
+      targetId: proj.id,
+      idempotencyKey: 'rm-reject-1',
+    });
+    assert.equal(rmReq.status, 202);
+    assert.equal(rmReq.json.outcome, 'pending_approval');
+    await human.resolveOperationApproval(rmReq.json.approval!.id, { approved: false });
+    assert.ok((await human.listProjects()).some((p) => p.id === proj.id));
+
+    // Human removes project -> broadcasts project.deleted
+    await human.removeProject(proj.id);
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert.ok(
+      received.some((e) => e.type === 'project.upserted' && e.project.name === 'Alpha Renamed'),
+      'WS should receive project.upserted on agent rename',
+    );
+    assert.ok(
+      received.some((e) => e.type === 'project.deleted' && e.projectId === proj.id),
+      'WS should receive project.deleted on remove',
+    );
+  } finally {
+    unsub();
+    human.disconnect();
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

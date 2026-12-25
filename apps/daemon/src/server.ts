@@ -12,6 +12,8 @@ import type {
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
+  AssignTaskProjectInput,
+  BindProjectInput,
   CallerEntry,
   CallerIdentity,
   ChannelDeliveryMode,
@@ -24,6 +26,7 @@ import type {
   ChannelToolSendMessageInput,
   ChannelToolSendMessageResponse,
   ChannelToolStepOwnerInfo,
+  CloneProjectInput,
   CreateAgentGrantInput,
   CreateAgentGroupInput,
   CreateDraftMrInput,
@@ -35,8 +38,10 @@ import type {
   OperationApprovalStatus,
   OperationId,
   PostReviewCommentInput,
+  Project,
   QuestEvent,
   ReconcileDeliveryInput,
+  RenameProjectInput,
   ReopenSessionInput,
   ResolveApprovalInput,
   ResolveOperationApprovalInput,
@@ -69,6 +74,14 @@ import {
   verifySecretHash,
   hashSecret,
 } from './operations/registry.js';
+import {
+  canonicalPathKey,
+  cloneGitRepository,
+  detectGitRepository,
+  inspectBindDirectory,
+  normalizeProjectName,
+  normalizeProjectPath,
+} from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
@@ -848,7 +861,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     if (task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')) {
       return task.worktree.path;
     }
-    return task.cwd ?? process.cwd();
+    if (task.cwd) return task.cwd;
+    if (task.projectId) {
+      const proj = store.getProject(task.projectId);
+      if (proj) return proj.rootPath;
+    }
+    return process.cwd();
   };
 
   const getTaskMemberRoles = (taskId: string): AgentRole[] => {
@@ -1505,6 +1523,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           grantId: opGrant.id,
           scope: {
             kind: opGrant.scopeKind,
+            ...(opGrant.projectId ? { projectId: opGrant.projectId } : {}),
             ...(opGrant.taskId ? { taskId: opGrant.taskId } : {}),
           },
           allowedOperations: [...opGrant.allowedOperations],
@@ -1674,15 +1693,28 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     if (!input.title?.trim()) {
       throw new OperationError(400, 'invalid_arguments', 'title is required');
     }
+    let resolvedProjectId: string | undefined;
+    let resolvedCwd = input.cwd?.trim() || undefined;
+    if (typeof input.projectId === 'string' && input.projectId.trim()) {
+      const proj = store.getProject(input.projectId.trim());
+      if (!proj) {
+        throw new OperationError(404, 'project_not_found', 'project_not_found: 指定的项目不存在');
+      }
+      resolvedProjectId = proj.id;
+      if (!resolvedCwd) {
+        resolvedCwd = proj.rootPath;
+      }
+    }
     const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(
       input,
       pickDefaultFallbackRoleId(),
     );
     const { task, event } = store.createTask({
+      ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
       tags: input.tags ?? [],
       title: input.title.trim(),
       description: input.description?.trim() ?? '',
-      cwd: input.cwd,
+      cwd: resolvedCwd,
       participants,
     });
     broadcast(event);
@@ -1706,6 +1738,121 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   };
 
   // Register unified operation handlers shared by Human GUI/Client and Agent entries
+  operationEngine.registerHandler('project.list', () => {
+    return store.getProjects();
+  });
+
+  operationEngine.registerHandler('project.read', ({ targetId }) => {
+    const project = targetId ? store.getProject(targetId) : undefined;
+    if (!project) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    return project;
+  });
+
+  operationEngine.registerHandler('project.bind', async ({ params }) => {
+    const rawPath = typeof params.rootPath === 'string' ? params.rootPath : '';
+    const inspected = await inspectBindDirectory(rawPath);
+    const duplicate = store
+      .getProjects()
+      .find((p) => canonicalPathKey(p.rootPath) === inspected.canonicalKey);
+    if (duplicate) {
+      throw new OperationError(
+        409,
+        'project_path_already_bound',
+        `该目录已绑定为项目「${duplicate.name}」，请直接使用现有项目或选择其他目录。`,
+      );
+    }
+    const name = normalizeProjectName(
+      typeof params.name === 'string' ? params.name : undefined,
+      inspected.rootPath,
+    );
+    const { project, event } = store.createProject({
+      name,
+      rootPath: inspected.rootPath,
+      isGitRepo: inspected.isGitRepo,
+      ...(inspected.remoteUrl ? { remoteUrl: inspected.remoteUrl } : {}),
+    });
+    broadcast(event);
+    return project;
+  });
+
+  operationEngine.registerHandler('project.clone', async ({ params }) => {
+    const rawUrl = typeof params.remoteUrl === 'string' ? params.remoteUrl : '';
+    const rawTarget = typeof params.targetPath === 'string' ? params.targetPath : '';
+    const normalizedTarget = normalizeProjectPath(rawTarget);
+    const targetCanonical = canonicalPathKey(normalizedTarget);
+    const duplicate = store
+      .getProjects()
+      .find((p) => canonicalPathKey(p.rootPath) === targetCanonical);
+    if (duplicate) {
+      throw new OperationError(
+        409,
+        'project_path_already_bound',
+        `目标目录已绑定为项目「${duplicate.name}」，未修改原文件，请更换保存位置。`,
+      );
+    }
+    const cloned = await cloneGitRepository({
+      remoteUrl: rawUrl,
+      targetPath: normalizedTarget,
+    });
+    const name = normalizeProjectName(
+      typeof params.name === 'string' ? params.name : undefined,
+      cloned.rootPath,
+    );
+    const { project, event } = store.createProject({
+      name,
+      rootPath: cloned.rootPath,
+      isGitRepo: cloned.isGitRepo,
+      ...(cloned.remoteUrl ? { remoteUrl: cloned.remoteUrl } : {}),
+    });
+    broadcast(event);
+    return project;
+  });
+
+  operationEngine.registerHandler('project.rename', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
+    const name = normalizeProjectName(typeof params.name === 'string' ? params.name : undefined);
+    const updated = store.renameProject(targetId, name);
+    if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    broadcast(updated.event);
+    return updated.project;
+  });
+
+  operationEngine.registerHandler('project.remove', ({ targetId }) => {
+    if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
+    const removed = store.removeProject(targetId);
+    if (!removed) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    for (const ev of removed.events) {
+      broadcast(ev);
+    }
+    return {
+      removed: removed.removed,
+      projectId: removed.projectId,
+      detachedTaskIds: removed.detachedTaskIds,
+    };
+  });
+
+  operationEngine.registerHandler('task.assign_project', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+    const task = store.getTask(targetId);
+    if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    let nextProjectId: string | null = null;
+    if (params.projectId !== null && params.projectId !== undefined && params.projectId !== '') {
+      if (typeof params.projectId !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'projectId must be a string or null');
+      }
+      const trimmed = params.projectId.trim();
+      const proj = store.getProject(trimmed);
+      if (!proj) {
+        throw new OperationError(404, 'project_not_found', 'project_not_found: 指定的项目不存在');
+      }
+      nextProjectId = proj.id;
+    }
+    const updated = store.assignTaskProject(targetId, nextProjectId);
+    if (!updated) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    broadcast(updated.event);
+    return updated.task;
+  });
+
   operationEngine.registerHandler('task.read_context', ({ caller, targetId }) => {
     const task = targetId ? store.getTask(targetId) : undefined;
     if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
@@ -2539,9 +2686,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'label is required' });
           return;
         }
-        if (body.scopeKind !== 'quest' && body.scopeKind !== 'task') {
-          sendJson(res, 400, { error: 'scopeKind must be quest or task' });
+        if (body.scopeKind !== 'quest' && body.scopeKind !== 'project' && body.scopeKind !== 'task') {
+          sendJson(res, 400, { error: 'scopeKind must be quest, project, or task' });
           return;
+        }
+        if (body.scopeKind === 'project') {
+          const pId = body.projectId?.trim();
+          if (!pId || !store.getProject(pId)) {
+            sendJson(res, 400, { error: 'valid projectId is required for project-scoped grant' });
+            return;
+          }
         }
         if (body.scopeKind === 'task') {
           const tId = body.taskId?.trim();
@@ -2555,7 +2709,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           operationEngine.auditExternalExecution({
             caller: humanCaller!,
             operationId: 'auth.manage_grants',
-            targetId: body.taskId,
+            targetId: body.projectId ?? body.taskId,
             decision: 'deny',
             outcome: 'denied',
             reasonCode: 'operation_not_grantable_to_agent',
@@ -2572,6 +2726,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const created = store.createOperationGrant({
           label,
           scopeKind: body.scopeKind,
+          ...(body.scopeKind === 'project' && body.projectId ? { projectId: body.projectId.trim() } : {}),
           ...(body.scopeKind === 'task' && body.taskId ? { taskId: body.taskId.trim() } : {}),
           allowedOperations: validated.normalized,
           isolationBoundary,
@@ -2589,6 +2744,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             action: 'create',
             label: created.grant.label,
             scopeKind: created.grant.scopeKind,
+            projectId: created.grant.projectId,
             taskId: created.grant.taskId,
             allowedOperations: created.grant.allowedOperations,
             isolationBoundary: created.grant.isolationBoundary,
@@ -2828,6 +2984,112 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
       }
 
+      // M3.5.3 Projects management routes (routed through unified operation engine)
+      if (req.method === 'GET' && pathname === '/api/projects') {
+        const opRes = await operationEngine.execute<Project[]>({
+          caller: humanCaller!,
+          operationId: 'project.list',
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects') {
+        const body = await readJsonBody<BindProjectInput>(req);
+        if (!body.rootPath?.trim() || !body.clientMsgId) {
+          sendJson(res, 400, { error: 'rootPath and clientMsgId are required' });
+          return;
+        }
+        const { clientMsgId, ...bindParams } = body;
+        const opRes = await operationEngine.execute<Project>({
+          caller: humanCaller!,
+          operationId: 'project.bind',
+          params: bindParams as unknown as Record<string, unknown>,
+          idempotencyKey: clientMsgId,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects/clone') {
+        const body = await readJsonBody<CloneProjectInput>(req);
+        if (!body.remoteUrl?.trim() || !body.targetPath?.trim() || !body.clientMsgId) {
+          sendJson(res, 400, { error: 'remoteUrl, targetPath and clientMsgId are required' });
+          return;
+        }
+        const { clientMsgId, ...cloneParams } = body;
+        const opRes = await operationEngine.execute<Project>({
+          caller: humanCaller!,
+          operationId: 'project.clone',
+          params: cloneParams as unknown as Record<string, unknown>,
+          idempotencyKey: clientMsgId,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
+        return;
+      }
+
+      const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+      if (projectItemMatch) {
+        const projectId = decodeURIComponent(projectItemMatch[1]);
+        if (req.method === 'GET') {
+          const opRes = await operationEngine.execute<Project>({
+            caller: humanCaller!,
+            operationId: 'project.read',
+            targetId: projectId,
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+          return;
+        }
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody<RenameProjectInput>(req);
+          const opRes = await operationEngine.execute<Project>({
+            caller: humanCaller!,
+            operationId: 'project.rename',
+            targetId: projectId,
+            params: { name: body.name },
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const clientMsgId =
+            url.searchParams.get('clientMsgId')?.trim() || `del-${projectId}-${randomUUID().slice(0, 8)}`;
+          const opRes = await operationEngine.execute<{
+            removed: boolean;
+            projectId: string;
+            detachedTaskIds: string[];
+          }>({
+            caller: humanCaller!,
+            operationId: 'project.remove',
+            targetId: projectId,
+            idempotencyKey: clientMsgId,
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+          return;
+        }
+      }
+
+      const taskProjectMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/project$/);
+      if (req.method === 'PATCH' && taskProjectMatch) {
+        const taskId = decodeURIComponent(taskProjectMatch[1]);
+        const body = await readJsonBody<AssignTaskProjectInput>(req);
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'task.assign_project',
+          targetId: taskId,
+          params: { projectId: body.projectId ?? null },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/tasks') {
         const body = await readJsonBody<CreateTaskInput>(req);
         if (!body.title?.trim() || !body.clientMsgId) {
@@ -2896,13 +3158,34 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           pickDefaultFallbackRoleId(),
         );
 
+        let spawnedProjectId: string | undefined;
+        let spawnedCwd = parentTask.cwd;
+        if (body.projectId === null) {
+          spawnedProjectId = undefined;
+        } else if (typeof body.projectId === 'string' && body.projectId.trim()) {
+          const proj = store.getProject(body.projectId.trim());
+          if (!proj) {
+            sendJson(res, 404, { error: 'project_not_found' });
+            return;
+          }
+          spawnedProjectId = proj.id;
+          spawnedCwd = proj.rootPath;
+        } else if (parentTask.projectId) {
+          const parentProj = store.getProject(parentTask.projectId);
+          if (parentProj) {
+            spawnedProjectId = parentProj.id;
+            spawnedCwd = parentProj.rootPath;
+          }
+        }
+
         const { task, event: taskEv } = store.createTask({
+          ...(spawnedProjectId ? { projectId: spawnedProjectId } : {}),
           tags: body.tags ?? ['开发'],
           title: body.title.trim(),
           description:
             body.description?.trim() ||
             `由上游任务 ${parentTask.code}（${parentTask.title}）派生。\n\n上游说明：${parentTask.description}`,
-          cwd: parentTask.cwd,
+          cwd: spawnedCwd,
           participants,
           inheritedArtifacts: parentTask.artifacts,
         });
@@ -3141,7 +3424,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
         const body = await readJsonBody<CreateWorktreeInput>(req);
-        const repoPath = body.repoPath ?? task.cwd ?? process.cwd();
+        const projectRoot = task.projectId ? store.getProject(task.projectId)?.rootPath : undefined;
+        const repoPath = body.repoPath?.trim() || projectRoot || task.cwd || process.cwd();
+        const gitInfo = await detectGitRepository(repoPath);
+        if (!gitInfo.isGitRepo) {
+          sendJson(res, 400, {
+            error: 'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+          });
+          return;
+        }
         const { worktree, setupRan } = await createTaskWorktree({
           taskId: task.id,
           code: task.code,

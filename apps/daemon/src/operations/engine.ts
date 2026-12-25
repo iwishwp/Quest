@@ -263,13 +263,129 @@ export class QuestOperationEngine {
     let approvedTicket: OperationApprovalTicket | undefined;
     if (policy.decision === 'require_approval') {
       const approvalId = req.approvalId?.trim();
+
+      // M2: Persistently bind (actor, operation, target, params, idempotencyKey) from the very first approval request.
+      const boundTicket = scopedIdemKey
+        ? this.store.getOperationApprovalByIdempotencyKey(scopedIdemKey)
+        : undefined;
+
+      if (boundTicket) {
+        if (approvalId && approvalId !== boundTicket.id) {
+          const audit = this.recordAudit({
+            operationId: def.id,
+            actorKind: req.caller.kind,
+            actorId: req.caller.principalId,
+            entry: req.caller.entry,
+            scopeKind: def.scopeKind,
+            ...(targetId ? { targetId } : {}),
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode: 'idempotency_conflict',
+            approvalId,
+            idempotencyKey,
+            ...(paramsSummary ? { paramsSummary } : {}),
+          });
+          throw new OperationError(
+            409,
+            'idempotency_conflict',
+            'idempotency_conflict: 相同 idempotencyKey 已绑定其他审批票据',
+            audit.id,
+          );
+        }
+        if (boundTicket.paramsFingerprint !== fingerprint) {
+          const isExplicitTicketMismatch = Boolean(approvalId && approvalId === boundTicket.id);
+          const reasonCode = isExplicitTicketMismatch
+            ? 'approval_params_mismatch'
+            : 'idempotency_conflict';
+          const audit = this.recordAudit({
+            operationId: def.id,
+            actorKind: req.caller.kind,
+            actorId: req.caller.principalId,
+            entry: req.caller.entry,
+            scopeKind: def.scopeKind,
+            ...(targetId ? { targetId } : {}),
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode,
+            approvalId: boundTicket.id,
+            idempotencyKey,
+            ...(paramsSummary ? { paramsSummary } : {}),
+          });
+          throw new OperationError(
+            409,
+            reasonCode,
+            isExplicitTicketMismatch
+              ? 'approval_params_mismatch: 操作参数已变更，原批准已失效，请重新申请审批'
+              : 'idempotency_conflict: 相同 idempotencyKey 已绑定不同参数的审批申请',
+            audit.id,
+          );
+        }
+      }
+
       if (!approvalId) {
-        // Check if an identical pending ticket already exists for this caller + fingerprint
-        const existingPending = this.store.findPendingApprovalByFingerprint(
-          req.caller.principalId,
-          def.id,
-          fingerprint,
-        );
+        if (boundTicket) {
+          if (boundTicket.status === 'pending' || boundTicket.status === 'approved') {
+            const audit = this.recordAudit({
+              operationId: def.id,
+              actorKind: req.caller.kind,
+              actorId: req.caller.principalId,
+              entry: req.caller.entry,
+              scopeKind: def.scopeKind,
+              ...(targetId ? { targetId } : {}),
+              decision: 'require_approval',
+              outcome: 'pending_approval',
+              reasonCode:
+                boundTicket.status === 'approved'
+                  ? 'approval_already_approved'
+                  : 'approval_still_pending',
+              approvalId: boundTicket.id,
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+              ...(paramsSummary ? { paramsSummary } : {}),
+            });
+            return {
+              operationId: def.id,
+              decision: 'require_approval',
+              outcome: 'pending_approval',
+              approval: boundTicket,
+              deduplicated: true,
+              auditId: audit.id,
+            };
+          }
+          const reasonCode =
+            boundTicket.status === 'rejected'
+              ? 'approval_rejected'
+              : boundTicket.status === 'failed'
+                ? 'approval_execution_failed'
+                : 'approval_outcome_unknown';
+          const audit = this.recordAudit({
+            operationId: def.id,
+            actorKind: req.caller.kind,
+            actorId: req.caller.principalId,
+            entry: req.caller.entry,
+            scopeKind: def.scopeKind,
+            ...(targetId ? { targetId } : {}),
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode,
+            approvalId: boundTicket.id,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            ...(paramsSummary ? { paramsSummary } : {}),
+          });
+          throw new OperationError(
+            409,
+            reasonCode,
+            `${reasonCode}: 原审批请求状态为 ${boundTicket.status}，不会重复创建新审批`,
+            audit.id,
+          );
+        }
+
+        const existingPending = !scopedIdemKey
+          ? this.store.findPendingApprovalByFingerprint(
+              req.caller.principalId,
+              def.id,
+              fingerprint,
+            )
+          : undefined;
         const ticket =
           existingPending ??
           this.store.createOperationApproval({
@@ -281,6 +397,7 @@ export class QuestOperationEngine {
             ...(targetId ? { targetId } : {}),
             paramsFingerprint: fingerprint,
             ...(paramsSummary ? { paramsSummary } : {}),
+            ...(scopedIdemKey ? { scopedIdempotencyKey: scopedIdemKey } : {}),
           });
         const audit = this.recordAudit({
           operationId: def.id,
@@ -400,7 +517,11 @@ export class QuestOperationEngine {
 
       if (ticket.status !== 'approved') {
         const reasonCode =
-          ticket.status === 'consumed' ? 'approval_already_consumed' : 'approval_rejected';
+          ticket.status === 'consumed'
+            ? 'approval_already_consumed'
+            : ticket.status === 'failed'
+              ? 'approval_execution_failed'
+              : 'approval_rejected';
         const audit = this.recordAudit({
           operationId: def.id,
           actorKind: req.caller.kind,
@@ -435,17 +556,35 @@ export class QuestOperationEngine {
       approvedTicket = claimed;
     }
 
-    // 4. Execute shared business handler
+    // 4. Execute shared business handler (M3: wrap both sync and async throws inside try/catch)
     const handler = this.handlers.get(def.id);
     if (!handler) {
+      if (approvedTicket) {
+        this.store.markOperationApprovalFailed(approvedTicket.id, 'operation_not_wired');
+      }
+      const audit = this.recordAudit({
+        operationId: def.id,
+        actorKind: req.caller.kind,
+        actorId: req.caller.principalId,
+        entry: req.caller.entry,
+        scopeKind: def.scopeKind,
+        ...(targetId ? { targetId } : {}),
+        decision: approvedTicket ? 'allow' : policy.decision,
+        outcome: 'failed',
+        reasonCode: 'operation_not_wired',
+        ...(approvedTicket ? { approvalId: approvedTicket.id } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(paramsSummary ? { paramsSummary } : {}),
+      });
       throw new OperationError(
         501,
         'operation_not_wired',
         `operation_not_wired: 操作 ${def.id} 尚未绑定执行器`,
+        audit.id,
       );
     }
 
-    const execPromise = Promise.resolve(
+    const execPromise = Promise.resolve().then(() =>
       handler({
         caller: req.caller,
         targetId,
@@ -487,7 +626,10 @@ export class QuestOperationEngine {
     } catch (err) {
       const reasonCode =
         err instanceof OperationError ? err.code : 'execution_failed';
-      this.recordAudit({
+      if (approvedTicket) {
+        this.store.markOperationApprovalFailed(approvedTicket.id, reasonCode);
+      }
+      const audit = this.recordAudit({
         operationId: def.id,
         actorKind: req.caller.kind,
         actorId: req.caller.principalId,
@@ -501,6 +643,9 @@ export class QuestOperationEngine {
         ...(idempotencyKey ? { idempotencyKey } : {}),
         ...(paramsSummary ? { paramsSummary } : {}),
       });
+      if (err instanceof OperationError && !err.auditId) {
+        throw new OperationError(err.status, err.code, err.message, audit.id);
+      }
       throw err;
     } finally {
       if (scopedIdemKey) {

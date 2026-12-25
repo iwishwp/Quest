@@ -82,7 +82,8 @@ const CURRENT_SCHEMA_VERSION = 1;
 
 export class QuestStore {
   private readonly db: DatabaseSync;
-  private ephemeralPairingToken = '';
+  private explicitPairingTokenHash: string | null = null;
+  private explicitPairingTokenRaw: string | null = null;
 
   constructor(opts: StoreOptions) {
     if (opts.dbPath !== ':memory:') {
@@ -187,6 +188,7 @@ export class QuestStore {
         target_id TEXT,
         params_fingerprint TEXT NOT NULL,
         params_summary_json TEXT,
+        scoped_idempotency_key TEXT,
         status TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         resolved_at INTEGER,
@@ -225,6 +227,14 @@ export class QuestStore {
     if (!idemCols.some((c) => c.name === 'request_fingerprint')) {
       this.db.exec('ALTER TABLE idempotency ADD COLUMN request_fingerprint TEXT;');
     }
+
+    const aprCols = this.db.prepare('PRAGMA table_info(operation_approvals)').all() as Array<{ name: string }>;
+    if (!aprCols.some((c) => c.name === 'scoped_idempotency_key')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN scoped_idempotency_key TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_operation_approvals_idem ON operation_approvals(scoped_idempotency_key);',
+    );
   }
 
   private getSchemaVersion(): number {
@@ -323,35 +333,19 @@ export class QuestStore {
   }
 
   private ensureDefaults(seedDemo: boolean, explicitPairingToken?: string): void {
-    // Migrate any legacy plaintext pairing_token out of SQLite into a SHA-256 hash only.
-    const legacyTokenRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token'").get() as
-      | { value: string }
-      | undefined;
-    const hashRow = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token_hash'").get() as
-      | { value: string }
-      | undefined;
+    // B2: Permanently revoke/delete any legacy auto-generated pairing_token (previously exposed
+    // openly via GET /api/local-bootstrap) and any legacy pairing_token_hash from SQLite meta.
+    // Long-lived auto-generated DB tokens MUST NOT remain valid human credentials.
+    this.db.prepare("DELETE FROM meta WHERE key IN ('pairing_token', 'pairing_token_hash')").run();
 
-    if (legacyTokenRow) {
-      if (!hashRow) {
-        this.db
-          .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('pairing_token_hash', ?)")
-          .run(hashSecret(legacyTokenRow.value));
-      }
-      this.ephemeralPairingToken = explicitPairingToken ?? legacyTokenRow.value;
-      this.db.prepare("DELETE FROM meta WHERE key = 'pairing_token'").run();
-    } else if (!hashRow) {
-      const freshToken = explicitPairingToken ?? randomBytes(24).toString('hex');
-      this.ephemeralPairingToken = freshToken;
-      this.db
-        .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('pairing_token_hash', ?)")
-        .run(hashSecret(freshToken));
+    // Only an explicitly configured trusted pairingToken (never legacy DB values) is held in memory.
+    const trimmedExplicit = explicitPairingToken?.trim() || null;
+    if (trimmedExplicit) {
+      this.explicitPairingTokenRaw = trimmedExplicit;
+      this.explicitPairingTokenHash = hashSecret(trimmedExplicit);
     } else {
-      this.ephemeralPairingToken = explicitPairingToken ?? randomBytes(24).toString('hex');
-      if (explicitPairingToken) {
-        this.db
-          .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('pairing_token_hash', ?)")
-          .run(hashSecret(explicitPairingToken));
-      }
+      this.explicitPairingTokenRaw = null;
+      this.explicitPairingTokenHash = null;
     }
 
     const seqRow = this.db.prepare("SELECT value FROM meta WHERE key = 'seq'").get() as
@@ -711,19 +705,13 @@ export class QuestStore {
     }
   }
 
-  getPairingToken(): string {
-    return this.ephemeralPairingToken;
+  getExplicitPairingToken(): string | null {
+    return this.explicitPairingTokenRaw;
   }
 
-  verifyPairingToken(presented: string): boolean {
-    if (!presented) return false;
-    if (this.ephemeralPairingToken && verifySecretHash(presented, hashSecret(this.ephemeralPairingToken))) {
-      return true;
-    }
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'pairing_token_hash'").get() as
-      | { value: string }
-      | undefined;
-    return row ? verifySecretHash(presented, row.value) : false;
+  verifyExplicitPairingToken(presented: string): boolean {
+    if (!presented || !this.explicitPairingTokenHash) return false;
+    return verifySecretHash(presented, this.explicitPairingTokenHash);
   }
 
   createHumanSession(label = 'local-web'): { session: StoredHumanSession; token: string } {
@@ -888,6 +876,7 @@ export class QuestStore {
     targetId?: string;
     paramsFingerprint: string;
     paramsSummary?: Record<string, unknown>;
+    scopedIdempotencyKey?: string;
   }): OperationApprovalTicket {
     const ticket: OperationApprovalTicket = {
       id: `opapr-${randomUUID().slice(0, 10)}`,
@@ -905,8 +894,8 @@ export class QuestStore {
     this.db
       .prepare(
         `INSERT INTO operation_approvals
-         (id, operation_id, requester_kind, requester_id, requester_name, scope_kind, target_id, params_fingerprint, params_summary_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, operation_id, requester_kind, requester_id, requester_name, scope_kind, target_id, params_fingerprint, params_summary_json, scoped_idempotency_key, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         ticket.id,
@@ -918,6 +907,7 @@ export class QuestStore {
         ticket.targetId ?? null,
         ticket.paramsFingerprint,
         ticket.paramsSummary ? JSON.stringify(ticket.paramsSummary) : null,
+        input.scopedIdempotencyKey ?? null,
         ticket.status,
         ticket.createdAt,
       );
@@ -964,6 +954,18 @@ export class QuestStore {
     const row = this.db
       .prepare('SELECT * FROM operation_approvals WHERE id = ?')
       .get(approvalId) as Parameters<QuestStore['mapApprovalRow']>[0] | undefined;
+    return row ? this.mapApprovalRow(row) : undefined;
+  }
+
+  getOperationApprovalByIdempotencyKey(scopedIdempotencyKey: string): OperationApprovalTicket | undefined {
+    if (!scopedIdempotencyKey) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM operation_approvals
+         WHERE scoped_idempotency_key = ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(scopedIdempotencyKey) as Parameters<QuestStore['mapApprovalRow']>[0] | undefined;
     return row ? this.mapApprovalRow(row) : undefined;
   }
 
@@ -1018,6 +1020,14 @@ export class QuestStore {
     const res = this.db
       .prepare("UPDATE operation_approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'")
       .run(approvalId);
+    if (!Number(res.changes ?? 0)) return null;
+    return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  markOperationApprovalFailed(approvalId: string, note?: string): OperationApprovalTicket | null {
+    const res = this.db
+      .prepare("UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status = 'consumed'")
+      .run(note ?? null, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
   }

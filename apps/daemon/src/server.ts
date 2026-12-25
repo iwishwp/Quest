@@ -358,7 +358,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const host = opts.host ?? '127.0.0.1';
   const requestedPort = opts.port ?? 4317;
   const store = opts.store;
-  const token = store.getPairingToken();
+  const explicitPairingToken = store.getExplicitPairingToken();
+  const token = explicitPairingToken ?? store.createHumanSession('daemon-local').token;
   const initialBootstrapCode = `qboot_${randomBytes(16).toString('hex')}`;
   let pendingBootstrapCodeHash: string | null = hashSecret(initialBootstrapCode);
   const operationEngine = new QuestOperationEngine(store);
@@ -1258,10 +1259,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         isolationBoundary: 'controlled_tool',
       };
     }
-    if (store.verifyPairingToken(presented)) {
+    if (store.verifyExplicitPairingToken(presented)) {
       return {
         kind: 'human',
-        principalId: 'human:pairing',
+        principalId: 'human:explicit-pairing',
         displayName: '你',
         entry: 'web',
         scope: { kind: 'quest' },
@@ -1622,7 +1623,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           // One-time bootstrap code: consume immediately on first valid exchange.
           pendingBootstrapCodeHash = null;
           verified = true;
-        } else if (store.verifyPairingToken(code)) {
+        } else if (store.verifyExplicitPairingToken(code)) {
           verified = true;
         }
         if (!verified) {
@@ -2251,11 +2252,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const auditedOp: OperationId =
               pathname === '/api/providers/gitlab/config'
                 ? 'provider.gitlab.save_config'
-                : pathname.startsWith('/api/auth/grants')
+                : pathname.startsWith('/api/auth/grants') || pathname.startsWith('/api/auth/sessions')
                   ? 'auth.manage_grants'
-                  : pathname.includes('/approvals/')
+                  : pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
                     ? 'task.resolve_approval'
-                    : 'task.read_context';
+                    : req.method === 'POST' && pathname === '/api/tasks'
+                      ? 'task.create'
+                      : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/status$/.test(pathname)
+                        ? 'task.update_status'
+                        : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/steps$/.test(pathname)
+                          ? 'task.update_steps'
+                          : 'task.read_context';
             operationEngine.auditExternalExecution({
               caller: attemptedAgent,
               operationId: auditedOp,
@@ -2562,9 +2569,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'title and clientMsgId are required' });
           return;
         }
-        const idem = resolveScopedRouteIdempotent<Task>(body.clientMsgId, 'task.create');
-        if (idem.hit) {
-          sendJson(res, 200, idem.response);
+        // Reject cross-route reuse of clientMsgId occupied by another operation (e.g. send_message)
+        if (inFlightIdempotency.has(body.clientMsgId) || store.getIdempotentEntry(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 已被其他任务或操作占用' });
           return;
         }
 
@@ -2576,7 +2583,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           idempotencyKey: clientMsgId,
           secretsToRedact: [token, initialBootstrapCode],
         });
-        store.saveIdempotent(body.clientMsgId, opRes.result!, idem.fingerprint);
         sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
         return;
       }

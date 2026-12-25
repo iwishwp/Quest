@@ -622,6 +622,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   }
   store.reconcileInFlightOnStartup();
   const liveHandles = new Map<string, LiveAgentHandle>();
+  const liveHandleCwds = new Map<string, string>();
+  const startingHandles = new Set<string>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const sockets = new Set<WebSocket>();
   const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -873,6 +875,30 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return resolveTaskBaseCwd(task);
   };
 
+  const hasActiveOrStartingSession = (tId: string): boolean => {
+    if (activeTaskRun.has(tId)) return true;
+    for (const handleKey of startingHandles) {
+      if (handleKey.startsWith(`${tId}:`)) return true;
+    }
+    return store.getTaskSessions(tId).some((s) => s.status === 'working');
+  };
+
+  const evictMismatchedIdleHandles = (tId: string, nextCwd: string): number => {
+    let evicted = 0;
+    const prefix = `${tId}:`;
+    for (const [handleKey, handle] of [...liveHandles.entries()]) {
+      if (!handleKey.startsWith(prefix)) continue;
+      const boundCwd = liveHandleCwds.get(handleKey);
+      if (boundCwd && boundCwd !== nextCwd) {
+        handle.stop();
+        liveHandles.delete(handleKey);
+        liveHandleCwds.delete(handleKey);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  };
+
   const getTaskMemberRoles = (taskId: string): AgentRole[] => {
     const task = store.getTask(taskId);
     const seen = new Set<string>();
@@ -1038,6 +1064,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(session));
     }
 
+    // Materialize legacy task.cwd BEFORE any async runtime.start so concurrent or post-turn
+    // project reassignment preserves the exact directory this handle was started in.
+    if (!task.cwd) {
+      task.cwd = resolveTaskBaseCwd(task);
+      broadcast(store.upsertTask(task));
+    }
+    const desiredCwd = resolveTaskRoot(taskId) ?? resolveTaskBaseCwd(task);
+
     const activeRun = activeTaskRun.get(taskId);
     const startup = activeRun && activeRun.roleId === role.id && role.runtimeKind === 'codex' ? activeRun : undefined;
     if (startup) {
@@ -1047,16 +1081,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(session));
     }
     const existingHandle = liveHandles.get(key);
+    const existingCwd = liveHandleCwds.get(key);
     if (existingHandle && (existingHandle.isAlive?.() ?? true)) {
-      await existingHandle.setModelConfig?.({
-        model: session.model,
-        reasoningEffort: session.reasoningEffort,
-      });
-      return { session, handle: existingHandle };
+      if (existingCwd && existingCwd !== desiredCwd) {
+        existingHandle.stop();
+        liveHandles.delete(key);
+        liveHandleCwds.delete(key);
+      } else {
+        await existingHandle.setModelConfig?.({
+          model: session.model,
+          reasoningEffort: session.reasoningEffort,
+        });
+        return { session, handle: existingHandle };
+      }
     }
     if (existingHandle) {
       existingHandle.stop();
       liveHandles.delete(key);
+      liveHandleCwds.delete(key);
     }
 
     const runtime = runtimes[role.runtimeKind];
@@ -1082,7 +1124,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const channelTools = issueAgentToolContext(taskId, role.id, session.id);
     let handleStarted = false;
     let handle: LiveAgentHandle;
-    const taskForRuntime: Task = task.cwd ? task : { ...task, cwd: resolveTaskBaseCwd(task) };
+    const taskForRuntime: Task = { ...task, cwd: resolveTaskBaseCwd(task) };
+    startingHandles.add(key);
     try {
       handle = await runtime.start(taskForRuntime, role, {
         onExit: () => {
@@ -1206,6 +1249,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         throw new SessionResumeError(safeReason);
       }
       throw err;
+    } finally {
+      startingHandles.delete(key);
     }
 
     if (session.recoveryError) {
@@ -1242,6 +1287,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     };
 
     liveHandles.set(key, wrappedHandle);
+    liveHandleCwds.set(key, desiredCwd);
     return { session, handle: wrappedHandle };
   };
 
@@ -1392,6 +1438,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             if (isCodex || err instanceof SessionResumeError) {
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
+              liveHandleCwds.delete(key);
               const failed = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
               if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
                 failed.activeTurnId = undefined;
@@ -3328,6 +3375,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const key = `${taskId}:${role.id}`;
         liveHandles.get(key)?.stop();
         liveHandles.delete(key);
+        liveHandleCwds.delete(key);
         revokeAgentToolToken(taskId, role.id);
 
         session.externalSessionId = undefined;
@@ -3432,6 +3480,13 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 404, { error: 'task_not_found' });
           return;
         }
+        if (hasActiveOrStartingSession(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
+          });
+          return;
+        }
         const body = await readJsonBody<CreateWorktreeInput>(req);
         const repoPath = body.repoPath?.trim() || resolveTaskBaseCwd(task);
         const gitInfo = await detectGitRepository(repoPath);
@@ -3452,6 +3507,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         });
         task.worktree = worktree;
         broadcast(store.upsertTask(task));
+        const evictedCount = evictMismatchedIdleHandles(taskId, worktree.path);
 
         const noteMsg: ChannelMessage = {
           id: `msg-${randomUUID().slice(0, 8)}`,
@@ -3460,7 +3516,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           authorId: 'system',
           authorName: 'Quest Daemon',
           kind: 'process',
-          content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+          content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}${evictedCount > 0 ? '；已重置旧目录空闲会话句柄，下一轮将在 Worktree 目录运行' : ''}`,
           processSummary: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
           createdAt: Date.now(),
         };
@@ -3477,8 +3533,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 404, { error: 'worktree_not_found' });
           return;
         }
+        if (hasActiveOrStartingSession(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再归档 Worktree，避免目录切换导致写入错位。',
+          });
+          return;
+        }
         task.worktree = await archiveTaskWorktree(task.worktree);
         broadcast(store.upsertTask(task));
+        evictMismatchedIdleHandles(taskId, resolveTaskBaseCwd(task));
         sendJson(res, 200, task);
         return;
       }
@@ -4593,6 +4657,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       wsSessionMap.clear();
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
+      liveHandleCwds.clear();
       for (const ws of sockets) ws.close();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -1060,3 +1060,211 @@ test('M3.5.3 review M1: consistent task working directory across file view, work
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.3 review M1 live-handle: idle & starting legacy handles lock cwd, worktree create/archive evicts stale idle handles and blocks during active runs', async () => {
+  const root = makeTempDir('quest-m353-m1-live-');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const alphaDir = path.join(root, 'alpha-repo');
+  fs.mkdirSync(alphaDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Quest Test',
+    GIT_AUTHOR_EMAIL: 'test@example.test',
+    GIT_COMMITTER_NAME: 'Quest Test',
+    GIT_COMMITTER_EMAIL: 'test@example.test',
+  };
+  execFileSync('git', ['init', '-b', 'main'], { cwd: alphaDir, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(alphaDir, 'alpha.txt'), 'alpha-content\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: alphaDir, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init alpha'], { cwd: alphaDir, env: gitEnv, stdio: 'pipe' });
+
+  let startDelayMs = 0;
+  let turnDelayMs = 0;
+  let nextHandleId = 1;
+  const turnExecutions: Array<{ taskId: string; handleId: number; boundCwd?: string; prompt: string }> = [];
+  const stoppedHandleIds: number[] = [];
+
+  const mockCodexRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+      const boundCwd =
+        task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
+      if (startDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, startDelayMs));
+      }
+      const handleId = nextHandleId++;
+      let alive = true;
+      return {
+        isAlive: () => alive,
+        async sendTurn(prompt: string) {
+          callbacks.onStatus('working', 'running', `turn-${handleId}`);
+          if (turnDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, turnDelayMs));
+          }
+          turnExecutions.push({ taskId: task.id, handleId, boundCwd, prompt });
+          callbacks.onDelta(`ran-in:${boundCwd}`);
+          callbacks.onStatus('idle', undefined, undefined);
+          return `ran-in:${boundCwd}`;
+        },
+        stop() {
+          alive = false;
+          stoppedHandleIds.push(handleId);
+        },
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    runtimes: { codex: mockCodexRuntime },
+  });
+  const baseUrl = `http://127.0.0.1:${daemon.port}`;
+  const human = new QuestClient({ baseUrl, token: daemon.token });
+
+  try {
+    const alpha = await human.bindProject({ rootPath: alphaDir, name: 'Alpha' });
+
+    // 1. Legacy no-cwd task: Turn 1 starts & stays idle -> assign to Alpha -> Turn 2 stays consistent
+    const idleLegacy = await human.createTask({
+      title: '历史无 cwd（空闲句柄）',
+      description: '验证已有活句柄不被静默切目录',
+      roleId: 'role-codex',
+    });
+    const rawIdle = store.getTask(idleLegacy.id)!;
+    delete rawIdle.cwd;
+    store.upsertTask(rawIdle);
+
+    await human.sendMessage(idleLegacy.id, {
+      content: '@Codex 第一轮',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const idleAfterAssign = await human.assignTaskProject(idleLegacy.id, { projectId: alpha.id });
+    assert.equal(idleAfterAssign.projectId, alpha.id);
+    assert.equal(
+      idleAfterAssign.cwd,
+      process.cwd(),
+      'already-started legacy task must keep its actual started cwd instead of switching to Alpha',
+    );
+
+    await human.sendMessage(idleLegacy.id, {
+      content: '@Codex 第二轮',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const idleTurns = turnExecutions.filter((t) => t.taskId === idleLegacy.id);
+    assert.equal(idleTurns.length, 2);
+    assert.equal(idleTurns[0].handleId, idleTurns[1].handleId, 'idle handle should be reused with context intact');
+    assert.equal(idleTurns[0].boundCwd, process.cwd());
+    assert.equal(idleTurns[1].boundCwd, process.cwd());
+    assert.equal((await human.getFileTree(idleLegacy.id)).root, process.cwd());
+
+    // 2. Legacy no-cwd task: Turn 1 is IN-FLIGHT starting -> assign to Alpha mid-start -> Turn 2 consistent
+    const startingLegacy = await human.createTask({
+      title: '历史无 cwd（启动中句柄）',
+      description: '验证启动中句柄不被静默切目录',
+      roleId: 'role-codex',
+    });
+    const rawStarting = store.getTask(startingLegacy.id)!;
+    delete rawStarting.cwd;
+    store.upsertTask(rawStarting);
+
+    startDelayMs = 250;
+    const sendStartP = human.sendMessage(startingLegacy.id, {
+      content: '@Codex 启动中第一轮',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const startingAfterAssign = await human.assignTaskProject(startingLegacy.id, {
+      projectId: alpha.id,
+    });
+    assert.equal(startingAfterAssign.projectId, alpha.id);
+    assert.equal(
+      startingAfterAssign.cwd,
+      process.cwd(),
+      'in-flight starting legacy task must preserve its locked cwd',
+    );
+    await sendStartP;
+    await new Promise((r) => setTimeout(r, 320));
+
+    startDelayMs = 0;
+    await human.sendMessage(startingLegacy.id, {
+      content: '@Codex 启动中第二轮',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const startingTurns = turnExecutions.filter((t) => t.taskId === startingLegacy.id);
+    assert.equal(startingTurns.length, 2);
+    assert.equal(startingTurns[0].handleId, startingTurns[1].handleId);
+    assert.equal(startingTurns[0].boundCwd, process.cwd());
+    assert.equal(startingTurns[1].boundCwd, process.cwd());
+
+    // 3. Chat first in Alpha -> create Worktree (evicts idle handle) -> Turn 2 in Worktree -> archive Worktree -> Turn 3 in Alpha
+    const wtTask = await human.createTask({
+      projectId: alpha.id,
+      title: '先对话再建/归档 Worktree',
+      description: '验证 Worktree 切换不静默复用旧目录句柄',
+      roleId: 'role-codex',
+    });
+
+    await human.sendMessage(wtTask.id, {
+      content: '@Codex 对话 1（主目录）',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Create Worktree while idle -> succeeds & evicts old handle
+    const wtCreated = await human.createWorktree(wtTask.id);
+    assert.ok(wtCreated.worktree);
+    const turn1HandleId = turnExecutions.find((t) => t.taskId === wtTask.id)!.handleId;
+    assert.ok(stoppedHandleIds.includes(turn1HandleId), 'stale idle handle must be stopped on worktree creation');
+
+    await human.sendMessage(wtTask.id, {
+      content: '@Codex 对话 2（Worktree）',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Archive Worktree while idle -> succeeds & evicts worktree handle
+    await human.archiveWorktree(wtTask.id);
+
+    await human.sendMessage(wtTask.id, {
+      content: '@Codex 对话 3（回到主目录）',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const wtTurns = turnExecutions.filter((t) => t.taskId === wtTask.id);
+    assert.equal(wtTurns.length, 3);
+    assert.equal(wtTurns[0].boundCwd, path.resolve(alphaDir));
+    assert.equal(wtTurns[1].boundCwd, wtCreated.worktree.path);
+    assert.equal(wtTurns[2].boundCwd, path.resolve(alphaDir));
+    assert.notEqual(wtTurns[0].handleId, wtTurns[1].handleId);
+    assert.notEqual(wtTurns[1].handleId, wtTurns[2].handleId);
+
+    // 4. Attempting to create Worktree while a turn is actively running must be rejected with 409
+    turnDelayMs = 250;
+    const activeSendP = human.sendMessage(wtTask.id, {
+      content: '@Codex 正在执行中',
+      targetRoleIds: ['role-codex'],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    await assert.rejects(
+      () => human.createWorktree(wtTask.id),
+      /worktree_change_blocked_by_active_run/,
+    );
+    await activeSendP;
+    await new Promise((r) => setTimeout(r, 300));
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

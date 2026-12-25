@@ -6,7 +6,10 @@ import type {
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
+  AssignTaskProjectInput,
+  BindProjectInput,
   ChannelMessage,
+  CloneProjectInput,
   CreateAgentGrantInput,
   CreateAgentGrantResponse,
   CreateAgentGroupInput,
@@ -27,8 +30,10 @@ import type {
   OperationAuditRecord,
   OperationDefinition,
   PostReviewCommentInput,
+  Project,
   QuestEvent,
   ReconcileDeliveryInput,
+  RenameProjectInput,
   ReopenSessionInput,
   ResolveApprovalInput,
   ResolveOperationApprovalInput,
@@ -222,6 +227,50 @@ export class QuestClient {
 
   async deleteAgentGroup(groupId: string): Promise<{ deleted: boolean }> {
     return this.request<{ deleted: boolean }>('DELETE', `/api/agent-groups/${encodeURIComponent(groupId)}`);
+  }
+
+  async listProjects(): Promise<Project[]> {
+    return this.request<Project[]>('GET', '/api/projects');
+  }
+
+  async getProject(projectId: string): Promise<Project> {
+    return this.request<Project>('GET', `/api/projects/${encodeURIComponent(projectId)}`);
+  }
+
+  async bindProject(
+    input: Omit<BindProjectInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<Project> {
+    const payload: BindProjectInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<Project>('POST', '/api/projects', payload);
+  }
+
+  async cloneProject(
+    input: Omit<CloneProjectInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<Project> {
+    const payload: CloneProjectInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<Project>('POST', '/api/projects/clone', payload);
+  }
+
+  async renameProject(projectId: string, input: RenameProjectInput): Promise<Project> {
+    return this.request<Project>('PATCH', `/api/projects/${encodeURIComponent(projectId)}`, input);
+  }
+
+  async removeProject(projectId: string, clientMsgId?: string): Promise<{ removed: boolean; projectId: string; detachedTaskIds: string[] }> {
+    const key = clientMsgId ?? makeClientMsgId();
+    return this.request<{ removed: boolean; projectId: string; detachedTaskIds: string[] }>(
+      'DELETE',
+      `/api/projects/${encodeURIComponent(projectId)}?clientMsgId=${encodeURIComponent(key)}`,
+    );
+  }
+
+  async assignTaskProject(taskId: string, input: AssignTaskProjectInput): Promise<Task> {
+    return this.request<Task>('PATCH', `/api/tasks/${encodeURIComponent(taskId)}/project`, input);
   }
 
   async createTask(input: Omit<CreateTaskInput, 'clientMsgId'> & { clientMsgId?: string }): Promise<Task> {

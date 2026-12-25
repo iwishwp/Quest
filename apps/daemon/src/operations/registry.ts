@@ -14,6 +14,79 @@ export const DEFAULT_AGENT_SESSION_OPERATIONS: readonly OperationId[] = [
 ];
 
 export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
+  'project.list': {
+    id: 'project.list',
+    description: '列出 Quest 中已绑定的所有项目',
+    scopeKind: 'quest',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/projects | GET /api/snapshot | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'project.read': {
+    id: 'project.read',
+    description: '读取单个项目的名称、目录与 Git 状态',
+    scopeKind: 'project',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/projects/:projectId | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'project.bind': {
+    id: 'project.bind',
+    description: '绑定已有本地目录为项目（Agent 调用须经人类批准后方可执行）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'require_approval',
+    entries: {
+      human: 'POST /api/projects | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute (require_approval)',
+    },
+  },
+  'project.clone': {
+    id: 'project.clone',
+    description: '通过本机 Git 认证克隆仓库并绑定为项目（Agent 调用须经人类批准后方可执行）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'require_approval',
+    entries: {
+      human: 'POST /api/projects/clone | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute (require_approval)',
+    },
+    sensitiveFields: ['password', 'token', 'secret', 'credential', 'auth'],
+  },
+  'project.rename': {
+    id: 'project.rename',
+    description: '重命名项目（不移动本地目录）',
+    scopeKind: 'project',
+    mutatesState: true,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'PATCH /api/projects/:projectId | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'project.remove': {
+    id: 'project.remove',
+    description: '移除项目关联（保留本地文件与任务历史；Agent 调用须经人类批准）',
+    scopeKind: 'project',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'require_approval',
+    entries: {
+      human: 'DELETE /api/projects/:projectId | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute (require_approval)',
+    },
+  },
   'task.read_context': {
     id: 'task.read_context',
     description: '读取单个 Task 的目标、成员、步骤、协作状态与产物摘要',
@@ -83,6 +156,18 @@ export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
     agentPolicy: 'allow_if_granted',
     entries: {
       human: 'PATCH /api/tasks/:taskId/steps | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'task.assign_project': {
+    id: 'task.assign_project',
+    description: '设置或解除单个 Task 的所属项目',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'PATCH /api/tasks/:taskId/project | POST /api/operations/execute',
       agent: 'POST /api/operations/execute',
     },
   },
@@ -246,6 +331,7 @@ function scrubSecretStrings(input: string, secrets: string[]): string {
       out = out.split(secret).join('[REDACTED]');
     }
   }
+  out = out.replace(/(https?:\/\/|ssh:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@');
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
   out = out.replace(/\b(?:glpat|ghp|gho|ghs|sk)-[A-Za-z0-9_-]{6,}\b/gi, '[REDACTED]');
   return out;
@@ -333,8 +419,10 @@ export function evaluateOperationPolicy(opts: {
   caller: CallerIdentity;
   definition: OperationDefinition;
   targetId?: string;
+  targetProjectId?: string;
+  requestedProjectId?: string;
 }): PolicyEvaluationResult {
-  const { caller, definition, targetId } = opts;
+  const { caller, definition, targetId, targetProjectId, requestedProjectId } = opts;
 
   // 1. Human-only & management boundary checks (never overridable by grants or client flags)
   if (definition.humanOnly && caller.kind !== 'human') {
@@ -350,6 +438,16 @@ export function evaluateOperationPolicy(opts: {
     if (caller.scope.kind !== 'quest') {
       return { decision: 'deny', reasonCode: 'scope_denied_quest_required' };
     }
+  } else if (definition.scopeKind === 'project') {
+    if (!targetId?.trim()) {
+      return { decision: 'deny', reasonCode: 'target_project_required' };
+    }
+    if (caller.scope.kind === 'project' && caller.scope.projectId !== targetId) {
+      return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
+    }
+    if (caller.scope.kind === 'task') {
+      return { decision: 'deny', reasonCode: 'scope_denied_project_required' };
+    }
   } else if (definition.scopeKind === 'task') {
     if (!targetId?.trim()) {
       return { decision: 'deny', reasonCode: 'target_task_required' };
@@ -358,10 +456,21 @@ export function evaluateOperationPolicy(opts: {
       return { decision: 'deny', reasonCode: 'cross_task_scope_denied' };
     }
     if (caller.scope.kind === 'project') {
-      return { decision: 'deny', reasonCode: 'project_scope_not_supported' };
+      if (!targetProjectId || caller.scope.projectId !== targetProjectId) {
+        return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
+      }
     }
-  } else if (definition.scopeKind === 'project') {
-    return { decision: 'deny', reasonCode: 'project_scope_not_supported' };
+    // B2: For task.assign_project, enforce least-privilege authorization on the destination projectId
+    // BEFORE the handler runs so scoped agents cannot reassign tasks to unauthorized projects
+    // or probe the existence of other projects.
+    if (definition.id === 'task.assign_project' && caller.kind !== 'human' && requestedProjectId) {
+      if (caller.scope.kind === 'task') {
+        return { decision: 'deny', reasonCode: 'scope_denied_project_required' };
+      }
+      if (caller.scope.kind === 'project' && caller.scope.projectId !== requestedProjectId) {
+        return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
+      }
+    }
   }
 
   // 3. Trusted human caller

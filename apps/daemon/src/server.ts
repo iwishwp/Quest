@@ -12,6 +12,8 @@ import type {
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
+  AssignTaskProjectInput,
+  BindProjectInput,
   CallerEntry,
   CallerIdentity,
   ChannelDeliveryMode,
@@ -24,6 +26,7 @@ import type {
   ChannelToolSendMessageInput,
   ChannelToolSendMessageResponse,
   ChannelToolStepOwnerInfo,
+  CloneProjectInput,
   CreateAgentGrantInput,
   CreateAgentGroupInput,
   CreateDraftMrInput,
@@ -35,8 +38,10 @@ import type {
   OperationApprovalStatus,
   OperationId,
   PostReviewCommentInput,
+  Project,
   QuestEvent,
   ReconcileDeliveryInput,
+  RenameProjectInput,
   ReopenSessionInput,
   ResolveApprovalInput,
   ResolveOperationApprovalInput,
@@ -45,6 +50,7 @@ import type {
   SpawnTaskInput,
   StartConsensusInput,
   Task,
+  TaskLink,
   TaskParticipant,
   TaskStatus,
   TaskStep,
@@ -69,6 +75,15 @@ import {
   verifySecretHash,
   hashSecret,
 } from './operations/registry.js';
+import {
+  canonicalPathKey,
+  cloneGitRepository,
+  detectGitRepository,
+  inspectBindDirectory,
+  normalizeProjectName,
+  normalizeProjectPath,
+  type GitCommandRunner,
+} from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
@@ -86,6 +101,7 @@ import {
   getWorkspaceDiff,
   listWorkspaceFiles,
   readWorkspaceFile,
+  WorktreeError,
 } from './worktree.js';
 
 export interface DaemonServerOptions {
@@ -96,6 +112,9 @@ export interface DaemonServerOptions {
   credentialsPath?: string;
   runtimes?: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>>;
   probeAvailability?: (role: AgentRole) => Promise<AgentAvailability>;
+  gitCloneRunner?: GitCommandRunner;
+  createWorktree?: typeof createTaskWorktree;
+  archiveWorktree?: typeof archiveTaskWorktree;
 }
 
 export interface RunningDaemon {
@@ -552,6 +571,33 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   >();
   const drainingTasks = new Set<string>();
   const inFlightIdempotency = new Map<string, { fingerprint: string; promise: Promise<ChannelMessage> }>();
+  const inFlightSpawnIdempotency = new Map<
+    string,
+    { fingerprint: string; promise: Promise<{ status: number; body: unknown }> }
+  >();
+
+  const isWorktreeIsolationBlocked = (task: Task): boolean =>
+    Boolean(task.worktreeRequired && (!task.worktree || task.worktree.archived));
+
+  const formatSafeWorktreeError = (
+    err: unknown,
+    mode: 'create' | 'archive',
+  ): { code: string; message: string } => {
+    if (err instanceof WorktreeError) {
+      return { code: err.code, message: err.message };
+    }
+    if (mode === 'archive') {
+      return {
+        code: 'worktree_archive_failed',
+        message: 'worktree_archive_failed: 归档清理 Worktree 失败，请检查目录占用或 Git 状态后重试。',
+      };
+    }
+    return {
+      code: 'worktree_create_failed',
+      message:
+        'worktree_create_failed: 创建独立 Worktree 失败，未静默降级至原目录，请排查仓库状态或初始化脚本后重试。',
+    };
+  };
   const inFlightAgentToolIdempotency = new Map<
     string,
     { fingerprint: string; promise: Promise<ChannelToolSendMessageResponse> }
@@ -574,9 +620,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     clientMsgId: string,
     op: string,
     scopeId?: string,
+    semantic?: Record<string, unknown>,
+    opts?: { allowInFlightSpawn?: boolean },
   ): { hit: true; response: T; fingerprint: string } | { hit: false; fingerprint: string } => {
-    const fingerprint = computeIdempotencyFingerprint({ op, scopeId: scopeId ?? null });
-    if (inFlightIdempotency.has(clientMsgId)) {
+    const fingerprint = computeIdempotencyFingerprint(
+      semantic !== undefined
+        ? { op, scopeId: scopeId ?? null, semantic }
+        : { op, scopeId: scopeId ?? null },
+    );
+    if (
+      inFlightIdempotency.has(clientMsgId) ||
+      (!opts?.allowInFlightSpawn && inFlightSpawnIdempotency.has(clientMsgId))
+    ) {
       throw new HttpError(409, 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用');
     }
     const entry = store.getIdempotentEntry<T>(clientMsgId);
@@ -609,6 +664,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   }
   store.reconcileInFlightOnStartup();
   const liveHandles = new Map<string, LiveAgentHandle>();
+  const liveHandleCwds = new Map<string, string>();
+  const startingHandles = new Set<string>();
+  const pendingWorktreeOps = new Set<string>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
   const sockets = new Set<WebSocket>();
   const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -842,13 +900,47 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   };
 
+  const resolveTaskBaseCwd = (task: Task): string => {
+    if (task.cwd) return task.cwd;
+    if (task.projectId) {
+      const proj = store.getProject(task.projectId);
+      if (proj) return proj.rootPath;
+    }
+    return process.cwd();
+  };
+
   const resolveTaskRoot = (taskId: string): string | null => {
     const task = store.getTask(taskId);
     if (!task) return null;
     if (task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')) {
       return task.worktree.path;
     }
-    return task.cwd ?? process.cwd();
+    return resolveTaskBaseCwd(task);
+  };
+
+  const hasActiveOrStartingSession = (tId: string): boolean => {
+    if (activeTaskRun.has(tId)) return true;
+    for (const handleKey of startingHandles) {
+      if (handleKey.startsWith(`${tId}:`)) return true;
+    }
+    return store.getTaskSessions(tId).some((s) => s.status === 'working');
+  };
+
+  const evictMismatchedIdleHandles = (tId: string, nextCwd: string): number => {
+    if (hasActiveOrStartingSession(tId)) return 0;
+    let evicted = 0;
+    const prefix = `${tId}:`;
+    for (const [handleKey, handle] of [...liveHandles.entries()]) {
+      if (!handleKey.startsWith(prefix)) continue;
+      const boundCwd = liveHandleCwds.get(handleKey);
+      if (boundCwd && boundCwd !== nextCwd) {
+        handle.stop();
+        liveHandles.delete(handleKey);
+        liveHandleCwds.delete(handleKey);
+        evicted += 1;
+      }
+    }
+    return evicted;
   };
 
   const getTaskMemberRoles = (taskId: string): AgentRole[] => {
@@ -1016,6 +1108,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(session));
     }
 
+    if (isWorktreeIsolationBlocked(task)) {
+      throw new Error(
+        'worktree_required_not_ready: 该任务要求独立 Worktree 隔离，当前 Worktree 尚未就绪，禁止在原目录执行；请先重试创建 Worktree。',
+      );
+    }
+    // Materialize legacy task.cwd BEFORE any async runtime.start so concurrent or post-turn
+    // project reassignment preserves the exact directory this handle was started in.
+    if (!task.cwd) {
+      task.cwd = resolveTaskBaseCwd(task);
+      broadcast(store.upsertTask(task));
+    }
+    const desiredCwd = resolveTaskRoot(taskId) ?? resolveTaskBaseCwd(task);
+
     const activeRun = activeTaskRun.get(taskId);
     const startup = activeRun && activeRun.roleId === role.id && role.runtimeKind === 'codex' ? activeRun : undefined;
     if (startup) {
@@ -1025,16 +1130,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       broadcast(store.upsertSession(session));
     }
     const existingHandle = liveHandles.get(key);
+    const existingCwd = liveHandleCwds.get(key);
     if (existingHandle && (existingHandle.isAlive?.() ?? true)) {
-      await existingHandle.setModelConfig?.({
-        model: session.model,
-        reasoningEffort: session.reasoningEffort,
-      });
-      return { session, handle: existingHandle };
+      if (existingCwd && existingCwd !== desiredCwd) {
+        existingHandle.stop();
+        liveHandles.delete(key);
+        liveHandleCwds.delete(key);
+      } else {
+        await existingHandle.setModelConfig?.({
+          model: session.model,
+          reasoningEffort: session.reasoningEffort,
+        });
+        return { session, handle: existingHandle };
+      }
     }
     if (existingHandle) {
       existingHandle.stop();
       liveHandles.delete(key);
+      liveHandleCwds.delete(key);
     }
 
     const runtime = runtimes[role.runtimeKind];
@@ -1060,8 +1173,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const channelTools = issueAgentToolContext(taskId, role.id, session.id);
     let handleStarted = false;
     let handle: LiveAgentHandle;
+    const taskForRuntime: Task = { ...task, cwd: resolveTaskBaseCwd(task) };
+    startingHandles.add(key);
     try {
-      handle = await runtime.start(task, role, {
+      handle = await runtime.start(taskForRuntime, role, {
         onExit: () => {
           revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
         },
@@ -1183,6 +1298,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         throw new SessionResumeError(safeReason);
       }
       throw err;
+    } finally {
+      startingHandles.delete(key);
     }
 
     if (session.recoveryError) {
@@ -1219,21 +1336,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     };
 
     liveHandles.set(key, wrappedHandle);
+    liveHandleCwds.set(key, desiredCwd);
     return { session, handle: wrappedHandle };
   };
 
   const drainTaskQueue = (taskId: string): void => {
-    if (drainingTasks.has(taskId) || activeTaskRun.has(taskId)) return;
+    if (drainingTasks.has(taskId) || activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) return;
     drainingTasks.add(taskId);
 
     void (async () => {
       try {
         while (true) {
-          if (activeTaskRun.has(taskId)) break;
+          if (activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) break;
           const delivery = store.getNextQueuedDelivery(taskId);
           if (!delivery) break;
 
           const task = store.getTask(taskId);
+          if (task && isWorktreeIsolationBlocked(task)) break;
           const sourceMsg = store.getMessage(delivery.messageId);
           const targetRole = store.getRole(delivery.roleId);
           if (!task || !sourceMsg || !targetRole) {
@@ -1369,6 +1488,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             if (isCodex || err instanceof SessionResumeError) {
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
+              liveHandleCwds.delete(key);
               const failed = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
               if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
                 failed.activeTurnId = undefined;
@@ -1505,6 +1625,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           grantId: opGrant.id,
           scope: {
             kind: opGrant.scopeKind,
+            ...(opGrant.projectId ? { projectId: opGrant.projectId } : {}),
             ...(opGrant.taskId ? { taskId: opGrant.taskId } : {}),
           },
           allowedOperations: [...opGrant.allowedOperations],
@@ -1674,15 +1795,28 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     if (!input.title?.trim()) {
       throw new OperationError(400, 'invalid_arguments', 'title is required');
     }
+    let resolvedProjectId: string | undefined;
+    let resolvedCwd = input.cwd?.trim() || undefined;
+    if (typeof input.projectId === 'string' && input.projectId.trim()) {
+      const proj = store.getProject(input.projectId.trim());
+      if (!proj) {
+        throw new OperationError(404, 'project_not_found', 'project_not_found: 指定的项目不存在');
+      }
+      resolvedProjectId = proj.id;
+      if (!resolvedCwd) {
+        resolvedCwd = proj.rootPath;
+      }
+    }
     const { resolvedMembers, participants } = resolveTaskMembersAndParticipants(
       input,
       pickDefaultFallbackRoleId(),
     );
     const { task, event } = store.createTask({
+      ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
       tags: input.tags ?? [],
       title: input.title.trim(),
       description: input.description?.trim() ?? '',
-      cwd: input.cwd,
+      cwd: resolvedCwd,
       participants,
     });
     broadcast(event);
@@ -1706,6 +1840,126 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   };
 
   // Register unified operation handlers shared by Human GUI/Client and Agent entries
+  operationEngine.registerHandler('project.list', () => {
+    return store.getProjects();
+  });
+
+  operationEngine.registerHandler('project.read', ({ targetId }) => {
+    const project = targetId ? store.getProject(targetId) : undefined;
+    if (!project) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    return project;
+  });
+
+  operationEngine.registerHandler('project.bind', async ({ params }) => {
+    const rawPath = typeof params.rootPath === 'string' ? params.rootPath : '';
+    const normalizedPath = normalizeProjectPath(rawPath);
+    const name = normalizeProjectName(
+      typeof params.name === 'string' ? params.name : undefined,
+      normalizedPath,
+    );
+    const inspected = await inspectBindDirectory(normalizedPath);
+    const duplicate = store
+      .getProjects()
+      .find((p) => canonicalPathKey(p.rootPath) === inspected.canonicalKey);
+    if (duplicate) {
+      throw new OperationError(
+        409,
+        'project_path_already_bound',
+        `该目录已绑定为项目「${duplicate.name}」，请直接使用现有项目或选择其他目录。`,
+      );
+    }
+    const { project, event } = store.createProject({
+      name,
+      rootPath: inspected.rootPath,
+      isGitRepo: inspected.isGitRepo,
+      ...(inspected.remoteUrl ? { remoteUrl: inspected.remoteUrl } : {}),
+    });
+    broadcast(event);
+    return project;
+  });
+
+  operationEngine.registerHandler('project.clone', async ({ params }) => {
+    const rawUrl = typeof params.remoteUrl === 'string' ? params.remoteUrl : '';
+    const rawTarget = typeof params.targetPath === 'string' ? params.targetPath : '';
+    const normalizedTarget = normalizeProjectPath(rawTarget);
+    // Validate project name BEFORE any Git or filesystem side effects
+    const name = normalizeProjectName(
+      typeof params.name === 'string' ? params.name : undefined,
+      normalizedTarget,
+    );
+    const targetCanonical = canonicalPathKey(normalizedTarget);
+    const duplicate = store
+      .getProjects()
+      .find((p) => canonicalPathKey(p.rootPath) === targetCanonical);
+    if (duplicate) {
+      throw new OperationError(
+        409,
+        'project_path_already_bound',
+        `目标目录已绑定为项目「${duplicate.name}」，未修改原文件，请更换保存位置。`,
+      );
+    }
+    const cloned = await cloneGitRepository({
+      remoteUrl: rawUrl,
+      targetPath: normalizedTarget,
+      gitRunner: opts.gitCloneRunner,
+    });
+    const { project, event } = store.createProject({
+      name,
+      rootPath: cloned.rootPath,
+      isGitRepo: cloned.isGitRepo,
+      ...(cloned.remoteUrl ? { remoteUrl: cloned.remoteUrl } : {}),
+    });
+    broadcast(event);
+    return project;
+  });
+
+  operationEngine.registerHandler('project.rename', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
+    const name = normalizeProjectName(typeof params.name === 'string' ? params.name : undefined);
+    const updated = store.renameProject(targetId, name);
+    if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    broadcast(updated.event);
+    return updated.project;
+  });
+
+  operationEngine.registerHandler('project.remove', ({ targetId }) => {
+    if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
+    const removed = store.removeProject(targetId);
+    if (!removed) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    for (const ev of removed.events) {
+      broadcast(ev);
+    }
+    return {
+      removed: removed.removed,
+      projectId: removed.projectId,
+      detachedTaskIds: removed.detachedTaskIds,
+    };
+  });
+
+  operationEngine.registerHandler('task.assign_project', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+    const task = store.getTask(targetId);
+    if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    let nextProjectId: string | null = null;
+    let projectRootPath: string | undefined;
+    if (params.projectId !== null && params.projectId !== undefined && params.projectId !== '') {
+      if (typeof params.projectId !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'projectId must be a string or null');
+      }
+      const trimmed = params.projectId.trim();
+      const proj = store.getProject(trimmed);
+      if (!proj) {
+        throw new OperationError(404, 'project_not_found', 'project_not_found: 指定的项目不存在');
+      }
+      nextProjectId = proj.id;
+      projectRootPath = proj.rootPath;
+    }
+    const updated = store.assignTaskProject(targetId, nextProjectId, projectRootPath);
+    if (!updated) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    broadcast(updated.event);
+    return updated.task;
+  });
+
   operationEngine.registerHandler('task.read_context', ({ caller, targetId }) => {
     const task = targetId ? store.getTask(targetId) : undefined;
     if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
@@ -2539,9 +2793,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'label is required' });
           return;
         }
-        if (body.scopeKind !== 'quest' && body.scopeKind !== 'task') {
-          sendJson(res, 400, { error: 'scopeKind must be quest or task' });
+        if (body.scopeKind !== 'quest' && body.scopeKind !== 'project' && body.scopeKind !== 'task') {
+          sendJson(res, 400, { error: 'scopeKind must be quest, project, or task' });
           return;
+        }
+        if (body.scopeKind === 'project') {
+          const pId = body.projectId?.trim();
+          if (!pId || !store.getProject(pId)) {
+            sendJson(res, 400, { error: 'valid projectId is required for project-scoped grant' });
+            return;
+          }
         }
         if (body.scopeKind === 'task') {
           const tId = body.taskId?.trim();
@@ -2555,7 +2816,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           operationEngine.auditExternalExecution({
             caller: humanCaller!,
             operationId: 'auth.manage_grants',
-            targetId: body.taskId,
+            targetId: body.projectId ?? body.taskId,
             decision: 'deny',
             outcome: 'denied',
             reasonCode: 'operation_not_grantable_to_agent',
@@ -2572,6 +2833,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const created = store.createOperationGrant({
           label,
           scopeKind: body.scopeKind,
+          ...(body.scopeKind === 'project' && body.projectId ? { projectId: body.projectId.trim() } : {}),
           ...(body.scopeKind === 'task' && body.taskId ? { taskId: body.taskId.trim() } : {}),
           allowedOperations: validated.normalized,
           isolationBoundary,
@@ -2589,6 +2851,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             action: 'create',
             label: created.grant.label,
             scopeKind: created.grant.scopeKind,
+            projectId: created.grant.projectId,
             taskId: created.grant.taskId,
             allowedOperations: created.grant.allowedOperations,
             isolationBoundary: created.grant.isolationBoundary,
@@ -2828,6 +3091,112 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
       }
 
+      // M3.5.3 Projects management routes (routed through unified operation engine)
+      if (req.method === 'GET' && pathname === '/api/projects') {
+        const opRes = await operationEngine.execute<Project[]>({
+          caller: humanCaller!,
+          operationId: 'project.list',
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects') {
+        const body = await readJsonBody<BindProjectInput>(req);
+        if (!body.rootPath?.trim() || !body.clientMsgId) {
+          sendJson(res, 400, { error: 'rootPath and clientMsgId are required' });
+          return;
+        }
+        const { clientMsgId, ...bindParams } = body;
+        const opRes = await operationEngine.execute<Project>({
+          caller: humanCaller!,
+          operationId: 'project.bind',
+          params: bindParams as unknown as Record<string, unknown>,
+          idempotencyKey: clientMsgId,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/projects/clone') {
+        const body = await readJsonBody<CloneProjectInput>(req);
+        if (!body.remoteUrl?.trim() || !body.targetPath?.trim() || !body.clientMsgId) {
+          sendJson(res, 400, { error: 'remoteUrl, targetPath and clientMsgId are required' });
+          return;
+        }
+        const { clientMsgId, ...cloneParams } = body;
+        const opRes = await operationEngine.execute<Project>({
+          caller: humanCaller!,
+          operationId: 'project.clone',
+          params: cloneParams as unknown as Record<string, unknown>,
+          idempotencyKey: clientMsgId,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
+        return;
+      }
+
+      const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+      if (projectItemMatch) {
+        const projectId = decodeURIComponent(projectItemMatch[1]);
+        if (req.method === 'GET') {
+          const opRes = await operationEngine.execute<Project>({
+            caller: humanCaller!,
+            operationId: 'project.read',
+            targetId: projectId,
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+          return;
+        }
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody<RenameProjectInput>(req);
+          const opRes = await operationEngine.execute<Project>({
+            caller: humanCaller!,
+            operationId: 'project.rename',
+            targetId: projectId,
+            params: { name: body.name },
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const clientMsgId =
+            url.searchParams.get('clientMsgId')?.trim() || `del-${projectId}-${randomUUID().slice(0, 8)}`;
+          const opRes = await operationEngine.execute<{
+            removed: boolean;
+            projectId: string;
+            detachedTaskIds: string[];
+          }>({
+            caller: humanCaller!,
+            operationId: 'project.remove',
+            targetId: projectId,
+            idempotencyKey: clientMsgId,
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 200, opRes.result);
+          return;
+        }
+      }
+
+      const taskProjectMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/project$/);
+      if (req.method === 'PATCH' && taskProjectMatch) {
+        const taskId = decodeURIComponent(taskProjectMatch[1]);
+        const body = await readJsonBody<AssignTaskProjectInput>(req);
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'task.assign_project',
+          targetId: taskId,
+          params: { projectId: body.projectId ?? null },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/tasks') {
         const body = await readJsonBody<CreateTaskInput>(req);
         if (!body.title?.trim() || !body.clientMsgId) {
@@ -2842,7 +3211,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           op: 'task.create.marker',
           actorId: humanCaller!.principalId,
         });
-        if (inFlightIdempotency.has(body.clientMsgId)) {
+        if (inFlightIdempotency.has(body.clientMsgId) || inFlightSpawnIdempotency.has(body.clientMsgId)) {
           sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
           return;
         }
@@ -2885,9 +3254,57 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'title and clientMsgId are required' });
           return;
         }
-        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'task.spawn', fromTaskId);
-        if (idem.hit) {
+        const spawnSemantic = {
+          title: body.title.trim(),
+          description: body.description?.trim() ?? '',
+          tags: (body.tags ?? ['开发']).map((t) => t.trim()).filter(Boolean),
+          projectIdMode:
+            body.projectId === undefined
+              ? 'inherit'
+              : body.projectId === null
+                ? 'standalone'
+                : 'explicit',
+          projectId:
+            typeof body.projectId === 'string' && body.projectId.trim()
+              ? body.projectId.trim()
+              : null,
+          relation: body.relation ?? 'spawns',
+          createWorktree: Boolean(body.createWorktree),
+          roleId: body.roleId?.trim() || null,
+          model: body.model?.trim() || null,
+          reasoningEffort: body.reasoningEffort?.trim() || null,
+          agentGroupId: body.agentGroupId?.trim() || null,
+          members: body.members ?? null,
+        };
+        const idem = resolveScopedRouteIdempotent<
+          { task: Task; link: TaskLink } | { __questPendingSpawn: true; taskId: string; linkId: string }
+        >(body.clientMsgId, 'task.spawn', fromTaskId, spawnSemantic, {
+          allowInFlightSpawn: true,
+        });
+        const isPendingSpawnRecord = (
+          val: unknown,
+        ): val is { __questPendingSpawn: true; taskId: string; linkId: string } =>
+          Boolean(
+            val &&
+              typeof val === 'object' &&
+              (val as Record<string, unknown>).__questPendingSpawn === true &&
+              typeof (val as Record<string, unknown>).taskId === 'string' &&
+              typeof (val as Record<string, unknown>).linkId === 'string',
+          );
+
+        if (idem.hit && !isPendingSpawnRecord(idem.response)) {
           sendJson(res, 200, idem.response);
+          return;
+        }
+
+        const inflightSpawn = inFlightSpawnIdempotency.get(body.clientMsgId);
+        if (inflightSpawn) {
+          if (inflightSpawn.fingerprint !== idem.fingerprint) {
+            sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被不同参数的派生请求使用' });
+            return;
+          }
+          const settled = await inflightSpawn.promise;
+          sendJson(res, settled.status, settled.body);
           return;
         }
 
@@ -2896,56 +3313,200 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           pickDefaultFallbackRoleId(),
         );
 
-        const { task, event: taskEv } = store.createTask({
-          tags: body.tags ?? ['开发'],
-          title: body.title.trim(),
-          description:
-            body.description?.trim() ||
-            `由上游任务 ${parentTask.code}（${parentTask.title}）派生。\n\n上游说明：${parentTask.description}`,
-          cwd: parentTask.cwd,
-          participants,
-          inheritedArtifacts: parentTask.artifacts,
-        });
-        broadcast(taskEv);
-
-        if (body.createWorktree && task.cwd) {
-          try {
-            const { worktree } = await createTaskWorktree({
-              taskId: task.id,
-              code: task.code,
-              title: task.title,
-              repoPath: task.cwd,
-              worktreesRoot: opts.worktreesRoot,
-            });
-            task.worktree = worktree;
-            broadcast(store.upsertTask(task));
-          } catch {
-            // Non-git directory: continue without worktree
+        let spawnedProjectId: string | undefined;
+        let spawnedCwd = parentTask.cwd;
+        if (body.projectId === null) {
+          spawnedProjectId = undefined;
+        } else if (typeof body.projectId === 'string' && body.projectId.trim()) {
+          const proj = store.getProject(body.projectId.trim());
+          if (!proj) {
+            sendJson(res, 404, { error: 'project_not_found' });
+            return;
+          }
+          spawnedProjectId = proj.id;
+          spawnedCwd = proj.rootPath;
+        } else if (parentTask.projectId) {
+          const parentProj = store.getProject(parentTask.projectId);
+          if (parentProj) {
+            spawnedProjectId = parentProj.id;
+            spawnedCwd = parentProj.rootPath;
           }
         }
 
-        const { link, event: linkEv } = store.createLink(fromTaskId, task.id, body.relation ?? 'spawns');
-        broadcast(linkEv);
+        const runSpawn = async (): Promise<{ status: number; body: unknown }> => {
+          const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+          const pendingRecord =
+            idem.hit && isPendingSpawnRecord(idem.response) ? idem.response : undefined;
 
-        for (const { role, member } of resolvedMembers) {
-          const session: AgentSession = {
-            id: `sess-${randomUUID().slice(0, 8)}`,
-            taskId: task.id,
-            roleId: role.id,
-            roleName: role.name,
-            runtimeKind: role.runtimeKind,
-            ...(member.model ? { model: member.model } : {}),
-            ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
-            ...(member.responsibility ? { responsibility: member.responsibility } : {}),
-            status: 'idle',
-            updatedAt: Date.now(),
-          };
-          broadcast(store.upsertSession(session));
+          let task: Task | undefined;
+          let link: TaskLink | undefined;
+          let isRetryOfExisting = false;
+
+          if (pendingRecord) {
+            const existingTask = store.getTask(pendingRecord.taskId);
+            const existingLink = store.getLinks().find((l) => l.id === pendingRecord.linkId);
+            if (existingTask && existingLink) {
+              task = existingTask;
+              link = existingLink;
+              isRetryOfExisting = true;
+            }
+          }
+
+          if (!task || !link) {
+            if (body.createWorktree) {
+              const repoPath = spawnedCwd || process.cwd();
+              const gitInfo = await detectGitRepository(repoPath);
+              if (!gitInfo.isGitRepo) {
+                return {
+                  status: 400,
+                  body: {
+                    error:
+                      'not_a_git_repository: 当前目录不是 Git 仓库，无法在派生时创建独立 Worktree；请取消勾选独立 Worktree 或改用 Git 项目后重试。',
+                  },
+                };
+              }
+            }
+
+            const createdTask = store.createTask({
+              ...(spawnedProjectId ? { projectId: spawnedProjectId } : {}),
+              ...(body.createWorktree ? { worktreeRequired: true } : {}),
+              tags: body.tags ?? ['开发'],
+              title: body.title.trim(),
+              description:
+                body.description?.trim() ||
+                `由上游任务 ${parentTask.code}（${parentTask.title}）派生。\n\n上游说明：${parentTask.description}`,
+              cwd: spawnedCwd,
+              participants,
+              inheritedArtifacts: parentTask.artifacts,
+            });
+            const createdLink = store.createLink(fromTaskId, createdTask.task.id, body.relation ?? 'spawns');
+            task = createdTask.task;
+            link = createdLink.link;
+
+            // Reserve the exact clientMsgId directly in SQLite (no internal prefix key) BEFORE
+            // any async worktree creation so other routes get 409 and retries/restarts reuse this task.
+            store.saveIdempotent(
+              body.clientMsgId,
+              { __questPendingSpawn: true, taskId: task.id, linkId: link.id },
+              idem.fingerprint,
+            );
+
+            const createdSessions: AgentSession[] = [];
+            const existingRoleIds = new Set(store.getTaskSessions(task.id).map((s) => s.roleId));
+            for (const { role, member } of resolvedMembers) {
+              if (existingRoleIds.has(role.id)) continue;
+              existingRoleIds.add(role.id);
+              createdSessions.push({
+                id: `sess-${randomUUID().slice(0, 8)}`,
+                taskId: task.id,
+                roleId: role.id,
+                roleName: role.name,
+                runtimeKind: role.runtimeKind,
+                ...(member.model ? { model: member.model } : {}),
+                ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
+                ...(member.responsibility ? { responsibility: member.responsibility } : {}),
+                status: 'idle',
+                updatedAt: Date.now(),
+              });
+            }
+
+            if (body.createWorktree) {
+              pendingWorktreeOps.add(task.id);
+            }
+            broadcast(createdTask.event);
+            broadcast(createdLink.event);
+            for (const session of createdSessions) {
+              broadcast(store.upsertSession(session));
+            }
+          } else if (body.createWorktree && (!task.worktree || task.worktree.archived)) {
+            if (pendingWorktreeOps.has(task.id)) {
+              return {
+                status: 409,
+                body: {
+                  error:
+                    'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再重试。',
+                },
+              };
+            }
+            pendingWorktreeOps.add(task.id);
+          }
+
+          let finalTask = task;
+          if (body.createWorktree && (!task.worktree || task.worktree.archived)) {
+            try {
+              const repoPath = resolveTaskBaseCwd(task);
+              const { worktree, setupRan } = await createWorktreeFn({
+                taskId: task.id,
+                code: task.code,
+                title: task.title,
+                repoPath,
+                worktreesRoot: opts.worktreesRoot,
+              });
+              const latestTask = store.getTask(task.id) ?? task;
+              latestTask.worktree = worktree;
+              delete latestTask.worktreeError;
+              broadcast(store.upsertTask(latestTask));
+              evictMismatchedIdleHandles(task.id, worktree.path);
+              const noteMsg: ChannelMessage = {
+                id: `msg-${randomUUID().slice(0, 8)}`,
+                taskId: latestTask.id,
+                channelId: `ch-${latestTask.id}`,
+                authorId: 'system',
+                authorName: 'Quest Daemon',
+                kind: 'process',
+                content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+                processSummary: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+                createdAt: Date.now(),
+              };
+              broadcast(store.appendMessage(noteMsg));
+              finalTask = latestTask;
+            } catch (err) {
+              const safe = formatSafeWorktreeError(err, 'create');
+              const latestTask = store.getTask(task.id) ?? task;
+              latestTask.worktreeRequired = true;
+              latestTask.worktreeError = safe.message;
+              broadcast(store.upsertTask(latestTask));
+              const errMsg: ChannelMessage = {
+                id: `msg-${randomUUID().slice(0, 8)}`,
+                taskId: latestTask.id,
+                channelId: `ch-${latestTask.id}`,
+                authorId: 'system',
+                authorName: 'Quest Daemon',
+                kind: 'system',
+                content: `${safe.message}（已阻止回退至原目录执行，修复后可重试）`,
+                createdAt: Date.now(),
+              };
+              broadcast(store.appendMessage(errMsg));
+              return {
+                status: 422,
+                body: {
+                  error: safe.message,
+                  code: safe.code,
+                  taskId: latestTask.id,
+                },
+              };
+            } finally {
+              pendingWorktreeOps.delete(task.id);
+              drainTaskQueue(task.id);
+            }
+          }
+
+          const result = { task: finalTask, link };
+          store.saveIdempotent(body.clientMsgId, result, idem.fingerprint);
+          return { status: isRetryOfExisting ? 200 : 201, body: result };
+        };
+
+        const spawnPromise = runSpawn();
+        inFlightSpawnIdempotency.set(body.clientMsgId, {
+          fingerprint: idem.fingerprint,
+          promise: spawnPromise,
+        });
+        try {
+          const settled = await spawnPromise;
+          sendJson(res, settled.status, settled.body);
+        } finally {
+          inFlightSpawnIdempotency.delete(body.clientMsgId);
         }
-
-        const result = { task, link };
-        store.saveIdempotent(body.clientMsgId, result, idem.fingerprint);
-        sendJson(res, 201, result);
         return;
       }
 
@@ -3036,6 +3597,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const key = `${taskId}:${role.id}`;
         liveHandles.get(key)?.stop();
         liveHandles.delete(key);
+        liveHandleCwds.delete(key);
         revokeAgentToolToken(taskId, role.id);
 
         session.externalSessionId = undefined;
@@ -3075,6 +3637,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const session = store.getTaskSessions(taskId).find((s) => s.roleId === role.id);
         if (!session) {
           sendJson(res, 404, { error: 'session_not_found' });
+          return;
+        }
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再重试恢复会话。',
+          });
+          return;
+        }
+        const resumeTask = store.getTask(taskId);
+        if (resumeTask && isWorktreeIsolationBlocked(resumeTask)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_required_not_ready: 该任务要求独立 Worktree 隔离，当前 Worktree 尚未就绪，禁止在原目录恢复会话；请先重试创建 Worktree。',
+          });
           return;
         }
         const running = activeTaskRun.get(taskId);
@@ -3135,53 +3712,159 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       const wtMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/worktree$/);
       if (req.method === 'POST' && wtMatch) {
         const taskId = decodeURIComponent(wtMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task) {
+        const initialTask = store.getTask(taskId);
+        if (!initialTask) {
           sendJson(res, 404, { error: 'task_not_found' });
           return;
         }
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+          });
+          return;
+        }
+        if (hasActiveOrStartingSession(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
+          });
+          return;
+        }
         const body = await readJsonBody<CreateWorktreeInput>(req);
-        const repoPath = body.repoPath ?? task.cwd ?? process.cwd();
-        const { worktree, setupRan } = await createTaskWorktree({
-          taskId: task.id,
-          code: task.code,
-          title: task.title,
-          repoPath,
-          branch: body.branch,
-          baseRef: body.baseRef,
-          worktreesRoot: opts.worktreesRoot,
-        });
-        task.worktree = worktree;
-        broadcast(store.upsertTask(task));
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+          });
+          return;
+        }
+        if (hasActiveOrStartingSession(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
+          });
+          return;
+        }
+        pendingWorktreeOps.add(taskId);
+        try {
+          const taskBeforeWt = store.getTask(taskId);
+          if (!taskBeforeWt) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          const repoPath = body.repoPath?.trim() || resolveTaskBaseCwd(taskBeforeWt);
+          const gitInfo = await detectGitRepository(repoPath);
+          if (!gitInfo.isGitRepo) {
+            sendJson(res, 400, {
+              error: 'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+            });
+            return;
+          }
+          const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+          let createdWt: { worktree: Task['worktree']; setupRan: boolean };
+          try {
+            createdWt = await createWorktreeFn({
+              taskId: taskBeforeWt.id,
+              code: taskBeforeWt.code,
+              title: taskBeforeWt.title,
+              repoPath,
+              branch: body.branch,
+              baseRef: body.baseRef,
+              worktreesRoot: opts.worktreesRoot,
+            });
+          } catch (err) {
+            const safe = formatSafeWorktreeError(err, 'create');
+            const latestFailed = store.getTask(taskId);
+            if (latestFailed && latestFailed.worktreeRequired) {
+              latestFailed.worktreeError = safe.message;
+              broadcast(store.upsertTask(latestFailed));
+            }
+            sendJson(res, 422, { error: safe.message, code: safe.code });
+            return;
+          }
+          const { worktree, setupRan } = createdWt;
+          // Re-read latest task from SQLite to avoid overwriting concurrent updates (status, steps, projectId)
+          const latestTask = store.getTask(taskId);
+          if (!latestTask) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          latestTask.worktree = worktree;
+          delete latestTask.worktreeError;
+          broadcast(store.upsertTask(latestTask));
+          const evictedCount = evictMismatchedIdleHandles(taskId, worktree!.path);
 
-        const noteMsg: ChannelMessage = {
-          id: `msg-${randomUUID().slice(0, 8)}`,
-          taskId: task.id,
-          channelId: `ch-${task.id}`,
-          authorId: 'system',
-          authorName: 'Quest Daemon',
-          kind: 'process',
-          content: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
-          processSummary: `已创建 Worktree (${worktree.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
-          createdAt: Date.now(),
-        };
-        broadcast(store.appendMessage(noteMsg));
-        sendJson(res, 201, task);
-        return;
+          const noteMsg: ChannelMessage = {
+            id: `msg-${randomUUID().slice(0, 8)}`,
+            taskId: latestTask.id,
+            channelId: `ch-${latestTask.id}`,
+            authorId: 'system',
+            authorName: 'Quest Daemon',
+            kind: 'process',
+            content: `已创建 Worktree (${worktree!.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}${evictedCount > 0 ? '；已重置旧目录空闲会话句柄，下一轮将在 Worktree 目录运行' : ''}`,
+            processSummary: `已创建 Worktree (${worktree!.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+            createdAt: Date.now(),
+          };
+          broadcast(store.appendMessage(noteMsg));
+          sendJson(res, 201, latestTask);
+          return;
+        } finally {
+          pendingWorktreeOps.delete(taskId);
+          drainTaskQueue(taskId);
+        }
       }
 
       // Explicitly archive & remove Worktree
       if (req.method === 'DELETE' && wtMatch) {
         const taskId = decodeURIComponent(wtMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task || !task.worktree) {
+        const initialTask = store.getTask(taskId);
+        if (!initialTask || !initialTask.worktree) {
           sendJson(res, 404, { error: 'worktree_not_found' });
           return;
         }
-        task.worktree = await archiveTaskWorktree(task.worktree);
-        broadcast(store.upsertTask(task));
-        sendJson(res, 200, task);
-        return;
+        if (pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+          });
+          return;
+        }
+        if (hasActiveOrStartingSession(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再归档 Worktree，避免目录切换导致写入错位。',
+          });
+          return;
+        }
+        pendingWorktreeOps.add(taskId);
+        try {
+          const archiveWorktreeFn = opts.archiveWorktree ?? archiveTaskWorktree;
+          let archivedWt: Task['worktree'];
+          try {
+            archivedWt = await archiveWorktreeFn(initialTask.worktree);
+          } catch (err) {
+            const safe = formatSafeWorktreeError(err, 'archive');
+            sendJson(res, 422, { error: safe.message, code: safe.code });
+            return;
+          }
+          // Re-read latest task from SQLite to preserve any concurrent updates
+          const latestTask = store.getTask(taskId);
+          if (!latestTask) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          latestTask.worktree = archivedWt;
+          delete latestTask.worktreeRequired;
+          delete latestTask.worktreeError;
+          broadcast(store.upsertTask(latestTask));
+          evictMismatchedIdleHandles(taskId, resolveTaskBaseCwd(latestTask));
+          sendJson(res, 200, latestTask);
+          return;
+        } finally {
+          pendingWorktreeOps.delete(taskId);
+          drainTaskQueue(taskId);
+        }
       }
 
       // List workspace / Worktree file tree
@@ -3464,6 +4147,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
         const recipientRoles: AgentRole[] = rawRecipientIds.map((rId) => assertTaskMember(taskId, rId));
 
+        if (recipientRoles.length > 0 && pendingWorktreeOps.has(taskId)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再发送消息（草稿已保留）。',
+          });
+          return;
+        }
+        if (recipientRoles.length > 0 && isWorktreeIsolationBlocked(task)) {
+          sendJson(res, 409, {
+            error:
+              'worktree_required_not_ready: 该任务要求独立 Worktree 隔离，当前 Worktree 尚未就绪，禁止回退至原目录执行；请先重试创建 Worktree。',
+          });
+          return;
+        }
+
         // Resolve & validate same-task quoted messages (strict Task isolation)
         const quotes: ChannelMessageQuote[] = [];
         const normalizedQuoteIds: string[] = [];
@@ -3536,6 +4234,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           const latest = store.getMessage(cachedEntry.response.id) ?? cachedEntry.response;
           sendJson(res, 200, latest);
+          return;
+        }
+        if (inFlightSpawnIdempotency.has(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
           return;
         }
         const inflight = inFlightIdempotency.get(body.clientMsgId);
@@ -3860,6 +4562,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           }
           const latest = store.getMessage(cachedEntry.response.id) ?? cachedEntry.response;
           sendJson(res, 200, latest);
+          return;
+        }
+        if (inFlightSpawnIdempotency.has(body.clientMsgId)) {
+          sendJson(res, 409, { error: 'idempotency_conflict: clientMsgId 正在被其他任务或操作使用' });
           return;
         }
         const inflight = inFlightIdempotency.get(body.clientMsgId);
@@ -4294,6 +5000,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       wsSessionMap.clear();
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
+      liveHandleCwds.clear();
       for (const ws of sockets) ws.close();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

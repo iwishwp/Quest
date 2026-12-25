@@ -23,8 +23,8 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 |---|---|
 | M3.5.0 | 明确[统一操作与授权边界](adr/0007-quest-operations.md)，验证本机 Agent 无法取得人类权限（已通过 [PR #3](https://github.com/iwishwp/Quest/pull/3) 合入 `main` `4450d4c`；已通过三平台 CI、独立审查与 Linux Chrome+Vite 回归；Windows、macOS 桌面未实测，同 OS 用户级文件隔离待后续补齐） |
 | M3.5.1 | [移除正式环境的 Mock 和演示数据生成，展示真实 BaseAgent 可用性](specs/base-agent-availability.md)（已通过 [PR #4](https://github.com/iwishwp/Quest/pull/4) 合入 `main` `c1b872f`；移除演示数据回退并展示本机 Agent 可用性，Windows、macOS 桌面仍待实测） |
-| M3.5.2 | [Electron 桌面端](adr/0008-desktop.md)复用 Web，启动并管理本地 Daemon（开发与 Linux 复验已完成，待 PR 合入；Windows、macOS 实机与安装包待后续验证） |
-| M3.5.3 | [项目](specs/projects.md)支持本地绑定、克隆与任务归属，验证 GUI 和 Agent 调用（开发中，未合入，进度以 PR 跟踪） |
+| M3.5.2 | [Electron 桌面端](adr/0008-desktop.md)复用 Web，启动并管理本地 Daemon（已通过 [PR #5](https://github.com/iwishwp/Quest/pull/5) 合入 `main` `27df18a`；Linux 桌面复验已完成，Windows、macOS 实机与安装包待后续验证） |
+| M3.5.3 | [项目](specs/projects.md)支持本地绑定、克隆与任务归属，验证 GUI 和 Agent 调用（开发中，待 PR 合入，未合入前不计为已交付） |
 | M3.5.4 | 提供 Quest CLI 与 Skill，逐步覆盖任务、工作树和进度管理，保留 MCP |
 | M3.5.5 | [审批与凭据请求](specs/operation-approval.md)统一呈现，验证重启和跨端处理 |
 | M3.6 | 先按 [ADR 0006](adr/0006-agent-profile.md) 完成助理所需的身份迁移并验证历史归属，再实现[个人助理](specs/personal-assistant.md)（待实现）：支持默认与专题持续对话、委派及侧栏收件箱队列（后台 Agent 回报先排队、助理空闲按序批处理，区分助理可处理与待用户审批/决策/验收，保留原消息和任务入口） |

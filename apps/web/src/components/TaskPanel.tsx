@@ -11,6 +11,7 @@ import type {
   ChannelMessageDelivery,
   FileContentResponse,
   FileTreeNode,
+  Project,
   ReconcileDeliveryAction,
   Task,
   TaskLink,
@@ -61,6 +62,8 @@ export interface MemberStreamingEntry {
 
 interface TaskPanelProps {
   task: Task;
+  projects: Project[];
+  onAssignTaskProject: (projectId: string | null) => Promise<void>;
   allTasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
@@ -86,6 +89,7 @@ interface TaskPanelProps {
   onCollapse: () => void;
   onSelectTask: (taskId: string) => void;
   onSpawnDownstream: (input: {
+    clientMsgId?: string;
     title: string;
     description?: string;
     tags: string[];
@@ -229,6 +233,8 @@ function pickInitialRoleId(
 
 export function TaskPanel({
   task,
+  projects,
+  onAssignTaskProject,
   allTasks,
   links,
   roles,
@@ -264,6 +270,19 @@ export function TaskPanel({
   onUpdateTaskCollaboration,
   onResolveApproval,
 }: TaskPanelProps) {
+  const [worktreeError, setWorktreeError] = useState<string | null>(null);
+  const [assigningProject, setAssigningProject] = useState(false);
+  const taskProject = task.projectId ? projects.find((p) => p.id === task.projectId) ?? null : null;
+  const activeWorktreePath =
+    task.worktree && !task.worktree.archived ? task.worktree.path : undefined;
+  const effectiveDir = activeWorktreePath ?? task.cwd ?? taskProject?.rootPath;
+  const keepsOriginalCwd = Boolean(
+    !activeWorktreePath && taskProject && task.cwd && task.cwd !== taskProject.rootPath,
+  );
+  const isNonGitProject = Boolean(
+    taskProject && !taskProject.isGitRepo && (!task.cwd || task.cwd === taskProject.rootPath),
+  );
+
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [selectedRoleId, setSelectedRoleId] = useState<string>(() =>
@@ -294,6 +313,8 @@ export function TaskPanel({
     agentAvailability.length > 0 &&
     agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
   const [spawnWorktree, setSpawnWorktree] = useState(false);
+  const [spawnError, setSpawnError] = useState<string | null>(null);
+  const spawnClientMsgIdRef = useRef<string | null>(null);
   const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -616,21 +637,39 @@ export function TaskPanel({
     }
   };
 
+  const resetSpawnAttemptKey = () => {
+    spawnClientMsgIdRef.current = null;
+    setSpawnError(null);
+  };
+
   const handleSpawn = async () => {
     if (!spawnTitle.trim() || (!allAgentsUnavailable && spawnMembers.length === 0) || busyAction) return;
     setBusyAction(true);
+    setSpawnError(null);
+    if (!spawnClientMsgIdRef.current) {
+      spawnClientMsgIdRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `spawn-${crypto.randomUUID()}`
+          : `spawn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
     try {
       await onSpawnDownstream({
+        clientMsgId: spawnClientMsgIdRef.current,
         title: spawnTitle.trim(),
         description: spawnDesc.trim() || undefined,
         tags: spawnTags,
         members: spawnMembers,
         createWorktree: spawnWorktree,
       });
+      spawnClientMsgIdRef.current = null;
+      setSpawnError(null);
       setSpawnTitle('');
       setSpawnDesc('');
       setSpawnMembers(pickDefaultNewMembers(roles, agentAvailability));
       setShowSpawnModal(false);
+    } catch (error) {
+      // Preserve form inputs and clientMsgId so retrying reuses the exact same request
+      setSpawnError(formatControlError(error));
     } finally {
       setBusyAction(false);
     }
@@ -733,7 +772,10 @@ export function TaskPanel({
         <div
           className="fixed inset-0 z-50 bg-content-primary/25 flex items-center justify-center p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowSpawnModal(false);
+            if (e.target === e.currentTarget && !busyAction) {
+              resetSpawnAttemptKey();
+              setShowSpawnModal(false);
+            }
           }}
         >
           <div className="w-full max-w-xl max-h-[88vh] overflow-y-auto bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-3.5">
@@ -741,9 +783,13 @@ export function TaskPanel({
               <h3 className="text-base font-medium text-content-primary">派生下游任务</h3>
               <button
                 type="button"
+                disabled={busyAction}
                 aria-label="关闭派生下游任务"
-                onClick={() => setShowSpawnModal(false)}
-                className="text-content-secondary hover:text-content-primary p-1"
+                onClick={() => {
+                  resetSpawnAttemptKey();
+                  setShowSpawnModal(false);
+                }}
+                className="text-content-secondary hover:text-content-primary p-1 disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -751,15 +797,32 @@ export function TaskPanel({
             <p className="text-xs text-content-secondary">
               将自动与上游 <span className="font-mono text-content-primary">{task.code}</span> 建立任务链表关联，并继承其产物与上下文。
             </p>
+            {spawnError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger break-words"
+              >
+                {spawnError}
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">标签（可多选或自定义）</label>
-              <TagPicker tags={spawnTags} onChange={setSpawnTags} />
+              <TagPicker
+                tags={spawnTags}
+                onChange={(next) => {
+                  resetSpawnAttemptKey();
+                  setSpawnTags(next);
+                }}
+              />
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">下游任务标题</label>
               <input
                 value={spawnTitle}
-                onChange={(e) => setSpawnTitle(e.target.value)}
+                onChange={(e) => {
+                  resetSpawnAttemptKey();
+                  setSpawnTitle(e.target.value);
+                }}
                 placeholder="例如：实现报表异步流式导出"
                 className="border border-divider rounded-md px-3 py-1.5 text-sm bg-surface-bg text-content-primary focus:outline-none focus:ring-1 focus:ring-content-primary/20"
               />
@@ -769,7 +832,10 @@ export function TaskPanel({
               <textarea
                 rows={2}
                 value={spawnDesc}
-                onChange={(e) => setSpawnDesc(e.target.value)}
+                onChange={(e) => {
+                  resetSpawnAttemptKey();
+                  setSpawnDesc(e.target.value);
+                }}
                 placeholder="可选：补充本阶段的具体目标或约束…"
                 className="border border-divider rounded-md px-3 py-1.5 text-sm bg-surface-bg text-content-primary focus:outline-none focus:ring-1 focus:ring-content-primary/20"
               />
@@ -779,7 +845,10 @@ export function TaskPanel({
               <MemberListEditor
                 roles={roles}
                 members={spawnMembers}
-                onChange={setSpawnMembers}
+                onChange={(next) => {
+                  resetSpawnAttemptKey();
+                  setSpawnMembers(next);
+                }}
                 modelsByRole={modelsByRole}
                 loadingModelsByRole={loadingModelsByRole}
                 modelErrorByRole={modelErrorByRole}
@@ -796,15 +865,22 @@ export function TaskPanel({
               <input
                 type="checkbox"
                 checked={spawnWorktree}
-                onChange={(e) => setSpawnWorktree(e.target.checked)}
+                onChange={(e) => {
+                  resetSpawnAttemptKey();
+                  setSpawnWorktree(e.target.checked);
+                }}
               />
               <span>自动为此任务创建独立 Git Worktree</span>
             </label>
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setShowSpawnModal(false)}
-                className="border border-divider rounded-btn px-3.5 py-1.5 text-sm text-content-secondary hover:text-content-primary"
+                disabled={busyAction}
+                onClick={() => {
+                  resetSpawnAttemptKey();
+                  setShowSpawnModal(false);
+                }}
+                className="border border-divider rounded-btn px-3.5 py-1.5 text-sm text-content-secondary hover:text-content-primary disabled:opacity-40"
               >
                 取消
               </button>
@@ -814,7 +890,7 @@ export function TaskPanel({
                 onClick={() => void handleSpawn()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >
-                确认派生并进入
+                {busyAction ? '正在派生…' : spawnError ? '重试派生' : '确认派生并进入'}
               </button>
             </div>
           </div>
@@ -1796,8 +1872,60 @@ export function TaskPanel({
               ) : null}
             </div>
 
-            {/* Worktree Controls */}
+            {/* Project & Worktree Controls */}
             <div className="border-t border-divider pt-2.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-content-tertiary shrink-0">所属项目</span>
+                <div className="min-w-0">
+                  <CompactSelect
+                    ariaLabel="任务所属项目"
+                    variant="pill"
+                    menuMinWidth="min-w-[180px]"
+                    disabled={assigningProject}
+                    value={task.projectId ?? ''}
+                    displayLabel={taskProject ? taskProject.name : '独立任务（不归属）'}
+                    options={[
+                      { value: '', label: '独立任务（不归属）' },
+                      ...projects.map((p) => ({
+                        value: p.id,
+                        label: p.name,
+                        badge: p.isGitRepo ? 'Git' : '普通目录',
+                      })),
+                    ]}
+                    onChange={async (nextProjectId) => {
+                      setAssigningProject(true);
+                      setWorktreeError(null);
+                      try {
+                        await onAssignTaskProject(nextProjectId || null);
+                      } catch (err) {
+                        setWorktreeError(formatControlError(err));
+                      } finally {
+                        setAssigningProject(false);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+              {effectiveDir ? (
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-content-tertiary shrink-0">
+                      {activeWorktreePath ? '运行目录（Worktree 优先）' : '运行目录'}
+                    </span>
+                    <span
+                      className="font-mono text-content-secondary truncate max-w-[220px]"
+                      title={effectiveDir}
+                    >
+                      {effectiveDir}
+                    </span>
+                  </div>
+                  {keepsOriginalCwd ? (
+                    <div className="text-[11px] text-content-tertiary">
+                      改归项目时保留原运行目录（与新项目目录不同），避免中断已有会话；文件视图、Worktree 与后续会话统一使用此目录。
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="text-content-tertiary">Worktree</span>
                 <span className="font-mono text-content-primary truncate max-w-[230px]">
@@ -1805,9 +1933,33 @@ export function TaskPanel({
                     ? task.worktree.archived
                       ? `${task.worktree.branch} (已归档)`
                       : task.worktree.branch
-                    : '未创建（共用主目录）'}
+                    : isNonGitProject
+                      ? '不可用（非 Git 目录）'
+                      : '未创建（共用主目录）'}
                 </span>
               </div>
+              {isNonGitProject ? (
+                <div className="text-[11px] text-content-tertiary">
+                  当前项目为普通非 Git 目录，不支持创建 Worktree 或查看 Git Diff；文件树与 Markdown 浏览正常可用。
+                </div>
+              ) : null}
+              {task.worktreeRequired && (!task.worktree || task.worktree.archived) ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5 text-[11px] text-danger"
+                >
+                  {task.worktreeError ||
+                    '该任务要求独立 Worktree 隔离，当前尚未就绪，已阻止回退至原目录执行；请点击「创建 Worktree」重试。'}
+                </div>
+              ) : null}
+              {worktreeError ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-divider bg-surface-subtle px-2.5 py-1.5 text-[11px] text-danger"
+                >
+                  {worktreeError}
+                </div>
+              ) : null}
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
@@ -1838,16 +1990,20 @@ export function TaskPanel({
                 {!task.worktree || task.worktree.archived ? (
                   <button
                     type="button"
-                    disabled={busyAction}
+                    disabled={busyAction || isNonGitProject}
+                    title={isNonGitProject ? '当前项目不是 Git 仓库，无法创建 Worktree' : undefined}
                     onClick={async () => {
                       setBusyAction(true);
+                      setWorktreeError(null);
                       try {
                         await onCreateWorktree();
+                      } catch (err) {
+                        setWorktreeError(formatControlError(err));
                       } finally {
                         setBusyAction(false);
                       }
                     }}
-                    className="flex items-center gap-1.5 border border-divider rounded-btn px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary bg-surface-bg"
+                    className="flex items-center gap-1.5 border border-divider rounded-btn px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary bg-surface-bg disabled:opacity-40"
                   >
                     <GitBranchPlus className="w-3.5 h-3.5" />
                     <span>创建 Worktree</span>
@@ -1858,8 +2014,11 @@ export function TaskPanel({
                     disabled={busyAction}
                     onClick={async () => {
                       setBusyAction(true);
+                      setWorktreeError(null);
                       try {
                         await onArchiveWorktree();
+                      } catch (err) {
+                        setWorktreeError(formatControlError(err));
                       } finally {
                         setBusyAction(false);
                       }

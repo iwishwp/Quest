@@ -11,7 +11,7 @@
 
 ## Phase 3 进度
 
-已交付项核对至 `main` 的 `c1b872f`。
+已交付项核对至 `main` 的 `27df18a`。
 
 | 工作 | 状态 | 证据与剩余工作 |
 |---|---|---|
@@ -23,7 +23,8 @@
 | M3.2 群聊与消息 | 已合入（部分验证） | `4a1809e` 已通过独立审查并本地合入。Linux Chrome 模拟 Runtime 与假 stdio 已通过验收；真实 CLI 与 Windows、macOS 尚未验证 |
 | M3.3 自主交接 | 已合入，部分验证 | `ca0adfd`。Linux 浏览器模拟交接、真实 Codex 启动 MCP、原生 Pi 降级已验证。未完成真实多智能体对话和 Windows、macOS 桌面验收。 |
 | M3.5.0 统一操作与授权边界 | 已合入，部分验证 | [PR #3](https://github.com/iwishwp/Quest/pull/3)（`4450d4c`）已通过三平台 CI、跨厂商独立审查与 Linux Chrome+Vite 回归；Windows、macOS 桌面未实测，同 OS 用户文件系统隔离仍待后续补齐（见 [ADR 0007](../adr/0007-quest-operations.md)）。 |
-| M3.5.1 移除演示回退与 Agent 可用性 | 已合入，部分验证 | [PR #4](https://github.com/iwishwp/Quest/pull/4)（`c1b872f`）已合入 `main`，移除正式环境 Mock/演示数据回退并展示本机 BaseAgent 可用性；Windows、macOS 桌面仍待实测。当前 M3.5.2 桌面端待 PR，M3.5.3 项目管理开发中，未合入前不计为已交付。 |
+| M3.5.1 移除演示回退与 Agent 可用性 | 已合入，部分验证 | [PR #4](https://github.com/iwishwp/Quest/pull/4)（`c1b872f`）已合入 `main`，移除正式环境 Mock/演示数据回退并展示本机 BaseAgent 可用性；Windows、macOS 桌面仍待实测。 |
+| M3.5.2 Electron 桌面端 | 已合入，部分验证 | [PR #5](https://github.com/iwishwp/Quest/pull/5)（`27df18a`）已合入 `main`，复用 Web 启动并管理本地 Daemon 与 `selectDirectory` 窄接口；Linux 桌面复验已完成，Windows、macOS 实机与安装包待后续验证。当前 M3.5.3 项目管理已完成开发、独立复审修复与桌面联调，待 PR 合入，未合入前不计为已交付。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

@@ -23,6 +23,7 @@ import type {
   OperationAuditRecord,
   OperationId,
   OperationScopeKind,
+  Project,
   QuestEvent,
   QuestEventPayload,
   Snapshot,
@@ -507,6 +508,11 @@ export class QuestStore {
         json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY,
         json TEXT NOT NULL,
@@ -564,6 +570,7 @@ export class QuestStore {
         label TEXT NOT NULL,
         token_hash TEXT UNIQUE NOT NULL,
         scope_kind TEXT NOT NULL,
+        project_id TEXT,
         task_id TEXT,
         allowed_operations_json TEXT NOT NULL,
         isolation_boundary TEXT NOT NULL,
@@ -619,6 +626,11 @@ export class QuestStore {
     const idemCols = this.db.prepare('PRAGMA table_info(idempotency)').all() as Array<{ name: string }>;
     if (!idemCols.some((c) => c.name === 'request_fingerprint')) {
       this.db.exec('ALTER TABLE idempotency ADD COLUMN request_fingerprint TEXT;');
+    }
+
+    const grantCols = this.db.prepare('PRAGMA table_info(operation_grants)').all() as Array<{ name: string }>;
+    if (!grantCols.some((c) => c.name === 'project_id')) {
+      this.db.exec('ALTER TABLE operation_grants ADD COLUMN project_id TEXT;');
     }
 
     const aprCols = this.db.prepare('PRAGMA table_info(operation_approvals)').all() as Array<{ name: string }>;
@@ -918,7 +930,8 @@ export class QuestStore {
 
   createOperationGrant(input: {
     label: string;
-    scopeKind: 'quest' | 'task';
+    scopeKind: 'quest' | 'project' | 'task';
+    projectId?: string;
     taskId?: string;
     allowedOperations: OperationId[];
     isolationBoundary: IsolationBoundary;
@@ -930,14 +943,15 @@ export class QuestStore {
     this.db
       .prepare(
         `INSERT INTO operation_grants
-         (id, label, token_hash, scope_kind, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         (id, label, token_hash, scope_kind, project_id, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         id,
         input.label,
         hashSecret(token),
         input.scopeKind,
+        input.projectId ?? null,
         input.taskId ?? null,
         JSON.stringify(input.allowedOperations),
         input.isolationBoundary,
@@ -949,6 +963,7 @@ export class QuestStore {
         id,
         label: input.label,
         scopeKind: input.scopeKind,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(input.taskId ? { taskId: input.taskId } : {}),
         allowedOperations: input.allowedOperations,
         isolationBoundary: input.isolationBoundary,
@@ -962,13 +977,14 @@ export class QuestStore {
   listOperationGrants(): AgentOperationGrantView[] {
     const rows = this.db
       .prepare(
-        `SELECT id, label, scope_kind, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at
+        `SELECT id, label, scope_kind, project_id, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at
          FROM operation_grants ORDER BY created_at DESC`,
       )
       .all() as Array<{
       id: string;
       label: string;
       scope_kind: OperationScopeKind;
+      project_id: string | null;
       task_id: string | null;
       allowed_operations_json: string;
       isolation_boundary: IsolationBoundary;
@@ -980,6 +996,7 @@ export class QuestStore {
       id: r.id,
       label: r.label,
       scopeKind: r.scope_kind,
+      ...(r.project_id ? { projectId: r.project_id } : {}),
       ...(r.task_id ? { taskId: r.task_id } : {}),
       allowedOperations: JSON.parse(r.allowed_operations_json) as OperationId[],
       isolationBoundary: r.isolation_boundary,
@@ -993,7 +1010,7 @@ export class QuestStore {
     if (!rawToken) return undefined;
     const row = this.db
       .prepare(
-        `SELECT id, label, scope_kind, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at
+        `SELECT id, label, scope_kind, project_id, task_id, allowed_operations_json, isolation_boundary, created_at, expires_at, revoked_at
          FROM operation_grants WHERE token_hash = ?`,
       )
       .get(hashSecret(rawToken)) as
@@ -1001,6 +1018,7 @@ export class QuestStore {
           id: string;
           label: string;
           scope_kind: OperationScopeKind;
+          project_id: string | null;
           task_id: string | null;
           allowed_operations_json: string;
           isolation_boundary: IsolationBoundary;
@@ -1020,6 +1038,7 @@ export class QuestStore {
       id: row.id,
       label: row.label,
       scopeKind: row.scope_kind,
+      ...(row.project_id ? { projectId: row.project_id } : {}),
       ...(row.task_id ? { taskId: row.task_id } : {}),
       allowedOperations: JSON.parse(row.allowed_operations_json) as OperationId[],
       isolationBoundary: row.isolation_boundary,
@@ -1715,6 +1734,7 @@ export class QuestStore {
     return {
       seq: this.getCurrentSeq(),
       daemonVersion: DAEMON_VERSION,
+      projects: this.getProjects(),
       tasks,
       links: this.getLinks(),
       roles: extras?.roles ?? this.getRoles(),
@@ -1762,6 +1782,90 @@ export class QuestStore {
     return event;
   }
 
+  getProjects(): Project[] {
+    const rows = this.db
+      .prepare('SELECT json FROM projects ORDER BY updated_at DESC')
+      .all() as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as Project);
+  }
+
+  getProject(projectId: string): Project | undefined {
+    const row = this.db.prepare('SELECT json FROM projects WHERE id = ?').get(projectId) as
+      | { json: string }
+      | undefined;
+    return row ? (JSON.parse(row.json) as Project) : undefined;
+  }
+
+  upsertProject(project: Project): QuestEvent {
+    project.updatedAt = Date.now();
+    this.db
+      .prepare('INSERT OR REPLACE INTO projects (id, json, updated_at) VALUES (?, ?, ?)')
+      .run(project.id, JSON.stringify(project), project.updatedAt);
+    return this.recordEvent({ type: 'project.upserted', project });
+  }
+
+  createProject(input: {
+    name: string;
+    rootPath: string;
+    isGitRepo: boolean;
+    remoteUrl?: string;
+  }): { project: Project; event: QuestEvent } {
+    const now = Date.now();
+    const project: Project = {
+      id: `proj-${randomUUID().slice(0, 8)}`,
+      name: input.name,
+      rootPath: input.rootPath,
+      isGitRepo: input.isGitRepo,
+      ...(input.remoteUrl ? { remoteUrl: input.remoteUrl } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    const event = this.upsertProject(project);
+    return { project, event };
+  }
+
+  renameProject(projectId: string, name: string): { project: Project; event: QuestEvent } | null {
+    const project = this.getProject(projectId);
+    if (!project) return null;
+    project.name = name;
+    const event = this.upsertProject(project);
+    return { project, event };
+  }
+
+  removeProject(projectId: string): {
+    removed: boolean;
+    projectId: string;
+    detachedTaskIds: string[];
+    events: QuestEvent[];
+  } | null {
+    const existing = this.getProject(projectId);
+    if (!existing) return null;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+      const events: QuestEvent[] = [];
+      const detachedTaskIds: string[] = [];
+      const allTasks = this.getTasks();
+      for (const task of allTasks) {
+        if (task.projectId === projectId) {
+          delete task.projectId;
+          task.updatedAt = Date.now();
+          this.db
+            .prepare('INSERT OR REPLACE INTO tasks (id, json, updated_at) VALUES (?, ?, ?)')
+            .run(task.id, JSON.stringify(task), task.updatedAt);
+          detachedTaskIds.push(task.id);
+          events.push(this.recordEvent({ type: 'task.upserted', task }));
+        }
+      }
+      events.push(this.recordEvent({ type: 'project.deleted', projectId }));
+      this.db.exec('COMMIT;');
+      return { removed: true, projectId, detachedTaskIds, events };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
   upsertTask(task: Task): QuestEvent {
     task.updatedAt = Date.now();
     this.db
@@ -1771,10 +1875,12 @@ export class QuestStore {
   }
 
   createTask(input: {
+    projectId?: string;
     tags?: string[];
     title: string;
     description: string;
     cwd?: string;
+    worktreeRequired?: boolean;
     participants?: TaskParticipant[];
     inheritedArtifacts?: Task['artifacts'];
   }): { task: Task; event: QuestEvent } {
@@ -1784,6 +1890,8 @@ export class QuestStore {
     const task: Task = {
       id,
       code: `#${shortNum}`,
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.worktreeRequired ? { worktreeRequired: true } : {}),
       tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean),
       title: input.title,
       description: input.description,
@@ -1804,6 +1912,27 @@ export class QuestStore {
       createdAt: now,
       updatedAt: now,
     };
+    const event = this.upsertTask(task);
+    return { task, event };
+  }
+
+  assignTaskProject(
+    taskId: string,
+    projectId: string | null,
+    defaultCwdIfUnset?: string,
+  ): { task: Task; event: QuestEvent } | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    if (projectId) {
+      task.projectId = projectId;
+      // Preserve any existing explicit cwd/worktree to avoid disrupting running or established tasks;
+      // only materialize project rootPath for legacy tasks that had no cwd recorded.
+      if (!task.cwd && defaultCwdIfUnset) {
+        task.cwd = defaultCwdIfUnset;
+      }
+    } else {
+      delete task.projectId;
+    }
     const event = this.upsertTask(task);
     return { task, event };
   }

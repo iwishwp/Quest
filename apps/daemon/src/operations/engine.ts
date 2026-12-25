@@ -117,10 +117,20 @@ export class QuestOperationEngine {
     );
 
     // 1. Policy decision (identity, scope, explicit grant, isolation boundary)
+    const targetProjectId =
+      def.scopeKind === 'task' && targetId ? this.store.getTask(targetId)?.projectId : undefined;
+    const requestedProjectId =
+      def.id === 'task.assign_project' &&
+      typeof params.projectId === 'string' &&
+      params.projectId.trim()
+        ? params.projectId.trim()
+        : undefined;
     const policy = evaluateOperationPolicy({
       caller: req.caller,
       definition: def,
       targetId,
+      targetProjectId,
+      requestedProjectId,
     });
 
     if (policy.decision === 'deny') {

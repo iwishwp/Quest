@@ -1,14 +1,29 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { QuestClient } from '@quest/client';
 import type { AgentRole, Project, QuestEvent, Task } from '@quest/protocol';
+import type { GitCommandRunner } from './projects.js';
 import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './runtime/types.js';
 import { QuestStore } from './store.js';
 import { startTestDaemonServer } from './test-helpers.js';
+import { createTaskWorktree } from './worktree.js';
+
+const execFileAsync = promisify(execFile);
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -639,60 +654,34 @@ test('M3.5.3 review B1: staged clone isolates cleanup, preserves external writes
     'utf8',
   );
 
-  // Locate real git binary before overriding PATH with a controllable fake git wrapper
-  const realGit = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['git'], {
-    encoding: 'utf8',
-  })
-    .split(/\r?\n/)[0]
-    .trim();
+  // Cross-platform JS git clone runner with deterministic event synchronization (works on Windows/Linux/macOS)
+  let gitInvokeCount = 0;
+  let cloneMode: 'passthrough' | 'fail' = 'passthrough';
+  let onCloneEntered: (() => void) | null = null;
+  let cloneGate: Promise<void> | null = null;
 
-  const fakeBinDir = path.join(root, 'fake-bin');
-  fs.mkdirSync(fakeBinDir, { recursive: true });
-  const gitInvokedMarker = path.join(root, 'git-invoked.log');
-  const fakeGitScript = path.join(fakeBinDir, 'git');
-  fs.writeFileSync(
-    fakeGitScript,
-    `#!${process.execPath}
-const { spawnSync } = require('node:child_process');
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-const mode = process.env.QUEST_FAKE_GIT_MODE || 'passthrough';
-const delayMs = Number(process.env.QUEST_FAKE_GIT_DELAY_MS || '0');
-const marker = process.env.QUEST_FAKE_GIT_MARKER;
-if (marker && args[0] === 'clone') {
-  fs.appendFileSync(marker, args.join(' ') + '\\n', 'utf8');
-}
-const finish = () => {
-  if (args[0] === 'clone' && mode === 'fail') {
-    process.stderr.write('fatal: simulated clone failure\\n');
-    process.exit(1);
-  }
-  const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
-  process.exit(res.status ?? 1);
-};
-if (args[0] === 'clone' && delayMs > 0) {
-  setTimeout(finish, delayMs);
-} else {
-  finish();
-}
-`,
-    { encoding: 'utf8', mode: 0o755 },
-  );
+  const controlledGitRunner: GitCommandRunner = async (args, options) => {
+    gitInvokeCount += 1;
+    onCloneEntered?.();
+    if (cloneGate) {
+      await cloneGate;
+    }
+    if (cloneMode === 'fail') {
+      const err = new Error('fatal: simulated clone failure') as Error & { stderr?: string };
+      err.stderr = 'fatal: simulated clone failure';
+      throw err;
+    }
+    return execFileAsync('git', args, options);
+  };
 
-  const prevPath = process.env.PATH;
   const prevGitConfig = process.env.GIT_CONFIG_GLOBAL;
-  const prevMode = process.env.QUEST_FAKE_GIT_MODE;
-  const prevDelay = process.env.QUEST_FAKE_GIT_DELAY_MS;
-  const prevMarker = process.env.QUEST_FAKE_GIT_MARKER;
-
-  process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath ?? ''}`;
   process.env.GIT_CONFIG_GLOBAL = gitConfigFile;
-  process.env.QUEST_FAKE_GIT_MARKER = gitInvokedMarker;
 
   const store = new QuestStore({ dbPath: path.join(root, 'quest.db') });
   const daemon = await startTestDaemonServer({
     store,
     port: 0,
+    gitCloneRunner: controlledGitRunner,
   });
   const baseUrl = `http://127.0.0.1:${daemon.port}`;
   const human = new QuestClient({ baseUrl, token: daemon.token });
@@ -702,8 +691,7 @@ if (args[0] === 'clone' && delayMs > 0) {
 
   try {
     // 1. Invalid project name (>120 chars) must fail BEFORE invoking git or creating staging dirs
-    process.env.QUEST_FAKE_GIT_MODE = 'passthrough';
-    process.env.QUEST_FAKE_GIT_DELAY_MS = '0';
+    cloneMode = 'passthrough';
     await assert.rejects(
       () =>
         human.cloneProject({
@@ -713,29 +701,28 @@ if (args[0] === 'clone' && delayMs > 0) {
         }),
       /invalid_project_name/,
     );
-    assert.equal(fs.existsSync(gitInvokedMarker), false, 'git must not be invoked when name is invalid');
+    assert.equal(gitInvokeCount, 0, 'git must not be invoked when name is invalid');
     assert.equal(fs.existsSync(path.join(clonesDir, 'invalid-name-target')), false);
 
-    // 2. Existing empty dir + delayed failing git (400ms) + external note.txt written at 100ms
+    // 2. Existing empty dir + gated failing clone + external note.txt written mid-clone
     const emptyTarget = path.join(clonesDir, 'existing-empty');
     fs.mkdirSync(emptyTarget, { recursive: true });
-    process.env.QUEST_FAKE_GIT_MODE = 'fail';
-    process.env.QUEST_FAKE_GIT_DELAY_MS = '400';
+    cloneMode = 'fail';
+    const entered1 = createDeferred();
+    const release1 = createDeferred();
+    onCloneEntered = () => entered1.resolve();
+    cloneGate = release1.promise;
 
     const notePath1 = path.join(emptyTarget, 'note.txt');
-    const writeTimer1 = setTimeout(() => {
-      fs.writeFileSync(notePath1, 'external-note-in-empty-dir', 'utf8');
-    }, 100);
+    const clone1P = human.cloneProject({
+      remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+      targetPath: emptyTarget,
+    });
+    await entered1.promise;
+    fs.writeFileSync(notePath1, 'external-note-in-empty-dir', 'utf8');
+    release1.resolve();
 
-    await assert.rejects(
-      () =>
-        human.cloneProject({
-          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
-          targetPath: emptyTarget,
-        }),
-      /git_clone_failed/,
-    );
-    clearTimeout(writeTimer1);
+    await assert.rejects(() => clone1P, /git_clone_failed/);
     assert.equal(fs.existsSync(notePath1), true, 'external note.txt in existing empty dir must survive failed clone');
     assert.equal(fs.readFileSync(notePath1, 'utf8'), 'external-note-in-empty-dir');
     assert.equal((await human.listProjects()).length, 0);
@@ -745,46 +732,47 @@ if (args[0] === 'clone' && delayMs > 0) {
       'no leftover staging directories',
     );
 
-    // 3a. New non-existent target + delayed failing git + external file written to target mid-clone
+    // 3a. New non-existent target + gated failing clone + external file written to target mid-clone
     const newTargetFail = path.join(clonesDir, 'new-target-fail');
     const notePath2 = path.join(newTargetFail, 'note.txt');
-    const writeTimer2 = setTimeout(() => {
-      fs.mkdirSync(newTargetFail, { recursive: true });
-      fs.writeFileSync(notePath2, 'external-note-new-target-fail', 'utf8');
-    }, 100);
+    const entered2 = createDeferred();
+    const release2 = createDeferred();
+    onCloneEntered = () => entered2.resolve();
+    cloneGate = release2.promise;
 
-    await assert.rejects(
-      () =>
-        human.cloneProject({
-          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
-          targetPath: newTargetFail,
-        }),
-      /git_clone_failed/,
-    );
-    clearTimeout(writeTimer2);
+    const clone2P = human.cloneProject({
+      remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+      targetPath: newTargetFail,
+    });
+    await entered2.promise;
+    fs.mkdirSync(newTargetFail, { recursive: true });
+    fs.writeFileSync(notePath2, 'external-note-new-target-fail', 'utf8');
+    release2.resolve();
+
+    await assert.rejects(() => clone2P, /git_clone_failed/);
     assert.equal(fs.existsSync(notePath2), true, 'external file created at new target must survive failed clone');
     assert.equal(fs.readFileSync(notePath2, 'utf8'), 'external-note-new-target-fail');
 
-    // 3b. New non-existent target + delayed SUCCEEDING git + external file written to target mid-clone
+    // 3b. New non-existent target + gated SUCCEEDING real git clone + external file written mid-clone
     // Publish must detect conflict and preserve external file!
     const newTargetPublishConflict = path.join(clonesDir, 'new-target-publish-conflict');
     const notePath3 = path.join(newTargetPublishConflict, 'note.txt');
-    process.env.QUEST_FAKE_GIT_MODE = 'passthrough';
-    process.env.QUEST_FAKE_GIT_DELAY_MS = '350';
-    const writeTimer3 = setTimeout(() => {
-      fs.mkdirSync(newTargetPublishConflict, { recursive: true });
-      fs.writeFileSync(notePath3, 'external-note-publish-race', 'utf8');
-    }, 100);
+    cloneMode = 'passthrough';
+    const entered3 = createDeferred();
+    const release3 = createDeferred();
+    onCloneEntered = () => entered3.resolve();
+    cloneGate = release3.promise;
 
-    await assert.rejects(
-      () =>
-        human.cloneProject({
-          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
-          targetPath: newTargetPublishConflict,
-        }),
-      /target_path_not_empty|target_path_conflict/,
-    );
-    clearTimeout(writeTimer3);
+    const clone3P = human.cloneProject({
+      remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+      targetPath: newTargetPublishConflict,
+    });
+    await entered3.promise;
+    fs.mkdirSync(newTargetPublishConflict, { recursive: true });
+    fs.writeFileSync(notePath3, 'external-note-publish-race', 'utf8');
+    release3.resolve();
+
+    await assert.rejects(() => clone3P, /target_path_not_empty|target_path_conflict/);
     assert.equal(fs.existsSync(notePath3), true, 'external file created before publish must be preserved');
     assert.equal(fs.readFileSync(notePath3, 'utf8'), 'external-note-publish-race');
     assert.equal((await human.listProjects()).length, 0);
@@ -794,34 +782,36 @@ if (args[0] === 'clone' && delayMs > 0) {
       'no leftover staging directories after publish conflict',
     );
 
-    // 4. Two concurrent clone requests targeting the SAME targetPath -> one succeeds, one gets 409 target_path_busy, winner intact
+    // 4. Two concurrent clone requests targeting the SAME targetPath -> one succeeds, one gets 409 target_path_busy
     const concurrentTarget = path.join(clonesDir, 'concurrent-target');
-    process.env.QUEST_FAKE_GIT_MODE = 'passthrough';
-    process.env.QUEST_FAKE_GIT_DELAY_MS = '300';
+    cloneMode = 'passthrough';
+    const entered4 = createDeferred();
+    const release4 = createDeferred();
+    onCloneEntered = () => entered4.resolve();
+    cloneGate = release4.promise;
 
-    const [r1, r2] = await Promise.allSettled([
-      human.cloneProject({
-        clientMsgId: 'concurrent-clone-a',
-        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
-        targetPath: concurrentTarget,
-        name: '并发克隆 A',
-      }),
-      human.cloneProject({
-        clientMsgId: 'concurrent-clone-b',
-        remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
-        targetPath: concurrentTarget,
-        name: '并发克隆 B',
-      }),
-    ]);
+    const firstP = human.cloneProject({
+      clientMsgId: 'concurrent-clone-a',
+      remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+      targetPath: concurrentTarget,
+      name: '并发克隆 A',
+    });
+    await entered4.promise;
 
-    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
-    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
-    assert.equal(fulfilled.length, 1, 'exactly one concurrent clone should succeed');
-    assert.equal(rejected.length, 1, 'the other concurrent clone should be rejected');
-    assert.match(
-      String((rejected[0] as PromiseRejectedResult).reason),
-      /target_path_busy|project_path_already_bound|target_path_not_empty/,
+    await assert.rejects(
+      () =>
+        human.cloneProject({
+          clientMsgId: 'concurrent-clone-b',
+          remoteUrl: 'https://synthetic.example.test/team/demo-repo.git',
+          targetPath: concurrentTarget,
+          name: '并发克隆 B',
+        }),
+      /target_path_busy/,
     );
+
+    release4.resolve();
+    const winner = await firstP;
+    assert.equal(winner.name, '并发克隆 A');
     assert.equal(fs.existsSync(path.join(concurrentTarget, 'README.md')), true, 'winner repo must remain intact');
     assert.equal((await human.listProjects()).length, 1);
     assert.equal(
@@ -830,16 +820,8 @@ if (args[0] === 'clone' && delayMs > 0) {
       'no leftover staging directories after concurrent clones',
     );
   } finally {
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
     if (prevGitConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
     else process.env.GIT_CONFIG_GLOBAL = prevGitConfig;
-    if (prevMode === undefined) delete process.env.QUEST_FAKE_GIT_MODE;
-    else process.env.QUEST_FAKE_GIT_MODE = prevMode;
-    if (prevDelay === undefined) delete process.env.QUEST_FAKE_GIT_DELAY_MS;
-    else process.env.QUEST_FAKE_GIT_DELAY_MS = prevDelay;
-    if (prevMarker === undefined) delete process.env.QUEST_FAKE_GIT_MARKER;
-    else process.env.QUEST_FAKE_GIT_MARKER = prevMarker;
     await daemon.close();
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -1269,15 +1251,13 @@ test('M3.5.3 review M1 live-handle: idle & starting legacy handles lock cwd, wor
   }
 });
 
-test('M3.5.3 review M1 reverse-race: per-task worktree mutex blocks same-task sends during slow setup.sh, preserves concurrent task updates, releases lock on failure, and isolates other tasks', async () => {
+test('M3.5.3 review M1 reverse-race & B1 spawn/retry-resume: cross-platform per-task worktree mutex protects createWorktree, spawn(createWorktree:true), and retry-resume', async () => {
   const root = makeTempDir('quest-m353-wt-race-');
   const worktreesRoot = path.join(root, 'worktrees');
-  const slowRepo = path.join(root, 'slow-repo');
-  const failRepo = path.join(root, 'fail-repo');
-  const otherDir = path.join(root, 'other-dir');
-  fs.mkdirSync(path.join(slowRepo, '.quest'), { recursive: true });
-  fs.mkdirSync(path.join(failRepo, '.quest'), { recursive: true });
-  fs.mkdirSync(otherDir, { recursive: true });
+  const gitRepo = path.join(root, 'git-repo');
+  const nonGitDir = path.join(root, 'non-git-dir');
+  fs.mkdirSync(gitRepo, { recursive: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
 
   const gitEnv = {
     ...process.env,
@@ -1286,30 +1266,34 @@ test('M3.5.3 review M1 reverse-race: per-task worktree mutex blocks same-task se
     GIT_COMMITTER_NAME: 'Quest Test',
     GIT_COMMITTER_EMAIL: 'test@example.test',
   };
-  const setupStartedMarker = path.join(root, 'setup-started');
-  fs.writeFileSync(
-    path.join(slowRepo, '.quest', 'setup.sh'),
-    `#!/usr/bin/env bash\ntouch ${JSON.stringify(setupStartedMarker)}\nsleep 0.6\n`,
-    { encoding: 'utf8', mode: 0o755 },
-  );
-  execFileSync('git', ['init', '-b', 'main'], { cwd: slowRepo, env: gitEnv, stdio: 'pipe' });
-  execFileSync('git', ['add', '.'], { cwd: slowRepo, env: gitEnv, stdio: 'pipe' });
-  execFileSync('git', ['commit', '-m', 'init slow-repo'], { cwd: slowRepo, env: gitEnv, stdio: 'pipe' });
+  fs.writeFileSync(path.join(gitRepo, 'README.md'), '# Git Repo\n', 'utf8');
+  execFileSync('git', ['init', '-b', 'main'], { cwd: gitRepo, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: gitRepo, env: gitEnv, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init git-repo'], { cwd: gitRepo, env: gitEnv, stdio: 'pipe' });
 
-  fs.writeFileSync(
-    path.join(failRepo, '.quest', 'setup.sh'),
-    '#!/usr/bin/env bash\nexit 1\n',
-    { encoding: 'utf8', mode: 0o755 },
-  );
-  execFileSync('git', ['init', '-b', 'main'], { cwd: failRepo, env: gitEnv, stdio: 'pipe' });
-  execFileSync('git', ['add', '.'], { cwd: failRepo, env: gitEnv, stdio: 'pipe' });
-  execFileSync('git', ['commit', '-m', 'init fail-repo'], { cwd: failRepo, env: gitEnv, stdio: 'pipe' });
+  // Cross-platform event-synchronized wrapper around REAL createTaskWorktree (works on Windows/Linux/macOS)
+  let onWtEntered: ((taskId: string) => void) | null = null;
+  let wtGate: Promise<void> | null = null;
+  let forceWtFail: string | null = null;
+
+  const controlledCreateWorktree: typeof createTaskWorktree = async (opts) => {
+    onWtEntered?.(opts.taskId);
+    if (wtGate) {
+      await wtGate;
+    }
+    if (forceWtFail) {
+      throw new Error(forceWtFail);
+    }
+    return createTaskWorktree(opts);
+  };
 
   const turnsByTask: Record<string, string[]> = {};
   let stoppedDuringWork = 0;
+  let resumeStarts = 0;
   const stubRuntime: AgentRuntime = {
     kind: 'codex',
-    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+    async start(task: Task, _role: AgentRole, callbacks: AgentCallbacks, externalSessionId?: string): Promise<LiveAgentHandle> {
+      if (externalSessionId) resumeStarts += 1;
       const boundCwd =
         task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
       let working = false;
@@ -1337,39 +1321,44 @@ test('M3.5.3 review M1 reverse-race: per-task worktree mutex blocks same-task se
     port: 0,
     worktreesRoot,
     runtimes: { codex: stubRuntime },
+    createWorktree: controlledCreateWorktree,
   });
   const baseUrl = `http://127.0.0.1:${daemon.port}`;
   const human = new QuestClient({ baseUrl, token: daemon.token });
 
   try {
-    const slowProj = await human.bindProject({ rootPath: slowRepo, name: 'Slow Repo' });
-    const failProj = await human.bindProject({ rootPath: failRepo, name: 'Fail Repo' });
-    const otherProj = await human.bindProject({ rootPath: otherDir, name: 'Other Project' });
+    const gitProj = await human.bindProject({ rootPath: gitRepo, name: 'Git Repo' });
+    const nonGitProj = await human.bindProject({ rootPath: nonGitDir, name: 'Non-Git Project' });
 
     const taskA = await human.createTask({
-      projectId: slowProj.id,
-      title: '慢 setup.sh 任务 A',
-      description: '验证 Worktree 创建期互斥',
+      projectId: gitProj.id,
+      title: 'Worktree 创建期互斥任务 A',
+      description: '验证 Worktree 创建期互斥与 retry-resume 拦截',
       roleId: 'role-codex',
     });
     const taskB = await human.createTask({
-      projectId: otherProj.id,
+      projectId: nonGitProj.id,
       title: '独立任务 B',
       description: '不受任务 A Worktree 锁影响',
       roleId: 'role-codex',
     });
 
-    // 1. Start slow worktree creation on Task A
+    // Put taskA's session into recoveryError state to verify retry-resume cannot bypass pendingWorktreeOps
+    const sessA = store.getTaskSessions(taskA.id).find((s) => s.roleId === 'role-codex')!;
+    sessA.externalSessionId = 'ext-stale-thread-1';
+    sessA.recoveryError = 'previous resume failed';
+    store.upsertSession(sessA);
+
+    // 1. Start gated createWorktree on Task A
+    const wtEnteredA = createDeferred<string>();
+    const wtReleaseA = createDeferred();
+    onWtEntered = (id) => wtEnteredA.resolve(id);
+    wtGate = wtReleaseA.promise;
+
     const createWtP = human.createWorktree(taskA.id);
+    await wtEnteredA.promise;
 
-    // Wait until .quest/setup.sh has actually started executing
-    for (let i = 0; i < 40; i++) {
-      if (fs.existsSync(setupStartedMarker)) break;
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    assert.equal(fs.existsSync(setupStartedMarker), true, 'setup.sh should be running');
-
-    // During setup.sh: sending @Codex to Task A is explicitly rejected with 409
+    // During createWorktree: sending @Codex to Task A -> 409
     await assert.rejects(
       () =>
         human.sendMessage(taskA.id, {
@@ -1379,44 +1368,131 @@ test('M3.5.3 review M1 reverse-race: per-task worktree mutex blocks same-task se
       /worktree_operation_in_progress/,
     );
 
+    // During createWorktree: retry-resume on Task A -> 409 (must NOT start stale-cwd handle!)
+    await assert.rejects(
+      () => human.retrySessionResume(taskA.id, 'role-codex'),
+      /worktree_operation_in_progress/,
+    );
+    assert.equal(resumeStarts, 0, 'retry-resume must not invoke runtime.start during worktree op');
+
     // Concurrent status update on Task A must NOT be clobbered by stale pre-await task snapshot
     await human.updateTaskStatus(taskA.id, { status: 'in_progress' });
 
-    // Different Task B is completely unaffected during Task A's slow worktree creation
+    // Different Task B is completely unaffected during Task A's worktree creation
     await human.sendMessage(taskB.id, {
       content: '@Codex 任务 B 正常执行',
       targetRoleIds: ['role-codex'],
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 80));
     assert.equal((turnsByTask[taskB.id] ?? []).length, 1, 'Task B must run unaffected');
 
+    wtReleaseA.resolve();
     const wtDone = await createWtP;
     assert.ok(wtDone.worktree);
     assert.equal(wtDone.status, 'in_progress', 'concurrent status update must be preserved');
     assert.equal(stoppedDuringWork, 0, 'no active turn should ever be interrupted');
 
-    // After worktree creation completes, Task A accepts messages and runs inside the new Worktree
+    // After worktree completes, retry-resume succeeds cleanly in the new Worktree
+    await human.retrySessionResume(taskA.id, 'role-codex');
+    assert.equal(resumeStarts, 1);
     await human.sendMessage(taskA.id, {
       content: '@Codex 创建完成后发消息',
       targetRoleIds: ['role-codex'],
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 80));
     assert.deepEqual(turnsByTask[taskA.id], [wtDone.worktree.path]);
 
-    // 2. Failing setup.sh must release per-task lock cleanly
-    const taskC = await human.createTask({
-      projectId: failProj.id,
-      title: '失败 setup.sh 任务 C',
-      description: '验证失败后锁释放',
+    // 2. Spawn downstream task with createWorktree:true -> protected during init, preserves concurrent assignTaskProject(null), zero duplicate sessions
+    const spawnEntered = createDeferred<string>();
+    const spawnRelease = createDeferred();
+    onWtEntered = (id) => spawnEntered.resolve(id);
+    wtGate = spawnRelease.promise;
+    forceWtFail = null;
+
+    const spawnP = human.spawnDownstreamTask(taskA.id, {
+      title: '派生带独立 Worktree 子任务',
       roleId: 'role-codex',
+      createWorktree: true,
     });
-    await assert.rejects(() => human.createWorktree(taskC.id));
-    await human.sendMessage(taskC.id, {
-      content: '@Codex 失败后仍可正常发消息',
+    const childId = await spawnEntered.promise;
+
+    // Concurrent assignTaskProject(child, null) during spawn init must be preserved!
+    await human.assignTaskProject(childId, { projectId: null });
+
+    // Sending message to half-initialized child during spawn worktree creation -> 409
+    await assert.rejects(
+      () =>
+        human.sendMessage(childId, {
+          content: '@Codex 派生期间发消息',
+          targetRoleIds: ['role-codex'],
+        }),
+      /worktree_operation_in_progress/,
+    );
+
+    spawnRelease.resolve();
+    const spawned = await spawnP;
+    assert.equal(spawned.task.id, childId);
+    assert.ok(spawned.task.worktree, 'spawned task should have real git worktree');
+    assert.equal(
+      spawned.task.projectId,
+      undefined,
+      'concurrent assignTaskProject(null) during spawn must not be overwritten by stale task snapshot',
+    );
+    assert.equal(
+      store.getTaskSessions(childId).filter((s) => s.roleId === 'role-codex').length,
+      1,
+      'must not create duplicate sessions',
+    );
+
+    // After spawn completes, child runs inside its new Worktree
+    await human.sendMessage(childId, {
+      content: '@Codex 派生完成后运行',
       targetRoleIds: ['role-codex'],
     });
-    await new Promise((r) => setTimeout(r, 120));
-    assert.deepEqual(turnsByTask[taskC.id], [path.resolve(failRepo)]);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(turnsByTask[childId], [spawned.task.worktree.path]);
+
+    // 3. Explicit createWorktree:true on non-Git project -> explicit 400 error (no silent fallback, no orphan task)
+    onWtEntered = null;
+    wtGate = null;
+    const tasksBeforeNonGitSpawn = (await human.getSnapshot()).tasks.length;
+    await assert.rejects(
+      () =>
+        human.spawnDownstreamTask(taskB.id, {
+          title: '非 Git 派生要求 Worktree',
+          roleId: 'role-codex',
+          createWorktree: true,
+        }),
+      /not_a_git_repository/,
+    );
+    assert.equal(
+      (await human.getSnapshot()).tasks.length,
+      tasksBeforeNonGitSpawn,
+      'non-Git spawn with createWorktree:true must not create orphan task',
+    );
+
+    // 4. Explicit createWorktree:true when worktree creation fails -> explicit 422 (no silent fallback), lock released, retryable!
+    forceWtFail = 'simulated setup failure';
+    await assert.rejects(
+      () =>
+        human.spawnDownstreamTask(taskA.id, {
+          clientMsgId: 'spawn-wt-fail-retryable',
+          title: '派生 Worktree 失败可重试',
+          roleId: 'role-codex',
+          createWorktree: true,
+        }),
+      /worktree_create_failed/,
+    );
+
+    // Retry with same clientMsgId after fixing failure succeeds cleanly!
+    forceWtFail = null;
+    const retriedSpawn = await human.spawnDownstreamTask(taskA.id, {
+      clientMsgId: 'spawn-wt-fail-retryable',
+      title: '派生 Worktree 失败可重试',
+      roleId: 'role-codex',
+      createWorktree: true,
+    });
+    assert.ok(retriedSpawn.task.worktree);
   } finally {
     await daemon.close();
     store.close();

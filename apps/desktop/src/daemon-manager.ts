@@ -199,6 +199,7 @@ export class DaemonManager {
       host: this.config.daemonHost,
       port: this.config.daemonPort,
       dbPath: this.config.dbPath,
+      credentialsPath: this.config.credentialsPath,
       electronRunAsNode: useElectronAsNode,
     });
 

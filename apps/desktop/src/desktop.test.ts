@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,11 +13,38 @@ import {
   isAllowedDesktopNavigation,
   isSafeExternalUrl,
 } from './navigation-guard.js';
-import { buildSafeDaemonEnv, redactSensitiveText, terminateProcessTree } from './process-utils.js';
+import {
+  buildSafeDaemonEnv,
+  isPosixProcessGroupAlive,
+  redactSensitiveText,
+  terminateProcessTree,
+} from './process-utils.js';
+import { evaluateSmokeResult } from './smoke-check.js';
 import { startUiBridgeServer } from './ui-bridge-server.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function isPidRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+  if (process.platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const rparen = stat.lastIndexOf(')');
+      if (rparen !== -1) {
+        const state = stat.slice(rparen + 2).split(' ')[0];
+        if (state === 'Z' || state === 'X') return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 test('resolveDesktopConfig isolates dev instances from stable across Linux, macOS, and Windows paths', () => {
@@ -64,9 +92,41 @@ test('resolveDesktopConfig isolates dev instances from stable across Linux, macO
   assert.equal(devCfgA.daemonPort, 0);
   assert.notEqual(devCfgA.userDataDir, stableCfg.userDataDir);
   assert.notEqual(devCfgA.dbPath, stableCfg.dbPath);
+  assert.notEqual(devCfgA.credentialsPath, stableCfg.credentialsPath);
   assert.notEqual(devCfgA.userDataDir, devCfgB.userDataDir);
   assert.notEqual(devCfgA.dbPath, devCfgB.dbPath);
+  assert.notEqual(devCfgA.credentialsPath, devCfgB.credentialsPath);
   assert.notEqual(devCfgA.profile, devCfgB.profile);
+
+  // Dev mode refuses pointing directly at the stable default DB or credentials path.
+  assert.throws(
+    () =>
+      resolveDesktopConfig({
+        platform: 'linux',
+        env: {
+          QUEST_DESKTOP_MODE: 'dev',
+          QUEST_CREDENTIALS_PATH: path.join(home, '.quest', 'credentials.json'),
+        },
+        argv: [],
+        homeDir: home,
+        repoRoot: worktreeA,
+      }),
+    /stable default credentials path/,
+  );
+  assert.throws(
+    () =>
+      resolveDesktopConfig({
+        platform: 'linux',
+        env: {
+          QUEST_DESKTOP_MODE: 'dev',
+          QUEST_DB_PATH: path.join(home, '.quest', 'quest.sqlite'),
+        },
+        argv: [],
+        homeDir: home,
+        repoRoot: worktreeA,
+      }),
+    /stable default SQLite path/,
+  );
 });
 
 test('redactSensitiveText and buildSafeDaemonEnv prevent credential leakage', () => {
@@ -364,4 +424,311 @@ test('terminateProcessTree stops a spawned child process cleanly', async () => {
     gracefulTimeoutMs: 1000,
   });
   assert.ok(child.exitCode !== null || child.signalCode !== null);
+});
+
+test('B1: same HOME isolates stable credentials and two concurrent dev instances from each other', async () => {
+  const rootTmp = makeTempDir('quest-b1-creds-');
+  const tmpHome = path.join(rootTmp, 'home');
+  const stableCredsPath = path.join(tmpHome, '.quest', 'credentials.json');
+  fs.mkdirSync(path.dirname(stableCredsPath), { recursive: true });
+  const initialStableCreds = {
+    baseUrl: 'https://stable.example.invalid',
+    projectId: 'synthetic-stable-only',
+    roleBotTokens: {},
+  };
+  fs.writeFileSync(stableCredsPath, JSON.stringify(initialStableCreds, null, 2), 'utf8');
+
+  const cfgA = resolveDesktopConfig({
+    env: {
+      HOME: tmpHome,
+      QUEST_DESKTOP_MODE: 'dev',
+      QUEST_DESKTOP_PROFILE: 'dev-creds-a',
+      QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'dev-a', 'userData'),
+    },
+    argv: [],
+    homeDir: tmpHome,
+  });
+  const cfgB = resolveDesktopConfig({
+    env: {
+      HOME: tmpHome,
+      QUEST_DESKTOP_MODE: 'dev',
+      QUEST_DESKTOP_PROFILE: 'dev-creds-b',
+      QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'dev-b', 'userData'),
+    },
+    argv: [],
+    homeDir: tmpHome,
+  });
+
+  const daemonA = new DaemonManager({ config: cfgA, env: { ...process.env, HOME: tmpHome } });
+  const daemonB = new DaemonManager({ config: cfgB, env: { ...process.env, HOME: tmpHome } });
+
+  try {
+    const [startedA, startedB] = await Promise.all([daemonA.start(), daemonB.start()]);
+
+    const snapA1 = (await (
+      await fetch(`${startedA.baseUrl}/api/snapshot`, {
+        headers: { Authorization: `Bearer ${startedA.sessionToken}` },
+      })
+    ).json()) as { gitlabConfig: { projectId: string; baseUrl: string } };
+    const snapB1 = (await (
+      await fetch(`${startedB.baseUrl}/api/snapshot`, {
+        headers: { Authorization: `Bearer ${startedB.sessionToken}` },
+      })
+    ).json()) as { gitlabConfig: { projectId: string; baseUrl: string } };
+
+    // Neither dev instance may read the stable credentials file.
+    assert.equal(snapA1.gitlabConfig.projectId, '');
+    assert.equal(snapB1.gitlabConfig.projectId, '');
+
+    // Writing config in dev A must stay isolated to dev A and never mutate dev B or stable credentials.
+    const saveRes = await fetch(`${startedA.baseUrl}/api/providers/gitlab/config`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${startedA.sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        baseUrl: 'https://dev-a.example.invalid',
+        projectId: 'synthetic-dev-a-only',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    const snapA2 = (await (
+      await fetch(`${startedA.baseUrl}/api/snapshot`, {
+        headers: { Authorization: `Bearer ${startedA.sessionToken}` },
+      })
+    ).json()) as { gitlabConfig: { projectId: string } };
+    const snapB2 = (await (
+      await fetch(`${startedB.baseUrl}/api/snapshot`, {
+        headers: { Authorization: `Bearer ${startedB.sessionToken}` },
+      })
+    ).json()) as { gitlabConfig: { projectId: string } };
+
+    assert.equal(snapA2.gitlabConfig.projectId, 'synthetic-dev-a-only');
+    assert.equal(snapB2.gitlabConfig.projectId, '');
+    assert.equal(fs.existsSync(cfgA.credentialsPath), true);
+    assert.equal(fs.existsSync(cfgB.credentialsPath), false);
+
+    const stableAfter = JSON.parse(fs.readFileSync(stableCredsPath, 'utf8')) as {
+      projectId: string;
+      baseUrl: string;
+    };
+    assert.equal(stableAfter.projectId, 'synthetic-stable-only');
+    assert.equal(stableAfter.baseUrl, 'https://stable.example.invalid');
+  } finally {
+    await daemonA.stop();
+    await daemonB.stop();
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('M1: terminateProcessTree reaps SIGTERM-ignoring descendants even when parent exits first, and stop() preserves external daemons', async () => {
+  if (process.platform !== 'win32') {
+    const grandScript =
+      "process.on('SIGTERM', () => {}); console.log(process.pid); setTimeout(() => process.exit(0), 6000);";
+    // Case A: parent handles SIGTERM and exits immediately while descendant ignores SIGTERM.
+    const parentScriptA = `
+      const { spawn } = require('node:child_process');
+      const g = spawn(process.execPath, ['-e', ${JSON.stringify(grandScript)}], { stdio: 'inherit' });
+      process.on('SIGTERM', () => process.exit(0));
+      setInterval(() => {}, 1000);
+    `;
+    const parentA = spawn(process.execPath, ['-e', parentScriptA], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const [chunkA] = (await once(parentA.stdout, 'data')) as [Buffer];
+    const descendantPidA = Number(chunkA.toString('utf8').trim());
+    assert.ok(Number.isInteger(descendantPidA) && descendantPidA > 0);
+
+    await terminateProcessTree(parentA, {
+      platform: process.platform,
+      detached: true,
+      gracefulTimeoutMs: 250,
+    });
+
+    assert.equal(isPosixProcessGroupAlive(parentA.pid!), false);
+    assert.equal(isPidRunning(descendantPidA), false);
+
+    // Case B: parent exits BEFORE terminateProcessTree is even called, leaving a live descendant in the group.
+    const parentScriptB = `
+      const { spawn } = require('node:child_process');
+      const g = spawn(process.execPath, ['-e', ${JSON.stringify(grandScript)}], { stdio: 'inherit' });
+      g.unref();
+    `;
+    const parentB = spawn(process.execPath, ['-e', parentScriptB], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const [chunkB] = (await once(parentB.stdout, 'data')) as [Buffer];
+    const descendantPidB = Number(chunkB.toString('utf8').trim());
+    assert.ok(Number.isInteger(descendantPidB) && descendantPidB > 0);
+    if (parentB.exitCode === null) {
+      await once(parentB, 'exit');
+    }
+    assert.equal(isPosixProcessGroupAlive(parentB.pid!), true);
+    assert.equal(isPidRunning(descendantPidB), true);
+
+    await terminateProcessTree(parentB, {
+      platform: process.platform,
+      detached: true,
+      gracefulTimeoutMs: 250,
+    });
+
+    assert.equal(isPosixProcessGroupAlive(parentB.pid!), false);
+    assert.equal(isPidRunning(descendantPidB), false);
+  }
+
+  // External unmanaged daemon must NOT be terminated when DaemonManager.stop() is called.
+  const rootTmp = makeTempDir('quest-m1-ext-');
+  const tmpHome = path.join(rootTmp, 'home');
+  fs.mkdirSync(tmpHome, { recursive: true });
+  const ownerCfg = resolveDesktopConfig({
+    env: {
+      HOME: tmpHome,
+      QUEST_DESKTOP_MODE: 'dev',
+      QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'owner', 'userData'),
+    },
+    argv: [],
+    homeDir: tmpHome,
+  });
+  const ownerDaemon = new DaemonManager({ config: ownerCfg, env: { ...process.env, HOME: tmpHome } });
+  try {
+    const started = await ownerDaemon.start();
+    const externalCfg = resolveDesktopConfig({
+      env: {
+        HOME: tmpHome,
+        QUEST_DESKTOP_MODE: 'dev',
+        QUEST_DESKTOP_DAEMON_URL: started.baseUrl,
+        QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'attached', 'userData'),
+      },
+      argv: [],
+      homeDir: tmpHome,
+    });
+    const attached = new DaemonManager({ config: externalCfg, env: { ...process.env, HOME: tmpHome } });
+    const attachedResult = await attached.start();
+    assert.equal(attachedResult.managed, false);
+    await attached.stop();
+
+    const healthAfter = await fetch(`${started.baseUrl}/api/health`);
+    assert.equal(healthAfter.status, 200);
+  } finally {
+    await ownerDaemon.stop();
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('M2: cross-platform dev script avoids POSIX env prefix and strips inherited stable overrides', async () => {
+  const pkgPath = path.resolve(process.cwd(), 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> };
+  assert.ok(pkg.scripts?.dev);
+  assert.equal(/^[A-Z0-9_]+=/.test(pkg.scripts.dev.trim()), false);
+
+  const devLauncherUrl = new URL('../scripts/dev.mjs', import.meta.url);
+  const { buildDevLaunchEnv } = (await import(devLauncherUrl.href)) as {
+    buildDevLaunchEnv: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+  };
+
+  const dirtyEnv: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin',
+    QUEST_DESKTOP_MODE: 'stable',
+    QUEST_PORT: '4317',
+    QUEST_DB_PATH: '/home/tester/.quest/quest.sqlite',
+    QUEST_CREDENTIALS_PATH: '/home/tester/.quest/credentials.json',
+    QUEST_DESKTOP_USER_DATA_DIR: '/home/tester/.config/Quest',
+  };
+  const cleanDevEnv = buildDevLaunchEnv(dirtyEnv);
+  assert.equal(cleanDevEnv.QUEST_DESKTOP_MODE, 'dev');
+  assert.equal(cleanDevEnv.QUEST_PORT, undefined);
+  assert.equal(cleanDevEnv.QUEST_DB_PATH, undefined);
+  assert.equal(cleanDevEnv.QUEST_CREDENTIALS_PATH, undefined);
+  assert.equal(cleanDevEnv.QUEST_DESKTOP_USER_DATA_DIR, undefined);
+
+  const resolved = resolveDesktopConfig({
+    platform: 'win32',
+    env: cleanDevEnv,
+    argv: ['electron', '.', '--dev'],
+    homeDir: 'C:\\Users\\Tester',
+    repoRoot: 'C:\\work\\quest-dev',
+  });
+  assert.equal(resolved.mode, 'dev');
+  assert.equal(resolved.daemonPort, 0);
+  assert.equal(resolved.dbPath.includes('Quest-Dev'), true);
+  assert.equal(resolved.credentialsPath.includes('Quest-Dev'), true);
+});
+
+test('M3: evaluateSmokeResult requires genuine authenticated board and rejects pairing/error/unisolated states', () => {
+  const passing = evaluateSmokeResult({
+    daemonManaged: true,
+    daemonConnected: true,
+    dbIsolated: true,
+    credentialsIsolated: true,
+    renderer: {
+      title: 'Quest — Agent Workbench',
+      origin: 'http://127.0.0.1:41234',
+      hashCleared: true,
+      hasRequire: false,
+      hasProcess: false,
+      hasDesktopBridge: true,
+      bridgePlatform: 'linux',
+      hasPairingPrompt: false,
+      hasErrorBanner: false,
+      hasStoredHumanToken: true,
+      hasAuthenticatedBoard: true,
+      bodyLength: 240,
+    },
+  });
+  assert.equal(passing.passed, true);
+  assert.deepEqual(passing.failureReasons, []);
+
+  // Negative case: pairing screen contains "Quest" in text but is NOT authenticated.
+  const stuckPairing = evaluateSmokeResult({
+    daemonManaged: true,
+    daemonConnected: true,
+    dbIsolated: true,
+    credentialsIsolated: true,
+    renderer: {
+      title: 'Quest — Agent Workbench',
+      origin: 'http://127.0.0.1:41234',
+      hashCleared: true,
+      hasRequire: false,
+      hasProcess: false,
+      hasDesktopBridge: true,
+      bridgePlatform: 'linux',
+      hasPairingPrompt: true,
+      hasErrorBanner: false,
+      hasStoredHumanToken: false,
+      hasAuthenticatedBoard: false,
+      bodyLength: 120,
+    },
+  });
+  assert.equal(stuckPairing.passed, false);
+  assert.ok(stuckPairing.failureReasons.includes('stuck_on_pairing_prompt'));
+  assert.ok(stuckPairing.failureReasons.includes('human_session_token_missing'));
+  assert.ok(stuckPairing.failureReasons.includes('authenticated_board_not_loaded'));
+
+  // Negative case: security/isolation regressions must fail.
+  const insecure = evaluateSmokeResult({
+    daemonManaged: true,
+    daemonConnected: true,
+    dbIsolated: false,
+    credentialsIsolated: false,
+    renderer: {
+      hashCleared: false,
+      hasRequire: true,
+      hasProcess: true,
+      hasDesktopBridge: false,
+      hasPairingPrompt: false,
+      hasErrorBanner: true,
+      hasStoredHumanToken: true,
+      hasAuthenticatedBoard: true,
+    },
+  });
+  assert.equal(insecure.passed, false);
+  assert.ok(insecure.failureReasons.includes('db_not_isolated'));
+  assert.ok(insecure.failureReasons.includes('credentials_not_isolated'));
+  assert.ok(insecure.failureReasons.includes('url_hash_not_cleared'));
+  assert.ok(insecure.failureReasons.includes('renderer_exposed_require'));
+  assert.ok(insecure.failureReasons.includes('error_banner_visible'));
 });

@@ -13,6 +13,7 @@ export interface DesktopConfig {
   userDataDir: string;
   dataDir: string;
   dbPath: string;
+  credentialsPath: string;
   daemonHost: string;
   daemonPort: number;
   externalDaemonUrl?: string;
@@ -91,10 +92,14 @@ export function resolveDesktopConfig(opts: ResolveDesktopConfigOptions = {}): De
   const repoRoot = path.resolve(opts.repoRoot ?? defaultRepoRoot());
 
   const envMode = env.QUEST_DESKTOP_MODE?.trim().toLowerCase();
+  const hasDevFlag = argv.includes('--dev');
   let mode: DesktopMode;
-  if (envMode === 'stable') {
+  if (hasDevFlag) {
+    // Explicit --dev CLI flag always forces isolated dev mode, even if QUEST_DESKTOP_MODE=stable is set.
+    mode = 'dev';
+  } else if (envMode === 'stable') {
     mode = 'stable';
-  } else if (envMode === 'dev' || argv.includes('--dev')) {
+  } else if (envMode === 'dev') {
     mode = 'dev';
   } else {
     mode = isPackaged ? 'stable' : 'dev';
@@ -115,6 +120,10 @@ export function resolveDesktopConfig(opts: ResolveDesktopConfigOptions = {}): De
       ? path.join(appDataRoot, 'Quest')
       : path.join(appDataRoot, 'Quest-Dev', profile);
 
+  const stableDefaultDataDir = path.join(homeDir, '.quest');
+  const stableDefaultDbPath = path.resolve(path.join(stableDefaultDataDir, 'quest.sqlite'));
+  const stableDefaultCredentialsPath = path.resolve(path.join(stableDefaultDataDir, 'credentials.json'));
+
   let dbPath: string;
   let dataDir: string;
   if (env.QUEST_DB_PATH?.trim()) {
@@ -124,11 +133,33 @@ export function resolveDesktopConfig(opts: ResolveDesktopConfigOptions = {}): De
     dataDir = path.resolve(env.QUEST_DESKTOP_DATA_DIR.trim());
     dbPath = path.join(dataDir, 'quest.sqlite');
   } else if (mode === 'stable') {
-    dataDir = path.join(homeDir, '.quest');
-    dbPath = path.join(dataDir, 'quest.sqlite');
+    dataDir = stableDefaultDataDir;
+    dbPath = stableDefaultDbPath;
   } else {
     dataDir = path.join(userDataDir, 'data');
     dbPath = path.join(dataDir, 'quest.sqlite');
+  }
+
+  let credentialsPath: string;
+  if (env.QUEST_CREDENTIALS_PATH?.trim()) {
+    credentialsPath = path.resolve(env.QUEST_CREDENTIALS_PATH.trim());
+  } else if (mode === 'stable') {
+    credentialsPath = stableDefaultCredentialsPath;
+  } else {
+    credentialsPath = path.join(dataDir, 'credentials.json');
+  }
+
+  if (mode === 'dev') {
+    if (path.resolve(dbPath) === stableDefaultDbPath) {
+      throw new Error(
+        `Refusing to start dev instance using the stable default SQLite path (${stableDefaultDbPath}).`,
+      );
+    }
+    if (path.resolve(credentialsPath) === stableDefaultCredentialsPath) {
+      throw new Error(
+        `Refusing to start dev instance using the stable default credentials path (${stableDefaultCredentialsPath}).`,
+      );
+    }
   }
 
   const daemonHost = env.QUEST_HOST?.trim() || '127.0.0.1';
@@ -163,6 +194,7 @@ export function resolveDesktopConfig(opts: ResolveDesktopConfigOptions = {}): De
     userDataDir,
     dataDir,
     dbPath,
+    credentialsPath,
     daemonHost,
     daemonPort,
     externalDaemonUrl,

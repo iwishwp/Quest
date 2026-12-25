@@ -20,6 +20,7 @@ import {
   isAllowedDesktopNavigation,
   isSafeExternalUrl,
 } from './navigation-guard.js';
+import { evaluateSmokeResult, type RendererSmokeSnapshot } from './smoke-check.js';
 import { startUiBridgeServer, type RunningUiBridgeServer } from './ui-bridge-server.js';
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -334,57 +335,113 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
   const smokeFile = process.env.QUEST_DESKTOP_SMOKE_FILE?.trim();
   if (!smokeFile) return;
 
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Smoke check timed out waiting for page load')), 15000);
-    const finish = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    if (!win.webContents.isLoading()) {
-      finish();
-    } else {
-      win.webContents.once('did-finish-load', finish);
-    }
+  const parsedTimeout = Number(process.env.QUEST_DESKTOP_SMOKE_TIMEOUT_MS ?? '12000');
+  const smokeTimeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout >= 200 ? parsedTimeout : 12000;
+
+  const homePath = app.getPath('home');
+  const dbIsolated =
+    path.resolve(config.dbPath) !== path.resolve(path.join(homePath, '.quest', 'quest.sqlite'));
+  const credentialsIsolated =
+    path.resolve(config.credentialsPath) !==
+    path.resolve(path.join(homePath, '.quest', 'credentials.json'));
+
+  let report: Partial<RendererSmokeSnapshot> = {};
+  let evaluation = evaluateSmokeResult({
+    daemonManaged: daemonManager?.isManaged() ?? false,
+    daemonConnected: Boolean(daemonManager?.getBaseUrl()),
+    dbIsolated,
+    credentialsIsolated,
+    renderer: report,
   });
 
-  // Wait briefly for React to hydrate, consume #token, and fetch initial snapshot from the standalone daemon.
-  const deadline = Date.now() + 12000;
-  let report: Record<string, unknown> = {};
-  while (Date.now() < deadline) {
-    report = (await win.webContents.executeJavaScript(`(() => {
-      const text = document.body ? document.body.innerText : '';
-      return {
-        title: document.title,
-        origin: window.location.origin,
-        hashCleared: window.location.hash === '',
-        hasRequire: typeof window.require !== 'undefined',
-        hasProcess: typeof window.process !== 'undefined',
-        hasDesktopBridge: Boolean(window.questDesktop && window.questDesktop.isDesktop === true),
-        bridgePlatform: window.questDesktop ? window.questDesktop.platform : null,
-        hasPairingPrompt: text.includes('连接本地 Quest Daemon'),
-        bodyLength: text.length,
-        hasQuestUi: text.includes('新建任务') || text.includes('Quest'),
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('Smoke check timed out waiting for page load')),
+        smokeTimeoutMs,
+      );
+      const finish = () => {
+        clearTimeout(timer);
+        resolve();
       };
-    })()`)) as Record<string, unknown>;
-    if (report.hasQuestUi && !report.hasPairingPrompt && report.hashCleared) {
-      break;
+      if (!win.webContents.isLoading()) {
+        finish();
+      } else {
+        win.webContents.once('did-finish-load', finish);
+      }
+    });
+
+    // Poll until the authenticated Quest board is genuinely rendered and paired, or timeout.
+    const deadline = Date.now() + smokeTimeoutMs;
+    while (Date.now() < deadline) {
+      report = (await win.webContents.executeJavaScript(`(() => {
+        const text = document.body ? document.body.innerText : '';
+        const hasPairingInput = Boolean(document.getElementById('quest-pairing-code'));
+        const hasPairingPrompt = hasPairingInput || text.includes('连接本地 Quest Daemon');
+        const hasErrorBanner = text.includes('无法连接 Quest Daemon');
+        let storedToken = null;
+        try {
+          storedToken = window.sessionStorage.getItem('quest.humanToken');
+        } catch {}
+        const buttons = Array.from(document.querySelectorAll('button'));
+        const hasNewTaskButton = buttons.some((b) => (b.textContent || '').includes('新建任务'));
+        const hasBoardColumns =
+          text.includes('待开始') || text.includes('进行中') || text.includes('已完成') || text.includes('全部任务');
+        return {
+          title: document.title,
+          origin: window.location.origin,
+          hashCleared: window.location.hash === '',
+          hasRequire: typeof window.require !== 'undefined',
+          hasProcess: typeof window.process !== 'undefined',
+          hasDesktopBridge: Boolean(window.questDesktop && window.questDesktop.isDesktop === true),
+          bridgePlatform: window.questDesktop ? window.questDesktop.platform : null,
+          hasPairingPrompt,
+          hasErrorBanner,
+          hasStoredHumanToken: typeof storedToken === 'string' && storedToken.startsWith('qhs_'),
+          hasAuthenticatedBoard: !hasPairingPrompt && !hasErrorBanner && hasNewTaskButton && hasBoardColumns,
+          bodyLength: text.length,
+        };
+      })()`)) as Partial<RendererSmokeSnapshot>;
+
+      evaluation = evaluateSmokeResult({
+        daemonManaged: daemonManager?.isManaged() ?? false,
+        daemonConnected: Boolean(daemonManager?.getBaseUrl()),
+        dbIsolated,
+        credentialsIsolated,
+        renderer: report,
+      });
+      if (evaluation.passed) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
     }
-    await new Promise((r) => setTimeout(r, 150));
+  } catch (err) {
+    evaluation = {
+      passed: false,
+      failureReasons: [
+        ...evaluation.failureReasons,
+        `smoke_exception:${err instanceof Error ? err.message : String(err)}`,
+      ],
+    };
   }
 
   const finalPayload = {
+    passed: evaluation.passed,
+    failureReasons: evaluation.failureReasons,
     mode: config.mode,
     profile: config.profile,
     daemonManaged: daemonManager?.isManaged() ?? false,
     daemonConnected: Boolean(daemonManager?.getBaseUrl()),
-    dbIsolated: path.resolve(config.dbPath) !== path.resolve(path.join(app.getPath('home'), '.quest', 'quest.sqlite')),
+    dbIsolated,
+    credentialsIsolated,
     renderer: report,
   };
   fs.mkdirSync(path.dirname(smokeFile), { recursive: true });
   fs.writeFileSync(smokeFile, JSON.stringify(finalPayload, null, 2), 'utf8');
 
   await shutdownAll();
-  app.exit(0);
+  app.exit(evaluation.passed ? 0 : 1);
 }
 
 if (gotSingleInstanceLock) {

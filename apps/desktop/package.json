@@ -12,7 +12,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
-    "dev": "QUEST_DESKTOP_MODE=dev electron .",
+    "dev": "node scripts/dev.mjs",
     "test": "node --test --import tsx 'src/**/*.test.ts'"
   }
 }

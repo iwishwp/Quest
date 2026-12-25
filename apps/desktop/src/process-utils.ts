@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 
 const SECRET_PATTERNS: RegExp[] = [
   /\bqboot_[a-zA-Z0-9_-]+\b/g,
@@ -35,6 +36,7 @@ export function buildSafeDaemonEnv(
     host: string;
     port: number;
     dbPath: string;
+    credentialsPath?: string;
     electronRunAsNode?: boolean;
   },
 ): NodeJS.ProcessEnv {
@@ -50,6 +52,11 @@ export function buildSafeDaemonEnv(
   next.QUEST_HOST = overrides.host;
   next.QUEST_PORT = String(overrides.port);
   next.QUEST_DB_PATH = overrides.dbPath;
+  if (overrides.credentialsPath) {
+    next.QUEST_CREDENTIALS_PATH = overrides.credentialsPath;
+  } else {
+    delete next.QUEST_CREDENTIALS_PATH;
+  }
   return next;
 }
 
@@ -59,8 +66,12 @@ export interface TerminateProcessTreeOptions {
   detached?: boolean;
 }
 
+function isChildExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (isChildExited(child)) {
     return Promise.resolve(true);
   }
   return new Promise((resolve) => {
@@ -74,17 +85,75 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
       resolve(exited);
     };
     const onExit = () => finish(true);
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
     timer.unref();
     child.once('exit', onExit);
     child.once('close', onExit);
   });
 }
 
-function runWindowsTaskkill(pid: number): Promise<void> {
+export function isPosixProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    // EPERM means at least one process in the group exists; ESRCH means the entire group is gone.
+    if (code !== 'EPERM') {
+      return false;
+    }
+  }
+
+  // On Linux containers/sandboxes without a reaping PID 1, killed descendants can remain as zombies ('Z'),
+  // for which kill(-pgid, 0) still succeeds. Inspect /proc when available to ignore zombies.
+  if (process.platform === 'linux') {
+    try {
+      const entries = fs.readdirSync('/proc');
+      let foundNonZombie = false;
+      for (const entry of entries) {
+        if (!/^\d+$/.test(entry)) continue;
+        try {
+          const stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8');
+          const rparen = stat.lastIndexOf(')');
+          if (rparen === -1) continue;
+          const fields = stat.slice(rparen + 2).split(' ');
+          // After ") ": [0]=state, [1]=ppid, [2]=pgrp
+          const state = fields[0];
+          const pgrp = Number(fields[2]);
+          if (pgrp === pgid && state !== 'Z' && state !== 'X') {
+            foundNonZombie = true;
+            break;
+          }
+        } catch {
+          // Process exited mid-scan
+        }
+      }
+      return foundNonZombie;
+    } catch {
+      // Fall back to kill(-pgid, 0) result if /proc is unavailable.
+    }
+  }
+
+  return true;
+}
+
+async function waitForPosixProcessGroupExit(pgid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (isPosixProcessGroupAlive(pgid)) {
+    if (Date.now() >= deadline) {
+      return false;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return true;
+}
+
+function runWindowsTaskkill(pid: number, force: boolean): Promise<void> {
   return new Promise((resolve) => {
     try {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      const args = force
+        ? ['/pid', String(pid), '/T', '/F']
+        : ['/pid', String(pid), '/T'];
+      const killer = spawn('taskkill', args, {
         stdio: 'ignore',
         windowsHide: true,
       });
@@ -97,19 +166,18 @@ function runWindowsTaskkill(pid: number): Promise<void> {
 }
 
 /**
- * Cross-platform process tree termination:
- * - POSIX (Linux/macOS): sends SIGTERM to process group (if detached) or pid,
- *   then escalates to SIGKILL if graceful shutdown times out.
- * - Windows: sends graceful kill signal, then falls back to `taskkill /pid <pid> /T /F`
- *   to prevent orphaned child processes from holding SQLite locks.
+ * Cross-platform managed process tree termination:
+ * - POSIX (Linux/macOS): when detached, signals the entire process group (-pid) with SIGTERM,
+ *   waits for BOTH the root child AND all descendants in the process group to exit (even if the
+ *   parent exited early), and escalates to SIGKILL for the entire group on timeout.
+ * - Windows: invokes `taskkill /pid <pid> /T` first (graceful tree termination without killing
+ *   only the parent first, which would orphan descendants), and escalates to `taskkill /T /F`
+ *   if the process tree does not exit within gracefulTimeoutMs.
  */
 export async function terminateProcessTree(
   child: ChildProcess,
   opts: TerminateProcessTreeOptions = {},
 ): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
   const pid = child.pid;
   if (!pid) {
     return;
@@ -120,16 +188,20 @@ export async function terminateProcessTree(
   const detached = opts.detached ?? false;
 
   if (platform === 'win32') {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Ignore already-exited errors
+    if (isChildExited(child)) {
+      return;
     }
+    await runWindowsTaskkill(pid, false);
     const exitedGracefully = await waitForExit(child, gracefulTimeoutMs);
     if (!exitedGracefully) {
-      await runWindowsTaskkill(pid);
+      await runWindowsTaskkill(pid, true);
       await waitForExit(child, 2000);
     }
+    return;
+  }
+
+  // On POSIX detached groups, descendants may still be alive even after the root process exits.
+  if (isChildExited(child) && (!detached || !isPosixProcessGroupAlive(pid))) {
     return;
   }
 
@@ -149,10 +221,18 @@ export async function terminateProcessTree(
     }
   };
 
+  const gracefulDeadline = Date.now() + gracefulTimeoutMs;
   sendPosixSignal('SIGTERM');
-  const exitedGracefully = await waitForExit(child, gracefulTimeoutMs);
-  if (!exitedGracefully) {
+
+  const parentExited = await waitForExit(child, gracefulTimeoutMs);
+  const remainingMs = Math.max(0, gracefulDeadline - Date.now());
+  const groupExited = detached ? await waitForPosixProcessGroupExit(pid, remainingMs) : true;
+
+  if (!parentExited || !groupExited) {
     sendPosixSignal('SIGKILL');
     await waitForExit(child, 2000);
+    if (detached) {
+      await waitForPosixProcessGroupExit(pid, 2000);
+    }
   }
 }

@@ -10,6 +10,12 @@ A local-first workbench where a human directs AI agents to complete work across 
 The workbench product itself, not an individual unit of work.
 _Avoid_: Using "Quest" to refer to a single task or session
 
+**Project**:
+A named local directory that can group tasks. Git is optional.
+
+**Personal Assistant**:
+The user's cross-project coordinator. One identity serves a default conversation and optional topics.
+
 **Task**:
 A single unit of work directed by a human—acting as a collaboration group of humans and **AgentSessions**—optionally backed by a **WorkItem** and at most one **Worktree**, and optionally connected to other **Tasks** via **TaskLinks**.
 _Avoid_: Quest, job, mission, workspace
@@ -39,7 +45,7 @@ A unit of work within a **Task** with one primary owner once assigned and option
 _Avoid_: AgentRole, separate Task
 
 **AgentSession**:
-A continuing conversation with one member in one **Task**, with its own context, settings and execution state.
+A continuing session for one member in one **Task** or for the assistant in one conversation, with its own context, settings and execution state.
 _Avoid_: Terminal, pane, worker
 
 **Provider**:
@@ -82,6 +88,12 @@ _Avoid_: Output, result, file
 工作台产品本身，不用于指代单个工作任务。
 _避免使用_：用“Quest”指代单个任务或会话
 
+**Project（项目）**：
+用户命名并绑定一个本地目录的任务集合。目录可以不使用 Git，任务也可以独立存在。
+
+**Personal Assistant（个人助理）**：
+跨项目协调工作的智能体。默认对话和各专题共用一个身份，分别维护会话。
+
 **Task（任务）**：
 由人类发起的单个工作单元，本身即一个由多个人与多个 **AgentSession** 组成的协作组，可选择关联一个 **WorkItem**、至多一个 **Worktree**，并通过 **TaskLink** 与上下游 **Task** 互联。
 _避免使用_：Quest、作业、工作区
@@ -111,7 +123,7 @@ _避免使用_：频道、运行中的团队
 _避免使用_：AgentRole、独立任务
 
 **AgentSession（Agent 会话）**：
-某位成员在一个 **Task** 中持续参与协作的逻辑会话，拥有独立的上下文、配置与执行状态。
+任务成员在单个 **Task** 中或个人助理在单个对话中的逻辑会话，拥有独立的上下文、配置与执行状态。
 _避免使用_：终端、窗格、Worker
 
 **Provider（外部平台源）**：

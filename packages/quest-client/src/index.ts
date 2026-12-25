@@ -62,6 +62,10 @@ export interface ConnectionListener {
   (state: ConnectionState): void;
 }
 
+export interface UnauthorizedListener {
+  (reason: string): void;
+}
+
 function makeClientMsgId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -89,6 +93,7 @@ export class QuestClient {
 
   private readonly eventListeners = new Set<EventListener>();
   private readonly stateListeners = new Set<ConnectionListener>();
+  private readonly unauthorizedListeners = new Set<UnauthorizedListener>();
 
   constructor(opts: QuestClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
@@ -115,6 +120,11 @@ export class QuestClient {
     this.stateListeners.add(listener);
     listener(this.connectionState);
     return () => this.stateListeners.delete(listener);
+  }
+
+  onUnauthorized(listener: UnauthorizedListener): () => void {
+    this.unauthorizedListeners.add(listener);
+    return () => this.unauthorizedListeners.delete(listener);
   }
 
   async getSnapshot(): Promise<Snapshot> {
@@ -491,8 +501,20 @@ export class QuestClient {
       }
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
       this.ws = null;
+      const closeCode = typeof (ev as CloseEvent)?.code === 'number' ? (ev as CloseEvent).code : 0;
+      const closeReason = typeof (ev as CloseEvent)?.reason === 'string' ? (ev as CloseEvent).reason : '';
+      if (closeCode === 4001) {
+        this.closedByUser = true;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.setState('disconnected');
+        this.notifyUnauthorized(closeReason || 'unauthorized');
+        return;
+      }
       this.setState('disconnected');
       if (!this.closedByUser) this.scheduleReconnect();
     });
@@ -518,6 +540,12 @@ export class QuestClient {
     for (const listener of this.stateListeners) listener(next);
   }
 
+  private notifyUnauthorized(reason: string): void {
+    for (const listener of this.unauthorizedListeners) {
+      listener(reason);
+    }
+  }
+
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
@@ -530,6 +558,10 @@ export class QuestClient {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => res.statusText);
+      if (res.status === 401) {
+        this.disconnect();
+        this.notifyUnauthorized('unauthorized');
+      }
       throw new Error(`Quest API ${method} ${path} failed (${res.status}): ${errText}`);
     }
     return (await res.json()) as T;

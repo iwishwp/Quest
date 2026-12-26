@@ -6,7 +6,6 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
-  AssistantState,
   ChannelBridgeInfo,
   ChannelDeliveryMode,
   ChannelMessage,
@@ -16,7 +15,6 @@ import type {
   OperationApprovalTicket,
   OperationDefinition,
   Project,
-  QuestEvent,
   ReconcileDeliveryAction,
   Task,
   TaskLink,
@@ -55,6 +53,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
+import { upsertDispatch, type DispatchEvent, type DispatchState } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
   classifyProfileError,
@@ -88,7 +87,7 @@ const ACTIVE_VIEW_STORAGE_KEY = 'quest.activeView';
 const ACTIVE_ASSISTANT_CONV_STORAGE_KEY = 'quest.activeAssistantConvId';
 const HUMAN_TOKEN_STORAGE_KEY = 'quest.humanToken';
 
-const EMPTY_ASSISTANT_STATE: AssistantState = {
+const EMPTY_ASSISTANT_STATE: DispatchState = {
   config: null,
   capabilities: [],
   conversations: [],
@@ -267,7 +266,7 @@ export function App() {
   const [activeAssistantConvId, setActiveAssistantConvId] = useState<string>(() =>
     readStoredAssistantConvId(),
   );
-  const [assistantState, setAssistantState] = useState<AssistantState>(EMPTY_ASSISTANT_STATE);
+  const [assistantState, setAssistantState] = useState<DispatchState>(EMPTY_ASSISTANT_STATE);
   const [assistantDrafts, setAssistantDrafts] = useState<Record<string, string>>({});
   const [assistantQuotes, setAssistantQuotes] = useState<Record<string, ChannelMessageQuote[]>>({});
   const [assistantStreaming, setAssistantStreaming] = useState<Record<string, MemberStreamingEntry>>({});
@@ -661,7 +660,11 @@ export function App() {
     [refreshOperationApprovals],
   );
 
-  const applyEvent = useCallback((ev: QuestEvent) => {
+  const applyEvent = useCallback((ev: DispatchEvent) => {
+    if (ev.type === 'assistant.dispatch_upserted') {
+      setAssistantState((prev) => upsertDispatch(prev, ev.dispatch));
+      return;
+    }
     if (ev.type === 'snapshot') {
       setProjects(ev.snapshot.projects ?? []);
       setTasks(ev.snapshot.tasks);
@@ -690,10 +693,8 @@ export function App() {
           setShowApprovalPanel(true);
         }
       }
-      if (ev.snapshot.assistant) {
-        setAssistantState(ev.snapshot.assistant);
-        setAssistantStreaming({});
-      }
+      setAssistantState(ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE);
+      setAssistantStreaming({});
       return;
     }
     if (ev.type === 'operation_approval.updated') {

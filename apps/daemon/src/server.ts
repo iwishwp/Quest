@@ -2834,6 +2834,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }
     }
     broadcast(updated.event);
+    for (const groupEvent of updated.groupEvents) {
+      broadcast(groupEvent);
+    }
     return updated.profile;
   });
 

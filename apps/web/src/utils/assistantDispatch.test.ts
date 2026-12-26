@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dispatchClient, upsertDispatch, type AssistantDispatch, type DispatchState } from './assistantDispatch';
+import type { AssistantDispatch, AssistantState } from '@quest/protocol';
+import { upsertDispatch } from './assistantDispatch';
 
-const state: DispatchState = {
+const state: AssistantState = {
   config: null, conversations: [], capabilities: [], sessions: [], messagesByConversation: {},
 };
 const pending: AssistantDispatch = {
@@ -22,8 +23,4 @@ test('a delayed request response or replay cannot reopen a finished dispatch', (
   assert.equal(upsertDispatch(done, { ...pending, status: 'dispatching', updatedAt: 2 }), done);
   assert.equal(done.dispatches?.length, 1);
   assert.equal(done.dispatches?.[0].taskId, 'task');
-});
-
-test('a missing client never reports a successful request', () => {
-  assert.throws(() => dispatchClient(null), /尚未接入/);
 });

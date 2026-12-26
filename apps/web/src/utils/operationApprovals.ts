@@ -1,5 +1,6 @@
 import type {
   AgentRole,
+  AssistantDispatch,
   CallerKind,
   OperationApprovalStatus,
   OperationApprovalTicket,
@@ -8,7 +9,6 @@ import type {
   Project,
   Task,
 } from '@quest/protocol';
-import type { AssistantDispatch } from './assistantDispatch';
 import type { DesktopSystemAuthStatus } from './desktopBridge';
 
 export interface OperationDisplayMeta {

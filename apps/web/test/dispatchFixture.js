@@ -99,7 +99,7 @@ window.fixture = {
     emit({ type: 'assistant.conversation_upserted', conversation: { ...conversations[1], status: 'archived' } });
   },
   disconnectApi() {
-    delete QuestClient.prototype.requestAssistantDispatch;
+    QuestClient.prototype.requestAssistantDispatch = async () => { throw new Error('测试连接中断'); };
   },
   failSession() {
     emit({ type: 'session.upserted', session: {

@@ -185,7 +185,7 @@ try {
           await page.getByRole('radio', { name: /实现者/ }).check();
           await page.evaluate(() => window.fixture.disconnectApi());
           await click('申请人工审批');
-          await panel.getByText(/尚未接入/).waitFor();
+          await panel.getByText(/测试连接中断/).waitFor();
           assert.equal(await page.evaluate(() => window.calls.length), 1);
           assert.equal(await title.inputValue(), '断开测试');
           assert.deepEqual(errors, []);

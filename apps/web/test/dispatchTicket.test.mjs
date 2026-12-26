@@ -2,15 +2,12 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { QuestClient } from '@quest/client';
+import { startDaemonServer } from '../../daemon/src/server.ts';
+import { QuestStore } from '../../daemon/src/store.ts';
 import { getApprovalBlockers, verifyDispatchReview } from '../src/utils/operationApprovals.ts';
-
-const source = (file) => pathToFileURL(resolve(process.env.QUEST_DISPATCH_SOURCE || '.', file)).href;
-const { startDaemonServer } = await import(source('apps/daemon/src/server.ts'));
-const { QuestStore } = await import(source('apps/daemon/src/store.ts'));
-const { QuestClient } = await import(source('packages/quest-client/src/index.ts'));
 
 test('Web verifies full pending and approved Daemon tickets and rejects same-prefix substitutions', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'quest-review-'));

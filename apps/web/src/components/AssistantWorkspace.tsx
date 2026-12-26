@@ -4,6 +4,7 @@ import type {
   AgentSession,
   AssistantConfig,
   AssistantConversation,
+  AssistantState,
   ChannelMessage,
   ChannelMessageQuote,
   Project,
@@ -31,14 +32,13 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getBaseAgentLabel } from '../utils/agentProfiles';
-import type { DispatchState } from '../utils/assistantDispatch';
 import { AssistantDispatchPanel, type DispatchControls } from './AssistantDispatchPanel';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 import type { MemberStreamingEntry } from './TaskPanel';
 
 export interface AssistantWorkspaceProps {
-  assistant: DispatchState;
+  assistant: AssistantState;
   dispatchControls: DispatchControls;
   projects: Project[];
   activeConversationId: string;

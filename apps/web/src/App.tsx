@@ -6,6 +6,7 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
+  AssistantState,
   ChannelBridgeInfo,
   ChannelDeliveryMode,
   ChannelMessage,
@@ -15,6 +16,7 @@ import type {
   OperationApprovalTicket,
   OperationDefinition,
   Project,
+  QuestEvent,
   ReconcileDeliveryAction,
   Task,
   TaskLink,
@@ -54,7 +56,7 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import type { DispatchDrafts } from './components/AssistantDispatchPanel';
-import { dispatchClient, upsertDispatch, type DispatchEvent, type DispatchState } from './utils/assistantDispatch';
+import { upsertDispatch } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
   classifyProfileError,
@@ -89,7 +91,7 @@ const ACTIVE_VIEW_STORAGE_KEY = 'quest.activeView';
 const ACTIVE_ASSISTANT_CONV_STORAGE_KEY = 'quest.activeAssistantConvId';
 const HUMAN_TOKEN_STORAGE_KEY = 'quest.humanToken';
 
-const EMPTY_ASSISTANT_STATE: DispatchState = {
+const EMPTY_ASSISTANT_STATE: AssistantState = {
   config: null,
   capabilities: [],
   conversations: [],
@@ -268,7 +270,7 @@ export function App() {
   const [activeAssistantConvId, setActiveAssistantConvId] = useState<string>(() =>
     readStoredAssistantConvId(),
   );
-  const [assistantState, setAssistantState] = useState<DispatchState>(EMPTY_ASSISTANT_STATE);
+  const [assistantState, setAssistantState] = useState<AssistantState>(EMPTY_ASSISTANT_STATE);
   const [dispatchDrafts, setDispatchDrafts] = useState<DispatchDrafts>({});
   const [assistantDrafts, setAssistantDrafts] = useState<Record<string, string>>({});
   const [assistantQuotes, setAssistantQuotes] = useState<Record<string, ChannelMessageQuote[]>>({});
@@ -662,7 +664,7 @@ export function App() {
     [refreshOperationApprovals],
   );
 
-  const applyEvent = useCallback((ev: DispatchEvent) => {
+  const applyEvent = useCallback((ev: QuestEvent) => {
     if (ev.type === 'assistant.dispatch_upserted') {
       setAssistantState((prev) => upsertDispatch(prev, ev.dispatch));
       return;
@@ -1876,7 +1878,8 @@ export function App() {
                 request: async (conversationId, input) => {
                   const client = clientRef.current;
                   if (sessionEpochRef.current !== sessionEpoch) return;
-                  const item = await dispatchClient(client).requestAssistantDispatch(conversationId, input);
+                  if (!client) throw new Error('未连接到 Quest，请重新连接后申请。');
+                  const item = await client.requestAssistantDispatch(conversationId, input);
                   if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) return;
                   setAssistantState((prev) => upsertDispatch(prev, item));
                   void refreshOperationApprovals({ silent: true });
@@ -1887,7 +1890,8 @@ export function App() {
                   // 默认对话和来源专题共享同一张票据，切换视图也不能重复续办或同时撤销。
                   setResolvingApprovalIds((prev) => new Set(prev).add(approvalId));
                   try {
-                    const item = await dispatchClient(client).resumeAssistantDispatch(id);
+                    if (!client) throw new Error('未连接到 Quest，请重新连接后核对委派状态。');
+                    const item = await client.resumeAssistantDispatch(id);
                     if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) return;
                     setAssistantState((prev) => upsertDispatch(prev, item));
                   } finally {

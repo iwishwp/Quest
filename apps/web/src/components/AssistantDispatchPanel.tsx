@@ -1,11 +1,11 @@
 import type {
-  AgentSession, AssistantConversation, ChannelMessage, OperationApprovalTicket, Project,
+  AgentSession, AssistantConversation, AssistantDispatch, AssistantDispatchInput,
+  ChannelMessage, OperationApprovalTicket, Project,
 } from '@quest/protocol';
 import { ArrowLeft, ArrowUpRight } from 'lucide-react';
 import { type ComponentProps, useEffect, useMemo, useState } from 'react';
 import { resolveRoleDisplayName } from '../utils/agentDisplay';
 import { findDuplicateBaseAgents } from '../utils/agentProfiles';
-import type { AssistantDispatch, AssistantDispatchInput } from '../utils/assistantDispatch';
 import {
   type DispatchReview, getApprovalBlockers, getApprovalStatusMeta, redactDispatchText, verifyDispatchReview,
 } from '../utils/operationApprovals';

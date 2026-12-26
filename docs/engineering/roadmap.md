@@ -11,7 +11,7 @@
 
 ## Phase 3 进度
 
-已交付项核对至 `main` 的 `5b8f4f8`。
+已交付项核对至 `main` 的 `951a5b0`。
 
 | 工作 | 状态 | 证据与剩余工作 |
 |---|---|---|
@@ -26,7 +26,9 @@
 | M3.5.1 移除演示回退与 Agent 可用性 | 已合入，部分验证 | [PR #4](https://github.com/iwishwp/Quest/pull/4)（`c1b872f`）已合入 `main`，移除正式环境 Mock/演示数据回退并展示本机 BaseAgent 可用性；Windows、macOS 桌面仍待实测。 |
 | M3.5.2 Electron 桌面端 | 已合入，部分验证 | [PR #5](https://github.com/iwishwp/Quest/pull/5)（`27df18a`）已合入 `main`，复用 Web 启动并管理本地 Daemon 与 `selectDirectory` 窄接口；Linux 桌面复验已完成，Windows、macOS 实机与安装包待后续验证。 |
 | M3.5.3 项目管理 | 已合入，部分验证 | [PR #6](https://github.com/iwishwp/Quest/pull/6)（`6204c09`）已合入 `main`，支持本地目录绑定、Git 克隆、重命名、移除及任务归属，人与 Agent 共用统一操作引擎与脱敏审计；Linux 回归与桌面联调已完成，Windows、macOS 实机仍待验证。 |
-| M3.5.4 A Quest CLI 与 Skill | 已合入，部分验证 | [PR #7](https://github.com/iwishwp/Quest/pull/7)（`5b8f4f8`）已合入 `main`，提供结构化 Quest CLI 与 Agent 操作指南；Windows、macOS 实机仍待验证。当前 M3.5.4 B（任务与工作树操作）待 PR，M3.5.5（统一审批呈现）独立复审通过待整合，未合入 `main` 前均不计为已交付。 |
+| M3.5.4 A Quest CLI 与 Skill | 已合入，部分验证 | [PR #7](https://github.com/iwishwp/Quest/pull/7)（`5b8f4f8`）已合入 `main`，提供结构化 Quest CLI 与 Agent 操作指南；Windows、macOS 实机仍待验证。 |
+| M3.5.4 B 任务与工作树后台操作 | 已合入，部分验证 | [PR #8](https://github.com/iwishwp/Quest/pull/8)（`951a5b0`）已合入 `main`，补齐任务与工作树统一操作、目标绑定、建票/续办去重与错票审计；Windows、macOS 实机仍待验证。 |
+| M3.5.5 审批与凭据请求（第一批） | 待 PR | Web/桌面端统一审批卡片、防盲批、执行态（`executing` / `succeeded` / `interrupted` / `failed`）与崩溃恢复已完成整合待 PR，未合入 `main` 前不计为已交付；审批实时事件/快照推送、撤销与过期态、显式关联任务字段及受保护系统凭据交互仍未实现。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

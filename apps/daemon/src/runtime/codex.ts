@@ -31,6 +31,8 @@ interface RpcResult {
   data?: CodexModelEntry[];
   approvalPolicy?: string;
   sandbox?: { type?: string } | string;
+  config?: Record<string, unknown>;
+  disabledPluginIds?: string[];
 }
 
 interface Envelope {
@@ -65,7 +67,32 @@ const EFFORT_LABELS: Record<string, string> = {
 
 const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
 
-const CODEX_RESTRICTED_DISABLED_FEATURES = ['shell_tool', 'unified_exec'] as const;
+const CODEX_RESTRICTED_DISABLED_FEATURES = [
+  'shell_tool',
+  'unified_exec',
+  'remote_plugin',
+  'codex_apps_mcp_2026_07_28',
+  'mcp_2026_07_28',
+] as const;
+
+function hasActiveCapabilityConfig(value: unknown): boolean {
+  if (value === null || value === undefined || value === false) return false;
+  if (value === true) return true;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length === 0) return false;
+    return entries.some(([, v]) => {
+      if (v === false || v === null || v === undefined) return false;
+      if (typeof v === 'object' && !Array.isArray(v)) {
+        const enabled = (v as Record<string, unknown>).enabled;
+        if (enabled === false) return false;
+      }
+      return true;
+    });
+  }
+  return Boolean(value);
+}
 
 export function buildRestrictedCodexArgs(baseArgs: string[]): string[] {
   const args = [...baseArgs];
@@ -277,13 +304,71 @@ class CodexHandle implements LiveAgentHandle {
           },
         }
       : undefined;
+    let restrictedConfigOverride: Record<string, unknown> | undefined;
+    if (this.restricted) {
+      let configRes: RpcResult;
+      try {
+        configRes = await this.rpc('config/read', {});
+      } catch (err) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: Codex 运行时无法读取有效配置（config/read），无法核验外部 MCP/插件/工具已禁用：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      const effectiveCfg =
+        configRes.config && typeof configRes.config === 'object' ? configRes.config : null;
+      if (!effectiveCfg) {
+        throw Error(
+          'ASSISTANT_RESTRICTION_UNVERIFIED: Codex config/read 未返回有效配置对象，无法核验受限边界，已安全中止启动',
+        );
+      }
+
+      const features =
+        effectiveCfg.features && typeof effectiveCfg.features === 'object'
+          ? (effectiveCfg.features as Record<string, unknown>)
+          : null;
+      if (features?.shell_tool !== false || features?.unified_exec !== false) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: Codex 未确认禁用 shell_tool(${String(features?.shell_tool)}) 与 unified_exec(${String(features?.unified_exec)})，已安全中止启动`,
+        );
+      }
+
+      const unsafeCapabilities: string[] = [];
+      for (const capKey of ['plugins', 'apps', 'browser_use', 'computer_use', 'desktop', 'hooks']) {
+        if (hasActiveCapabilityConfig(effectiveCfg[capKey])) {
+          unsafeCapabilities.push(capKey);
+        }
+      }
+      if (unsafeCapabilities.length > 0) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: 检测到 Codex 已启用外部扩展/自动化能力（${unsafeCapabilities.join(', ')}），个人助理受限模式拒绝继承外部写入或执行能力`,
+        );
+      }
+
+      const disabledMcpServers: Record<string, { enabled: false }> = {};
+      if (effectiveCfg.mcp_servers && typeof effectiveCfg.mcp_servers === 'object') {
+        for (const serverName of Object.keys(effectiveCfg.mcp_servers as Record<string, unknown>)) {
+          disabledMcpServers[serverName] = { enabled: false };
+        }
+      }
+
+      restrictedConfigOverride = {
+        features: {
+          shell_tool: false,
+          unified_exec: false,
+          remote_plugin: false,
+        },
+        ...(Object.keys(disabledMcpServers).length > 0 ? { mcp_servers: disabledMcpServers } : {}),
+      };
+    }
+
+    const mergedConfig = this.restricted ? restrictedConfigOverride : mcpConfig;
     const result = await this.rpc(threadId ? 'thread/resume' : 'thread/start', {
       cwd,
       threadId,
       approvalPolicy: this.restricted ? 'never' : 'on-request',
       sandbox: this.restricted ? 'read-only' : 'workspace-write',
       model: this.model || process.env.QUEST_CODEX_MODEL || undefined,
-      ...(mcpConfig ? { config: mcpConfig } : {}),
+      ...(mergedConfig ? { config: mergedConfig } : {}),
     });
     if (this.restricted) {
       const sandboxType = typeof result.sandbox === 'string' ? result.sandbox : result.sandbox?.type;
@@ -349,6 +434,15 @@ class CodexHandle implements LiveAgentHandle {
       return;
     }
     const data = m.params;
+    if (this.restricted && m.method === 'mcpServer/startupStatus/updated') {
+      const serverName = (data as Record<string, unknown> | undefined)?.name;
+      this.fail(
+        Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: 检测到受限会话尝试启动外部 MCP 服务（${String(serverName ?? 'unknown')}），已安全终止`,
+        ),
+      );
+      return;
+    }
     const current = this.active;
     if (m.id != null) {
       const command = m.method === 'item/commandExecution/requestApproval';

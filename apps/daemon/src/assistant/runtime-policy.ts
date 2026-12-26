@@ -17,6 +17,7 @@ const ASSISTANT_RUNTIME_CAPABILITIES: readonly AssistantRuntimeCapability[] = [
       'disabled_unified_exec',
       'read_only_sandbox',
       'never_approval_policy',
+      'disabled_inherited_mcp_and_plugins',
       'isolated_cwd',
     ],
   },

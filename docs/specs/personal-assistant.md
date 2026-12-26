@@ -9,7 +9,7 @@
 - **独立 AgentProfile**：个人助理使用独立的 [AgentProfile](../adr/0006-agent-profile.md)（不复用开发、审查等既有任务成员身份，也不加入普通任务成员列表）。
 - **首次使用选基座**：首次进入个人助理时由用户选择 BaseAgent 并完成初始化；后续可更换受支持的基座并保留全部对话历史。
 - **运行时硬限制（非提示词）**：个人助理运行时必须由底层运行时机制强制限制 Shell 执行与业务代码写入，不得依赖提示词约束，也不得静默降级为无限制 Agent：
-  - `codex`：启用 `--disable shell_tool --disable unified_exec`、`sandbox: "read-only"`、`approvalPolicy: "never"`，并在握手返回中校验 `sandbox` 为只读且 `approvalPolicy` 为 `never`（未确认则拒绝启动）；同时自动拒绝任何命令或文件修改审批请求，工作目录隔离在独立非项目目录。
+  - `codex`：启用 `--disable shell_tool --disable unified_exec --disable remote_plugin`、`sandbox: "read-only"`、`approvalPolicy: "never"`；握手前调用 `config/read` 核验 `shell_tool/unified_exec` 已关闭、显式禁用已配置的外部 `mcp_servers`、并对外部 `plugins`/`apps`/`browser_use`/`computer_use`/`desktop`/`hooks` 及意外 `mcpServer/startupStatus/updated` 执行 fail-closed 拒绝；同时校验回包 `sandbox` 只读与 `approvalPolicy: "never"`，自动拒绝任何命令或文件修改审批请求，工作目录隔离在独立非项目目录。
   - `acp` / `pi-rpc`：当前缺少可由运行时层强制校验的禁 Shell 与禁写入机制，首批安全禁用并在界面与接口中明确回报原因。
 
 ### 对话、专题与隔离边界

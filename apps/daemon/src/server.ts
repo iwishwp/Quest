@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -54,6 +55,7 @@ import type {
   TaskParticipant,
   TaskStatus,
   TaskStep,
+  TaskWorktreeInfo,
   UpdateAgentGroupInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
@@ -69,6 +71,7 @@ import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
 import { GitLabCredentialStore } from './gitlab/credentials.js';
 import { OperationError, QuestOperationEngine } from './operations/engine.js';
 import {
+  canonicalizeForHash,
   DEFAULT_AGENT_SESSION_OPERATIONS,
   listOperationDefinitions,
   validateGrantableOperations,
@@ -97,10 +100,15 @@ import {
 import { normalizeTaskCollaboration, QuestStore } from './store.js';
 import {
   archiveTaskWorktree,
+  assertSafeAgentWorktreeArchive,
   createTaskWorktree,
   getWorkspaceDiff,
+  hasSetupScriptInDir,
+  inspectWorktreeDirtyState,
   listWorkspaceFiles,
   readWorkspaceFile,
+  resolveWorktreeCreateTarget,
+  validateGitRefInput,
   WorktreeError,
 } from './worktree.js';
 
@@ -1960,6 +1968,65 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return updated.task;
   });
 
+  operationEngine.registerHandler('task.list', ({ caller, params }) => {
+    let tasks = store.getTasks();
+
+    // Enforce authorized scope filtering so list results never leak out-of-scope tasks.
+    if (caller.kind !== 'human') {
+      if (caller.scope.kind === 'task') {
+        tasks = tasks.filter((t) => t.id === caller.scope.taskId);
+      } else if (caller.scope.kind === 'project') {
+        tasks = tasks.filter((t) => t.projectId === caller.scope.projectId);
+      }
+    }
+
+    if (params.projectId !== undefined) {
+      if (params.projectId === null) {
+        tasks = tasks.filter((t) => !t.projectId);
+      } else if (typeof params.projectId === 'string') {
+        const pid = params.projectId.trim();
+        if (pid) tasks = tasks.filter((t) => t.projectId === pid);
+      } else {
+        throw new OperationError(400, 'invalid_arguments', 'projectId must be a string or null');
+      }
+    }
+
+    if (params.status !== undefined) {
+      const allowedStatuses: TaskStatus[] = ['todo', 'in_progress', 'waiting_human', 'done'];
+      if (typeof params.status !== 'string' || !allowedStatuses.includes(params.status as TaskStatus)) {
+        throw new OperationError(400, 'invalid_arguments', 'invalid task status filter');
+      }
+      tasks = tasks.filter((t) => t.status === params.status);
+    }
+
+    if (params.tag !== undefined) {
+      if (typeof params.tag !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'tag must be a string');
+      }
+      const tagFilter = params.tag.trim().toLowerCase();
+      if (tagFilter) {
+        tasks = tasks.filter((t) => t.tags.some((tag) => tag.toLowerCase() === tagFilter));
+      }
+    }
+
+    if (params.query !== undefined) {
+      if (typeof params.query !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'query must be a string');
+      }
+      const q = params.query.trim().toLowerCase();
+      if (q) {
+        tasks = tasks.filter(
+          (t) =>
+            t.code.toLowerCase().includes(q) ||
+            t.title.toLowerCase().includes(q) ||
+            t.description.toLowerCase().includes(q),
+        );
+      }
+    }
+
+    return tasks;
+  });
+
   operationEngine.registerHandler('task.read_context', ({ caller, targetId }) => {
     const task = targetId ? store.getTask(targetId) : undefined;
     if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
@@ -2007,6 +2074,495 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   operationEngine.registerHandler('task.create', ({ params }) => {
     return applyCreateTask(params as Omit<CreateTaskInput, 'clientMsgId'>);
   });
+
+  const getWorktreeInstanceKey = (wt: NonNullable<Task['worktree']>): string =>
+    wt.instanceId ??
+    `legacy:${canonicalPathKey(wt.repoPath)}:${canonicalPathKey(wt.path)}:${wt.branch}`;
+
+  const resolveWorktreeArchiveBinding = (task: Task) => {
+    if (!task.worktree) {
+      throw new OperationError(404, 'worktree_not_found', 'worktree_not_found');
+    }
+    if (task.worktree.archived) {
+      throw new OperationError(
+        409,
+        'worktree_already_archived',
+        'worktree_already_archived: 当前 Worktree 已归档，无法继续使用该归档申请。',
+      );
+    }
+    const worktreeInstanceId = getWorktreeInstanceKey(task.worktree);
+    return {
+      binding: {
+        kind: 'worktree.archive',
+        taskId: task.id,
+        worktreeInstanceId,
+        worktreePath: canonicalPathKey(task.worktree.path),
+        branch: task.worktree.branch,
+        repoPath: canonicalPathKey(task.worktree.repoPath),
+      },
+      summary: {
+        taskId: task.id,
+        taskCode: task.code,
+        worktreeInstanceId,
+        worktreePath: task.worktree.path,
+        branch: task.worktree.branch,
+        repoPath: task.worktree.repoPath,
+      },
+      mismatchCode: 'worktree_instance_mismatch',
+      mismatchMessage:
+        'worktree_instance_mismatch: 目标 Worktree 实例已变化（可能已归档或重建），原批准已失效且未触碰当前工作树，请重新申请审批。',
+    };
+  };
+
+  const resolveWorktreeCreateBinding = async (
+    caller: CallerIdentity,
+    task: Task,
+    params: Record<string, unknown>,
+  ) => {
+    if (params.repoPath !== undefined && typeof params.repoPath !== 'string') {
+      throw new OperationError(400, 'invalid_arguments', 'repoPath must be a string');
+    }
+    if (params.branch !== undefined && typeof params.branch !== 'string') {
+      throw new OperationError(400, 'invalid_arguments', 'branch must be a string');
+    }
+    if (params.baseRef !== undefined && typeof params.baseRef !== 'string') {
+      throw new OperationError(400, 'invalid_arguments', 'baseRef must be a string');
+    }
+
+    const rawRepoPath = typeof params.repoPath === 'string' ? params.repoPath.trim() : '';
+    let branch: string | undefined;
+    let baseRef: string | undefined;
+    try {
+      branch =
+        typeof params.branch === 'string' && params.branch.trim()
+          ? validateGitRefInput(params.branch, 'branch')
+          : undefined;
+      baseRef =
+        typeof params.baseRef === 'string' && params.baseRef.trim()
+          ? validateGitRefInput(params.baseRef, 'baseRef')
+          : undefined;
+    } catch (err) {
+      if (err instanceof WorktreeError) {
+        throw new OperationError(400, err.code, err.message);
+      }
+      throw err;
+    }
+
+    const baseCwd = resolveTaskBaseCwd(task);
+    if (caller.kind !== 'human' && rawRepoPath) {
+      const normalizedOverride = normalizeProjectPath(rawRepoPath);
+      if (canonicalPathKey(normalizedOverride) !== canonicalPathKey(baseCwd)) {
+        throw new OperationError(
+          403,
+          'worktree_repo_override_denied',
+          'worktree_repo_override_denied: Agent 不允许指定或覆盖任务源目录，请由人类在任务设置或工作树入口手动指定仓库目录。',
+        );
+      }
+    }
+
+    const repoPath = caller.kind === 'human' && rawRepoPath ? rawRepoPath : baseCwd;
+    const gitInfo = await detectGitRepository(repoPath);
+    if (!gitInfo.isGitRepo) {
+      throw new OperationError(
+        400,
+        'not_a_git_repository',
+        'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+      );
+    }
+
+    let target: Awaited<ReturnType<typeof resolveWorktreeCreateTarget>>;
+    try {
+      target = await resolveWorktreeCreateTarget({
+        taskId: task.id,
+        code: task.code,
+        title: task.title,
+        repoPath,
+        branch,
+        baseRef,
+        worktreesRoot: opts.worktreesRoot,
+      });
+    } catch (err) {
+      if (err instanceof WorktreeError) {
+        throw new OperationError(
+          err.code === 'worktree_invalid_ref' ? 400 : 422,
+          err.code,
+          err.message,
+        );
+      }
+      throw err;
+    }
+
+    return {
+      binding: {
+        kind: 'worktree.create',
+        taskId: task.id,
+        projectId: task.projectId ?? null,
+        baseCwd: canonicalPathKey(baseCwd),
+        repoRoot: canonicalPathKey(target.repoRoot),
+        targetPath: canonicalPathKey(target.wtPath),
+        branch: target.branch,
+        baseRef: target.baseRef ?? null,
+      },
+      summary: {
+        taskId: task.id,
+        taskCode: task.code,
+        ...(task.projectId ? { projectId: task.projectId } : {}),
+        repoPath: target.repoRoot,
+        targetPath: target.wtPath,
+        branch: target.branch,
+        ...(target.baseRef ? { baseRef: target.baseRef } : {}),
+      },
+      mismatchCode: 'worktree_target_drifted',
+      mismatchMessage:
+        'worktree_target_drifted: 任务源目录或 Worktree 目标已发生变化，原批准已失效且未创建工作树，请重新申请审批。',
+    };
+  };
+
+  operationEngine.registerHandler('worktree.read', async ({ targetId }): Promise<TaskWorktreeInfo> => {
+    if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+    const task = store.getTask(targetId);
+    if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+    const baseCwd = resolveTaskBaseCwd(task);
+    const effectiveCwd = resolveTaskRoot(task.id) ?? baseCwd;
+    const gitInfo = await detectGitRepository(baseCwd);
+    const activeWt = task.worktree && !task.worktree.archived ? task.worktree : null;
+    const hasSetupScript = hasSetupScriptInDir(activeWt?.path ?? baseCwd);
+    let dirty: boolean | undefined;
+    let dirtyFiles: string[] | undefined;
+    let ignoredCount: number | undefined;
+    if (activeWt && fs.existsSync(activeWt.path)) {
+      const state = await inspectWorktreeDirtyState(activeWt.path);
+      if (state.verified) {
+        dirty = state.dirty;
+        if (state.files.length > 0) {
+          dirtyFiles = state.files.slice(0, 20);
+        }
+        if (state.ignoredCount > 0) {
+          ignoredCount = state.ignoredCount;
+        }
+      }
+    }
+    return {
+      taskId: task.id,
+      code: task.code,
+      ...(task.projectId ? { projectId: task.projectId } : {}),
+      baseCwd,
+      effectiveCwd,
+      isGitRepo: gitInfo.isGitRepo,
+      worktree: task.worktree ?? null,
+      worktreeRequired: Boolean(task.worktreeRequired),
+      ...(task.worktreeError ? { worktreeError: task.worktreeError } : {}),
+      hasSetupScript,
+      ...(dirty !== undefined ? { dirty } : {}),
+      ...(dirtyFiles ? { dirtyFiles } : {}),
+      ...(ignoredCount !== undefined ? { ignoredCount } : {}),
+    };
+  });
+
+  operationEngine.registerHandler(
+    'worktree.create',
+    async ({ caller, targetId, params, approvedBinding }): Promise<Task> => {
+      if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+      const taskId = targetId;
+      const initialTask = store.getTask(taskId);
+      if (!initialTask) {
+        throw new OperationError(404, 'task_not_found', 'task_not_found');
+      }
+
+      if (params.repoPath !== undefined && typeof params.repoPath !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'repoPath must be a string');
+      }
+      if (params.branch !== undefined && typeof params.branch !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'branch must be a string');
+      }
+      if (params.baseRef !== undefined && typeof params.baseRef !== 'string') {
+        throw new OperationError(400, 'invalid_arguments', 'baseRef must be a string');
+      }
+
+      const rawRepoPath = typeof params.repoPath === 'string' ? params.repoPath.trim() : '';
+      let branch: string | undefined;
+      let baseRef: string | undefined;
+      try {
+        branch =
+          typeof params.branch === 'string' && params.branch.trim()
+            ? validateGitRefInput(params.branch, 'branch')
+            : undefined;
+        baseRef =
+          typeof params.baseRef === 'string' && params.baseRef.trim()
+            ? validateGitRefInput(params.baseRef, 'baseRef')
+            : undefined;
+      } catch (err) {
+        if (err instanceof WorktreeError) {
+          throw new OperationError(400, err.code, err.message);
+        }
+        throw err;
+      }
+
+      // Agents may never override the task's bound source directory with an arbitrary repoPath.
+      if (caller.kind !== 'human' && rawRepoPath) {
+        const normalizedOverride = normalizeProjectPath(rawRepoPath);
+        const baseCwd = resolveTaskBaseCwd(initialTask);
+        if (canonicalPathKey(normalizedOverride) !== canonicalPathKey(baseCwd)) {
+          throw new OperationError(
+            403,
+            'worktree_repo_override_denied',
+            'worktree_repo_override_denied: Agent 不允许指定或覆盖任务源目录，请由人类在任务设置或工作树入口手动指定仓库目录。',
+          );
+        }
+      }
+
+      if (initialTask.worktree && !initialTask.worktree.archived) {
+        throw new OperationError(
+          409,
+          'worktree_already_exists',
+          'worktree_already_exists: 当前任务已存在未归档的 Worktree，请先归档后再重建或直接使用现有工作树。',
+        );
+      }
+
+      if (pendingWorktreeOps.has(taskId)) {
+        throw new OperationError(
+          409,
+          'worktree_operation_in_progress',
+          'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+        );
+      }
+      if (hasActiveOrStartingSession(taskId)) {
+        throw new OperationError(
+          409,
+          'worktree_change_blocked_by_active_run',
+          'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
+        );
+      }
+
+      pendingWorktreeOps.add(taskId);
+      try {
+        const taskBeforeWt = store.getTask(taskId);
+        if (!taskBeforeWt) {
+          throw new OperationError(404, 'task_not_found', 'task_not_found');
+        }
+        if (taskBeforeWt.worktree && !taskBeforeWt.worktree.archived) {
+          throw new OperationError(
+            409,
+            'worktree_already_exists',
+            'worktree_already_exists: 当前任务已存在未归档的 Worktree，请先归档后再重建或直接使用现有工作树。',
+          );
+        }
+        // Re-verify approved source directory & target binding INSIDE the per-task lock.
+        if (approvedBinding) {
+          const live = await resolveWorktreeCreateBinding(caller, taskBeforeWt, params);
+          if (canonicalizeForHash(live.binding) !== canonicalizeForHash(approvedBinding)) {
+            throw new OperationError(409, live.mismatchCode, live.mismatchMessage);
+          }
+        }
+        const repoPath =
+          caller.kind === 'human' && rawRepoPath ? rawRepoPath : resolveTaskBaseCwd(taskBeforeWt);
+        const gitInfo = await detectGitRepository(repoPath);
+        if (!gitInfo.isGitRepo) {
+          throw new OperationError(
+            400,
+            'not_a_git_repository',
+            'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+          );
+        }
+        // Defense-in-depth: refuse unapproved .quest/setup.sh for Agent callers before invoking createWorktreeFn.
+        if (caller.kind !== 'human' && hasSetupScriptInDir(repoPath)) {
+          throw new OperationError(
+            403,
+            'worktree_setup_script_requires_human',
+            'worktree_setup_script_requires_human: 仓库包含初始化脚本（.quest/setup.sh），Agent 入口不会自动执行未经审批的脚本；请由人类核查脚本后通过人类入口创建 Worktree。',
+          );
+        }
+
+        const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+        let createdWt: { worktree: Task['worktree']; setupRan: boolean };
+        try {
+          createdWt = await createWorktreeFn({
+            taskId: taskBeforeWt.id,
+            code: taskBeforeWt.code,
+            title: taskBeforeWt.title,
+            repoPath,
+            branch,
+            baseRef,
+            worktreesRoot: opts.worktreesRoot,
+            setupScriptPolicy: caller.kind === 'human' ? 'run' : 'reject',
+          });
+        } catch (err) {
+          if (err instanceof WorktreeError && err.code === 'worktree_setup_script_requires_human') {
+            throw new OperationError(403, err.code, err.message);
+          }
+          if (err instanceof WorktreeError && err.code === 'worktree_invalid_ref') {
+            throw new OperationError(400, err.code, err.message);
+          }
+          const safe = formatSafeWorktreeError(err, 'create');
+          const latestFailed = store.getTask(taskId);
+          if (latestFailed && latestFailed.worktreeRequired) {
+            latestFailed.worktreeError = safe.message;
+            broadcast(store.upsertTask(latestFailed));
+          }
+          throw new OperationError(422, safe.code, safe.message);
+        }
+        const { worktree: rawWorktree, setupRan } = createdWt;
+        const worktree = rawWorktree
+          ? {
+              ...rawWorktree,
+              instanceId: rawWorktree.instanceId ?? `wt-${randomUUID().slice(0, 12)}`,
+            }
+          : undefined;
+        // Re-read latest task from SQLite to avoid overwriting concurrent updates (status, steps, projectId)
+        const latestTask = store.getTask(taskId);
+        if (!latestTask) {
+          throw new OperationError(404, 'task_not_found', 'task_not_found');
+        }
+        latestTask.worktree = worktree;
+        delete latestTask.worktreeError;
+        broadcast(store.upsertTask(latestTask));
+        const evictedCount = evictMismatchedIdleHandles(taskId, worktree!.path);
+
+        const noteMsg: ChannelMessage = {
+          id: `msg-${randomUUID().slice(0, 8)}`,
+          taskId: latestTask.id,
+          channelId: `ch-${latestTask.id}`,
+          authorId: 'system',
+          authorName: 'Quest Daemon',
+          kind: 'process',
+          content: `已创建 Worktree (${worktree!.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}${evictedCount > 0 ? '；已重置旧目录空闲会话句柄，下一轮将在 Worktree 目录运行' : ''}`,
+          processSummary: `已创建 Worktree (${worktree!.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+          createdAt: Date.now(),
+        };
+        broadcast(store.appendMessage(noteMsg));
+        return latestTask;
+      } finally {
+        pendingWorktreeOps.delete(taskId);
+        drainTaskQueue(taskId);
+      }
+    },
+    {
+      resolveApprovalBinding: async ({ caller, targetId, params }) => {
+        if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+        const task = store.getTask(targetId);
+        if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+        if (task.worktree && !task.worktree.archived) {
+          throw new OperationError(
+            409,
+            'worktree_already_exists',
+            'worktree_already_exists: 当前任务已存在未归档的 Worktree，请先归档后再重建或直接使用现有工作树。',
+          );
+        }
+        return resolveWorktreeCreateBinding(caller, task, params);
+      },
+    },
+  );
+
+  operationEngine.registerHandler(
+    'worktree.archive',
+    async ({ caller, targetId, params, approvedBinding }): Promise<Task> => {
+      if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+      const taskId = targetId;
+      const initialTask = store.getTask(taskId);
+      if (!initialTask || !initialTask.worktree) {
+        throw new OperationError(404, 'worktree_not_found', 'worktree_not_found');
+      }
+
+      if (caller.kind !== 'human' && params.force === true) {
+        throw new OperationError(
+          403,
+          'worktree_force_archive_denied',
+          'worktree_force_archive_denied: Agent 不允许强制归档 Worktree；若存在未提交或被忽略的文件，请先清理或由人类确认后处理。',
+        );
+      }
+
+      if (pendingWorktreeOps.has(taskId)) {
+        throw new OperationError(
+          409,
+          'worktree_operation_in_progress',
+          'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
+        );
+      }
+      if (hasActiveOrStartingSession(taskId)) {
+        throw new OperationError(
+          409,
+          'worktree_change_blocked_by_active_run',
+          'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再归档 Worktree，避免目录切换导致写入错位。',
+        );
+      }
+
+      pendingWorktreeOps.add(taskId);
+      try {
+        const taskBeforeArchive = store.getTask(taskId);
+        if (!taskBeforeArchive || !taskBeforeArchive.worktree) {
+          throw new OperationError(404, 'worktree_not_found', 'worktree_not_found');
+        }
+
+        // Re-verify bound Worktree instance identity INSIDE the per-task lock before touching disk.
+        if (approvedBinding) {
+          const live = resolveWorktreeArchiveBinding(taskBeforeArchive);
+          if (canonicalizeForHash(live.binding) !== canonicalizeForHash(approvedBinding)) {
+            throw new OperationError(409, live.mismatchCode, live.mismatchMessage);
+          }
+        }
+
+        const forceArchive = caller.kind === 'human' ? params.force !== false : false;
+        if (!forceArchive) {
+          try {
+            await assertSafeAgentWorktreeArchive(taskBeforeArchive.worktree);
+          } catch (err) {
+            if (err instanceof WorktreeError) {
+              throw new OperationError(409, err.code, err.message);
+            }
+            throw err;
+          }
+        }
+
+        const archiveWorktreeFn = opts.archiveWorktree ?? archiveTaskWorktree;
+        let archivedWt: Task['worktree'];
+        try {
+          archivedWt = forceArchive
+            ? await archiveWorktreeFn(taskBeforeArchive.worktree)
+            : await archiveWorktreeFn(taskBeforeArchive.worktree, { force: false });
+        } catch (err) {
+          if (
+            err instanceof WorktreeError &&
+            (err.code === 'worktree_dirty_requires_human' ||
+              err.code === 'worktree_archive_unverified_state')
+          ) {
+            throw new OperationError(409, err.code, err.message);
+          }
+          const safe = formatSafeWorktreeError(err, 'archive');
+          throw new OperationError(422, safe.code, safe.message);
+        }
+
+        // Re-read latest task from SQLite to preserve any concurrent updates
+        const latestTask = store.getTask(taskId);
+        if (!latestTask) {
+          throw new OperationError(404, 'task_not_found', 'task_not_found');
+        }
+        latestTask.worktree = archivedWt;
+        delete latestTask.worktreeRequired;
+        delete latestTask.worktreeError;
+        broadcast(store.upsertTask(latestTask));
+        evictMismatchedIdleHandles(taskId, resolveTaskBaseCwd(latestTask));
+        return latestTask;
+      } finally {
+        pendingWorktreeOps.delete(taskId);
+        drainTaskQueue(taskId);
+      }
+    },
+    {
+      resolveApprovalBinding: ({ caller, targetId, params }) => {
+        if (!targetId) throw new OperationError(400, 'target_task_required', 'targetId is required');
+        if (caller.kind !== 'human' && params.force === true) {
+          throw new OperationError(
+            403,
+            'worktree_force_archive_denied',
+            'worktree_force_archive_denied: Agent 不允许强制归档 Worktree；若存在未提交或被忽略的文件，请先清理或由人类确认后处理。',
+          );
+        }
+        const task = store.getTask(targetId);
+        if (!task) throw new OperationError(404, 'task_not_found', 'task_not_found');
+        return resolveWorktreeArchiveBinding(task);
+      },
+    },
+  );
 
   operationEngine.registerHandler('agent.list_availability', async ({ params }) => {
     if (params.refresh === true) {
@@ -2712,13 +3268,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   ? 'auth.manage_grants'
                   : pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
                     ? 'task.resolve_approval'
-                    : req.method === 'POST' && pathname === '/api/tasks'
-                      ? 'task.create'
-                      : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/status$/.test(pathname)
-                        ? 'task.update_status'
-                        : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/steps$/.test(pathname)
-                          ? 'task.update_steps'
-                          : 'task.read_context';
+                    : req.method === 'GET' && pathname === '/api/tasks'
+                      ? 'task.list'
+                      : req.method === 'POST' && pathname === '/api/tasks'
+                        ? 'task.create'
+                        : req.method === 'GET' && /^\/api\/tasks\/[^/]+\/worktree$/.test(pathname)
+                          ? 'worktree.read'
+                          : req.method === 'POST' && /^\/api\/tasks\/[^/]+\/worktree$/.test(pathname)
+                            ? 'worktree.create'
+                            : req.method === 'DELETE' && /^\/api\/tasks\/[^/]+\/worktree$/.test(pathname)
+                              ? 'worktree.archive'
+                              : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/status$/.test(pathname)
+                                ? 'task.update_status'
+                                : req.method === 'PATCH' && /^\/api\/tasks\/[^/]+\/steps$/.test(pathname)
+                                  ? 'task.update_steps'
+                                  : 'task.read_context';
             operationEngine.auditExternalExecution({
               caller: attemptedAgent,
               operationId: auditedOp,
@@ -3197,6 +3761,26 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/tasks') {
+        const listParams: Record<string, unknown> = {};
+        const projectIdParam = url.searchParams.get('projectId');
+        const statusParam = url.searchParams.get('status');
+        const tagParam = url.searchParams.get('tag');
+        const queryParam = url.searchParams.get('query');
+        if (projectIdParam !== null) listParams.projectId = projectIdParam;
+        if (statusParam !== null) listParams.status = statusParam;
+        if (tagParam !== null) listParams.tag = tagParam;
+        if (queryParam !== null) listParams.query = queryParam;
+        const opRes = await operationEngine.execute<Task[]>({
+          caller: humanCaller!,
+          operationId: 'task.list',
+          params: listParams,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/tasks') {
         const body = await readJsonBody<CreateTaskInput>(req);
         if (!body.title?.trim() || !body.clientMsgId) {
@@ -3443,7 +4027,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 worktreesRoot: opts.worktreesRoot,
               });
               const latestTask = store.getTask(task.id) ?? task;
-              latestTask.worktree = worktree;
+              latestTask.worktree = {
+                ...worktree,
+                instanceId: worktree.instanceId ?? `wt-${randomUUID().slice(0, 12)}`,
+              };
               delete latestTask.worktreeError;
               broadcast(store.upsertTask(latestTask));
               evictMismatchedIdleHandles(task.id, worktree.path);
@@ -3708,163 +4295,55 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
-      // Create Worktree for a coding/bugfix task
+      // Read / Create / Archive Worktree for a task (routed through unified operation engine)
       const wtMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/worktree$/);
+      if (req.method === 'GET' && wtMatch) {
+        const taskId = decodeURIComponent(wtMatch[1]);
+        const opRes = await operationEngine.execute<TaskWorktreeInfo>({
+          caller: humanCaller!,
+          operationId: 'worktree.read',
+          targetId: taskId,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
       if (req.method === 'POST' && wtMatch) {
         const taskId = decodeURIComponent(wtMatch[1]);
-        const initialTask = store.getTask(taskId);
-        if (!initialTask) {
-          sendJson(res, 404, { error: 'task_not_found' });
-          return;
-        }
-        if (pendingWorktreeOps.has(taskId)) {
-          sendJson(res, 409, {
-            error:
-              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
-          });
-          return;
-        }
-        if (hasActiveOrStartingSession(taskId)) {
-          sendJson(res, 409, {
-            error:
-              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
-          });
-          return;
-        }
         const body = await readJsonBody<CreateWorktreeInput>(req);
-        if (pendingWorktreeOps.has(taskId)) {
-          sendJson(res, 409, {
-            error:
-              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
-          });
-          return;
-        }
-        if (hasActiveOrStartingSession(taskId)) {
-          sendJson(res, 409, {
-            error:
-              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再创建 Worktree，避免目录切换导致写入错位。',
-          });
-          return;
-        }
-        pendingWorktreeOps.add(taskId);
-        try {
-          const taskBeforeWt = store.getTask(taskId);
-          if (!taskBeforeWt) {
-            sendJson(res, 404, { error: 'task_not_found' });
-            return;
-          }
-          const repoPath = body.repoPath?.trim() || resolveTaskBaseCwd(taskBeforeWt);
-          const gitInfo = await detectGitRepository(repoPath);
-          if (!gitInfo.isGitRepo) {
-            sendJson(res, 400, {
-              error: 'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
-            });
-            return;
-          }
-          const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
-          let createdWt: { worktree: Task['worktree']; setupRan: boolean };
-          try {
-            createdWt = await createWorktreeFn({
-              taskId: taskBeforeWt.id,
-              code: taskBeforeWt.code,
-              title: taskBeforeWt.title,
-              repoPath,
-              branch: body.branch,
-              baseRef: body.baseRef,
-              worktreesRoot: opts.worktreesRoot,
-            });
-          } catch (err) {
-            const safe = formatSafeWorktreeError(err, 'create');
-            const latestFailed = store.getTask(taskId);
-            if (latestFailed && latestFailed.worktreeRequired) {
-              latestFailed.worktreeError = safe.message;
-              broadcast(store.upsertTask(latestFailed));
-            }
-            sendJson(res, 422, { error: safe.message, code: safe.code });
-            return;
-          }
-          const { worktree, setupRan } = createdWt;
-          // Re-read latest task from SQLite to avoid overwriting concurrent updates (status, steps, projectId)
-          const latestTask = store.getTask(taskId);
-          if (!latestTask) {
-            sendJson(res, 404, { error: 'task_not_found' });
-            return;
-          }
-          latestTask.worktree = worktree;
-          delete latestTask.worktreeError;
-          broadcast(store.upsertTask(latestTask));
-          const evictedCount = evictMismatchedIdleHandles(taskId, worktree!.path);
-
-          const noteMsg: ChannelMessage = {
-            id: `msg-${randomUUID().slice(0, 8)}`,
-            taskId: latestTask.id,
-            channelId: `ch-${latestTask.id}`,
-            authorId: 'system',
-            authorName: 'Quest Daemon',
-            kind: 'process',
-            content: `已创建 Worktree (${worktree!.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}${evictedCount > 0 ? '；已重置旧目录空闲会话句柄，下一轮将在 Worktree 目录运行' : ''}`,
-            processSummary: `已创建 Worktree (${worktree!.branch})${setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
-            createdAt: Date.now(),
-          };
-          broadcast(store.appendMessage(noteMsg));
-          sendJson(res, 201, latestTask);
-          return;
-        } finally {
-          pendingWorktreeOps.delete(taskId);
-          drainTaskQueue(taskId);
-        }
+        const { clientMsgId, ...wtParams } = body;
+        const idempotencyKey =
+          clientMsgId?.trim() ||
+          url.searchParams.get('clientMsgId')?.trim() ||
+          `wt-create-${taskId}-${randomUUID().slice(0, 8)}`;
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'worktree.create',
+          targetId: taskId,
+          params: wtParams as unknown as Record<string, unknown>,
+          idempotencyKey,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
+        return;
       }
 
       // Explicitly archive & remove Worktree
       if (req.method === 'DELETE' && wtMatch) {
         const taskId = decodeURIComponent(wtMatch[1]);
-        const initialTask = store.getTask(taskId);
-        if (!initialTask || !initialTask.worktree) {
-          sendJson(res, 404, { error: 'worktree_not_found' });
-          return;
-        }
-        if (pendingWorktreeOps.has(taskId)) {
-          sendJson(res, 409, {
-            error:
-              'worktree_operation_in_progress: 当前任务正在创建或归档 Worktree，请稍候完成后再操作。',
-          });
-          return;
-        }
-        if (hasActiveOrStartingSession(taskId)) {
-          sendJson(res, 409, {
-            error:
-              'worktree_change_blocked_by_active_run: 任务当前有正在启动或运行的 Agent 会话，请先等待结束或中断后再归档 Worktree，避免目录切换导致写入错位。',
-          });
-          return;
-        }
-        pendingWorktreeOps.add(taskId);
-        try {
-          const archiveWorktreeFn = opts.archiveWorktree ?? archiveTaskWorktree;
-          let archivedWt: Task['worktree'];
-          try {
-            archivedWt = await archiveWorktreeFn(initialTask.worktree);
-          } catch (err) {
-            const safe = formatSafeWorktreeError(err, 'archive');
-            sendJson(res, 422, { error: safe.message, code: safe.code });
-            return;
-          }
-          // Re-read latest task from SQLite to preserve any concurrent updates
-          const latestTask = store.getTask(taskId);
-          if (!latestTask) {
-            sendJson(res, 404, { error: 'task_not_found' });
-            return;
-          }
-          latestTask.worktree = archivedWt;
-          delete latestTask.worktreeRequired;
-          delete latestTask.worktreeError;
-          broadcast(store.upsertTask(latestTask));
-          evictMismatchedIdleHandles(taskId, resolveTaskBaseCwd(latestTask));
-          sendJson(res, 200, latestTask);
-          return;
-        } finally {
-          pendingWorktreeOps.delete(taskId);
-          drainTaskQueue(taskId);
-        }
+        const idempotencyKey =
+          url.searchParams.get('clientMsgId')?.trim() ||
+          `wt-archive-${taskId}-${randomUUID().slice(0, 8)}`;
+        const opRes = await operationEngine.execute<Task>({
+          caller: humanCaller!,
+          operationId: 'worktree.archive',
+          targetId: taskId,
+          idempotencyKey,
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
       }
 
       // List workspace / Worktree file tree

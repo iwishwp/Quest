@@ -16,6 +16,7 @@ import { AgentIcon } from './AgentIcon';
 interface ProfileDraft {
   name: string;
   runtimeKind: AgentProfileRuntimeKind;
+  baseRevision?: number;
 }
 
 interface AgentProfilesModalProps {
@@ -89,9 +90,23 @@ export function AgentProfilesModal({
   const editingProfile = selectedId ? profiles.find((p) => p.id === selectedId) ?? null : null;
   const activeKey = editingProfile ? editingProfile.id : NEW_DRAFT_KEY;
   const defaultDraft: ProfileDraft = editingProfile
-    ? { name: editingProfile.name, runtimeKind: editingProfile.runtimeKind }
+    ? {
+        name: editingProfile.name,
+        runtimeKind: editingProfile.runtimeKind,
+        baseRevision: editingProfile.revision,
+      }
     : { name: '', runtimeKind: pickDefaultRuntimeKind(agentAvailability) };
-  const currentDraft = draftsByKey[activeKey] ?? defaultDraft;
+  const storedDraft = draftsByKey[activeKey];
+  const currentDraft = storedDraft ?? defaultDraft;
+  const draftBaseRevision = editingProfile
+    ? (storedDraft?.baseRevision ?? editingProfile.revision)
+    : undefined;
+  const hasRemoteRevisionAdvance = Boolean(
+    editingProfile &&
+      storedDraft &&
+      typeof storedDraft.baseRevision === 'number' &&
+      storedDraft.baseRevision !== editingProfile.revision,
+  );
 
   const updateCurrentDraft = (patch: Partial<ProfileDraft>) => {
     setDraftsByKey((prev) => ({
@@ -147,6 +162,17 @@ export function AgentProfilesModal({
         const refreshed = latestList.find((p) => p.id === editingProfile.id);
         setSubmitError(null);
         if (refreshed) {
+          setDraftsByKey((prev) => {
+            const existing = prev[editingProfile.id];
+            if (!existing) return prev;
+            return {
+              ...prev,
+              [editingProfile.id]: {
+                ...existing,
+                baseRevision: refreshed.revision,
+              },
+            };
+          });
           setConflictRefreshedNotice(
             `已同步服务端最新配置（v${refreshed.revision}：${refreshed.name} · ${getBaseAgentLabel(refreshed.runtimeKind)}）。你的修改草稿已保留，可直接重新保存或放弃草稿。`,
           );
@@ -183,7 +209,7 @@ export function AgentProfilesModal({
           id: editingProfile.id,
           name: trimmedName,
           runtimeKind: currentDraft.runtimeKind,
-          expectedRevision: editingProfile.revision,
+          expectedRevision: draftBaseRevision ?? editingProfile.revision,
         });
         clearDraftForKey(editingProfile.id);
         setSelectedId(updated.id);
@@ -416,6 +442,35 @@ export function AgentProfilesModal({
                       </button>
                     </div>
                   ) : null}
+                </div>
+              ) : null}
+
+              {hasRemoteRevisionAdvance && editingProfile && !submitError ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-content-secondary flex items-center justify-between gap-2 flex-wrap"
+                >
+                  <span className="min-w-0">
+                    该智能体已在其他入口更新为 v{editingProfile.revision}（{editingProfile.name} ·{' '}
+                    {getBaseAgentLabel(editingProfile.runtimeKind)}）。你的草稿基于 v
+                    {draftBaseRevision}，直接保存将触发 409 冲突保护。
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleRefresh(true)}
+                      className="text-[11px] text-content-primary underline"
+                    >
+                      同步版本号（保留草稿）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => clearDraftForKey(editingProfile.id)}
+                      className="text-[11px] text-content-secondary hover:text-content-primary underline"
+                    >
+                      放弃草稿
+                    </button>
+                  </div>
                 </div>
               ) : null}
 

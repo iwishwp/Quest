@@ -21,11 +21,11 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { getAvailabilityMeta } from '../utils/agentDisplay';
 import {
-  getAvailabilityMeta,
-  resolveParticipantDisplayName,
-  resolveRoleDisplayName,
-} from '../utils/agentDisplay';
+  getDistinctBaseAgentLabel,
+  resolveTaskMemberName,
+} from '../utils/agentProfiles';
 import { AgentIcon } from './AgentIcon';
 
 interface TaskBoardProps {
@@ -358,6 +358,7 @@ export function TaskBoard({
                 </span>
                 {agentAvailability.map((item) => {
                   const meta = getAvailabilityMeta(item.status);
+                  const baseBadge = getDistinctBaseAgentLabel(item.roleName, item.runtimeKind);
                   return (
                     <span
                       key={item.roleId}
@@ -370,6 +371,11 @@ export function TaskBoard({
                         className="w-3.5 h-3.5 shrink-0"
                       />
                       <span className="font-medium">{item.roleName}</span>
+                      {baseBadge ? (
+                        <span className="text-[10px] font-mono text-content-tertiary">
+                          {baseBadge}
+                        </span>
+                      ) : null}
                       <span className={`inline-flex items-center gap-1 text-[11px] ${meta.textClass}`}>
                         <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
                         <span>{meta.label}</span>
@@ -467,18 +473,29 @@ export function TaskBoard({
                   {colTasks.map((t) => {
                     const doneSteps = t.steps.filter((s) => s.status === 'done').length;
                     const chainSummary = getChainSummary(t.id);
+                    const taskSessions = sessions.filter((s) => s.taskId === t.id);
                     const memberNames =
                       t.participants.length > 0
                         ? t.participants
                             .map((p) =>
                               p.type === 'agent_role'
-                                ? resolveParticipantDisplayName(p.id, p.name, roles)
+                                ? resolveTaskMemberName(p.id, p.name, {
+                                    task: t,
+                                    sessions: taskSessions,
+                                    roles,
+                                    preserveCustomFallback: true,
+                                  })
                                 : p.name,
                             )
                             .join(' · ')
-                        : sessions
-                            .filter((s) => s.taskId === t.id)
-                            .map((s) => resolveRoleDisplayName(s.roleId, s.roleName, roles))
+                        : taskSessions
+                            .map((s) =>
+                              resolveTaskMemberName(s.roleId, s.roleName, {
+                                task: t,
+                                sessions: taskSessions,
+                                roles,
+                              }),
+                            )
                             .join(' · ') || '未指派';
                     const highlight = t.status === 'waiting_human';
                     return (

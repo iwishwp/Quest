@@ -8,6 +8,11 @@ import type {
 import { Copy, Plus, RefreshCw, Trash2, Users } from 'lucide-react';
 import { useEffect } from 'react';
 import { getAvailabilityMeta } from '../utils/agentDisplay';
+import {
+  getBaseAgentLabel,
+  getDistinctBaseAgentLabel,
+  resolveAvailabilityForMember,
+} from '../utils/agentProfiles';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 
@@ -26,6 +31,7 @@ interface MemberListEditorProps {
   onRecheckAvailability?: () => Promise<void>;
   agentGroups?: AgentGroup[];
   onOpenManageGroups?: () => void;
+  onOpenManageProfiles?: () => void;
   minMembers?: number;
 }
 
@@ -42,8 +48,10 @@ export function MemberListEditor({
   onRecheckAvailability,
   agentGroups,
   onOpenManageGroups,
+  onOpenManageProfiles,
   minMembers = 1,
 }: MemberListEditorProps) {
+  const availabilityList = Object.values(availabilityByRole ?? {});
   useEffect(() => {
     for (const member of members) {
       if (member.roleId && roles.some((r) => r.id === member.roleId)) {
@@ -112,14 +120,27 @@ export function MemberListEditor({
               <Users className="w-3.5 h-3.5" />
               <span>从协作组预设复制（修改仅作用于本任务）</span>
             </span>
-            {onOpenManageGroups ? (
-              <button
-                type="button"
-                onClick={onOpenManageGroups}
-                className="text-[11px] text-content-secondary hover:text-content-primary underline shrink-0"
-              >
-                管理预设
-              </button>
+            {onOpenManageGroups || onOpenManageProfiles ? (
+              <div className="flex items-center gap-2.5 shrink-0">
+                {onOpenManageProfiles ? (
+                  <button
+                    type="button"
+                    onClick={onOpenManageProfiles}
+                    className="text-[11px] text-content-secondary hover:text-content-primary underline shrink-0"
+                  >
+                    管理智能体
+                  </button>
+                ) : null}
+                {onOpenManageGroups ? (
+                  <button
+                    type="button"
+                    onClick={onOpenManageGroups}
+                    className="text-[11px] text-content-secondary hover:text-content-primary underline shrink-0"
+                  >
+                    管理预设
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
           {agentGroups.length > 0 ? (
@@ -155,8 +176,13 @@ export function MemberListEditor({
         {members.map((member, index) => {
           const role = roles.find((r) => r.id === member.roleId);
           const isLegacyDisabled = !role;
-          const avail = availabilityByRole?.[member.roleId];
+          const avail = resolveAvailabilityForMember(
+            member.roleId,
+            role?.runtimeKind,
+            availabilityList,
+          );
           const availMeta = avail ? getAvailabilityMeta(avail.status) : null;
+          const baseBadge = role ? getDistinctBaseAgentLabel(role.name, role.runtimeKind) : undefined;
           return (
             <div
               key={member.roleId}
@@ -168,6 +194,14 @@ export function MemberListEditor({
                   <span className="text-xs font-medium text-content-primary truncate">
                     {role?.name ?? (member.roleId === 'role-demo-bot' ? 'Demo Bot' : member.roleId)}
                   </span>
+                  {baseBadge ? (
+                    <span
+                      className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-surface-subtle text-content-secondary border border-divider shrink-0"
+                      title={`默认 BaseAgent：${baseBadge}`}
+                    >
+                      {baseBadge}
+                    </span>
+                  ) : null}
                   {isLegacyDisabled ? (
                     <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-danger-light text-danger border border-divider shrink-0">
                       已停用（旧 Mock）
@@ -268,21 +302,34 @@ export function MemberListEditor({
       <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
         {availableRoles.length > 0 ? (
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[11px] text-content-tertiary">添加 BaseAgent：</span>
+            <span className="text-[11px] text-content-tertiary">添加智能体：</span>
             {availableRoles.map((role) => {
-              const avail = availabilityByRole?.[role.id];
+              const avail = resolveAvailabilityForMember(
+                role.id,
+                role.runtimeKind,
+                availabilityList,
+              );
               const meta = avail ? getAvailabilityMeta(avail.status) : null;
+              const baseBadge = getDistinctBaseAgentLabel(role.name, role.runtimeKind);
               return (
                 <button
                   key={role.id}
                   type="button"
                   onClick={() => handleAddRole(role)}
-                  title={avail?.detail || role.name}
+                  title={
+                    avail?.detail ||
+                    `${role.name}（基座：${getBaseAgentLabel(role.runtimeKind) || role.runtimeKind}）`
+                  }
                   className="inline-flex items-center gap-1.5 rounded-btn border border-divider bg-surface-bg px-2 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle transition-colors"
                 >
                   <Plus className="w-3 h-3 shrink-0" />
                   <AgentIcon roleId={role.id} runtimeKind={role.runtimeKind} />
                   <span>{role.name}</span>
+                  {baseBadge ? (
+                    <span className="text-[10px] font-mono text-content-tertiary">
+                      {baseBadge}
+                    </span>
+                  ) : null}
                   {meta ? (
                     <span className={`inline-flex items-center gap-1 text-[10px] ${meta.textClass}`}>
                       <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
@@ -295,7 +342,7 @@ export function MemberListEditor({
           </div>
         ) : (
           <span className="text-[11px] text-content-tertiary">
-            已添加全部可用 BaseAgent（同一 Task 每种 BaseAgent 最多一位）
+            已无可添加成员（同一 Task 每种 BaseAgent 最多一位）
           </span>
         )}
         {onRecheckAvailability ? (

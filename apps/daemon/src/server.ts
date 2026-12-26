@@ -613,6 +613,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       roleName: string;
       runtimeKind: AgentRole['runtimeKind'];
       startupId: string;
+      directoryKey: string;
+      dispatchWaiters?: Set<string>;
       deliveryId?: string;
       cancelled: boolean;
     }
@@ -980,6 +982,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return task.worktree.path;
     }
     return resolveTaskBaseCwd(task);
+  };
+
+  const dispatchWaitDetail = '同一工作目录正在执行助理委派，已排队等待';
+  const dispatchWaitersFor = (directoryKey: string): Set<string> | undefined => {
+    for (const run of activeTaskRun.values()) {
+      if (run.directoryKey === directoryKey && run.dispatchWaiters) return run.dispatchWaiters;
+    }
+    return undefined;
   };
 
   const hasActiveOrStartingSession = (tId: string): boolean => {
@@ -1575,6 +1585,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             }
           }
 
+          // Claim the effective worktree before the first await. Recheck at dequeue even
+          // for messages recorded before the dispatch or retried via another entry.
+          const directoryKey = canonicalPathKey(resolveTaskRoot(taskId)!);
+          const waiters = dispatchWaitersFor(directoryKey);
+          if (waiters) {
+            waiters.add(taskId);
+            if (delivery.statusDetail !== dispatchWaitDetail) {
+              const waiting = store.updateDelivery(delivery.id, d => { d.statusDetail = dispatchWaitDetail; });
+              if (waiting) broadcast(waiting.event);
+            }
+            break;
+          }
           const startupId = 'starting-' + randomUUID();
           const key = `${taskId}:${targetRole.id}`;
           const isCodex = targetRole.runtimeKind === 'codex';
@@ -1583,19 +1605,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             roleName: targetRole.name,
             runtimeKind: targetRole.runtimeKind,
             startupId,
+            directoryKey,
+            dispatchWaiters: delivery.id.startsWith('delegate-') ? new Set<string>() : undefined,
             deliveryId: delivery.id,
             cancelled: false,
           });
 
-          const deliveringUpdate = store.updateDelivery(delivery.id, (d) => {
-            d.status = 'delivering';
-            d.deliveryMethod = 'turn';
-            d.statusDetail = '正在投递给成员';
-          });
-          if (deliveringUpdate) broadcast(deliveringUpdate.event);
-
           let turnAttempted = false;
           try {
+            const deliveringUpdate = store.updateDelivery(delivery.id, (d) => {
+              d.status = 'delivering';
+              d.deliveryMethod = 'turn';
+              d.statusDetail = '正在投递给成员';
+            });
+            if (deliveringUpdate) broadcast(deliveringUpdate.event);
+
             const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
             const role = resolveTaskMemberRole(task, session.roleId) ?? targetRole;
             const run = activeTaskRun.get(taskId);
@@ -1711,16 +1735,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             };
             broadcast(store.appendMessage(errMsg));
           } finally {
-            if (activeTaskRun.get(taskId)?.startupId === startupId) {
+            const finished = activeTaskRun.get(taskId);
+            if (finished?.startupId === startupId) {
               activeTaskRun.delete(taskId);
+              if (!serverClosed) finished.dispatchWaiters?.forEach(drainTaskQueue);
             }
           }
         }
       } finally {
         drainingTasks.delete(taskId);
-        if (!activeTaskRun.has(taskId) && store.getNextQueuedDelivery(taskId)) {
-          drainTaskQueue(taskId);
-        }
       }
     })();
   };
@@ -2263,7 +2286,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     drain: drainTaskQueue,
     directoryBusy: (path, exceptTaskId) => store.getTasks().some(task =>
       task.id !== exceptTaskId && hasActiveOrStartingSession(task.id) &&
-      canonicalPathKey(resolveTaskRoot(task.id)!) === canonicalPathKey(path)),
+      (activeTaskRun.get(task.id)?.directoryKey ?? canonicalPathKey(resolveTaskRoot(task.id)!)) === canonicalPathKey(path)),
   });
 
   operationEngine.registerHandler('task.create', ({ caller, params, idempotencyKey }) => {
@@ -4685,12 +4708,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
+        const directoryKey = canonicalPathKey(resolveTaskRoot(taskId)!);
+        if (dispatchWaitersFor(directoryKey)) {
+          sendJson(res, 409, { error: 'project_directory_busy: 同目录助理委派执行中，请稍后恢复会话' });
+          return;
+        }
         const startupId = 'resuming-' + randomUUID();
         activeTaskRun.set(taskId, {
           roleId: role.id,
           roleName: role.name,
           runtimeKind: role.runtimeKind,
           startupId,
+          directoryKey,
           cancelled: false,
         });
         try {
@@ -5370,6 +5399,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             steerFallbackDetail = `已选择排队，等待 ${currentRun.roleName} 完成当前回合`;
           }
 
+          if (!currentRun && dispatchWaitersFor(canonicalPathKey(resolveTaskRoot(taskId)!))) {
+            steerFallbackDetail = dispatchWaitDetail;
+          }
           const deliveries: ChannelMessageDelivery[] = recipientRoles.map((role, idx) => {
             let statusDetail = steerFallbackDetail;
             if (!statusDetail) {

@@ -18,10 +18,13 @@ async function waitFor(check: () => boolean) {
   assert.fail('expected dispatch state not reached');
 }
 
-async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' | 'slow' = 'ok') {
+async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' | 'slow' | 'slowFail' = 'ok') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest dispatch '));
   const rootPath = path.join(dir, '示例 project');
   fs.mkdirSync(rootPath);
+  const otherRoot = path.join(dir, 'other');
+  fs.mkdirSync(otherRoot);
+  const starts: string[] = [];
   const turns: { role: string; prompt: string }[] = [];
   let now = Date.now();
   let releaseStart!: () => void;
@@ -34,8 +37,12 @@ async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' 
         assert.notEqual(task.cwd, rootPath);
         return { async sendTurn() { return 'private plan'; }, stop() {} };
       }
-      assert.equal(task.cwd, rootPath);
-      if (mode === 'slow') await startupGate;
+      starts.push(task.id);
+      assert.equal(task.cwd, task.title === 'other' ? otherRoot : rootPath);
+      if (task.title === 'edited title' && (mode === 'slow' || mode === 'slowFail')) {
+        await startupGate;
+        if (mode === 'slowFail') throw new Error('synthetic startup error');
+      }
       if (mode === 'fail') throw new Error('synthetic startup error');
       return {
         async sendTurn(prompt) {
@@ -82,7 +89,7 @@ async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' 
     targetRoleId: 'role-codex',
   };
   return {
-    ...current, turns, input, releaseStart, conv: conversation.id, rootPath,
+    ...current, turns, starts, otherRoot, input, releaseStart, conv: conversation.id, rootPath,
     expire() { now += 25 * 3600_000; },
     async restart() {
       await current.close();
@@ -260,3 +267,49 @@ test('failure writing the initial delivery rolls back the task and sessions', as
   assert.deepEqual(after.sessions, before.sessions);
   assert.equal(turns.length, 0);
 });
+
+test('ordinary messages wait while a dispatch is running in the same directory', async t => {
+  const { client, input, conv, turns, store } = await fixture(t, 'hang');
+  const ordinary = await client.createTask({
+    title: 'ordinary', description: '', projectId: input.projectId, roleId: input.targetRoleId,
+  });
+  const pending = await client.requestAssistantDispatch(conv, input);
+  await client.resolveOperationApproval(pending.approvalId, { approved: true });
+  await client.resumeAssistantDispatch(pending.id);
+  await waitFor(() => turns.length === 1);
+  const message = await client.sendMessage(ordinary.id, { content: 'ordinary work', targetRoleId: input.targetRoleId });
+  assert.equal(turns.length, 1);
+  assert.equal(store.getDelivery(message.deliveries![0].id)?.status, 'queued');
+});
+
+for (const mode of ['slow', 'slowFail'] as const) {
+  test(`dispatch holds only its effective directory during startup and releases queued turns after ${mode}`, async t => {
+    const { client, store, input, conv, turns, starts, rootPath, otherRoot, releaseStart } = await fixture(t, mode);
+    const roleId = input.targetRoleId;
+    const shared = await client.createTask({ title: 'shared', description: '', roleId, cwd: rootPath });
+    const other = await client.createTask({
+      title: 'other', description: '', roleId, projectId: input.projectId, cwd: otherRoot,
+    });
+    const pending = await client.requestAssistantDispatch(conv, input);
+    await client.resolveOperationApproval(pending.approvalId, { approved: true });
+    const { taskId } = await client.resumeAssistantDispatch(pending.id);
+    assert.ok(taskId);
+    const first = await client.sendMessage(shared.id, { content: 'queued one', targetRoleId: roleId });
+    assert.match(first.deliveries![0].statusDetail!, /委派/);
+    const second = await client.sendMessage(shared.id, {
+      content: 'queued two', targetRoleId: roleId, deliveryMode: 'queue',
+    });
+    await client.sendMessage(other.id, { content: 'independent', targetRoleId: roleId });
+    await waitFor(() => turns.length === 1);
+    assert.deepEqual(starts, [taskId, other.id]);
+    assert.match(turns[0].prompt, /independent/);
+    releaseStart();
+    await waitFor(() => store.getDelivery(second.deliveries![0].id)?.status === 'delivered');
+    assert.equal(store.getDelivery(first.deliveries![0].id)?.status, 'delivered');
+    assert.equal(store.getAssistantDispatch(pending.id)?.status, mode === 'slow' ? 'dispatched' : 'failed');
+    assert.deepEqual(starts, [taskId, other.id, shared.id]);
+    assert.equal(turns.length, mode === 'slow' ? 4 : 3);
+    assert.match(turns.at(-2)!.prompt, /queued one/);
+    assert.match(turns.at(-1)!.prompt, /queued two/);
+  });
+}

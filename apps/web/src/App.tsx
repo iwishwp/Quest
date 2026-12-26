@@ -23,6 +23,7 @@ import type {
 } from '@quest/protocol';
 import {
   Blocks,
+  Bot,
   Folder,
   FolderGit2,
   FolderPlus,
@@ -41,6 +42,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentGroupsModal } from './components/AgentGroupsModal';
+import { AgentProfilesModal } from './components/AgentProfilesModal';
 import { ApprovalSidePanel } from './components/ApprovalSidePanel';
 import { CompactSelect } from './components/CompactSelect';
 import { MemberListEditor } from './components/MemberListEditor';
@@ -50,6 +52,16 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
+import {
+  classifyProfileError,
+  createAgentProfile,
+  listAgentProfiles,
+  mergeProfileIntoRoles,
+  updateAgentProfile,
+  type AgentProfile,
+  type AgentProfileRuntimeKind,
+  type ProfileApiError,
+} from './utils/agentProfiles';
 import {
   getDesktopSystemAuthStatus,
   type DesktopSystemAuthStatus,
@@ -180,6 +192,10 @@ export function App() {
   });
   const [showSettings, setShowSettings] = useState(false);
   const [showGroupsModal, setShowGroupsModal] = useState(false);
+  const [showProfilesModal, setShowProfilesModal] = useState(false);
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfile[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [profilesError, setProfilesError] = useState<ProfileApiError | null>(null);
   const [messagesByTask, setMessagesByTask] = useState<Record<string, ChannelMessage[]>>({});
   const [streamingByTask, setStreamingByTask] = useState<
     Record<string, Record<string, MemberStreamingEntry>>
@@ -584,6 +600,10 @@ export function App() {
     setActiveTaskId(null);
     setShowSettings(false);
     setShowGroupsModal(false);
+    setShowProfilesModal(false);
+    setAgentProfiles([]);
+    setProfilesLoading(false);
+    setProfilesError(null);
     setShowNewModal(false);
     setOperationApprovals([]);
     setOperationDefinitions([]);
@@ -652,6 +672,16 @@ export function App() {
           setShowApprovalPanel(true);
         }
       });
+      void listAgentProfiles(client)
+        .then((profiles) => {
+          if (isCancelled() || clientRef.current !== client) return;
+          setAgentProfiles(profiles);
+          setProfilesError(null);
+        })
+        .catch((err) => {
+          if (isCancelled() || clientRef.current !== client) return;
+          setProfilesError(classifyProfileError(err));
+        });
     },
     [applyEvent, resetSessionAndShowPairing],
   );
@@ -719,6 +749,96 @@ export function App() {
       setPairingSubmitting(false);
     }
   };
+
+  const reloadAgentProfiles = useCallback(async (): Promise<AgentProfile[]> => {
+    const client = clientRef.current;
+    if (!client) {
+      const err = classifyProfileError(new Error('Not connected'));
+      setProfilesError(err);
+      throw err;
+    }
+    setProfilesLoading(true);
+    setProfilesError(null);
+    try {
+      const list = await listAgentProfiles(client);
+      setAgentProfiles(list);
+      return list;
+    } catch (err) {
+      const classified = classifyProfileError(err);
+      setProfilesError(classified);
+      throw classified;
+    } finally {
+      setProfilesLoading(false);
+    }
+  }, []);
+
+  const syncAfterProfileMutation = useCallback(async (saved: AgentProfile) => {
+    modelsLoadedRef.current.delete(saved.id);
+    setAgentProfiles((prev) => {
+      const idx = prev.findIndex((p) => p.id === saved.id);
+      if (idx === -1) return [...prev, saved];
+      const next = [...prev];
+      next[idx] = saved;
+      return next;
+    });
+    const client = clientRef.current;
+    if (!client) {
+      setRoles((prev) => mergeProfileIntoRoles(prev, saved));
+      return;
+    }
+    try {
+      const snap = await client.getSnapshot();
+      setProjects(snap.projects ?? []);
+      setTasks(snap.tasks);
+      setLinks(snap.links);
+      setRoles(snap.roles);
+      setAgentAvailability(snap.agentAvailability ?? []);
+      setLegacyDemoData(snap.legacyDemoData ?? null);
+      setAgentGroups(snap.agentGroups ?? []);
+      setSessions(snap.sessions);
+      setBridges(snap.bridges);
+      setGitlabConfig(snap.gitlabConfig);
+      setMessagesByTask(snap.messagesByTask);
+    } catch {
+      setRoles((prev) => mergeProfileIntoRoles(prev, saved));
+    }
+  }, []);
+
+  const handleCreateProfile = useCallback(
+    async (input: { name: string; runtimeKind: AgentProfileRuntimeKind }) => {
+      const client = clientRef.current;
+      if (!client) throw classifyProfileError(new Error('Not connected'));
+      const created = await createAgentProfile(client, input);
+      await syncAfterProfileMutation(created);
+      return created;
+    },
+    [syncAfterProfileMutation],
+  );
+
+  const handleUpdateProfile = useCallback(
+    async (input: {
+      id: string;
+      name: string;
+      runtimeKind: AgentProfileRuntimeKind;
+      expectedRevision: number;
+    }) => {
+      const client = clientRef.current;
+      if (!client) throw classifyProfileError(new Error('Not connected'));
+      const updated = await updateAgentProfile(client, input);
+      await syncAfterProfileMutation(updated);
+      return updated;
+    },
+    [syncAfterProfileMutation],
+  );
+
+  const openProfilesModal = useCallback(() => {
+    setShowProfilesModal(true);
+    if (clientRef.current) {
+      void reloadAgentProfiles().catch(() => {
+        // Error surfaced via profilesError in modal
+      });
+    }
+  }, [reloadAgentProfiles]);
 
   const handleRecheckAvailability = useCallback(async () => {
     if (!clientRef.current) return;
@@ -934,6 +1054,15 @@ export function App() {
                 <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-accent" />
               ) : null}
             </button>
+            <button
+              type="button"
+              onClick={openProfilesModal}
+              className="w-9 h-9 rounded-btn text-content-secondary hover:text-content-primary hover:bg-surface-subtle flex items-center justify-center"
+              title="智能体管理"
+              aria-label="智能体管理"
+            >
+              <Bot className="w-[18px] h-[18px]" />
+            </button>
             <div className="flex-1" />
             <button
               type="button"
@@ -1016,6 +1145,17 @@ export function App() {
                 <span>GitLab 工作台</span>
                 <span className="ml-auto text-[10px] font-mono">M3</span>
               </div>
+              <button
+                type="button"
+                onClick={openProfilesModal}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm text-content-secondary hover:text-content-primary"
+              >
+                <Bot className="w-4 h-4" />
+                <span>智能体管理</span>
+                <span className="ml-auto text-[10px] font-mono text-content-tertiary">
+                  {agentProfiles.length || roles.length}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowGroupsModal(true)}
@@ -1400,6 +1540,20 @@ export function App() {
         />
       ) : null}
 
+      {/* AgentProfile Management Modal */}
+      {showProfilesModal ? (
+        <AgentProfilesModal
+          profiles={agentProfiles}
+          loading={profilesLoading}
+          loadError={profilesError}
+          agentAvailability={agentAvailability}
+          onReload={reloadAgentProfiles}
+          onCreateProfile={handleCreateProfile}
+          onUpdateProfile={handleUpdateProfile}
+          onClose={() => setShowProfilesModal(false)}
+        />
+      ) : null}
+
       {/* AgentGroup Presets Modal */}
       {showGroupsModal ? (
         <AgentGroupsModal
@@ -1530,6 +1684,7 @@ export function App() {
                 onRecheckAvailability={handleRecheckAvailability}
                 agentGroups={agentGroups}
                 onOpenManageGroups={() => setShowGroupsModal(true)}
+                onOpenManageProfiles={openProfilesModal}
                 minMembers={allAgentsUnavailable ? 0 : 1}
               />
             </div>

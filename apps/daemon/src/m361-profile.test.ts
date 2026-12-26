@@ -1249,3 +1249,255 @@ test('M3.6.1 review regression: legacy v1 DB pins both with-session and particip
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('M3.6.1 review regression 2: switching runtimeKind transactionally clears stale AgentGroup model/effort while preserving rename, responsibility, conflicting members, existing tasks, and restart persistence', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m361-group-model-'));
+  const dbPath = path.join(tmpDir, 'group-model.sqlite');
+
+  try {
+    let coderId = '';
+    let soloGroupId = '';
+    let conflictGroupId = '';
+    let existingTaskId = '';
+
+    // 1. First run: create profile + groups + existing task, test pure rename, then switch runtimeKind
+    {
+      const store = new QuestStore({ dbPath });
+      const daemon = await startDaemonServer({
+        host: '127.0.0.1',
+        port: 0,
+        store,
+        probeAvailability: async (role) => ({
+          roleId: role.id,
+          roleName: role.name,
+          runtimeKind: role.runtimeKind,
+          command: role.command,
+          status: 'available',
+          detail: 'ok',
+          checkedAt: Date.now(),
+        }),
+      });
+      const wsEvents: QuestEvent[] = [];
+      const client = new QuestClient({
+        baseUrl: daemon.baseUrl,
+        wsUrl: daemon.wsUrl,
+        token: daemon.token,
+        WebSocketImpl: WebSocket as unknown as typeof globalThis.WebSocket,
+      });
+      client.onEvent((ev) => wsEvents.push(ev));
+
+      try {
+        client.connect();
+        await waitFor(async () => (client.getConnectionState() === 'connected' ? true : undefined));
+
+        const coderV1 = (
+          await client.executeOperation<AgentProfile>({
+            operationId: 'profile.create',
+            params: { name: 'CoderFirst', runtimeKind: 'acp' },
+            idempotencyKey: 'create-coder-first',
+          })
+        ).result!;
+        coderId = coderV1.id;
+
+        const soloGroup = await client.createAgentGroup({
+          name: 'SoloQA',
+          members: [
+            {
+              roleId: coderId,
+              model: 'acp-only',
+              reasoningEffort: 'high',
+              responsibility: '质检',
+            },
+          ],
+        });
+        soloGroupId = soloGroup.id;
+
+        const conflictGroup = await client.createAgentGroup({
+          name: 'PairQA',
+          members: [
+            {
+              roleId: coderId,
+              model: 'acp-only',
+              reasoningEffort: 'medium',
+              responsibility: '开发',
+            },
+            {
+              roleId: 'role-codex',
+              model: 'codex-pinned',
+              reasoningEffort: 'low',
+              responsibility: '审查',
+            },
+          ],
+        });
+        conflictGroupId = conflictGroup.id;
+
+        // Create an existing task BEFORE switch -> keeps acp + acp-only + high
+        const existingTask = await client.createTask({
+          title: '切换前既有任务',
+          description: '验证已有任务保留旧模型与档位',
+          agentGroupId: soloGroupId,
+        });
+        existingTaskId = existingTask.id;
+        const beforeSnap = await client.getSnapshot();
+        const existingSessBefore = beforeSnap.sessions.find(
+          (s) => s.taskId === existingTaskId && s.roleId === coderId,
+        )!;
+        assert.equal(existingSessBefore.runtimeKind, 'acp');
+        assert.equal(existingSessBefore.model, 'acp-only');
+        assert.equal(existingSessBefore.reasoningEffort, 'high');
+
+        // Pure rename (same runtimeKind = acp) MUST preserve model & reasoningEffort in presets!
+        const renamed = (
+          await client.executeOperation<AgentProfile>({
+            operationId: 'profile.update',
+            targetId: coderId,
+            params: { name: 'CoderRenamed', runtimeKind: 'acp', expectedRevision: 1 },
+            idempotencyKey: 'rename-only-coder',
+          })
+        ).result!;
+        assert.equal(renamed.revision, 2);
+
+        const groupsAfterRename = await client.listAgentGroups();
+        const soloAfterRename = groupsAfterRename.find((g) => g.id === soloGroupId)!;
+        assert.deepEqual(soloAfterRename.members, [
+          {
+            roleId: coderId,
+            model: 'acp-only',
+            reasoningEffort: 'high',
+            responsibility: '质检',
+          },
+        ]);
+
+        // Switch runtimeKind: acp -> codex (revision = 3)
+        wsEvents.length = 0;
+        const switched = (
+          await client.executeOperation<AgentProfile>({
+            operationId: 'profile.update',
+            targetId: coderId,
+            params: { name: 'CoderCodex', runtimeKind: 'codex', expectedRevision: 2 },
+            idempotencyKey: 'switch-coder-codex',
+          })
+        ).result!;
+        assert.equal(switched.revision, 3);
+        assert.equal(switched.runtimeKind, 'codex');
+
+        // Verify WS broadcast of agent_group.upserted for affected presets
+        await waitFor(async () =>
+          wsEvents.find((ev) => ev.type === 'agent_group.upserted' && ev.group.id === soloGroupId),
+        );
+        await waitFor(async () =>
+          wsEvents.find((ev) => ev.type === 'agent_group.upserted' && ev.group.id === conflictGroupId),
+        );
+
+        const groupsAfterSwitch = await client.listAgentGroups();
+        const soloAfterSwitch = groupsAfterSwitch.find((g) => g.id === soloGroupId)!;
+        assert.deepEqual(soloAfterSwitch.members, [
+          { roleId: coderId, responsibility: '质检' },
+        ]);
+
+        // Conflicting group preserves both members (does NOT silently delete) and preserves other member's model/effort
+        const conflictAfterSwitch = groupsAfterSwitch.find((g) => g.id === conflictGroupId)!;
+        assert.deepEqual(conflictAfterSwitch.members, [
+          { roleId: coderId, responsibility: '开发' },
+          {
+            roleId: 'role-codex',
+            model: 'codex-pinned',
+            reasoningEffort: 'low',
+            responsibility: '审查',
+          },
+        ]);
+        await assert.rejects(
+          () =>
+            client.createTask({
+              title: '冲突组应拒绝',
+              description: '',
+              agentGroupId: conflictGroupId,
+            }),
+          /duplicate_base_agent/,
+        );
+
+        // New task created from SoloQA uses codex WITHOUT stale acp-only / high
+        const newTask = await client.createTask({
+          title: '切换后新建任务',
+          description: '',
+          agentGroupId: soloGroupId,
+        });
+        // Spawned downstream task from SoloQA also uses codex WITHOUT stale acp-only / high
+        const spawned = await client.spawnDownstreamTask(existingTaskId, {
+          title: '切换后派生任务',
+          agentGroupId: soloGroupId,
+        });
+
+        const afterSnap = await client.getSnapshot();
+        const newSess = afterSnap.sessions.find((s) => s.taskId === newTask.id && s.roleId === coderId)!;
+        assert.equal(newSess.runtimeKind, 'codex');
+        assert.equal(newSess.model, undefined);
+        assert.equal(newSess.reasoningEffort, undefined);
+        assert.equal(newSess.responsibility, '质检');
+
+        const spawnedSess = afterSnap.sessions.find(
+          (s) => s.taskId === spawned.task.id && s.roleId === coderId,
+        )!;
+        assert.equal(spawnedSess.runtimeKind, 'codex');
+        assert.equal(spawnedSess.model, undefined);
+        assert.equal(spawnedSess.reasoningEffort, undefined);
+        assert.equal(spawnedSess.responsibility, '质检');
+
+        // Existing task created BEFORE switch remains completely unchanged!
+        const existingSessAfter = afterSnap.sessions.find(
+          (s) => s.taskId === existingTaskId && s.roleId === coderId,
+        )!;
+        assert.equal(existingSessAfter.runtimeKind, 'acp');
+        assert.equal(existingSessAfter.model, 'acp-only');
+        assert.equal(existingSessAfter.reasoningEffort, 'high');
+        assert.equal(existingSessAfter.responsibility, '质检');
+      } finally {
+        client.disconnect();
+        await daemon.close();
+        store.close();
+      }
+    }
+
+    // 2. Restart Daemon: verify persisted preset cleanup & existing task preservation
+    {
+      const store = new QuestStore({ dbPath });
+      const daemon = await startDaemonServer({
+        host: '127.0.0.1',
+        port: 0,
+        store,
+        probeAvailability: async (role) => ({
+          roleId: role.id,
+          roleName: role.name,
+          runtimeKind: role.runtimeKind,
+          command: role.command,
+          status: 'available',
+          detail: 'ok',
+          checkedAt: Date.now(),
+        }),
+      });
+      try {
+        const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+        const snap = await client.getSnapshot();
+        const solo = snap.agentGroups.find((g) => g.id === soloGroupId)!;
+        assert.deepEqual(solo.members, [{ roleId: coderId, responsibility: '质检' }]);
+
+        const conflict = snap.agentGroups.find((g) => g.id === conflictGroupId)!;
+        assert.equal(conflict.members.length, 2);
+        assert.equal(conflict.members[0].model, undefined);
+        assert.equal(conflict.members[1].model, 'codex-pinned');
+
+        const existingSess = snap.sessions.find(
+          (s) => s.taskId === existingTaskId && s.roleId === coderId,
+        )!;
+        assert.equal(existingSess.runtimeKind, 'acp');
+        assert.equal(existingSess.model, 'acp-only');
+        assert.equal(existingSess.reasoningEffort, 'high');
+      } finally {
+        await daemon.close();
+        store.close();
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

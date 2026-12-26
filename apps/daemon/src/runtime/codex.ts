@@ -2,7 +2,14 @@ import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
 import type { McpServerCommandSpec } from '../channel/mcp-server.js';
-import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import type {
+  AgentCallbacks,
+  AgentChannelToolContext,
+  AgentModelConfig,
+  AgentRuntime,
+  AgentRuntimeStartOptions,
+  LiveAgentHandle,
+} from './types.js';
 import { spawnCli } from './availability.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
 import { SteerNotDispatchedError } from './types.js';
@@ -22,6 +29,10 @@ interface RpcResult {
   thread?: { id: string };
   turn?: { id: string };
   data?: CodexModelEntry[];
+  approvalPolicy?: string;
+  sandbox?: { type?: string } | string;
+  config?: Record<string, unknown>;
+  disabledPluginIds?: string[];
 }
 
 interface Envelope {
@@ -56,6 +67,50 @@ const EFFORT_LABELS: Record<string, string> = {
 
 const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
 
+const CODEX_RESTRICTED_DISABLED_FEATURES = [
+  'shell_tool',
+  'unified_exec',
+  'remote_plugin',
+  'codex_apps_mcp_2026_07_28',
+  'mcp_2026_07_28',
+] as const;
+
+function hasActiveCapabilityConfig(value: unknown): boolean {
+  if (value === null || value === undefined || value === false) return false;
+  if (value === true) return true;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length === 0) return false;
+    return entries.some(([, v]) => {
+      if (v === false || v === null || v === undefined) return false;
+      if (typeof v === 'object' && !Array.isArray(v)) {
+        const enabled = (v as Record<string, unknown>).enabled;
+        if (enabled === false) return false;
+      }
+      return true;
+    });
+  }
+  return Boolean(value);
+}
+
+export function buildRestrictedCodexArgs(baseArgs: string[]): string[] {
+  const args = [...baseArgs];
+  for (const feature of CODEX_RESTRICTED_DISABLED_FEATURES) {
+    let alreadyDisabled = false;
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === '--disable' && args[i + 1] === feature) {
+        alreadyDisabled = true;
+        break;
+      }
+    }
+    if (!alreadyDisabled) {
+      args.push('--disable', feature);
+    }
+  }
+  return args;
+}
+
 export class CodexRuntime implements AgentRuntime {
   readonly kind = 'codex' as const;
 
@@ -66,16 +121,21 @@ export class CodexRuntime implements AgentRuntime {
     threadId?: string,
     modelConfig?: AgentModelConfig,
     channelTools?: AgentChannelToolContext,
+    options?: AgentRuntimeStartOptions,
   ) {
     const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
     if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
+    const restricted = options?.executionPolicy === 'assistant_restricted';
+    const launchArgs = restricted
+      ? buildRestrictedCodexArgs(role.args)
+      : role.args;
     // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into the main Codex process environment;
     // register the local MCP server via thread/start and thread/resume config instead.
-    const child = spawnCli(role.command, role.args, {
+    const child = spawnCli(role.command, launchArgs, {
       cwd,
       env: buildSanitizedRuntimeEnv(),
     });
-    const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer);
+    const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer, restricted);
     try {
       await handle.connect(cwd, threadId);
       return handle;
@@ -131,6 +191,7 @@ class CodexHandle implements LiveAgentHandle {
     private cb: AgentCallbacks,
     modelConfig?: AgentModelConfig,
     private readonly mcpServer?: McpServerCommandSpec,
+    private readonly restricted = false,
   ) {
     this.channelToolsMode = mcpServer ? 'mcp' : 'none';
     this.model = modelConfig?.model || undefined;
@@ -243,14 +304,82 @@ class CodexHandle implements LiveAgentHandle {
           },
         }
       : undefined;
+    let restrictedConfigOverride: Record<string, unknown> | undefined;
+    if (this.restricted) {
+      let configRes: RpcResult;
+      try {
+        configRes = await this.rpc('config/read', {});
+      } catch (err) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: Codex 运行时无法读取有效配置（config/read），无法核验外部 MCP/插件/工具已禁用：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      const effectiveCfg =
+        configRes.config && typeof configRes.config === 'object' ? configRes.config : null;
+      if (!effectiveCfg) {
+        throw Error(
+          'ASSISTANT_RESTRICTION_UNVERIFIED: Codex config/read 未返回有效配置对象，无法核验受限边界，已安全中止启动',
+        );
+      }
+
+      const features =
+        effectiveCfg.features && typeof effectiveCfg.features === 'object'
+          ? (effectiveCfg.features as Record<string, unknown>)
+          : null;
+      if (features?.shell_tool !== false || features?.unified_exec !== false) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: Codex 未确认禁用 shell_tool(${String(features?.shell_tool)}) 与 unified_exec(${String(features?.unified_exec)})，已安全中止启动`,
+        );
+      }
+
+      const unsafeCapabilities: string[] = [];
+      for (const capKey of ['plugins', 'apps', 'browser_use', 'computer_use', 'desktop', 'hooks']) {
+        if (hasActiveCapabilityConfig(effectiveCfg[capKey])) {
+          unsafeCapabilities.push(capKey);
+        }
+      }
+      if (unsafeCapabilities.length > 0) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: 检测到 Codex 已启用外部扩展/自动化能力（${unsafeCapabilities.join(', ')}），个人助理受限模式拒绝继承外部写入或执行能力`,
+        );
+      }
+
+      const disabledMcpServers: Record<string, { enabled: false }> = {};
+      if (effectiveCfg.mcp_servers && typeof effectiveCfg.mcp_servers === 'object') {
+        for (const serverName of Object.keys(effectiveCfg.mcp_servers as Record<string, unknown>)) {
+          disabledMcpServers[serverName] = { enabled: false };
+        }
+      }
+
+      restrictedConfigOverride = {
+        features: {
+          shell_tool: false,
+          unified_exec: false,
+          remote_plugin: false,
+        },
+        ...(Object.keys(disabledMcpServers).length > 0 ? { mcp_servers: disabledMcpServers } : {}),
+      };
+    }
+
+    const mergedConfig = this.restricted ? restrictedConfigOverride : mcpConfig;
     const result = await this.rpc(threadId ? 'thread/resume' : 'thread/start', {
       cwd,
       threadId,
-      approvalPolicy: 'on-request',
-      sandbox: 'workspace-write',
+      approvalPolicy: this.restricted ? 'never' : 'on-request',
+      sandbox: this.restricted ? 'read-only' : 'workspace-write',
       model: this.model || process.env.QUEST_CODEX_MODEL || undefined,
-      ...(mcpConfig ? { config: mcpConfig } : {}),
+      ...(mergedConfig ? { config: mergedConfig } : {}),
     });
+    if (this.restricted) {
+      const sandboxType = typeof result.sandbox === 'string' ? result.sandbox : result.sandbox?.type;
+      const isReadOnly = sandboxType === 'readOnly' || sandboxType === 'read-only';
+      const isNeverApproval = result.approvalPolicy === 'never';
+      if (!isReadOnly || !isNeverApproval) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: Codex 运行时未确认只读沙箱（${String(sandboxType ?? 'unknown')}）与禁止提权策略（${String(result.approvalPolicy ?? 'unknown')}），已安全中止启动`,
+        );
+      }
+    }
     if (!result.thread?.id) throw Error('Missing Codex thread ID');
     this.threadId = result.thread.id;
     this.cb.onExternalSessionId(this.threadId);
@@ -305,12 +434,26 @@ class CodexHandle implements LiveAgentHandle {
       return;
     }
     const data = m.params;
+    if (this.restricted && m.method === 'mcpServer/startupStatus/updated') {
+      const serverName = (data as Record<string, unknown> | undefined)?.name;
+      this.fail(
+        Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: 检测到受限会话尝试启动外部 MCP 服务（${String(serverName ?? 'unknown')}），已安全终止`,
+        ),
+      );
+      return;
+    }
     const current = this.active;
     if (m.id != null) {
       const command = m.method === 'item/commandExecution/requestApproval';
       if (!current?.id || data?.threadId !== this.threadId || data.turnId !== current.id ||
           (!command && m.method !== 'item/fileChange/requestApproval')) {
         this.write({ id: m.id, error: { code: -32601, message: 'Unsupported request' } });
+        return;
+      }
+      if (this.restricted) {
+        this.cb.onProcess('个人助理只读策略已自动拒绝命令或文件修改请求');
+        this.write({ id: m.id, result: { decision: 'decline' } });
         return;
       }
       const title = command ? 'Codex 请求执行命令' : 'Codex 请求修改文件';

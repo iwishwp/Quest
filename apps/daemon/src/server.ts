@@ -93,6 +93,7 @@ import {
   type GitCommandRunner,
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
+import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
@@ -950,6 +951,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     broadcast(ev);
     return ev;
   };
+
+  const assistantService = new PersonalAssistantService({
+    store,
+    runtimes,
+    broadcast,
+    sendJson,
+    readJsonBody,
+  });
 
   const resolveTaskBaseCwd = (task: Task): string => {
     if (task.cwd) return task.cwd;
@@ -3816,6 +3825,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      if (await assistantService.handleRequest(req, res, pathname, url)) {
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/agents/availability') {
         const refresh = url.searchParams.get('refresh') === '1';
         const roleId = url.searchParams.get('roleId') ?? undefined;
@@ -5878,6 +5891,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
       liveHandleCwds.clear();
+      assistantService.stopAll();
       for (const ws of sockets) ws.close();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

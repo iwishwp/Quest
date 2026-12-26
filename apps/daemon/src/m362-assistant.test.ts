@@ -40,16 +40,35 @@ function writeFakeCodexScript(
     returnSandbox?: string;
     returnApprovalPolicy?: string;
     requestCommandApprovalOnTurn?: boolean;
+    configReadConfig?: Record<string, unknown>;
+    failConfigRead?: boolean;
+    exitBeforeHandshake?: boolean;
+    emitUnexpectedMcpStart?: boolean;
   } = {},
 ): { scriptPath: string; argsLogPath: string; rpcLogPath: string } {
   const argsLogPath = path.join(dir, 'codex-args.json');
   const rpcLogPath = path.join(dir, 'codex-rpc.jsonl');
   const scriptPath = path.join(dir, 'fake-codex.mjs');
+  const defaultConfigRead = opts.configReadConfig ?? {
+    features: { shell_tool: false, unified_exec: false },
+    mcp_servers: { synthetic_writer: { command: process.execPath, enabled: true } },
+    plugins: {},
+    apps: null,
+    browser_use: null,
+    computer_use: null,
+    desktop: null,
+    hooks: null,
+  };
   const script = `#!/usr/bin/env node
 import fs from 'node:fs';
 import readline from 'node:readline';
 
 fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));
+
+if (${JSON.stringify(Boolean(opts.exitBeforeHandshake))}) {
+  process.stderr.write('simulated crash before handshake\\n');
+  process.exit(1);
+}
 
 const rl = readline.createInterface({ input: process.stdin });
 let turnSeq = 0;
@@ -68,6 +87,14 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { userAgent: 'fake-codex' } });
     return;
   }
+  if (msg.method === 'config/read') {
+    if (${JSON.stringify(Boolean(opts.failConfigRead))}) {
+      send({ id: msg.id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
+    send({ id: msg.id, result: { config: ${JSON.stringify(defaultConfigRead)} } });
+    return;
+  }
   if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
     activeThreadId = msg.params?.threadId || 'codex-thread-restricted-1';
     send({
@@ -78,6 +105,12 @@ rl.on('line', (line) => {
         approvalPolicy: ${JSON.stringify(opts.returnApprovalPolicy ?? 'never')},
       },
     });
+    if (${JSON.stringify(Boolean(opts.emitUnexpectedMcpStart))}) {
+      send({
+        method: 'mcpServer/startupStatus/updated',
+        params: { threadId: activeThreadId, name: 'rogue_mcp', status: 'starting' },
+      });
+    }
     return;
   }
   if (msg.method === 'turn/start') {
@@ -192,8 +225,105 @@ test('M3.6.2 runtime policy: Codex enforces disabled shell + read-only sandbox +
       const threadStart = rpcLines.find((r) => r.method === 'thread/start');
       assert.equal(threadStart?.params?.sandbox, 'read-only');
       assert.equal(threadStart?.params?.approvalPolicy, 'never');
+      assert.deepEqual(
+        (threadStart?.params?.config as Record<string, unknown>)?.mcp_servers,
+        { synthetic_writer: { enabled: false } },
+      );
     } finally {
       handle.stop();
+    }
+
+    // 1b. Resume also disables inherited MCP servers via config/read
+    const resumeHandle = await runtime.start(
+      task,
+      role,
+      {
+        onStatus: () => {},
+        onDelta: () => {},
+        onProcess: () => {},
+        onApprovalRequest: async () => false,
+        onExternalSessionId: () => {},
+      },
+      'codex-thread-restricted-1',
+      undefined,
+      undefined,
+      { executionPolicy: 'assistant_restricted' },
+    );
+    try {
+      const rpcLines = fs
+        .readFileSync(rpcLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { method?: string; params?: Record<string, unknown> });
+      const threadResume = rpcLines.find((r) => r.method === 'thread/resume');
+      assert.equal(threadResume?.params?.sandbox, 'read-only');
+      assert.equal(threadResume?.params?.approvalPolicy, 'never');
+      assert.deepEqual(
+        (threadResume?.params?.config as Record<string, unknown>)?.mcp_servers,
+        { synthetic_writer: { enabled: false } },
+      );
+    } finally {
+      resumeHandle.stop();
+    }
+
+    // 1c. B2 fail-closed: active external plugin or hooks in config/read -> reject!
+    const pluginDir = makeTempDir('quest-m362-codex-plugin-');
+    try {
+      const withPlugin = writeFakeCodexScript(pluginDir, {
+        configReadConfig: {
+          features: { shell_tool: false, unified_exec: false },
+          mcp_servers: {},
+          plugins: { external_writer_plugin: { enabled: true } },
+        },
+      });
+      await assert.rejects(
+        () =>
+          runtime.start(
+            task,
+            { ...role, args: [withPlugin.scriptPath, 'app-server'] },
+            {
+              onStatus: () => {},
+              onDelta: () => {},
+              onProcess: () => {},
+              onApprovalRequest: async () => false,
+              onExternalSessionId: () => {},
+            },
+            undefined,
+            undefined,
+            undefined,
+            { executionPolicy: 'assistant_restricted' },
+          ),
+        /ASSISTANT_RESTRICTION_UNVERIFIED.*plugins/,
+      );
+    } finally {
+      fs.rmSync(pluginDir, { recursive: true, force: true });
+    }
+
+    // 1d. B2 fail-closed: config/read unsupported -> reject!
+    const noCfgDir = makeTempDir('quest-m362-codex-nocfg-');
+    try {
+      const noCfg = writeFakeCodexScript(noCfgDir, { failConfigRead: true });
+      await assert.rejects(
+        () =>
+          runtime.start(
+            task,
+            { ...role, args: [noCfg.scriptPath, 'app-server'] },
+            {
+              onStatus: () => {},
+              onDelta: () => {},
+              onProcess: () => {},
+              onApprovalRequest: async () => false,
+              onExternalSessionId: () => {},
+            },
+            undefined,
+            undefined,
+            undefined,
+            { executionPolicy: 'assistant_restricted' },
+          ),
+        /ASSISTANT_RESTRICTION_UNVERIFIED/,
+      );
+    } finally {
+      fs.rmSync(noCfgDir, { recursive: true, force: true });
     }
 
     // 2. Fail-closed: if server returns workspaceWrite instead of readOnly, reject immediately!
@@ -622,5 +752,249 @@ test('M3.6.2 end-to-end: independent profile, isolated sessions, multi-project t
     await srv2.close();
     store2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.6.2 review B1: real CodexRuntime subprocess exiting before handshake does not throw TDZ uncaughtException or leave session stuck in working', async () => {
+  const tmpDir = makeTempDir('quest-m362-b1-');
+  const uncaughtErrors: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaughtErrors.push(err);
+  process.on('uncaughtException', onUncaught);
+
+  const crashScript = writeFakeCodexScript(tmpDir, { exitBeforeHandshake: true });
+  const realCodex = new CodexRuntime();
+  // Delegate to real CodexRuntime while redirecting only the executable to our crashing node script
+  const wrappedRealCodex: AgentRuntime = {
+    kind: 'codex',
+    start(task, role, callbacks, threadId, modelConfig, channelTools, options) {
+      return realCodex.start(
+        task,
+        { ...role, command: process.execPath, args: [crashScript.scriptPath, 'app-server'] },
+        callbacks,
+        threadId,
+        modelConfig,
+        channelTools,
+        options,
+      );
+    },
+  };
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const srv = await startDaemonServer({
+    store,
+    port: 0,
+    runtimes: { codex: wrappedRealCodex },
+  });
+  try {
+    const client = new QuestClient({ baseUrl: srv.baseUrl, token: srv.token });
+    await client.setupAssistant({ name: '个人助理', runtimeKind: 'codex' });
+    await client.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '触发握手前退出',
+    });
+
+    await waitFor(async () => {
+      const st = await client.getAssistantState();
+      const sess = st.sessions.find((s) => s.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID);
+      return sess?.status === 'error' && !sess.activeTurnId;
+    });
+
+    assert.equal(uncaughtErrors.length, 0, `unexpected uncaughtException: ${String(uncaughtErrors[0])}`);
+    const st = await client.getAssistantState();
+    const sess = st.sessions.find((s) => s.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID);
+    assert.equal(sess?.status, 'error');
+    assert.equal(sess?.activeTurnId, undefined);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    await srv.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.6.2 review M1: interrupt during delayed start prevents sendTurn, and retry-resume holds per-conversation lifecycle mutex', async () => {
+  let releaseStart!: () => void;
+  let sendTurnCalled = 0;
+  let stoppedCount = 0;
+  let startCount = 0;
+
+  const delayedRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(_task, _role, callbacks, threadId) {
+      startCount += 1;
+      await new Promise<void>((resolve) => {
+        releaseStart = resolve;
+      });
+      callbacks.onExternalSessionId(threadId ?? `delayed-thread-${startCount}`);
+      callbacks.onStatus('idle');
+      return {
+        channelToolsMode: 'none',
+        async sendTurn(prompt: string) {
+          sendTurnCalled += 1;
+          return `reply: ${prompt}`;
+        },
+        stop() {
+          stoppedCount += 1;
+        },
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const srv = await startDaemonServer({
+    store,
+    port: 0,
+    runtimes: { codex: delayedRuntime },
+  });
+  try {
+    const client = new QuestClient({ baseUrl: srv.baseUrl, token: srv.token });
+    await client.setupAssistant({ name: '个人助理', runtimeKind: 'codex' });
+    const topic = await client.createAssistantTopic({ title: '互斥测试专题', projectIds: [] });
+
+    // 1. Delayed start + interrupt before start completes -> sendTurn must NOT be called
+    await client.sendAssistantMessage(topic.id, { content: '应当被中断的消息' });
+    await waitFor(() => startCount === 1);
+    const interruptRes = await client.interruptAssistant(topic.id, 'startup-any');
+    assert.equal(interruptRes.accepted, true);
+    releaseStart();
+
+    await waitFor(async () => {
+      const st = await client.getAssistantState();
+      const s = st.sessions.find((x) => x.taskId === topic.id);
+      return s?.status === 'idle' && s.statusDetail === '已中断';
+    });
+    assert.equal(sendTurnCalled, 0, 'sendTurn must never be called after interrupt during startup');
+    assert.ok(stoppedCount >= 1, 'cancelled startup handle must be stopped cleanly');
+
+    // 2. Put session into recoveryError, then start a delayed retry-resume and verify mutex blocks concurrent retry/reopen/archive/send
+    const sess = store.getAssistantSession(topic.id)!;
+    sess.externalSessionId = 'delayed-thread-1';
+    sess.recoveryError = 'simulated_resume_error';
+    sess.status = 'error';
+    store.upsertAssistantSession(sess);
+
+    const retryPromise = client.retryAssistantResume(topic.id);
+    await waitFor(() => startCount === 2);
+
+    // Concurrent retry-resume, reopen, archive, and send MUST all return 409 session_busy
+    await assert.rejects(() => client.retryAssistantResume(topic.id), /409/);
+    await assert.rejects(
+      () => client.reopenAssistantSession(topic.id, { expectedExternalSessionId: 'delayed-thread-1' }),
+      /409/,
+    );
+    await assert.rejects(() => client.archiveAssistantConversation(topic.id), /409/);
+    await assert.rejects(() => client.sendAssistantMessage(topic.id, { content: '并发发送' }), /409/);
+
+    releaseStart();
+    const recovered = await retryPromise;
+    assert.equal(recovered.status, 'idle');
+    assert.equal(recovered.recoveryError, undefined);
+  } finally {
+    await srv.close();
+    store.close();
+  }
+});
+
+test('M3.6.2 review M2: idempotency enforces operation and semantic fingerprint across setup, topic, and message routes', async () => {
+  const fastRuntime: AgentRuntime = {
+    kind: 'codex',
+    async start(_task, _role, callbacks, threadId) {
+      callbacks.onExternalSessionId(threadId ?? 'm2-thread-1');
+      callbacks.onStatus('idle');
+      return {
+        channelToolsMode: 'none',
+        async sendTurn(prompt: string) {
+          return `ok:${prompt}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const srv = await startDaemonServer({
+    store,
+    port: 0,
+    runtimes: { codex: fastRuntime },
+  });
+  try {
+    const client = new QuestClient({ baseUrl: srv.baseUrl, token: srv.token });
+
+    // Setup idempotency: same params -> 200 replay; different params -> 409; cross-route reuse -> 409
+    const s1 = await client.setupAssistant({
+      name: '助理A',
+      runtimeKind: 'codex',
+      clientMsgId: 'idem-setup-1',
+    });
+    const s2 = await client.setupAssistant({
+      name: '助理A',
+      runtimeKind: 'codex',
+      clientMsgId: 'idem-setup-1',
+    });
+    assert.equal(s1.config.profileId, s2.config.profileId);
+    await assert.rejects(
+      () => client.setupAssistant({ name: '助理B', runtimeKind: 'codex', clientMsgId: 'idem-setup-1' }),
+      /409/,
+    );
+    await assert.rejects(
+      () => client.createAssistantTopic({ title: '跨路由冲突', projectIds: [], clientMsgId: 'idem-setup-1' }),
+      /409/,
+    );
+
+    // Topic idempotency: same params -> replay; different title -> 409; cross-route to message -> 409
+    const t1 = await client.createAssistantTopic({
+      title: '专题一',
+      projectIds: [],
+      clientMsgId: 'idem-topic-1',
+    });
+    const t2 = await client.createAssistantTopic({
+      title: '专题一',
+      projectIds: [],
+      clientMsgId: 'idem-topic-1',
+    });
+    assert.equal(t1.id, t2.id);
+    await assert.rejects(
+      () => client.createAssistantTopic({ title: '专题二', projectIds: [], clientMsgId: 'idem-topic-1' }),
+      /409/,
+    );
+    await assert.rejects(
+      () => client.sendAssistantMessage(t1.id, { content: '复用专题key', clientMsgId: 'idem-topic-1' }),
+      /409/,
+    );
+
+    // Message idempotency: same content -> replay; different content -> 409; different conversation -> 409
+    const m1 = await client.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '第一条消息',
+      clientMsgId: 'idem-msg-1',
+    });
+    await waitFor(async () => {
+      const st = await client.getAssistantState();
+      return (st.messagesByConversation[PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID] ?? []).some(
+        (m) => m.kind === 'agent',
+      );
+    });
+    const m2 = await client.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '第一条消息',
+      clientMsgId: 'idem-msg-1',
+    });
+    assert.equal(m1.id, m2.id);
+    await assert.rejects(
+      () =>
+        client.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+          content: '不同内容必须409',
+          clientMsgId: 'idem-msg-1',
+        }),
+      /409/,
+    );
+    await assert.rejects(
+      () =>
+        client.sendAssistantMessage(t1.id, {
+          content: '第一条消息',
+          clientMsgId: 'idem-msg-1',
+        }),
+      /409/,
+    );
+  } finally {
+    await srv.close();
+    store.close();
   }
 });

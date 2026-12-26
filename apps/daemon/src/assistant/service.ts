@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type http from 'node:http';
 import type {
   AgentModelOption,
@@ -58,6 +58,28 @@ function buildConversationPrompt(content: string, quotes: ChannelMessageQuote[])
   return `${quoteLines.join('\n')}\n\n${content}`;
 }
 
+function canonicalizeForFingerprint(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeForFingerprint);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) out[key] = canonicalizeForFingerprint(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function computeAssistantIdempotencyFingerprint(
+  operation: 'assistant.setup' | 'assistant.topic.create' | 'assistant.message.send',
+  targetId: string,
+  params: Record<string, unknown>,
+): string {
+  const canonical = canonicalizeForFingerprint({ operation, targetId, params });
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
 export class PersonalAssistantService {
   private readonly store: QuestStore;
   private readonly runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>>;
@@ -67,6 +89,7 @@ export class PersonalAssistantService {
 
   private readonly liveHandles = new Map<string, LiveAgentHandle>();
   private readonly activeRuns = new Map<string, ActiveAssistantRun>();
+  private readonly lifecycleLocks = new Map<string, 'turn' | 'retry_resume' | 'reopen' | 'archive'>();
   private modelCache: { key: string; response: AgentRoleModelsResponse; cachedAt: number } | null = null;
   private closed = false;
 
@@ -83,11 +106,36 @@ export class PersonalAssistantService {
 
   stopAll(): void {
     this.closed = true;
+    for (const run of this.activeRuns.values()) {
+      run.cancelled = true;
+    }
     for (const handle of this.liveHandles.values()) {
       handle.stop();
     }
     this.liveHandles.clear();
     this.activeRuns.clear();
+    this.lifecycleLocks.clear();
+  }
+
+  private isConversationBusy(conversationId: string): boolean {
+    return this.lifecycleLocks.has(conversationId) || this.activeRuns.has(conversationId);
+  }
+
+  private checkAssistantIdempotency<T>(
+    clientMsgId: string,
+    fingerprint: string,
+  ): { kind: 'miss' } | { kind: 'replay'; response: T } | { kind: 'conflict' } {
+    const key = `assistant:${clientMsgId}`;
+    const entry = this.store.getIdempotentEntry<T>(key);
+    if (!entry) return { kind: 'miss' };
+    if (entry.fingerprint && entry.fingerprint === fingerprint) {
+      return { kind: 'replay', response: entry.response };
+    }
+    return { kind: 'conflict' };
+  }
+
+  private saveAssistantIdempotency(clientMsgId: string, response: unknown, fingerprint: string): void {
+    this.store.saveIdempotent(`assistant:${clientMsgId}`, response, fingerprint);
   }
 
   private buildAssistantRole(config: AssistantConfig): AgentRole {
@@ -211,8 +259,9 @@ export class PersonalAssistantService {
     }
 
     let handleStarted = false;
+    let handle: LiveAgentHandle | undefined;
     try {
-      const handle = await runtime.start(
+      handle = await runtime.start(
         taskForRuntime,
         role,
         {
@@ -279,7 +328,7 @@ export class PersonalAssistantService {
             return false;
           },
           onExit: () => {
-            if (this.liveHandles.get(conv.id) === handle) {
+            if (handle && this.liveHandles.get(conv.id) === handle) {
               this.liveHandles.delete(conv.id);
             }
           },
@@ -296,9 +345,19 @@ export class PersonalAssistantService {
         },
       );
       handleStarted = true;
+      if (this.closed || this.activeRuns.get(conv.id)?.cancelled) {
+        handle.stop();
+        return { session, handle };
+      }
       this.liveHandles.set(conv.id, handle);
       return { session, handle };
     } catch (err) {
+      if (handle) {
+        handle.stop();
+        if (this.liveHandles.get(conv.id) === handle) {
+          this.liveHandles.delete(conv.id);
+        }
+      }
       const safeReason = sanitizeRecoveryError(err);
       if (!handleStarted && attemptingResume) {
         updateSession((current) => {
@@ -333,12 +392,21 @@ export class PersonalAssistantService {
     conv: AssistantConversation,
     config: AssistantConfig,
     prompt: string,
+    run: ActiveAssistantRun,
   ): Promise<void> {
-    const startupId = `startup-${randomUUID().slice(0, 8)}`;
-    this.activeRuns.set(conv.id, { startupId, cancelled: false });
     const role = this.buildAssistantRole(config);
     try {
       const { handle } = await this.ensureLiveHandle(conv, config);
+      if (this.closed || run.cancelled) {
+        const latestSess = this.store.getAssistantSession(conv.id);
+        if (latestSess && !this.closed) {
+          latestSess.activeTurnId = undefined;
+          latestSess.status = 'idle';
+          latestSess.statusDetail = '已中断';
+          this.broadcast(this.store.upsertAssistantSession(latestSess));
+        }
+        return;
+      }
       const reply = await handle.sendTurn(prompt);
       if (this.closed) return;
       const agentMsg: ChannelMessage = {
@@ -367,6 +435,12 @@ export class PersonalAssistantService {
     } catch (err) {
       if (this.closed) return;
       const latestSess = this.store.getAssistantSession(conv.id);
+      if (latestSess && (latestSess.status === 'working' || latestSess.activeTurnId)) {
+        latestSess.activeTurnId = undefined;
+        latestSess.status = 'error';
+        latestSess.statusDetail = sanitizeRecoveryError(err);
+        this.broadcast(this.store.upsertAssistantSession(latestSess));
+      }
       // If recoveryError was set, a dedicated recovery system notice was already appended.
       if (!latestSess?.recoveryError) {
         const errMsg: ChannelMessage = {
@@ -382,7 +456,12 @@ export class PersonalAssistantService {
         this.broadcast(this.store.appendAssistantMessage(errMsg));
       }
     } finally {
-      this.activeRuns.delete(conv.id);
+      if (this.activeRuns.get(conv.id) === run) {
+        this.activeRuns.delete(conv.id);
+      }
+      if (this.lifecycleLocks.get(conv.id) === 'turn') {
+        this.lifecycleLocks.delete(conv.id);
+      }
     }
   }
 
@@ -410,10 +489,25 @@ export class PersonalAssistantService {
     if (req.method === 'POST' && pathname === '/api/assistant/setup') {
       const body = await this.readJsonBody<Partial<SetupAssistantInput>>(req);
       const clientMsgId = typeof body.clientMsgId === 'string' ? body.clientMsgId.trim() : '';
+      const rawRuntime = typeof body.runtimeKind === 'string' ? body.runtimeKind.trim() : '';
+      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+      const name = rawName || PERSONAL_ASSISTANT_DEFAULT_NAME;
+      const setupFingerprint = clientMsgId
+        ? computeAssistantIdempotencyFingerprint('assistant.setup', PERSONAL_ASSISTANT_PROFILE_ID, {
+            name,
+            runtimeKind: rawRuntime,
+          })
+        : '';
       if (clientMsgId) {
-        const cached = this.store.getIdempotent(`assistant:setup:${clientMsgId}`);
-        if (cached) {
-          this.sendJson(res, 200, cached);
+        const idem = this.checkAssistantIdempotency(clientMsgId, setupFingerprint);
+        if (idem.kind === 'replay') {
+          this.sendJson(res, 200, idem.response);
+          return true;
+        }
+        if (idem.kind === 'conflict') {
+          this.sendJson(res, 409, {
+            error: 'idempotency_conflict: 相同 clientMsgId 的请求参数或目标路由不一致',
+          });
           return true;
         }
       }
@@ -426,7 +520,6 @@ export class PersonalAssistantService {
         return true;
       }
 
-      const rawRuntime = typeof body.runtimeKind === 'string' ? body.runtimeKind.trim() : '';
       let runtimeKind;
       try {
         runtimeKind = assertAssistantRuntimeSupported(rawRuntime);
@@ -435,8 +528,6 @@ export class PersonalAssistantService {
         return true;
       }
 
-      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
-      const name = rawName || PERSONAL_ASSISTANT_DEFAULT_NAME;
       if (name.length > 64) {
         this.sendJson(res, 400, { error: 'invalid_name: 个人助理名称不能超过 64 个字符' });
         return true;
@@ -472,7 +563,7 @@ export class PersonalAssistantService {
 
       const result = { config, conversation: defaultConv };
       if (clientMsgId) {
-        this.store.saveIdempotent(`assistant:setup:${clientMsgId}`, result);
+        this.saveAssistantIdempotency(clientMsgId, result, setupFingerprint);
       }
       this.sendJson(res, 201, result);
       return true;
@@ -597,13 +688,28 @@ export class PersonalAssistantService {
         this.sendJson(res, 400, { error: 'client_msg_id_required: 必须提供 clientMsgId' });
         return true;
       }
-      const cached = this.store.getIdempotent(`assistant:topic:${clientMsgId}`);
-      if (cached) {
-        this.sendJson(res, 200, cached);
+
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const rawProjectIds = Array.isArray(body.projectIds)
+        ? body.projectIds.filter((x): x is string => typeof x === 'string').map((x) => x.trim())
+        : [];
+      const topicFingerprint = computeAssistantIdempotencyFingerprint(
+        'assistant.topic.create',
+        'topics',
+        { title, projectIds: [...new Set(rawProjectIds)].sort() },
+      );
+      const idem = this.checkAssistantIdempotency(clientMsgId, topicFingerprint);
+      if (idem.kind === 'replay') {
+        this.sendJson(res, 200, idem.response);
+        return true;
+      }
+      if (idem.kind === 'conflict') {
+        this.sendJson(res, 409, {
+          error: 'idempotency_conflict: 相同 clientMsgId 的请求参数或目标路由不一致',
+        });
         return true;
       }
 
-      const title = typeof body.title === 'string' ? body.title.trim() : '';
       if (!title || title.length > 120) {
         this.sendJson(res, 400, { error: 'invalid_title: 专题标题必填且不超过 120 个字符' });
         return true;
@@ -626,7 +732,7 @@ export class PersonalAssistantService {
         updatedAt: now,
       };
       this.broadcast(this.store.upsertAssistantConversation(topic));
-      this.store.saveIdempotent(`assistant:topic:${clientMsgId}`, topic);
+      this.saveAssistantIdempotency(clientMsgId, topic, topicFingerprint);
       this.sendJson(res, 201, topic);
       return true;
     }
@@ -684,8 +790,8 @@ export class PersonalAssistantService {
         this.sendJson(res, 400, { error: 'cannot_archive_default_conversation: 默认对话长期保留，不可归档' });
         return true;
       }
-      if (this.activeRuns.has(conversationId)) {
-        this.sendJson(res, 409, { error: 'session_busy: 当前专题正在执行回复，请等待完成或中断后再归档' });
+      if (this.isConversationBusy(conversationId)) {
+        this.sendJson(res, 409, { error: 'session_busy: 当前专题正在执行回复或恢复会话，请稍候再归档' });
         return true;
       }
       if (conv.status === 'archived') {
@@ -778,12 +884,17 @@ export class PersonalAssistantService {
         this.sendJson(res, 409, { error: 'session_not_resumable: 当前对话没有可恢复的原生会话' });
         return true;
       }
-      if (this.activeRuns.has(conversationId) || session.status === 'working') {
-        this.sendJson(res, 409, { error: 'session_busy: 当前会话正在执行中' });
+      if (this.isConversationBusy(conversationId) || session.status === 'working') {
+        this.sendJson(res, 409, { error: 'session_busy: 当前会话正在执行或恢复中' });
         return true;
       }
+      this.lifecycleLocks.set(conversationId, 'retry_resume');
       try {
         const { session: recovered } = await this.ensureLiveHandle(conv, config);
+        if (this.closed) {
+          this.sendJson(res, 503, { error: 'server_closing' });
+          return true;
+        }
         recovered.recoveryError = undefined;
         recovered.status = 'idle';
         recovered.statusDetail = '原生会话已恢复';
@@ -793,6 +904,10 @@ export class PersonalAssistantService {
         this.sendJson(res, 502, {
           error: `resume_failed: ${sanitizeRecoveryError(err)}`,
         });
+      } finally {
+        if (this.lifecycleLocks.get(conversationId) === 'retry_resume') {
+          this.lifecycleLocks.delete(conversationId);
+        }
       }
       return true;
     }
@@ -827,8 +942,8 @@ export class PersonalAssistantService {
         this.sendJson(res, 404, { error: 'session_not_found' });
         return true;
       }
-      if (this.activeRuns.has(conversationId) || Boolean(session.activeTurnId) || session.status === 'working') {
-        this.sendJson(res, 409, { error: 'session_busy: 当前会话正在执行，禁止重开' });
+      if (this.isConversationBusy(conversationId) || Boolean(session.activeTurnId) || session.status === 'working') {
+        this.sendJson(res, 409, { error: 'session_busy: 当前会话正在执行或恢复中，禁止重开' });
         return true;
       }
       if (!session.recoveryError || !session.externalSessionId) {
@@ -896,20 +1011,40 @@ export class PersonalAssistantService {
         this.sendJson(res, 400, { error: 'client_msg_id_required: 必须提供 clientMsgId' });
         return true;
       }
-      const cached = this.store.getIdempotent(`assistant:msg:${conversationId}:${clientMsgId}`);
-      if (cached) {
-        this.sendJson(res, 200, cached);
+
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      const normalizedQuoteIds = Array.isArray(body.quoteMessageIds)
+        ? body.quoteMessageIds.filter((x): x is string => typeof x === 'string')
+        : [];
+      const msgFingerprint = computeAssistantIdempotencyFingerprint(
+        'assistant.message.send',
+        conversationId,
+        {
+          content,
+          quoteMessageIds: normalizedQuoteIds,
+          model: typeof body.model === 'string' ? body.model.trim() : undefined,
+          reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : undefined,
+        },
+      );
+      const idem = this.checkAssistantIdempotency(clientMsgId, msgFingerprint);
+      if (idem.kind === 'replay') {
+        this.sendJson(res, 200, idem.response);
+        return true;
+      }
+      if (idem.kind === 'conflict') {
+        this.sendJson(res, 409, {
+          error: 'idempotency_conflict: 相同 clientMsgId 的消息内容、参数或目标对话不一致',
+        });
         return true;
       }
 
-      const content = typeof body.content === 'string' ? body.content.trim() : '';
       if (!content) {
         this.sendJson(res, 400, { error: 'content_required: 消息内容不能为空' });
         return true;
       }
 
-      if (this.activeRuns.has(conversationId)) {
-        this.sendJson(res, 409, { error: 'session_busy: 个人助理正在回复当前对话，请稍候或中断后再发' });
+      if (this.isConversationBusy(conversationId)) {
+        this.sendJson(res, 409, { error: 'session_busy: 个人助理正在回复或恢复当前对话，请稍候或中断后再发' });
         return true;
       }
 
@@ -978,13 +1113,18 @@ export class PersonalAssistantService {
         createdAt: now,
       };
       this.broadcast(this.store.appendAssistantMessage(userMsg));
-      this.store.saveIdempotent(`assistant:msg:${conversationId}:${clientMsgId}`, userMsg);
+      this.saveAssistantIdempotency(clientMsgId, userMsg, msgFingerprint);
 
       conv.updatedAt = now;
       this.broadcast(this.store.upsertAssistantConversation(conv));
 
+      const startupId = `startup-${randomUUID().slice(0, 8)}`;
+      const run: ActiveAssistantRun = { startupId, cancelled: false };
+      this.lifecycleLocks.set(conversationId, 'turn');
+      this.activeRuns.set(conversationId, run);
+
       const prompt = buildConversationPrompt(content, quotes);
-      void this.runConversationTurn(conv, config, prompt);
+      void this.runConversationTurn(conv, config, prompt, run);
 
       this.sendJson(res, 201, userMsg);
       return true;

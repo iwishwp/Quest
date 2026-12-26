@@ -640,6 +640,76 @@ test('scrubSecrets redacts raw tokens, bearer headers, and URL credentials', () 
   assert.equal(scrubbed.includes('rawtok_999'), false);
 });
 
+test('M3.5.5-B2: CLI maps 409 approval_revoked and approval_expired to EXIT_CODES.CONFLICT with actionable hints', async () => {
+  let codeToReturn: 'approval_revoked' | 'approval_expired' = 'approval_expired';
+  const stubServer = http.createServer((_req, res) => {
+    res.writeHead(409, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        code: codeToReturn,
+        error: `${codeToReturn}: ticket is no longer valid`,
+        auditId: 'aud-test-409',
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => stubServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = stubServer.address();
+  assert.ok(addr && typeof addr === 'object');
+  const env: NodeJS.ProcessEnv = {
+    QUEST_URL: `http://127.0.0.1:${addr.port}`,
+    QUEST_AGENT_TOKEN: 'qag_synth_409_check',
+  };
+  try {
+    codeToReturn = 'approval_expired';
+    const expCap = createCapturedIo({ env });
+    const expExit = await runCli(
+      [
+        'task',
+        'create',
+        '--title',
+        'Expired Resume',
+        '--description',
+        'Test expired resume',
+        '--idempotency-key',
+        'k-exp',
+        '--approval-id',
+        'apr-exp-1',
+        '--json',
+      ],
+      expCap.io,
+    );
+    assert.equal(expExit, EXIT_CODES.CONFLICT);
+    const expOut = JSON.parse(expCap.getStdout()) as { code: string; hint?: string };
+    assert.equal(expOut.code, 'approval_expired');
+    assert.match(expOut.hint ?? '', /24 hours/i);
+
+    codeToReturn = 'approval_revoked';
+    const revCap = createCapturedIo({ env });
+    const revExit = await runCli(
+      [
+        'task',
+        'create',
+        '--title',
+        'Revoked Resume',
+        '--description',
+        'Test revoked resume',
+        '--idempotency-key',
+        'k-rev',
+        '--approval-id',
+        'apr-rev-1',
+        '--json',
+      ],
+      revCap.io,
+    );
+    assert.equal(revExit, EXIT_CODES.CONFLICT);
+    const revOut = JSON.parse(revCap.getStdout()) as { code: string; hint?: string };
+    assert.equal(revOut.code, 'approval_revoked');
+    assert.match(revOut.hint ?? '', /revoked/i);
+  } finally {
+    await new Promise<void>((resolve) => stubServer.close(() => resolve()));
+  }
+});
+
 test('real CLI + isolated temporary Daemon E2E from external directory', async () => {
   const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'quest-cli-e2e-'));
   const externalWorkdir = path.join(tmpRoot, 'external-workdir');
@@ -1211,6 +1281,54 @@ test('real CLI + isolated temporary Daemon E2E from external directory', async (
     });
     assert.equal(humanStdinRes.code, EXIT_CODES.AUTH);
     assert.equal(JSON.parse(humanStdinRes.stdout).code, 'human_session_token_forbidden');
+
+    // 9. Grant revocation -> exit 3 (401 unauthorized)
+    // 8e. M3.5.5-B2: CLI resume rejects revoked approval (exit 6, approval_revoked) and allows re-apply with new key
+    const revokeReceiptFile = path.join(externalWorkdir, 'revoke-receipt.json');
+    const revokePendingRes = await runBin({
+      args: [
+        'task',
+        'create',
+        '--title',
+        'Revoked CLI Task',
+        '--description',
+        'Will be revoked before resume',
+        '--project',
+        projectA.id,
+        '--idempotency-key',
+        'e2e-revoke-001',
+        '--save-request',
+        revokeReceiptFile,
+        '--json',
+      ],
+      cwd: externalWorkdir,
+      env: baseEnv,
+    });
+    assert.equal(revokePendingRes.code, EXIT_CODES.PENDING_APPROVAL, revokePendingRes.stderr);
+    const revokePendingJson = JSON.parse(revokePendingRes.stdout) as { approval: { id: string } };
+    await humanJsonRequest(
+      daemon.baseUrl,
+      'POST',
+      `/api/operation-approvals/${encodeURIComponent(revokePendingJson.approval.id)}/resolve`,
+      humanSession.token,
+      { approved: true, note: 'Approve before revoke' },
+    );
+    await humanJsonRequest(
+      daemon.baseUrl,
+      'POST',
+      `/api/operation-approvals/${encodeURIComponent(revokePendingJson.approval.id)}/revoke`,
+      humanSession.token,
+      { note: 'Revoke before CLI resume' },
+    );
+    const resumeRevokedRes = await runBin({
+      args: ['resume', revokeReceiptFile, '--json'],
+      cwd: externalWorkdir,
+      env: baseEnv,
+    });
+    assert.equal(resumeRevokedRes.code, EXIT_CODES.CONFLICT, resumeRevokedRes.stderr);
+    const resumeRevokedJson = JSON.parse(resumeRevokedRes.stdout) as { code: string; hint?: string };
+    assert.equal(resumeRevokedJson.code, 'approval_revoked');
+    assert.match(resumeRevokedJson.hint ?? '', /revoked/i);
 
     // 9. Grant revocation -> exit 3 (401 unauthorized)
     await humanJsonRequest(

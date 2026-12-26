@@ -6,8 +6,17 @@ import type {
   AgentRoleModelsResponse,
 } from '@quest/protocol';
 import { Copy, Plus, RefreshCw, Trash2, Users } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { getAvailabilityMeta } from '../utils/agentDisplay';
+import {
+  findDuplicateBaseAgents,
+  getBaseAgentLabel,
+  getDistinctBaseAgentLabel,
+  getRoleModelCacheKey,
+  resolveAvailabilityForMember,
+  sanitizeMembersForCatalogs,
+  validateAgentGroupForCopy,
+} from '../utils/agentProfiles';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 
@@ -26,6 +35,7 @@ interface MemberListEditorProps {
   onRecheckAvailability?: () => Promise<void>;
   agentGroups?: AgentGroup[];
   onOpenManageGroups?: () => void;
+  onOpenManageProfiles?: () => void;
   minMembers?: number;
 }
 
@@ -42,8 +52,13 @@ export function MemberListEditor({
   onRecheckAvailability,
   agentGroups,
   onOpenManageGroups,
+  onOpenManageProfiles,
   minMembers = 1,
 }: MemberListEditorProps) {
+  const availabilityList = Object.values(availabilityByRole ?? {});
+  const [groupCopyError, setGroupCopyError] = useState<string | null>(null);
+  const [staleModelNotice, setStaleModelNotice] = useState<string | null>(null);
+
   useEffect(() => {
     for (const member of members) {
       if (member.roleId && roles.some((r) => r.id === member.roleId)) {
@@ -52,40 +67,52 @@ export function MemberListEditor({
     }
   }, [members, roles, onLoadRoleModels]);
 
+  // Strip stale model/effort once a matching catalog for the member's current runtimeKind loads
+  useEffect(() => {
+    const sanitized = sanitizeMembersForCatalogs(members, roles, modelsByRole);
+    if (sanitized.changed) {
+      setStaleModelNotice(
+        `成员「${sanitized.clearedMemberNames.join('、')}」的原模型或思考档位与当前基座不兼容，已自动清除并保留原分工。`,
+      );
+      onChange(sanitized.members);
+    }
+  }, [members, roles, modelsByRole, onChange]);
+
   const usedRoleIds = new Set(members.map((m) => m.roleId));
   const usedBaseAgents = new Set(
     members
       .map((m) => roles.find((r) => r.id === m.roleId)?.runtimeKind)
       .filter((k): k is AgentRole['runtimeKind'] => Boolean(k)),
   );
+  const duplicateBaseAgents = findDuplicateBaseAgents(members, roles);
   const availableRoles = roles.filter(
     (r) => !usedRoleIds.has(r.id) && !usedBaseAgents.has(r.runtimeKind),
   );
 
   const handleCopyGroup = (group: AgentGroup) => {
-    const copied: AgentGroupMember[] = [];
-    const seenBase = new Set<string>();
-    for (const m of group.members) {
-      const role = roles.find((r) => r.id === m.roleId);
-      if (!role || seenBase.has(role.runtimeKind)) continue;
-      seenBase.add(role.runtimeKind);
-      copied.push({
-        roleId: m.roleId,
-        ...(m.model ? { model: m.model } : {}),
-        ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
-        ...(m.responsibility ? { responsibility: m.responsibility } : {}),
-      });
+    const res = validateAgentGroupForCopy(group, roles, modelsByRole);
+    if (!res.ok) {
+      setGroupCopyError(res.error);
+      return;
     }
-    if (copied.length > 0) {
-      onChange(copied);
+    setGroupCopyError(null);
+    if (res.clearedMemberNames.length > 0) {
+      setStaleModelNotice(
+        `预设「${group.name}」中成员「${res.clearedMemberNames.join('、')}」的原模型或思考档位与当前基座不兼容，已自动清除并保留原分工。`,
+      );
+    } else {
+      setStaleModelNotice(null);
     }
+    onChange(res.members);
   };
 
   const handleAddRole = (role: AgentRole) => {
+    setGroupCopyError(null);
     onChange([...members, { roleId: role.id }]);
   };
 
   const handleUpdateMember = (index: number, patch: Partial<AgentGroupMember>) => {
+    setGroupCopyError(null);
     onChange(
       members.map((m, idx) => {
         if (idx !== index) return m;
@@ -100,6 +127,7 @@ export function MemberListEditor({
 
   const handleRemoveMember = (index: number) => {
     if (members.length <= minMembers) return;
+    setGroupCopyError(null);
     onChange(members.filter((_, idx) => idx !== index));
   };
 
@@ -112,14 +140,27 @@ export function MemberListEditor({
               <Users className="w-3.5 h-3.5" />
               <span>从协作组预设复制（修改仅作用于本任务）</span>
             </span>
-            {onOpenManageGroups ? (
-              <button
-                type="button"
-                onClick={onOpenManageGroups}
-                className="text-[11px] text-content-secondary hover:text-content-primary underline shrink-0"
-              >
-                管理预设
-              </button>
+            {onOpenManageGroups || onOpenManageProfiles ? (
+              <div className="flex items-center gap-2.5 shrink-0">
+                {onOpenManageProfiles ? (
+                  <button
+                    type="button"
+                    onClick={onOpenManageProfiles}
+                    className="text-[11px] text-content-secondary hover:text-content-primary underline shrink-0"
+                  >
+                    管理智能体
+                  </button>
+                ) : null}
+                {onOpenManageGroups ? (
+                  <button
+                    type="button"
+                    onClick={onOpenManageGroups}
+                    className="text-[11px] text-content-secondary hover:text-content-primary underline shrink-0"
+                  >
+                    管理预设
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
           {agentGroups.length > 0 ? (
@@ -143,10 +184,45 @@ export function MemberListEditor({
           ) : (
             <div className="text-[11px] text-content-tertiary">暂无协作组预设，可点击右侧创建</div>
           )}
+          {groupCopyError ? (
+            <div
+              role="alert"
+              className="rounded-md border border-divider bg-danger-light px-2.5 py-2 text-xs text-danger flex items-center justify-between gap-2 flex-wrap"
+            >
+              <span className="min-w-0">{groupCopyError}</span>
+              {onOpenManageGroups ? (
+                <button
+                  type="button"
+                  onClick={onOpenManageGroups}
+                  className="rounded-btn border border-divider bg-surface-bg px-2 py-0.5 text-[11px] text-content-primary hover:bg-surface-subtle shrink-0"
+                >
+                  修复预设
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
       <div className="flex flex-col gap-2">
+        {staleModelNotice ? (
+          <div
+            role="status"
+            className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-content-secondary"
+          >
+            {staleModelNotice}
+          </div>
+        ) : null}
+        {duplicateBaseAgents.length > 0 ? (
+          <div
+            role="alert"
+            className="rounded-md border border-divider bg-danger-light px-3 py-2 text-xs text-danger"
+          >
+            同一 Task 每种 BaseAgent 最多一位：当前所选成员包含重复基座（
+            {duplicateBaseAgents.map((rt) => getBaseAgentLabel(rt) || rt).join('、')}
+            ），请调整成员后再继续。
+          </div>
+        ) : null}
         {members.length === 0 ? (
           <div className="rounded-md border border-divider bg-surface-subtle/60 px-3 py-2 text-xs text-content-secondary">
             当前未选择 Agent 成员（可从下方添加 BaseAgent，或先创建纯记录任务待环境就绪后再添加成员）。
@@ -155,8 +231,13 @@ export function MemberListEditor({
         {members.map((member, index) => {
           const role = roles.find((r) => r.id === member.roleId);
           const isLegacyDisabled = !role;
-          const avail = availabilityByRole?.[member.roleId];
+          const avail = resolveAvailabilityForMember(
+            member.roleId,
+            role?.runtimeKind,
+            availabilityList,
+          );
           const availMeta = avail ? getAvailabilityMeta(avail.status) : null;
+          const baseBadge = role ? getDistinctBaseAgentLabel(role.name, role.runtimeKind) : undefined;
           return (
             <div
               key={member.roleId}
@@ -168,6 +249,14 @@ export function MemberListEditor({
                   <span className="text-xs font-medium text-content-primary truncate">
                     {role?.name ?? (member.roleId === 'role-demo-bot' ? 'Demo Bot' : member.roleId)}
                   </span>
+                  {baseBadge ? (
+                    <span
+                      className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-surface-subtle text-content-secondary border border-divider shrink-0"
+                      title={`默认 BaseAgent：${baseBadge}`}
+                    >
+                      {baseBadge}
+                    </span>
+                  ) : null}
                   {isLegacyDisabled ? (
                     <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-danger-light text-danger border border-divider shrink-0">
                       已停用（旧 Mock）
@@ -243,9 +332,9 @@ export function MemberListEditor({
                   placement="bottom"
                   modelAriaLabel={`${role?.name ?? member.roleId} 模型`}
                   effortAriaLabel={`${role?.name ?? member.roleId} 思考档位`}
-                  catalog={modelsByRole[member.roleId]}
-                  loading={loadingModelsByRole[member.roleId]}
-                  error={modelErrorByRole[member.roleId]}
+                  catalog={modelsByRole[getRoleModelCacheKey(member.roleId)]}
+                  loading={loadingModelsByRole[getRoleModelCacheKey(member.roleId)]}
+                  error={modelErrorByRole[getRoleModelCacheKey(member.roleId)]}
                   modelValue={member.model ?? ''}
                   effortValue={member.reasoningEffort ?? ''}
                   onModelChange={(nextModel, resetEffort) =>
@@ -268,21 +357,34 @@ export function MemberListEditor({
       <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
         {availableRoles.length > 0 ? (
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[11px] text-content-tertiary">添加 BaseAgent：</span>
+            <span className="text-[11px] text-content-tertiary">添加智能体：</span>
             {availableRoles.map((role) => {
-              const avail = availabilityByRole?.[role.id];
+              const avail = resolveAvailabilityForMember(
+                role.id,
+                role.runtimeKind,
+                availabilityList,
+              );
               const meta = avail ? getAvailabilityMeta(avail.status) : null;
+              const baseBadge = getDistinctBaseAgentLabel(role.name, role.runtimeKind);
               return (
                 <button
                   key={role.id}
                   type="button"
                   onClick={() => handleAddRole(role)}
-                  title={avail?.detail || role.name}
+                  title={
+                    avail?.detail ||
+                    `${role.name}（基座：${getBaseAgentLabel(role.runtimeKind) || role.runtimeKind}）`
+                  }
                   className="inline-flex items-center gap-1.5 rounded-btn border border-divider bg-surface-bg px-2 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle transition-colors"
                 >
                   <Plus className="w-3 h-3 shrink-0" />
                   <AgentIcon roleId={role.id} runtimeKind={role.runtimeKind} />
                   <span>{role.name}</span>
+                  {baseBadge ? (
+                    <span className="text-[10px] font-mono text-content-tertiary">
+                      {baseBadge}
+                    </span>
+                  ) : null}
                   {meta ? (
                     <span className={`inline-flex items-center gap-1 text-[10px] ${meta.textClass}`}>
                       <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
@@ -295,7 +397,7 @@ export function MemberListEditor({
           </div>
         ) : (
           <span className="text-[11px] text-content-tertiary">
-            已添加全部可用 BaseAgent（同一 Task 每种 BaseAgent 最多一位）
+            已无可添加成员（同一 Task 每种 BaseAgent 最多一位）
           </span>
         )}
         {onRecheckAvailability ? (

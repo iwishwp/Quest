@@ -55,9 +55,18 @@ import {
   filterParticipantBadge,
   getAvailabilityMeta,
   pickDefaultNewMembers,
-  resolveParticipantDisplayName,
-  resolveRoleDisplayName,
 } from '../utils/agentDisplay';
+import {
+  findDuplicateBaseAgents,
+  getBaseAgentLabel,
+  getDistinctBaseAgentLabel,
+  getRoleModelCacheKey,
+  getTaskPinnedProfile,
+  getTaskPinnedProfiles,
+  resolveAvailabilityForMember,
+  resolveTaskMemberName,
+  resolveTaskMemberRuntimeKind,
+} from '../utils/agentProfiles';
 
 export interface MemberStreamingEntry {
   messageId: string;
@@ -81,7 +90,7 @@ interface TaskPanelProps {
   modelsByRole: Record<string, AgentRoleModelsResponse>;
   loadingModelsByRole: Record<string, boolean>;
   modelErrorByRole: Record<string, string>;
-  onLoadRoleModels: (roleId: string, refresh?: boolean) => Promise<void>;
+  onLoadRoleModels: (roleId: string, refresh?: boolean, taskId?: string) => Promise<void>;
   onOpenManageGroups: () => void;
   onUpdateSessionConfig: (
     roleId: string,
@@ -344,7 +353,9 @@ export function TaskPanel({
     agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
   const [spawnWorktree, setSpawnWorktree] = useState(false);
   const [spawnError, setSpawnError] = useState<string | null>(null);
+  const [spawnSyncNotice, setSpawnSyncNotice] = useState<string | null>(null);
   const spawnClientMsgIdRef = useRef<string | null>(null);
+  const spawnMemberRuntimeRef = useRef<Record<string, AgentRole['runtimeKind']>>({});
   const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -380,7 +391,7 @@ export function TaskPanel({
     setControlError('');
     if (selectedRoleId) {
       writeStoredSelectedRole(task.id, selectedRoleId);
-      void onLoadRoleModels(selectedRoleId);
+      void onLoadRoleModels(selectedRoleId, false, task.id);
     }
   }, [task.id, selectedRoleId, onLoadRoleModels]);
 
@@ -389,20 +400,81 @@ export function TaskPanel({
   }, [task.id, selectedRecipientIds]);
 
   useEffect(() => {
-    if (showSpawnModal) {
-      for (const m of spawnMembers) {
-        if (m.roleId) void onLoadRoleModels(m.roleId);
+    if (!showSpawnModal) {
+      spawnMemberRuntimeRef.current = {};
+      setSpawnSyncNotice(null);
+      return;
+    }
+    const prevRuntimes = spawnMemberRuntimeRef.current;
+    const nextRuntimes: Record<string, AgentRole['runtimeKind']> = {};
+    const changedRoleIds: string[] = [];
+    for (const m of spawnMembers) {
+      const role = roles.find((r) => r.id === m.roleId);
+      if (!role) continue;
+      nextRuntimes[m.roleId] = role.runtimeKind;
+      if (prevRuntimes[m.roleId] && prevRuntimes[m.roleId] !== role.runtimeKind) {
+        changedRoleIds.push(m.roleId);
+      }
+      void onLoadRoleModels(m.roleId);
+    }
+    spawnMemberRuntimeRef.current = nextRuntimes;
+    if (changedRoleIds.length > 0) {
+      const changedSet = new Set(changedRoleIds);
+      spawnClientMsgIdRef.current = null;
+      setSpawnMembers((prev) =>
+        prev.map((m) => {
+          if (!changedSet.has(m.roleId)) return m;
+          const next = { ...m };
+          delete next.model;
+          delete next.reasoningEffort;
+          return next;
+        }),
+      );
+      const changedNames = changedRoleIds
+        .map((id) => roles.find((r) => r.id === id)?.name ?? id)
+        .join('、');
+      setSpawnSyncNotice(`智能体「${changedNames}」默认基座已在外部更新，已清除原模型配置并刷新可选模型。`);
+      for (const id of changedRoleIds) {
+        void onLoadRoleModels(id, true);
       }
     }
-  }, [showSpawnModal, spawnMembers, onLoadRoleModels]);
+  }, [showSpawnModal, spawnMembers, roles, onLoadRoleModels]);
 
-  // Build ordered list of Task members (union of sessions and agent_role participants)
+  // Build ordered list of Task members (union of pinned memberProfiles, sessions, and agent_role participants)
+  const pinnedProfiles = getTaskPinnedProfiles(task);
+  const memberName = (
+    roleId: string | undefined,
+    fallbackName = '',
+    preserveCustomFallback = false,
+  ): string =>
+    resolveTaskMemberName(roleId, fallbackName, {
+      task,
+      memberProfiles: pinnedProfiles,
+      sessions,
+      roles,
+      preserveCustomFallback,
+    });
+  const memberRuntimeKind = (roleId: string | undefined) =>
+    resolveTaskMemberRuntimeKind(roleId, {
+      task,
+      memberProfiles: pinnedProfiles,
+      sessions,
+      roles,
+    });
+
   const taskMemberRoleIds: string[] = [];
+  for (const p of pinnedProfiles) {
+    if (!taskMemberRoleIds.includes(p.id)) taskMemberRoleIds.push(p.id);
+  }
   for (const s of sessions) {
     if (!taskMemberRoleIds.includes(s.roleId)) taskMemberRoleIds.push(s.roleId);
   }
   for (const p of task.participants) {
-    if (p.type === 'agent_role' && roles.some((r) => r.id === p.id) && !taskMemberRoleIds.includes(p.id)) {
+    if (
+      p.type === 'agent_role' &&
+      (pinnedProfiles.some((m) => m.id === p.id) || roles.some((r) => r.id === p.id)) &&
+      !taskMemberRoleIds.includes(p.id)
+    ) {
       taskMemberRoleIds.push(p.id);
     }
   }
@@ -411,7 +483,7 @@ export function TaskPanel({
   }
   const usedBaseAgents = new Set(
     taskMemberRoleIds
-      .map((id) => roles.find((r) => r.id === id)?.runtimeKind)
+      .map((id) => memberRuntimeKind(id))
       .filter((k): k is AgentRole['runtimeKind'] => Boolean(k)),
   );
   const addableRoles = roles.filter(
@@ -419,6 +491,11 @@ export function TaskPanel({
   );
 
   const selectedRole = roles.find((r) => r.id === selectedRoleId);
+  const selectedRuntimeKind = memberRuntimeKind(selectedRoleId);
+  const selectedDisplayName = memberName(
+    selectedRoleId,
+    selected?.roleName ?? selectedRole?.name ?? selectedRoleId,
+  );
   const selectedModelValue = selected?.model ?? '';
   const selectedEffortValue = selected?.reasoningEffort ?? '';
 
@@ -672,8 +749,17 @@ export function TaskPanel({
     setSpawnError(null);
   };
 
+  const spawnHasDuplicateBaseAgents = findDuplicateBaseAgents(spawnMembers, roles).length > 0;
+
   const handleSpawn = async () => {
-    if (!spawnTitle.trim() || (!allAgentsUnavailable && spawnMembers.length === 0) || busyAction) return;
+    if (
+      !spawnTitle.trim() ||
+      (!allAgentsUnavailable && spawnMembers.length === 0) ||
+      spawnHasDuplicateBaseAgents ||
+      busyAction
+    ) {
+      return;
+    }
     setBusyAction(true);
     setSpawnError(null);
     if (!spawnClientMsgIdRef.current) {
@@ -835,6 +921,14 @@ export function TaskPanel({
                 {spawnError}
               </div>
             ) : null}
+            {spawnSyncNotice ? (
+              <div
+                role="status"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-content-secondary"
+              >
+                {spawnSyncNotice}
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">标签（可多选或自定义）</label>
               <TagPicker
@@ -916,7 +1010,7 @@ export function TaskPanel({
               </button>
               <button
                 type="button"
-                disabled={busyAction || !spawnTitle.trim()}
+                disabled={busyAction || !spawnTitle.trim() || spawnHasDuplicateBaseAgents}
                 onClick={() => void handleSpawn()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >
@@ -1013,17 +1107,14 @@ export function TaskPanel({
 
                             {m.targetRoleIds && m.targetRoleIds.length > 0 ? (
                               <div className="flex items-center gap-1 flex-wrap">
-                                {m.targetRoleIds.map((rId) => {
-                                  const role = roles.find((r) => r.id === rId);
-                                  return (
-                                    <span
-                                      key={rId}
-                                      className="inline-flex items-center gap-1 rounded-md bg-brand-subtle border border-divider px-1.5 py-0.5 text-[11px] font-medium text-content-primary"
-                                    >
-                                      @{resolveRoleDisplayName(rId, role?.name ?? rId, roles)}
-                                    </span>
-                                  );
-                                })}
+                                {m.targetRoleIds.map((rId) => (
+                                  <span
+                                    key={rId}
+                                    className="inline-flex items-center gap-1 rounded-md bg-brand-subtle border border-divider px-1.5 py-0.5 text-[11px] font-medium text-content-primary"
+                                  >
+                                    @{memberName(rId, rId)}
+                                  </span>
+                                ))}
                               </div>
                             ) : null}
 
@@ -1041,7 +1132,7 @@ export function TaskPanel({
 
                             {deliveries.map((d) => {
                               const meta = deliveryStatusMeta(d);
-                              const roleName = resolveRoleDisplayName(d.roleId, d.roleName, roles);
+                              const roleName = memberName(d.roleId, d.roleName);
                               const busyReconcile = reconcilingId === d.id;
                               return (
                                 <div
@@ -1140,7 +1231,7 @@ export function TaskPanel({
                                       d.status === 'failed' ? 'text-danger' : 'text-accent'
                                     }`}
                                   >
-                                    @{resolveRoleDisplayName(d.roleId, d.roleName, roles)}：{d.statusDetail}
+                                    @{memberName(d.roleId, d.roleName)}：{d.statusDetail}
                                   </div>
                                 ))}
                             </div>
@@ -1162,7 +1253,14 @@ export function TaskPanel({
                     }
 
                     if (m.kind === 'consensus' && m.consensus) {
-                      return <ConsensusCard key={m.id} consensus={m.consensus} roles={roles} />;
+                      return (
+                        <ConsensusCard
+                          key={m.id}
+                          consensus={m.consensus}
+                          roles={roles}
+                          memberProfiles={pinnedProfiles}
+                        />
+                      );
                     }
 
                     if (m.kind === 'approval' && m.approval) {
@@ -1230,6 +1328,15 @@ export function TaskPanel({
                     }
 
                     const agentDeliveries = m.deliveries ?? [];
+                    const msgRuntimeKind = m.kind === 'agent' ? memberRuntimeKind(m.authorId) : undefined;
+                    const msgAuthorName =
+                      m.kind === 'agent'
+                        ? memberName(m.authorId, m.authorName, true)
+                        : m.authorName;
+                    const msgBaseBadge =
+                      m.kind === 'agent'
+                        ? getDistinctBaseAgentLabel(msgAuthorName, msgRuntimeKind)
+                        : undefined;
                     return (
                       <div key={m.id} className="flex flex-col gap-1.5">
                         <div className="flex items-center justify-between gap-2">
@@ -1237,15 +1344,21 @@ export function TaskPanel({
                             {m.kind === 'agent' ? (
                               <AgentIcon
                                 roleId={m.authorId}
-                                runtimeKind={roles.find((r) => r.id === m.authorId)?.runtimeKind}
+                                runtimeKind={msgRuntimeKind}
                                 className="w-3.5 h-3.5 text-content-secondary shrink-0"
                               />
                             ) : null}
                             <span className="text-xs font-medium text-content-primary truncate">
-                              {m.kind === 'agent'
-                                ? resolveParticipantDisplayName(m.authorId, m.authorName, roles)
-                                : m.authorName}
+                              {msgAuthorName}
                             </span>
+                            {msgBaseBadge ? (
+                              <span
+                                className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-surface-subtle text-content-tertiary border border-divider shrink-0"
+                                title={`实际执行基座：${msgBaseBadge}`}
+                              >
+                                {msgBaseBadge}
+                              </span>
+                            ) : null}
                           </div>
                           <button
                             type="button"
@@ -1282,7 +1395,7 @@ export function TaskPanel({
                             <div className="flex items-center gap-1.5 flex-wrap">
                               {agentDeliveries.map((d) => {
                                 const meta = deliveryStatusMeta(d);
-                                const roleName = resolveRoleDisplayName(d.roleId, d.roleName, roles);
+                                const roleName = memberName(d.roleId, d.roleName);
                                 const busyReconcile = reconcilingId === d.id;
                                 return (
                                   <div
@@ -1363,7 +1476,7 @@ export function TaskPanel({
                                     d.status === 'failed' ? 'text-danger' : 'text-accent'
                                   }`}
                                 >
-                                  @{resolveRoleDisplayName(d.roleId, d.roleName, roles)}：{d.statusDetail}
+                                  @{memberName(d.roleId, d.roleName)}：{d.statusDetail}
                                 </div>
                               ))}
                           </div>
@@ -1377,12 +1490,12 @@ export function TaskPanel({
                       <div className="flex items-center gap-1.5 text-xs font-medium text-content-secondary">
                         <AgentIcon
                           roleId={entry.roleId}
-                          runtimeKind={roles.find((r) => r.id === entry.roleId)?.runtimeKind}
+                          runtimeKind={memberRuntimeKind(entry.roleId)}
                           className="w-3.5 h-3.5 text-content-secondary"
                         />
                         <span>
                           {entry.roleId
-                            ? resolveRoleDisplayName(entry.roleId, entry.authorName, roles)
+                            ? memberName(entry.roleId, entry.authorName)
                             : entry.authorName}{' '}
                           正在回复…
                         </span>
@@ -1450,12 +1563,22 @@ export function TaskPanel({
                     </button>
                     {taskMemberRoleIds.map((rId) => {
                       const role = roles.find((r) => r.id === rId);
-                      const isLegacyDisabled = !role;
-                      const avail = availabilityByRole[rId];
+                      const pinned = getTaskPinnedProfile(task, rId);
+                      const runtimeKind = memberRuntimeKind(rId);
+                      const isLegacyDisabled =
+                        rId === 'role-demo-bot' ||
+                        runtimeKind === 'mock' ||
+                        (!pinned && !role);
+                      const avail = resolveAvailabilityForMember(rId, runtimeKind, agentAvailability);
                       const availMeta = avail ? getAvailabilityMeta(avail.status) : null;
                       const sess = sessions.find((s) => s.roleId === rId);
                       const part = task.participants.find((p) => p.type === 'agent_role' && p.id === rId);
                       const responsibility = sess?.responsibility || part?.responsibility;
+                      const displayName = memberName(
+                        rId,
+                        pinned?.name ?? role?.name ?? sess?.roleName ?? (rId === 'role-demo-bot' ? 'Demo Bot' : rId),
+                      );
+                      const baseBadge = getDistinctBaseAgentLabel(displayName, runtimeKind);
                       const isRecipient = !isLegacyDisabled && validRecipientIds.includes(rId);
                       const dotCls = isLegacyDisabled
                         ? 'bg-danger'
@@ -1487,14 +1610,18 @@ export function TaskPanel({
                                 ? `原生会话恢复失败：${sess.recoveryError}`
                                 : avail && avail.status !== 'available'
                                   ? avail.detail
-                                  : sess?.statusDetail || role?.name || rId
+                                  : sess?.statusDetail ||
+                                    `${displayName}${runtimeKind ? ` · 基座 ${getBaseAgentLabel(runtimeKind)}` : ''}`
                           }
                         >
                           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
-                          <AgentIcon roleId={rId} runtimeKind={role?.runtimeKind} className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate max-w-[120px]">
-                            @{resolveRoleDisplayName(rId, role?.name ?? sess?.roleName ?? (rId === 'role-demo-bot' ? 'Demo Bot' : rId), roles)}
-                          </span>
+                          <AgentIcon roleId={rId} runtimeKind={runtimeKind} className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate max-w-[120px]">@{displayName}</span>
+                          {baseBadge ? (
+                            <span className="text-[10px] font-mono text-content-tertiary shrink-0">
+                              {baseBadge}
+                            </span>
+                          ) : null}
                           {isLegacyDisabled ? (
                             <span className="text-[10px] text-danger">已停用</span>
                           ) : avail && avail.status !== 'available' ? (
@@ -1510,7 +1637,11 @@ export function TaskPanel({
                       );
                     })}
                     {taskMemberRoleIds.some((rId) => {
-                      const st = availabilityByRole[rId]?.status;
+                      const st = resolveAvailabilityForMember(
+                        rId,
+                        memberRuntimeKind(rId),
+                        agentAvailability,
+                      )?.status;
                       return st === 'not_found' || st === 'unavailable' || st === 'unverified';
                     }) ? (
                       <button
@@ -1536,17 +1667,25 @@ export function TaskPanel({
                         </button>
                         {showAddMember ? (
                           <div className="flex items-center gap-1 flex-wrap">
-                            {addableRoles.map((r) => (
-                              <button
-                                key={r.id}
-                                type="button"
-                                onClick={() => void handleAddMember(r)}
-                                className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-card px-2 py-0.5 text-[11px] text-content-primary hover:bg-surface-subtle"
-                              >
-                                <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} className="w-3 h-3" />
-                                <span>{r.name}</span>
-                              </button>
-                            ))}
+                            {addableRoles.map((r) => {
+                              const baseBadge = getDistinctBaseAgentLabel(r.name, r.runtimeKind);
+                              return (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  onClick={() => void handleAddMember(r)}
+                                  className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-card px-2 py-0.5 text-[11px] text-content-primary hover:bg-surface-subtle"
+                                >
+                                  <AgentIcon roleId={r.id} runtimeKind={r.runtimeKind} className="w-3 h-3" />
+                                  <span>{r.name}</span>
+                                  {baseBadge ? (
+                                    <span className="text-[10px] font-mono text-content-tertiary">
+                                      {baseBadge}
+                                    </span>
+                                  ) : null}
+                                </button>
+                              );
+                            })}
                           </div>
                         ) : null}
                       </div>
@@ -1559,10 +1698,7 @@ export function TaskPanel({
                       {validRecipientIds.length === 0
                         ? '发送前确认：仅留记录（不会唤醒任何成员）'
                         : `发送前确认：将定向投递给 ${validRecipientIds
-                            .map((id) => {
-                              const r = roles.find((item) => item.id === id);
-                              return `@${resolveRoleDisplayName(id, r?.name ?? id, roles)}`;
-                            })
+                            .map((id) => `@${memberName(id, id)}`)
                             .join('、')}`}
                     </span>
                     {validRecipientIds.length > 0 ? (
@@ -1617,7 +1753,7 @@ export function TaskPanel({
                       className="rounded-md border border-divider bg-danger-light/60 px-3 py-2 flex flex-col gap-1.5 text-xs"
                     >
                       <div className="text-danger font-medium">
-                        {resolveRoleDisplayName(recoverySession.roleId, recoverySession.roleName, roles)} 原生会话恢复失败（Quest 频道历史已保留）
+                        {memberName(recoverySession.roleId, recoverySession.roleName)} 原生会话恢复失败（Quest 频道历史已保留）
                       </div>
                       <div className="text-content-secondary break-words">
                         {recoverySession.recoveryError}
@@ -1652,13 +1788,13 @@ export function TaskPanel({
                     </div>
                   ) : !runningTurnId && selected?.status === 'error' ? (
                     <div role="alert" className="text-xs text-danger">
-                      {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} 异常：{selected.statusDetail || '执行失败，请重试'}
+                      {memberName(selected.roleId, selected.roleName)} 异常：{selected.statusDetail || '执行失败，请重试'}
                     </div>
                   ) : null}
 
                   {!activeRunningSession && selected?.status !== 'error' && selected?.statusDetail && (
                     <div className="text-xs text-content-secondary">
-                      {resolveRoleDisplayName(selected.roleId, selected.roleName, roles)} · {selected.statusDetail}
+                      {memberName(selected.roleId, selected.roleName)} · {selected.statusDetail}
                     </div>
                   )}
 
@@ -1669,10 +1805,9 @@ export function TaskPanel({
                         <span className="flex items-center gap-1.5 text-content-primary min-w-0 truncate">
                           <span className="w-1.5 h-1.5 rounded-full bg-info shrink-0" />
                           <span className="truncate">
-                            {resolveRoleDisplayName(
+                            {memberName(
                               activeRunningSession.roleId,
                               activeRunningSession.roleName,
-                              roles,
                             )}{' '}
                             {starting ? '启动中…' : activeRunningSession.statusDetail || '执行中…'}
                           </span>
@@ -1742,10 +1877,7 @@ export function TaskPanel({
                       validRecipientIds.length === 0
                         ? '输入频道备注（仅留记录，不唤醒成员）…（Enter 发送，Shift+Enter 换行）'
                         : `发送给 ${validRecipientIds
-                            .map((id) => {
-                              const r = roles.find((item) => item.id === id);
-                              return `@${resolveRoleDisplayName(id, r?.name ?? id, roles)}`;
-                            })
+                            .map((id) => `@${memberName(id, id)}`)
                             .join('、')}…（Enter 发送，Shift+Enter 换行）`
                     }
                     className="w-full resize-none bg-transparent text-sm text-content-primary placeholder:text-content-tertiary focus:outline-none"
@@ -1758,18 +1890,21 @@ export function TaskPanel({
                         placement="top"
                         accent
                         menuMinWidth="min-w-[180px]"
-                        icon={<AgentIcon roleId={selectedRoleId} runtimeKind={selectedRole?.runtimeKind} />}
+                        icon={<AgentIcon roleId={selectedRoleId} runtimeKind={selectedRuntimeKind} />}
                         value={selectedRoleId}
-                        displayLabel={selectedRole?.name ?? selectedRoleId}
+                        displayLabel={selectedDisplayName}
                         title="切换模型与会话配置成员"
                         options={taskMemberRoleIds.map((rId) => {
-                          const r = roles.find((item) => item.id === rId);
                           const s = sessions.find((item) => item.roleId === rId);
+                          const rt = memberRuntimeKind(rId);
+                          const label = memberName(rId, s?.roleName ?? rId);
+                          const baseBadge = getDistinctBaseAgentLabel(label, rt);
+                          const badgeParts = [baseBadge, s?.responsibility].filter(Boolean);
                           return {
                             value: rId,
-                            label: r?.name ?? rId,
-                            badge: s?.responsibility,
-                            icon: <AgentIcon roleId={rId} runtimeKind={r?.runtimeKind} />,
+                            label,
+                            badge: badgeParts.length > 0 ? badgeParts.join(' · ') : undefined,
+                            icon: <AgentIcon roleId={rId} runtimeKind={rt} />,
                           };
                         })}
                         onChange={(nextRoleId) => setSelectedRoleId(nextRoleId)}
@@ -1780,14 +1915,14 @@ export function TaskPanel({
                         placement="top"
                         modelAriaLabel="模型"
                         effortAriaLabel="思考档位"
-                        catalog={modelsByRole[selectedRoleId]}
-                        loading={loadingModelsByRole[selectedRoleId]}
-                        error={modelErrorByRole[selectedRoleId]}
+                        catalog={modelsByRole[getRoleModelCacheKey(selectedRoleId, task.id)]}
+                        loading={loadingModelsByRole[getRoleModelCacheKey(selectedRoleId, task.id)]}
+                        error={modelErrorByRole[getRoleModelCacheKey(selectedRoleId, task.id)]}
                         modelValue={selectedModelValue}
                         effortValue={selectedEffortValue}
                         onModelChange={(nextModel, resetEffort) => void handleModelChange(nextModel, resetEffort)}
                         onEffortChange={(nextEffort) => void handleEffortChange(nextEffort)}
-                        onRetry={() => void onLoadRoleModels(selectedRoleId, true)}
+                        onRetry={() => void onLoadRoleModels(selectedRoleId, true, task.id)}
                       />
                     </div>
                     <button
@@ -1870,23 +2005,49 @@ export function TaskPanel({
               <div className="flex flex-wrap gap-1.5">
                 {task.participants.map((p) => {
                   const isAgent = p.type === 'agent_role';
-                  const displayName = isAgent
-                    ? resolveParticipantDisplayName(p.id, p.name, roles)
-                    : p.name;
+                  const displayName = isAgent ? memberName(p.id, p.name, true) : p.name;
+                  const runtimeKind = isAgent ? memberRuntimeKind(p.id) : undefined;
+                  const baseBadge = isAgent
+                    ? getDistinctBaseAgentLabel(displayName, runtimeKind)
+                    : undefined;
+                  const globalRole = isAgent ? roles.find((r) => r.id === p.id) : undefined;
+                  const isPinnedDifferentBase = Boolean(
+                    isAgent &&
+                      runtimeKind &&
+                      globalRole?.runtimeKind &&
+                      globalRole.runtimeKind !== runtimeKind,
+                  );
                   const visibleBadge = filterParticipantBadge(p.badge, isAgent);
                   return (
                     <span
                       key={`${p.type}-${p.id}`}
+                      title={
+                        isPinnedDifferentBase && runtimeKind && globalRole
+                          ? `本任务固定使用 ${getBaseAgentLabel(runtimeKind)}（全局默认已改为 ${getBaseAgentLabel(globalRole.runtimeKind)}）`
+                          : runtimeKind
+                            ? `${displayName} · 基座 ${getBaseAgentLabel(runtimeKind)}`
+                            : displayName
+                      }
                       className="px-2 py-0.5 rounded-md text-[11px] bg-surface-subtle text-content-primary border border-divider inline-flex items-center gap-1"
                     >
                       {isAgent ? (
                         <AgentIcon
                           roleId={p.id}
-                          runtimeKind={roles.find((r) => r.id === p.id)?.runtimeKind}
+                          runtimeKind={runtimeKind}
                           className="w-3 h-3 text-content-secondary"
                         />
                       ) : null}
                       <span>{displayName}</span>
+                      {baseBadge ? (
+                        <span className="font-mono text-[10px] text-content-tertiary">
+                          {baseBadge}
+                        </span>
+                      ) : null}
+                      {p.responsibility ? (
+                        <span className="text-[10px] text-content-secondary">
+                          · {p.responsibility}
+                        </span>
+                      ) : null}
                       {visibleBadge ? (
                         <span className="font-mono text-content-tertiary">{visibleBadge}</span>
                       ) : null}
@@ -2153,8 +2314,8 @@ export function TaskPanel({
             </div>
             <div className="flex flex-col gap-1.5">
               {task.steps.map((step) => {
-                const ownerRole = step.ownerRoleId
-                  ? roles.find((r) => r.id === step.ownerRoleId)
+                const ownerLabel = step.ownerRoleId
+                  ? memberName(step.ownerRoleId, step.ownerRoleId)
                   : undefined;
                 return (
                   <div
@@ -2188,19 +2349,14 @@ export function TaskPanel({
                         variant="pill"
                         menuMinWidth="min-w-[150px]"
                         value={step.ownerRoleId ?? ''}
-                        displayLabel={
-                          ownerRole
-                            ? resolveRoleDisplayName(ownerRole.id, ownerRole.name, roles)
-                            : '未指定（人工）'
-                        }
+                        displayLabel={ownerLabel ?? '未指定（人工）'}
                         options={[
                           { value: '', label: '未指定（人工处理）' },
                           ...taskMemberRoleIds.map((rId) => {
-                            const r = roles.find((item) => item.id === rId);
                             const s = sessions.find((item) => item.roleId === rId);
                             return {
                               value: rId,
-                              label: resolveRoleDisplayName(rId, r?.name ?? rId, roles),
+                              label: memberName(rId, s?.roleName ?? rId),
                               badge: s?.responsibility,
                             };
                           }),

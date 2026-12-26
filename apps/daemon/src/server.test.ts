@@ -614,7 +614,7 @@ test('One-shot user_version migrations normalize b2b04ba/77a8f60/c41632f default
       ],
     );
     freshStore.close();
-    assert.equal(readUserVersion(freshPath), 1);
+    assert.equal(readUserVersion(freshPath), 2);
 
     // Customize fresh DB with mixed & same-as-legacy names, reopen twice -> must stay untouched
     const rawFresh = new DatabaseSync(freshPath);
@@ -691,7 +691,7 @@ test('One-shot user_version migrations normalize b2b04ba/77a8f60/c41632f default
       await daemon.close();
       upgradedB2.close();
     }
-    assert.equal(readUserVersion(legacyB2Path), 1);
+    assert.equal(readUserVersion(legacyB2Path), 2);
 
     // After migration to v1, user changes gitName to 'Antigravity' and name to 'Quest Coder (agy)' -> preserved across restarts
     const rawPostMig = new DatabaseSync(legacyB2Path);
@@ -732,7 +732,7 @@ test('One-shot user_version migrations normalize b2b04ba/77a8f60/c41632f default
     assert.equal(upgraded77.getRole('role-pi-reviewer')?.providerBot?.displayName, 'Quest Reviewer');
     assert.equal(upgraded77.getRole('role-pi-reviewer')?.providerBot?.gitName, 'Quest Reviewer');
     upgraded77.close();
-    assert.equal(readUserVersion(legacy77Path), 1);
+    assert.equal(readUserVersion(legacy77Path), 2);
 
     // 4. c41632f unversioned DB (user_version = 0, already has Antigravity/Pi names & Quest Coder/Reviewer bots, but legacy vendors)
     const legacyC4Path = path.join(tmpRoot, 'legacy-c41632f.sqlite');
@@ -751,7 +751,7 @@ test('One-shot user_version migrations normalize b2b04ba/77a8f60/c41632f default
     assert.equal(upgradedC4.getRole('role-agy-coder')?.modelVendor, 'Google');
     assert.equal(upgradedC4.getRole('role-pi-reviewer')?.modelVendor, 'Pi');
     upgradedC4.close();
-    assert.equal(readUserVersion(legacyC4Path), 1);
+    assert.equal(readUserVersion(legacyC4Path), 2);
 
     // 5. Unversioned (user_version = 0) mixed custom identity is preserved on first upgrade
     const mixedLegacyPath = path.join(tmpRoot, 'mixed-unversioned.sqlite');
@@ -773,7 +773,7 @@ test('One-shot user_version migrations normalize b2b04ba/77a8f60/c41632f default
     assert.equal(keptMixed?.providerBot?.displayName, 'Custom');
     assert.equal(keptMixed?.providerBot?.gitName, 'Antigravity');
     upgradedMixed.close();
-    assert.equal(readUserVersion(mixedLegacyPath), 1);
+    assert.equal(readUserVersion(mixedLegacyPath), 2);
 
     // 6. Higher user_version is never downgraded and skips older migrations
     const futurePath = path.join(tmpRoot, 'future-v99.sqlite');

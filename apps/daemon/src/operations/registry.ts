@@ -268,6 +268,42 @@ export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
       agent: 'POST /api/operations/execute',
     },
   },
+  'profile.list': {
+    id: 'profile.list',
+    description: '列出所有 AgentProfile 稳定身份及当前默认 BaseAgent（不含敏感信息）',
+    scopeKind: 'quest',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'POST /api/operations/execute | GET /api/snapshot',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'profile.create': {
+    id: 'profile.create',
+    description: '创建新的 AgentProfile 稳定身份并绑定受信 BaseAgent（严格仅限人类执行）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: true,
+    humanOnly: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'POST /api/operations/execute',
+    },
+  },
+  'profile.update': {
+    id: 'profile.update',
+    description: '修改 AgentProfile 显示名或默认 BaseAgent（带版本并发控制，严格仅限人类执行）',
+    scopeKind: 'quest',
+    mutatesState: true,
+    requiresIdempotency: true,
+    humanOnly: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'POST /api/operations/execute',
+    },
+  },
   'maintenance.cleanup_legacy_demo': {
     id: 'maintenance.cleanup_legacy_demo',
     description: '安全清理可明确识别的旧版演示任务与未被引用的 Demo Bot（严格仅限人类执行）',

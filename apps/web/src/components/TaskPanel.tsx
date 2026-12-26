@@ -57,8 +57,10 @@ import {
   pickDefaultNewMembers,
 } from '../utils/agentDisplay';
 import {
+  findDuplicateBaseAgents,
   getBaseAgentLabel,
   getDistinctBaseAgentLabel,
+  getRoleModelCacheKey,
   getTaskPinnedProfile,
   getTaskPinnedProfiles,
   resolveAvailabilityForMember,
@@ -88,7 +90,7 @@ interface TaskPanelProps {
   modelsByRole: Record<string, AgentRoleModelsResponse>;
   loadingModelsByRole: Record<string, boolean>;
   modelErrorByRole: Record<string, string>;
-  onLoadRoleModels: (roleId: string, refresh?: boolean) => Promise<void>;
+  onLoadRoleModels: (roleId: string, refresh?: boolean, taskId?: string) => Promise<void>;
   onOpenManageGroups: () => void;
   onUpdateSessionConfig: (
     roleId: string,
@@ -349,7 +351,9 @@ export function TaskPanel({
     agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
   const [spawnWorktree, setSpawnWorktree] = useState(false);
   const [spawnError, setSpawnError] = useState<string | null>(null);
+  const [spawnSyncNotice, setSpawnSyncNotice] = useState<string | null>(null);
   const spawnClientMsgIdRef = useRef<string | null>(null);
+  const spawnMemberRuntimeRef = useRef<Record<string, AgentRole['runtimeKind']>>({});
   const [showAddMember, setShowAddMember] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -385,7 +389,7 @@ export function TaskPanel({
     setControlError('');
     if (selectedRoleId) {
       writeStoredSelectedRole(task.id, selectedRoleId);
-      void onLoadRoleModels(selectedRoleId);
+      void onLoadRoleModels(selectedRoleId, false, task.id);
     }
   }, [task.id, selectedRoleId, onLoadRoleModels]);
 
@@ -394,12 +398,45 @@ export function TaskPanel({
   }, [task.id, selectedRecipientIds]);
 
   useEffect(() => {
-    if (showSpawnModal) {
-      for (const m of spawnMembers) {
-        if (m.roleId) void onLoadRoleModels(m.roleId);
+    if (!showSpawnModal) {
+      spawnMemberRuntimeRef.current = {};
+      setSpawnSyncNotice(null);
+      return;
+    }
+    const prevRuntimes = spawnMemberRuntimeRef.current;
+    const nextRuntimes: Record<string, AgentRole['runtimeKind']> = {};
+    const changedRoleIds: string[] = [];
+    for (const m of spawnMembers) {
+      const role = roles.find((r) => r.id === m.roleId);
+      if (!role) continue;
+      nextRuntimes[m.roleId] = role.runtimeKind;
+      if (prevRuntimes[m.roleId] && prevRuntimes[m.roleId] !== role.runtimeKind) {
+        changedRoleIds.push(m.roleId);
+      }
+      void onLoadRoleModels(m.roleId);
+    }
+    spawnMemberRuntimeRef.current = nextRuntimes;
+    if (changedRoleIds.length > 0) {
+      const changedSet = new Set(changedRoleIds);
+      spawnClientMsgIdRef.current = null;
+      setSpawnMembers((prev) =>
+        prev.map((m) => {
+          if (!changedSet.has(m.roleId)) return m;
+          const next = { ...m };
+          delete next.model;
+          delete next.reasoningEffort;
+          return next;
+        }),
+      );
+      const changedNames = changedRoleIds
+        .map((id) => roles.find((r) => r.id === id)?.name ?? id)
+        .join('、');
+      setSpawnSyncNotice(`智能体「${changedNames}」默认基座已在外部更新，已清除原模型配置并刷新可选模型。`);
+      for (const id of changedRoleIds) {
+        void onLoadRoleModels(id, true);
       }
     }
-  }, [showSpawnModal, spawnMembers, onLoadRoleModels]);
+  }, [showSpawnModal, spawnMembers, roles, onLoadRoleModels]);
 
   // Build ordered list of Task members (union of pinned memberProfiles, sessions, and agent_role participants)
   const pinnedProfiles = getTaskPinnedProfiles(task);
@@ -710,8 +747,17 @@ export function TaskPanel({
     setSpawnError(null);
   };
 
+  const spawnHasDuplicateBaseAgents = findDuplicateBaseAgents(spawnMembers, roles).length > 0;
+
   const handleSpawn = async () => {
-    if (!spawnTitle.trim() || (!allAgentsUnavailable && spawnMembers.length === 0) || busyAction) return;
+    if (
+      !spawnTitle.trim() ||
+      (!allAgentsUnavailable && spawnMembers.length === 0) ||
+      spawnHasDuplicateBaseAgents ||
+      busyAction
+    ) {
+      return;
+    }
     setBusyAction(true);
     setSpawnError(null);
     if (!spawnClientMsgIdRef.current) {
@@ -873,6 +919,14 @@ export function TaskPanel({
                 {spawnError}
               </div>
             ) : null}
+            {spawnSyncNotice ? (
+              <div
+                role="status"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-content-secondary"
+              >
+                {spawnSyncNotice}
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1">
               <label className="text-xs text-content-secondary">标签（可多选或自定义）</label>
               <TagPicker
@@ -954,7 +1008,7 @@ export function TaskPanel({
               </button>
               <button
                 type="button"
-                disabled={busyAction || !spawnTitle.trim()}
+                disabled={busyAction || !spawnTitle.trim() || spawnHasDuplicateBaseAgents}
                 onClick={() => void handleSpawn()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >
@@ -1858,14 +1912,14 @@ export function TaskPanel({
                         placement="top"
                         modelAriaLabel="模型"
                         effortAriaLabel="思考档位"
-                        catalog={modelsByRole[selectedRoleId]}
-                        loading={loadingModelsByRole[selectedRoleId]}
-                        error={modelErrorByRole[selectedRoleId]}
+                        catalog={modelsByRole[getRoleModelCacheKey(selectedRoleId, task.id)]}
+                        loading={loadingModelsByRole[getRoleModelCacheKey(selectedRoleId, task.id)]}
+                        error={modelErrorByRole[getRoleModelCacheKey(selectedRoleId, task.id)]}
                         modelValue={selectedModelValue}
                         effortValue={selectedEffortValue}
                         onModelChange={(nextModel, resetEffort) => void handleModelChange(nextModel, resetEffort)}
                         onEffortChange={(nextEffort) => void handleEffortChange(nextEffort)}
-                        onRetry={() => void onLoadRoleModels(selectedRoleId, true)}
+                        onRetry={() => void onLoadRoleModels(selectedRoleId, true, task.id)}
                       />
                     </div>
                     <button

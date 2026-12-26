@@ -1,51 +1,26 @@
 import type {
   AgentAvailability,
+  AgentGroupMember,
+  AgentProfile,
+  AgentProfileRuntimeKind,
   AgentRole,
   AgentRuntimeKind,
   AgentSession,
-  ExecuteOperationInput,
-  ExecuteOperationResponse,
-  OperationId,
+  CreateAgentProfileInput,
   Task,
+  UpdateAgentProfileInput,
 } from '@quest/protocol';
 import {
   resolveParticipantDisplayName,
   resolveRoleDisplayName,
 } from './agentDisplay';
 
-/**
- * Temporary frontend boundary types for M3.6.1 AgentProfile contract.
- * Track A is adding these to @quest/protocol in parallel; replace these local
- * definitions with direct @quest/protocol imports during integration.
- */
-export type AgentProfileRuntimeKind = 'codex' | 'acp' | 'pi-rpc';
-
-export interface AgentProfile {
-  id: string;
-  name: string;
-  runtimeKind: AgentProfileRuntimeKind;
-  revision: number;
-}
-
-export type TaskWithMemberProfiles = Task & {
-  memberProfiles?: AgentProfile[];
+export type {
+  AgentProfile,
+  AgentProfileRuntimeKind,
+  CreateAgentProfileInput,
+  UpdateAgentProfileInput,
 };
-
-export type ProfileOperationId = 'profile.list' | 'profile.create' | 'profile.update';
-
-export interface CreateAgentProfileInput {
-  name: string;
-  runtimeKind: AgentProfileRuntimeKind;
-  idempotencyKey?: string;
-}
-
-export interface UpdateAgentProfileInput {
-  id: string;
-  name: string;
-  runtimeKind: AgentProfileRuntimeKind;
-  expectedRevision: number;
-  idempotencyKey?: string;
-}
 
 export type ProfileApiErrorKind =
   | 'unsupported'
@@ -61,10 +36,15 @@ export interface ProfileApiError extends Error {
   rawMessage: string;
 }
 
-export interface ProfileOperationClient {
-  executeOperation<T = unknown>(
-    input: ExecuteOperationInput,
-  ): Promise<ExecuteOperationResponse<T>>;
+export interface ProfileClient {
+  listProfiles(): Promise<AgentProfile[]>;
+  createProfile(
+    input: CreateAgentProfileInput & { idempotencyKey?: string },
+  ): Promise<AgentProfile>;
+  updateProfile(
+    profileId: string,
+    input: UpdateAgentProfileInput & { idempotencyKey?: string },
+  ): Promise<AgentProfile>;
 }
 
 export interface BaseAgentOption {
@@ -90,6 +70,16 @@ export const BASE_AGENT_OPTIONS: readonly BaseAgentOption[] = [
     description: 'Pi (RPC) 基座',
   },
 ] as const;
+
+/**
+ * Builds a Task-scoped cache key for role model catalogs, loading states, errors,
+ * and request sequence numbers. Global (new task / spawn / group) requests use
+ * `global::<roleId>`; pinned task member requests use `<taskId>::<roleId>`.
+ */
+export function getRoleModelCacheKey(roleId: string, taskId?: string): string {
+  const cleanTaskId = taskId?.trim();
+  return cleanTaskId ? `${cleanTaskId}::${roleId}` : `global::${roleId}`;
+}
 
 export function getBaseAgentLabel(runtimeKind: AgentRuntimeKind | undefined): string {
   switch (runtimeKind) {
@@ -264,136 +254,95 @@ export function classifyProfileError(err: unknown): ProfileApiError {
   );
 }
 
-function asBoundaryOperationId(id: ProfileOperationId): OperationId {
-  // Single boundary cast until @quest/protocol exports profile.* in OperationId.
-  return id as unknown as OperationId;
-}
-
-export async function listAgentProfiles(
-  client: ProfileOperationClient,
-): Promise<AgentProfile[]> {
+export async function listAgentProfiles(client: ProfileClient): Promise<AgentProfile[]> {
   try {
-    const res = await client.executeOperation<AgentProfile[]>({
-      operationId: asBoundaryOperationId('profile.list'),
-    });
-    if (res.outcome === 'denied') {
-      throw createProfileApiError(
-        'forbidden',
-        '当前身份无权读取智能体列表。',
-        'profile.list denied',
-        403,
-      );
-    }
-    if (res.outcome !== 'succeeded' && res.outcome !== 'deduplicated') {
-      throw createProfileApiError(
-        'unknown',
-        `读取智能体列表失败（${res.outcome}）。`,
-        `profile.list outcome=${res.outcome}`,
-      );
-    }
-    if (!Array.isArray(res.result) || !res.result.every(isAgentProfile)) {
+    const result = await client.listProfiles();
+    if (!Array.isArray(result) || !result.every(isAgentProfile)) {
       throw createProfileApiError(
         'unsupported',
         '后端返回的智能体数据结构不符合约定，请确认 Quest Daemon 版本。',
         'Invalid profile.list result payload',
       );
     }
-    return res.result;
+    return result;
   } catch (err) {
     throw classifyProfileError(err);
   }
 }
 
 export async function createAgentProfile(
-  client: ProfileOperationClient,
-  input: CreateAgentProfileInput,
+  client: ProfileClient,
+  input: CreateAgentProfileInput & { idempotencyKey?: string },
 ): Promise<AgentProfile> {
   const name = input.name.trim();
   if (!name) {
     throw createProfileApiError('validation', '请填写智能体名称。', 'Empty profile name', 400);
   }
   try {
-    const res = await client.executeOperation<AgentProfile>({
-      operationId: asBoundaryOperationId('profile.create'),
-      params: {
-        name,
-        runtimeKind: input.runtimeKind,
-      },
+    const result = await client.createProfile({
+      name,
+      runtimeKind: input.runtimeKind,
       idempotencyKey: input.idempotencyKey ?? makeProfileIdempotencyKey('create'),
     });
-    if (res.outcome === 'denied') {
-      throw createProfileApiError(
-        'forbidden',
-        '当前身份无权创建智能体（仅人类可管理）。',
-        'profile.create denied',
-        403,
-      );
-    }
-    if (res.outcome !== 'succeeded' && res.outcome !== 'deduplicated') {
-      throw createProfileApiError(
-        'unknown',
-        `创建智能体失败（${res.outcome}）。`,
-        `profile.create outcome=${res.outcome}`,
-      );
-    }
-    if (!isAgentProfile(res.result)) {
+    if (!isAgentProfile(result)) {
       throw createProfileApiError(
         'unsupported',
         '后端返回的智能体数据不完整，无法确认创建结果。',
         'Invalid profile.create result payload',
       );
     }
-    return res.result;
+    return result;
   } catch (err) {
     throw classifyProfileError(err);
   }
 }
 
 export async function updateAgentProfile(
-  client: ProfileOperationClient,
-  input: UpdateAgentProfileInput,
+  client: ProfileClient,
+  profileId: string,
+  input: UpdateAgentProfileInput & { idempotencyKey?: string },
 ): Promise<AgentProfile> {
   const name = input.name.trim();
   if (!name) {
     throw createProfileApiError('validation', '请填写智能体名称。', 'Empty profile name', 400);
   }
   try {
-    const res = await client.executeOperation<AgentProfile>({
-      operationId: asBoundaryOperationId('profile.update'),
-      targetId: input.id,
-      params: {
-        name,
-        runtimeKind: input.runtimeKind,
-        expectedRevision: input.expectedRevision,
-      },
+    const result = await client.updateProfile(profileId, {
+      name,
+      runtimeKind: input.runtimeKind,
+      expectedRevision: input.expectedRevision,
       idempotencyKey: input.idempotencyKey ?? makeProfileIdempotencyKey('update'),
     });
-    if (res.outcome === 'denied') {
-      throw createProfileApiError(
-        'forbidden',
-        '当前身份无权修改智能体（仅人类可管理）。',
-        'profile.update denied',
-        403,
-      );
-    }
-    if (res.outcome !== 'succeeded' && res.outcome !== 'deduplicated') {
-      throw createProfileApiError(
-        'unknown',
-        `更新智能体失败（${res.outcome}）。`,
-        `profile.update outcome=${res.outcome}`,
-      );
-    }
-    if (!isAgentProfile(res.result)) {
+    if (!isAgentProfile(result)) {
       throw createProfileApiError(
         'unsupported',
         '后端返回的智能体数据不完整，无法确认更新结果。',
         'Invalid profile.update result payload',
       );
     }
-    return res.result;
+    return result;
   } catch (err) {
     throw classifyProfileError(err);
   }
+}
+
+export function upsertRoleInList(roles: AgentRole[], role: AgentRole): AgentRole[] {
+  const idx = roles.findIndex((r) => r.id === role.id);
+  if (idx === -1) return [...roles, role];
+  const next = [...roles];
+  next[idx] = role;
+  return next;
+}
+
+export function upsertProfileInList(
+  profiles: AgentProfile[],
+  profile: AgentProfile,
+): AgentProfile[] {
+  const idx = profiles.findIndex((p) => p.id === profile.id);
+  if (idx === -1) return [...profiles, profile];
+  const next = [...profiles];
+  next[idx] = profile;
+  return next;
 }
 
 /**
@@ -428,11 +377,28 @@ export function mergeProfileIntoRoles(roles: AgentRole[], profile: AgentProfile)
   ];
 }
 
+/**
+ * Detects duplicate BaseAgent runtimeKinds among selected members (e.g. after a remote
+ * profile.upserted switched one selected member's BaseAgent to match another member).
+ */
+export function findDuplicateBaseAgents(
+  members: AgentGroupMember[],
+  roles: AgentRole[],
+): AgentRuntimeKind[] {
+  const seen = new Set<AgentRuntimeKind>();
+  const duplicates = new Set<AgentRuntimeKind>();
+  for (const m of members) {
+    const rt = roles.find((r) => r.id === m.roleId)?.runtimeKind;
+    if (!rt) continue;
+    if (seen.has(rt)) duplicates.add(rt);
+    else seen.add(rt);
+  }
+  return [...duplicates];
+}
+
 export function getTaskPinnedProfiles(task: Task | undefined): AgentProfile[] {
-  if (!task) return [];
-  const maybe = (task as TaskWithMemberProfiles).memberProfiles;
-  if (!Array.isArray(maybe)) return [];
-  return maybe.filter(isAgentProfile);
+  if (!task || !Array.isArray(task.memberProfiles)) return [];
+  return task.memberProfiles.filter(isAgentProfile);
 }
 
 export function getTaskPinnedProfile(

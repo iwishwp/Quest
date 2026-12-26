@@ -9,8 +9,10 @@ import { Copy, Plus, RefreshCw, Trash2, Users } from 'lucide-react';
 import { useEffect } from 'react';
 import { getAvailabilityMeta } from '../utils/agentDisplay';
 import {
+  findDuplicateBaseAgents,
   getBaseAgentLabel,
   getDistinctBaseAgentLabel,
+  getRoleModelCacheKey,
   resolveAvailabilityForMember,
 } from '../utils/agentProfiles';
 import { AgentIcon } from './AgentIcon';
@@ -66,6 +68,7 @@ export function MemberListEditor({
       .map((m) => roles.find((r) => r.id === m.roleId)?.runtimeKind)
       .filter((k): k is AgentRole['runtimeKind'] => Boolean(k)),
   );
+  const duplicateBaseAgents = findDuplicateBaseAgents(members, roles);
   const availableRoles = roles.filter(
     (r) => !usedRoleIds.has(r.id) && !usedBaseAgents.has(r.runtimeKind),
   );
@@ -168,6 +171,16 @@ export function MemberListEditor({
       ) : null}
 
       <div className="flex flex-col gap-2">
+        {duplicateBaseAgents.length > 0 ? (
+          <div
+            role="alert"
+            className="rounded-md border border-divider bg-danger-light px-3 py-2 text-xs text-danger"
+          >
+            同一 Task 每种 BaseAgent 最多一位：当前所选成员包含重复基座（
+            {duplicateBaseAgents.map((rt) => getBaseAgentLabel(rt) || rt).join('、')}
+            ），请调整成员后再继续。
+          </div>
+        ) : null}
         {members.length === 0 ? (
           <div className="rounded-md border border-divider bg-surface-subtle/60 px-3 py-2 text-xs text-content-secondary">
             当前未选择 Agent 成员（可从下方添加 BaseAgent，或先创建纯记录任务待环境就绪后再添加成员）。
@@ -277,9 +290,9 @@ export function MemberListEditor({
                   placement="bottom"
                   modelAriaLabel={`${role?.name ?? member.roleId} 模型`}
                   effortAriaLabel={`${role?.name ?? member.roleId} 思考档位`}
-                  catalog={modelsByRole[member.roleId]}
-                  loading={loadingModelsByRole[member.roleId]}
-                  error={modelErrorByRole[member.roleId]}
+                  catalog={modelsByRole[getRoleModelCacheKey(member.roleId)]}
+                  loading={loadingModelsByRole[getRoleModelCacheKey(member.roleId)]}
+                  error={modelErrorByRole[getRoleModelCacheKey(member.roleId)]}
                   modelValue={member.model ?? ''}
                   effortValue={member.reasoningEffort ?? ''}
                   onModelChange={(nextModel, resetEffort) =>

@@ -8,6 +8,7 @@ import type {
 import { Plus, Trash2, Users, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { pickDefaultNewMembers } from '../utils/agentDisplay';
+import { findDuplicateBaseAgents } from '../utils/agentProfiles';
 import { MemberListEditor } from './MemberListEditor';
 
 interface AgentGroupsModalProps {
@@ -88,9 +89,15 @@ export function AgentGroupsModal({
     setError('');
   };
 
+  const hasDuplicateBaseAgents = findDuplicateBaseAgents(members, roles).length > 0;
+
   const handleSave = async () => {
-    if (!name.trim() || members.length === 0) {
-      setError('请填写预设名称并至少保留一位成员');
+    if (!name.trim() || members.length === 0 || hasDuplicateBaseAgents) {
+      setError(
+        hasDuplicateBaseAgents
+          ? '同一 Task 每种 BaseAgent 最多一位，请先移除重复基座的成员'
+          : '请填写预设名称并至少保留一位成员',
+      );
       return;
     }
     setSaving(true);
@@ -274,7 +281,7 @@ export function AgentGroupsModal({
               </button>
               <button
                 type="button"
-                disabled={saving || !name.trim() || members.length === 0}
+                disabled={saving || !name.trim() || members.length === 0 || hasDuplicateBaseAgents}
                 onClick={() => void handleSave()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-40"
               >

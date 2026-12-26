@@ -2,63 +2,65 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
   AgentAvailability,
+  AgentProfile,
   AgentRole,
   AgentSession,
-  ExecuteOperationInput,
-  ExecuteOperationResponse,
+  CreateAgentProfileInput,
   Task,
+  UpdateAgentProfileInput,
 } from '@quest/protocol';
 import {
   classifyProfileError,
   createAgentProfile,
+  findDuplicateBaseAgents,
   getBaseAgentLabel,
   getDistinctBaseAgentLabel,
+  getRoleModelCacheKey,
   listAgentProfiles,
   mergeProfileIntoRoles,
   resolveAvailabilityForMember,
   resolveTaskMemberName,
   resolveTaskMemberRuntimeKind,
   updateAgentProfile,
-  type AgentProfile,
-  type ProfileOperationClient,
-  type TaskWithMemberProfiles,
+  upsertProfileInList,
+  upsertRoleInList,
+  type ProfileClient,
 } from './agentProfiles';
 
-function makeClient(
-  handler: (input: ExecuteOperationInput) => Promise<ExecuteOperationResponse<unknown>>,
-): { client: ProfileOperationClient; calls: ExecuteOperationInput[] } {
-  const calls: ExecuteOperationInput[] = [];
-  const client: ProfileOperationClient = {
-    async executeOperation<T = unknown>(
-      input: ExecuteOperationInput,
-    ): Promise<ExecuteOperationResponse<T>> {
-      calls.push(input);
-      return (await handler(input)) as ExecuteOperationResponse<T>;
-    },
+function makeClient(handlers: {
+  list?: () => Promise<AgentProfile[]>;
+  create?: (input: CreateAgentProfileInput & { idempotencyKey?: string }) => Promise<AgentProfile>;
+  update?: (
+    profileId: string,
+    input: UpdateAgentProfileInput & { idempotencyKey?: string },
+  ) => Promise<AgentProfile>;
+}): ProfileClient {
+  return {
+    listProfiles: handlers.list ?? (async () => []),
+    createProfile:
+      handlers.create ??
+      (async () => {
+        throw new Error('not implemented');
+      }),
+    updateProfile:
+      handlers.update ??
+      (async () => {
+        throw new Error('not implemented');
+      }),
   };
-  return { client, calls };
 }
 
-test('listAgentProfiles calls profile.list and validates response shape', async () => {
+test('listAgentProfiles delegates to QuestClient.listProfiles and validates shape', async () => {
   const profiles: AgentProfile[] = [
     { id: 'role-agy-coder', name: '公输', runtimeKind: 'acp', revision: 1 },
     { id: 'role-codex', name: '明鉴', runtimeKind: 'codex', revision: 2 },
   ];
-  const { client, calls } = makeClient(async (input) => ({
-    operationId: input.operationId,
-    decision: 'allow',
-    outcome: 'succeeded',
-    result: profiles,
-    auditId: 'aud-1',
-  }));
-
+  const client = makeClient({ list: async () => profiles });
   const result = await listAgentProfiles(client);
   assert.deepEqual(result, profiles);
-  assert.equal(calls.length, 1);
-  assert.equal(String(calls[0].operationId), 'profile.list');
 });
 
-test('createAgentProfile and updateAgentProfile send agreed params, targetId, and idempotencyKey', async () => {
+test('createAgentProfile and updateAgentProfile forward trimmed params, targetId, and idempotencyKey', async () => {
   const created: AgentProfile = {
     id: 'profile-gongshu',
     name: '公输',
@@ -71,13 +73,21 @@ test('createAgentProfile and updateAgentProfile send agreed params, targetId, an
     runtimeKind: 'codex',
     revision: 2,
   };
-  const { client, calls } = makeClient(async (input) => ({
-    operationId: input.operationId,
-    decision: 'allow',
-    outcome: 'succeeded',
-    result: String(input.operationId) === 'profile.create' ? created : updated,
-    auditId: 'aud-2',
-  }));
+  let seenCreate: (CreateAgentProfileInput & { idempotencyKey?: string }) | undefined;
+  let seenUpdate:
+    | { id: string; input: UpdateAgentProfileInput & { idempotencyKey?: string } }
+    | undefined;
+
+  const client = makeClient({
+    create: async (input) => {
+      seenCreate = input;
+      return created;
+    },
+    update: async (id, input) => {
+      seenUpdate = { id, input };
+      return updated;
+    },
+  });
 
   const resCreate = await createAgentProfile(client, {
     name: '  公输  ',
@@ -85,26 +95,68 @@ test('createAgentProfile and updateAgentProfile send agreed params, targetId, an
     idempotencyKey: 'idem-create-1',
   });
   assert.deepEqual(resCreate, created);
-  assert.equal(String(calls[0].operationId), 'profile.create');
-  assert.deepEqual(calls[0].params, { name: '公输', runtimeKind: 'acp' });
-  assert.equal(calls[0].idempotencyKey, 'idem-create-1');
+  assert.deepEqual(seenCreate, {
+    name: '公输',
+    runtimeKind: 'acp',
+    idempotencyKey: 'idem-create-1',
+  });
 
-  const resUpdate = await updateAgentProfile(client, {
-    id: 'profile-gongshu',
+  const resUpdate = await updateAgentProfile(client, 'profile-gongshu', {
     name: '公输',
     runtimeKind: 'codex',
     expectedRevision: 1,
     idempotencyKey: 'idem-update-1',
   });
   assert.deepEqual(resUpdate, updated);
-  assert.equal(String(calls[1].operationId), 'profile.update');
-  assert.equal(calls[1].targetId, 'profile-gongshu');
-  assert.deepEqual(calls[1].params, {
-    name: '公输',
-    runtimeKind: 'codex',
-    expectedRevision: 1,
+  assert.deepEqual(seenUpdate, {
+    id: 'profile-gongshu',
+    input: {
+      name: '公输',
+      runtimeKind: 'codex',
+      expectedRevision: 1,
+      idempotencyKey: 'idem-update-1',
+    },
   });
-  assert.equal(calls[1].idempotencyKey, 'idem-update-1');
+});
+
+test('getRoleModelCacheKey isolates task-scoped model caches from global cache', () => {
+  assert.equal(getRoleModelCacheKey('profile-1'), 'global::profile-1');
+  assert.equal(getRoleModelCacheKey('profile-1', ''), 'global::profile-1');
+  assert.equal(getRoleModelCacheKey('profile-1', 'task-a'), 'task-a::profile-1');
+  assert.notEqual(
+    getRoleModelCacheKey('profile-1', 'task-a'),
+    getRoleModelCacheKey('profile-1', 'task-b'),
+  );
+  assert.notEqual(
+    getRoleModelCacheKey('profile-1', 'task-a'),
+    getRoleModelCacheKey('profile-1'),
+  );
+});
+
+test('findDuplicateBaseAgents detects collisions after remote profile runtimeKind switch', () => {
+  const roles: AgentRole[] = [
+    { id: 'p1', name: 'QA-Remote', runtimeKind: 'codex', command: 'codex', args: [] },
+    { id: 'p2', name: '明鉴', runtimeKind: 'codex', command: 'codex', args: [] },
+    { id: 'p3', name: '鲁班', runtimeKind: 'pi-rpc', command: 'pi', args: [] },
+  ];
+  assert.deepEqual(findDuplicateBaseAgents([{ roleId: 'p1' }, { roleId: 'p3' }], roles), []);
+  assert.deepEqual(findDuplicateBaseAgents([{ roleId: 'p1' }, { roleId: 'p2' }], roles), ['codex']);
+});
+
+test('upsertProfileInList and upsertRoleInList update in place or append', () => {
+  const p1: AgentProfile = { id: 'p1', name: 'QA-Old', runtimeKind: 'acp', revision: 1 };
+  const p1v2: AgentProfile = { id: 'p1', name: 'QA-Remote', runtimeKind: 'codex', revision: 2 };
+  assert.deepEqual(upsertProfileInList([p1], p1v2), [p1v2]);
+
+  const r1: AgentRole = { id: 'p1', name: 'QA-Old', runtimeKind: 'acp', command: 'agy', args: [] };
+  const r1v2: AgentRole = {
+    id: 'p1',
+    name: 'QA-Remote',
+    runtimeKind: 'codex',
+    command: 'codex',
+    args: [],
+  };
+  assert.deepEqual(upsertRoleInList([r1], r1v2), [r1v2]);
 });
 
 test('classifyProfileError distinguishes 409 conflict, unsupported old backend, and forbidden', () => {
@@ -143,7 +195,7 @@ test('existing task with memberProfiles stays pinned after global profile switch
     },
   ];
 
-  const existingTask: TaskWithMemberProfiles = {
+  const existingTask: Task = {
     id: 'task-old',
     code: 'T-001',
     tags: ['需求'],
@@ -195,7 +247,6 @@ test('existing task with memberProfiles stays pinned after global profile switch
     '公输',
   );
 
-  // New task without pinned memberProfiles uses global roles (switched to codex & new name)
   const newTask: Task = {
     id: 'task-new',
     code: 'T-002',
@@ -262,7 +313,6 @@ test('legacy task without memberProfiles falls back to session runtimeKind and g
     },
   ];
 
-  // Runtime falls back to session.runtimeKind (acp), preserving historical execution runtime
   assert.equal(
     resolveTaskMemberRuntimeKind('role-agy-coder', {
       task: legacyTask,
@@ -271,7 +321,6 @@ test('legacy task without memberProfiles falls back to session runtimeKind and g
     }),
     'acp',
   );
-  // Legacy default name maps to current role name
   assert.equal(
     resolveTaskMemberName('role-agy-coder', 'Quest Coder (agy)', {
       task: legacyTask,

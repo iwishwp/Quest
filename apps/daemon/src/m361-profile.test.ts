@@ -917,3 +917,335 @@ test('M3.6.1: revision conflict (409), idempotency, untrusted config rejection, 
     store.close();
   }
 });
+
+test('M3.6.1 review regression: legacy v1 DB pins both with-session and participant-only tasks on upgrade, preserves historical name/revision on addTaskMember, survives restart, and never guesses orphaned roles', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m361-review-'));
+  const dbPath = path.join(tmpDir, 'legacy-pr9.sqlite');
+
+  try {
+    // 1. Create a realistic PR #9 (user_version = 1) SQLite DB with:
+    //    - task-with-session: Antigravity (acp) with an existing session, no memberProfiles
+    //    - task-participant-only: Antigravity (acp) participant only, NO session, no memberProfiles
+    //    - task-orphan: deleted/missing roleId participant only, no session, no memberProfiles
+    {
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        PRAGMA user_version = 1;
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE roles (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, json TEXT NOT NULL);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL);
+      `);
+      rawDb.prepare("INSERT INTO meta (key, value) VALUES ('seq', '10')").run();
+      rawDb.prepare("INSERT INTO meta (key, value) VALUES ('delivery_seq', '0')").run();
+
+      const legacyRoles: AgentRole[] = [
+        {
+          id: 'role-agy-coder',
+          name: 'Antigravity',
+          runtimeKind: 'acp',
+          command: 'agy',
+          args: ['acp', '--stdio'],
+          modelVendor: 'Google',
+        },
+        {
+          id: 'role-pi-reviewer',
+          name: 'Pi',
+          runtimeKind: 'pi-rpc',
+          command: 'pi',
+          args: ['--mode', 'rpc'],
+          modelVendor: 'Pi',
+        },
+        {
+          id: 'role-codex',
+          name: 'Codex',
+          runtimeKind: 'codex',
+          command: 'codex',
+          args: ['app-server'],
+          modelVendor: 'OpenAI',
+        },
+      ];
+      for (const r of legacyRoles) {
+        rawDb.prepare('INSERT INTO roles (id, json) VALUES (?, ?)').run(r.id, JSON.stringify(r));
+      }
+
+      const now = Date.now() - 20_000;
+      const taskWithSession: Task = {
+        id: 'task-with-session',
+        code: '#601',
+        tags: ['旧任务'],
+        title: '有会话的旧任务',
+        description: '验证改名同基座后增补成员不覆盖历史身份与版本',
+        status: 'in_progress',
+        cwd: tmpDir,
+        participants: [
+          { type: 'human', id: 'human-a', name: '你' },
+          { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity', responsibility: '开发' },
+        ],
+        steps: [],
+        artifacts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const taskParticipantOnly: Task = {
+        id: 'task-participant-only',
+        code: '#602',
+        tags: ['旧任务'],
+        title: '仅参与者无会话的旧任务',
+        description: '验证升级后切换基座不会让 taskId 模型查询漂移',
+        status: 'todo',
+        cwd: tmpDir,
+        participants: [
+          { type: 'human', id: 'human-a', name: '你' },
+          { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity', responsibility: '开发' },
+        ],
+        steps: [],
+        artifacts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const taskOrphan: Task = {
+        id: 'task-orphan',
+        code: '#603',
+        tags: ['旧任务'],
+        title: '缺失角色关联的旧任务',
+        description: '不得猜测基座',
+        status: 'todo',
+        cwd: tmpDir,
+        participants: [
+          { type: 'human', id: 'human-a', name: '你' },
+          { type: 'agent_role', id: 'role-missing-ghost', name: '失联成员' },
+        ],
+        steps: [],
+        artifacts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      for (const t of [taskWithSession, taskParticipantOnly, taskOrphan]) {
+        rawDb
+          .prepare('INSERT INTO tasks (id, json, updated_at) VALUES (?, ?, ?)')
+          .run(t.id, JSON.stringify(t), t.updatedAt);
+      }
+      rawDb.prepare('INSERT INTO sessions (id, task_id, json) VALUES (?, ?, ?)').run(
+        'sess-601-agy',
+        taskWithSession.id,
+        JSON.stringify({
+          id: 'sess-601-agy',
+          taskId: taskWithSession.id,
+          roleId: 'role-agy-coder',
+          roleName: 'Antigravity',
+          runtimeKind: 'acp',
+          responsibility: '开发',
+          status: 'idle',
+          updatedAt: now,
+        }),
+      );
+      rawDb.close();
+    }
+
+    const runtimesFactory = (starts: RecordedStart[], turns: Array<{ taskId: string; roleId: string; runtimeKind: string; prompt: string }>) => ({
+      acp: makeSyntheticRuntime('acp', {
+        models: [{ id: 'acp-pinned-model', displayName: 'ACP Pinned', isDefault: true }],
+        starts,
+        turns,
+      }),
+      codex: makeSyntheticRuntime('codex', {
+        models: [{ id: 'codex-new-model', displayName: 'Codex New', isDefault: true }],
+        starts,
+        turns,
+      }),
+      'pi-rpc': makeSyntheticRuntime('pi-rpc', {
+        models: [{ id: 'pi-model', displayName: 'Pi Model', isDefault: true }],
+        starts,
+        turns,
+      }),
+    });
+
+    // 2. First open (v1 -> v2 upgrade)
+    {
+      const starts: RecordedStart[] = [];
+      const turns: Array<{ taskId: string; roleId: string; runtimeKind: string; prompt: string }> = [];
+      const store = new QuestStore({ dbPath });
+      const daemon = await startDaemonServer({
+        host: '127.0.0.1',
+        port: 0,
+        store,
+        runtimes: runtimesFactory(starts, turns),
+        probeAvailability: async (role) => ({
+          roleId: role.id,
+          roleName: role.name,
+          runtimeKind: role.runtimeKind,
+          command: role.command,
+          status: 'available',
+          detail: 'ok',
+          checkedAt: Date.now(),
+        }),
+      });
+      try {
+        const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+
+        // Verify v1 -> v2 pinned both with-session and participant-only tasks, and left orphan unpinned
+        const snap0 = await client.getSnapshot();
+        const t601Init = snap0.tasks.find((t) => t.id === 'task-with-session')!;
+        const t602Init = snap0.tasks.find((t) => t.id === 'task-participant-only')!;
+        const t603Init = snap0.tasks.find((t) => t.id === 'task-orphan')!;
+        assert.deepEqual(t601Init.memberProfiles, [
+          { id: 'role-agy-coder', name: 'Antigravity', runtimeKind: 'acp', revision: 1 },
+        ]);
+        assert.deepEqual(t602Init.memberProfiles, [
+          { id: 'role-agy-coder', name: 'Antigravity', runtimeKind: 'acp', revision: 1 },
+        ]);
+        assert.equal(t603Init.memberProfiles, undefined);
+
+        // Before switching BaseAgent: task-participant-only model query returns acp
+        const modelsBefore = await client.getRoleModels('role-agy-coder', false, 'task-participant-only');
+        assert.equal(modelsBefore.runtimeKind, 'acp');
+        assert.equal(modelsBefore.defaultModelId, 'acp-pinned-model');
+
+        // Finding 1 scenario: rename Antigravity -> Renamed while keeping acp (revision = 2),
+        // then addTaskMember(Pi) on task-with-session
+        const renamed = await client.executeOperation<AgentProfile>({
+          operationId: 'profile.update',
+          targetId: 'role-agy-coder',
+          params: { name: 'Renamed', runtimeKind: 'acp', expectedRevision: 1 },
+          idempotencyKey: 'review-rename-1',
+        });
+        assert.equal(renamed.result!.revision, 2);
+        assert.equal(renamed.result!.name, 'Renamed');
+
+        const addedPi = await client.addTaskMember('task-with-session', {
+          roleId: 'role-pi-reviewer',
+          responsibility: '审查',
+        });
+        const agyIn601 = addedPi.task.memberProfiles?.find((p) => p.id === 'role-agy-coder');
+        const piIn601 = addedPi.task.memberProfiles?.find((p) => p.id === 'role-pi-reviewer');
+        assert.deepEqual(
+          agyIn601,
+          { id: 'role-agy-coder', name: 'Antigravity', runtimeKind: 'acp', revision: 1 },
+          'existing member in memberProfiles must stay Antigravity revision=1 after rename + addTaskMember',
+        );
+        assert.deepEqual(piIn601, {
+          id: 'role-pi-reviewer',
+          name: 'Pi',
+          runtimeKind: 'pi-rpc',
+          revision: 1,
+        });
+
+        // Also verify addTaskMember fallback if an unpinned legacy task exists directly in a v2 DB after rename
+        const unpinnedTask = store.createTask({
+          title: '未补齐快照的历史任务',
+          description: '验证 addTaskMember 回退不冒充当前名称与 revision',
+          cwd: tmpDir,
+          participants: [
+            { type: 'human', id: 'human-a', name: '你' },
+            { type: 'agent_role', id: 'role-agy-coder', name: 'Antigravity', responsibility: '开发' },
+          ],
+        }).task;
+        store.upsertSession({
+          id: 'sess-unpinned-agy',
+          taskId: unpinnedTask.id,
+          roleId: 'role-agy-coder',
+          roleName: 'Antigravity',
+          runtimeKind: 'acp',
+          status: 'idle',
+          updatedAt: Date.now(),
+        });
+        const addedToUnpinned = await client.addTaskMember(unpinnedTask.id, {
+          roleId: 'role-pi-reviewer',
+        });
+        assert.deepEqual(
+          addedToUnpinned.task.memberProfiles?.find((p) => p.id === 'role-agy-coder'),
+          { id: 'role-agy-coder', name: 'Antigravity', runtimeKind: 'acp', revision: 1 },
+        );
+
+        // Finding 2 scenario: switch role-agy-coder from acp -> codex (revision = 3)
+        const switched = await client.executeOperation<AgentProfile>({
+          operationId: 'profile.update',
+          targetId: 'role-agy-coder',
+          params: { name: 'Renamed-Codex', runtimeKind: 'codex', expectedRevision: 2 },
+          idempotencyKey: 'review-switch-codex',
+        });
+        assert.equal(switched.result!.revision, 3);
+        assert.equal(switched.result!.runtimeKind, 'codex');
+
+        // Global models now return codex, while participant-only legacy task #602 STILL returns acp!
+        const modelsGlobalAfter = await client.getRoleModels('role-agy-coder');
+        assert.equal(modelsGlobalAfter.runtimeKind, 'codex');
+        assert.equal(modelsGlobalAfter.defaultModelId, 'codex-new-model');
+
+        const models602After = await client.getRoleModels('role-agy-coder', false, 'task-participant-only');
+        assert.equal(models602After.runtimeKind, 'acp');
+        assert.equal(models602After.defaultModelId, 'acp-pinned-model');
+
+        // Orphaned task #603 still refuses to guess
+        await assert.rejects(
+          () => client.getRoleModels('role-missing-ghost', false, 'task-orphan'),
+          /404|role_not_found/,
+        );
+        await assert.rejects(
+          () =>
+            client.sendMessage('task-orphan', {
+              content: 'ping ghost',
+              targetRoleIds: ['role-missing-ghost'],
+            }),
+          /member_profile_missing/,
+        );
+      } finally {
+        await daemon.close();
+        store.close();
+      }
+    }
+
+    // 3. Restart on already-v2 DB: existing snapshots must NOT be overwritten or re-migrated
+    {
+      const starts: RecordedStart[] = [];
+      const turns: Array<{ taskId: string; roleId: string; runtimeKind: string; prompt: string }> = [];
+      const store = new QuestStore({ dbPath });
+      const daemon = await startDaemonServer({
+        host: '127.0.0.1',
+        port: 0,
+        store,
+        runtimes: runtimesFactory(starts, turns),
+        probeAvailability: async (role) => ({
+          roleId: role.id,
+          roleName: role.name,
+          runtimeKind: role.runtimeKind,
+          command: role.command,
+          status: 'available',
+          detail: 'ok',
+          checkedAt: Date.now(),
+        }),
+      });
+      try {
+        const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+        const snap = await client.getSnapshot();
+        const t601 = snap.tasks.find((t) => t.id === 'task-with-session')!;
+        const t602 = snap.tasks.find((t) => t.id === 'task-participant-only')!;
+        const t603 = snap.tasks.find((t) => t.id === 'task-orphan')!;
+
+        assert.deepEqual(t601.memberProfiles?.find((p) => p.id === 'role-agy-coder'), {
+          id: 'role-agy-coder',
+          name: 'Antigravity',
+          runtimeKind: 'acp',
+          revision: 1,
+        });
+        assert.deepEqual(t602.memberProfiles, [
+          { id: 'role-agy-coder', name: 'Antigravity', runtimeKind: 'acp', revision: 1 },
+        ]);
+        assert.equal(t603.memberProfiles, undefined);
+
+        // Model query on #602 after restart still returns acp
+        const models602Restart = await client.getRoleModels('role-agy-coder', false, 'task-participant-only');
+        assert.equal(models602Restart.runtimeKind, 'acp');
+        assert.equal(models602Restart.defaultModelId, 'acp-pinned-model');
+      } finally {
+        await daemon.close();
+        store.close();
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -11,7 +11,7 @@
 
 ## Phase 3 进度
 
-已交付项核对至 `main` 的 `b0b3796`。
+已交付项核对至 `main` 的 `e583f2b`。
 
 | 工作 | 状态 | 证据与剩余工作 |
 |---|---|---|
@@ -28,7 +28,10 @@
 | M3.5.3 项目管理 | 已合入，部分验证 | [PR #6](https://github.com/iwishwp/Quest/pull/6)（`6204c09`）已合入 `main`，支持本地目录绑定、Git 克隆、重命名、移除及任务归属，人与 Agent 共用统一操作引擎与脱敏审计；Linux 回归与桌面联调已完成，Windows、macOS 实机仍待验证。 |
 | M3.5.4 A Quest CLI 与 Skill | 已合入，部分验证 | [PR #7](https://github.com/iwishwp/Quest/pull/7)（`5b8f4f8`）已合入 `main`，提供结构化 Quest CLI 与 Agent 操作指南；Windows、macOS 实机仍待验证。 |
 | M3.5.4 B 任务与工作树后台操作 | 已合入，部分验证 | [PR #8](https://github.com/iwishwp/Quest/pull/8)（`951a5b0`）已合入 `main`，补齐任务与工作树统一操作、目标绑定、建票/续办去重与错票审计；Windows、macOS 实机仍待验证。 |
-| M3.5.5 审批与凭据请求（第一批） | 已合入，部分验证 | [PR #9](https://github.com/iwishwp/Quest/pull/9)（`b0b3796`）已合入 `main`，落地 Web/桌面端统一审批卡片、防盲批、执行态（`executing` / `succeeded` / `interrupted` / `failed`）与崩溃恢复及桌面端只读系统安全存储状态窄接口；未交付项：审批实时事件/快照推送、撤销与过期态、显式关联任务字段、受保护系统凭据交互，以及 Windows、macOS 实机验证。 |
+| M3.5.5 审批与凭据请求（第一批） | 已合入，部分验证 | [PR #9](https://github.com/iwishwp/Quest/pull/9)（`b0b3796`）已合入 `main`，落地 Web/桌面端统一审批卡片、防盲批、执行态（`executing` / `succeeded` / `interrupted` / `failed`）与崩溃恢复及桌面端只读系统安全存储状态窄接口；Windows、macOS 实机仍待验证。 |
+| M3.5.5 审批与凭据请求（第二批） | 待 PR | 人类会话审批实时同步（持久事件、WS、快照与重连）、卡片内显式撤销已批未执行票、批准后 24 小时过期与原子校验已完成开发与复审待 PR，未合入 `main` 前不计为已交付；显式关联任务字段、受保护系统凭据交互及 Windows、macOS 实机验证仍待后续补齐。 |
+| M3.6.1 智能体身份管理 | 已合入，部分验证 | [PR #10](https://github.com/iwishwp/Quest/pull/10)（`e583f2b`）已合入 `main`，按 [ADR 0006](../adr/0006-agent-profile.md) 与 [agent-profile.md](../specs/agent-profile.md) 支持管理智能体身份并保留既有任务的执行配置；Windows、macOS 实机仍待验证。 |
+| M3.6 个人助理（首批） | 复审中 | 正在独立复审中，未合入 `main` 前不计为已交付。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

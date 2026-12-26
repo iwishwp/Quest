@@ -226,6 +226,7 @@ export class QuestOperationEngine {
       : undefined;
 
     if (scopedIdemKey) {
+      const presentedApprovalId = req.approvalId?.trim() || undefined;
       const cached = this.store.getIdempotentEntry<T>(scopedIdemKey);
       if (cached) {
         if (cached.fingerprint !== fingerprint) {
@@ -236,7 +237,7 @@ export class QuestOperationEngine {
             entry: req.caller.entry,
             scopeKind: def.scopeKind,
             ...(targetId ? { targetId } : {}),
-            decision: policy.decision,
+            decision: 'deny',
             outcome: 'denied',
             reasonCode: 'idempotency_conflict',
             idempotencyKey,
@@ -249,6 +250,36 @@ export class QuestOperationEngine {
             audit.id,
           );
         }
+        const boundTicket = this.store.getOperationApprovalByIdempotencyKey(scopedIdemKey);
+        if (presentedApprovalId) {
+          if (
+            (boundTicket && presentedApprovalId !== boundTicket.id) ||
+            (!boundTicket && policy.decision === 'require_approval')
+          ) {
+            const audit = this.recordAudit({
+              operationId: def.id,
+              actorKind: req.caller.kind,
+              actorId: req.caller.principalId,
+              entry: req.caller.entry,
+              scopeKind: def.scopeKind,
+              ...(targetId ? { targetId } : {}),
+              decision: 'deny',
+              outcome: 'denied',
+              reasonCode: 'idempotency_conflict',
+              approvalId: presentedApprovalId,
+              idempotencyKey,
+              ...(paramsSummary ? { paramsSummary } : {}),
+            });
+            throw new OperationError(
+              409,
+              'idempotency_conflict',
+              'idempotency_conflict: 相同 idempotencyKey 已绑定其他审批票据',
+              audit.id,
+            );
+          }
+        }
+        const verifiedApprovalId = boundTicket?.id;
+        const effectiveDecision: OperationDecision = verifiedApprovalId ? 'allow' : policy.decision;
         const audit = this.recordAudit({
           operationId: def.id,
           actorKind: req.caller.kind,
@@ -256,15 +287,15 @@ export class QuestOperationEngine {
           entry: req.caller.entry,
           scopeKind: def.scopeKind,
           ...(targetId ? { targetId } : {}),
-          decision: policy.decision,
+          decision: effectiveDecision,
           outcome: 'deduplicated',
-          ...(req.approvalId ? { approvalId: req.approvalId } : {}),
+          ...(verifiedApprovalId ? { approvalId: verifiedApprovalId } : {}),
           idempotencyKey,
           ...(paramsSummary ? { paramsSummary } : {}),
         });
         return {
           operationId: def.id,
-          decision: policy.decision,
+          decision: effectiveDecision,
           outcome: 'deduplicated',
           result: cached.response,
           deduplicated: true,
@@ -274,10 +305,11 @@ export class QuestOperationEngine {
 
       const active = this.inFlight.get(scopedIdemKey);
       if (active) {
-        const presentedApprovalId = req.approvalId?.trim();
         if (
           active.fingerprint !== fingerprint ||
-          (active.approvalId && presentedApprovalId && active.approvalId !== presentedApprovalId)
+          (presentedApprovalId &&
+            ((active.approvalId && active.approvalId !== presentedApprovalId) ||
+              (!active.approvalId && policy.decision === 'require_approval')))
         ) {
           const audit = this.recordAudit({
             operationId: def.id,
@@ -310,11 +342,7 @@ export class QuestOperationEngine {
           ...(targetId ? { targetId } : {}),
           decision: active.decision,
           outcome: 'deduplicated',
-          ...(presentedApprovalId
-            ? { approvalId: presentedApprovalId }
-            : active.approvalId
-              ? { approvalId: active.approvalId }
-              : {}),
+          ...(active.approvalId ? { approvalId: active.approvalId } : {}),
           idempotencyKey,
           ...(paramsSummary ? { paramsSummary } : {}),
         });

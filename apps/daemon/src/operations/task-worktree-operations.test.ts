@@ -1519,3 +1519,194 @@ test('M3.5.4 B review Major: Promise.allSettled 5x approved execution coalesces 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.4 B review cached-hit Major: wrong explicit approvalId is rejected 409 before, during, after execution and after restart while valid/no-ticket retries deduplicate with accurate audit attribution', async () => {
+  const root = makeTempDir('quest-m354-cached-approval-');
+  const dbPath = path.join(root, 'quest.sqlite');
+  const repoDir = path.join(root, 'repo');
+  const worktreesRoot = path.join(root, 'worktrees');
+  initTempGitRepo(repoDir);
+
+  let taskId = '';
+  let agentToken = '';
+  let approvalAId = '';
+  let approvalBId = '';
+
+  const gateA = createDeferred<void>();
+  const enteredA = createDeferred<void>();
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startTestDaemonServer({
+    store: store1,
+    port: 0,
+    worktreesRoot,
+    createWorktree: async (opts) => {
+      enteredA.resolve();
+      await gateA.promise;
+      return createTaskWorktree(opts);
+    },
+  });
+
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const proj = await human1.bindProject({ rootPath: repoDir, name: 'Cached Approval Repo' });
+    const task = await human1.createTask({
+      projectId: proj.id,
+      title: 'Cached Approval Task',
+      description: '验证缓存命中错票拒绝与审计归属',
+    });
+    taskId = task.id;
+
+    const grant = await human1.createAgentGrant({
+      label: 'cached-approval-agent',
+      scopeKind: 'task',
+      taskId,
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+    agentToken = grant.token;
+
+    const askA = {
+      operationId: 'worktree.create' as const,
+      targetId: taskId,
+      params: { branch: 'qa-one' },
+      idempotencyKey: 'same',
+    };
+    const askB = {
+      operationId: 'worktree.create' as const,
+      targetId: taskId,
+      params: { branch: 'qa-other' },
+      idempotencyKey: 'other',
+    };
+
+    const pendingA = await execOp<Task>(daemon1.baseUrl, agentToken, askA);
+    const pendingB = await execOp<Task>(daemon1.baseUrl, agentToken, askB);
+    assert.equal(pendingA.status, 202);
+    assert.equal(pendingB.status, 202);
+    approvalAId = pendingA.json.approval!.id;
+    approvalBId = pendingB.json.approval!.id;
+
+    // Approve ONLY A; B remains pending
+    await human1.resolveOperationApproval(approvalAId, { approved: true });
+
+    // 1. BEFORE A executes: A's key+params with B's approvalId -> 409
+    const wrongBefore = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalBId,
+    });
+    assert.equal(wrongBefore.status, 409);
+    assert.equal(wrongBefore.json.code, 'idempotency_conflict');
+
+    // 2. DURING A executing (in-flight): A's key+params with B's approvalId -> 409
+    const execAPromise = execOp<Task>(daemon1.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalAId,
+    });
+    await enteredA.promise;
+
+    const wrongDuring = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalBId,
+    });
+    assert.equal(wrongDuring.status, 409);
+    assert.equal(wrongDuring.json.code, 'idempotency_conflict');
+
+    gateA.resolve();
+    const resA = await execAPromise;
+    assert.equal(resA.status, 200);
+    assert.equal(resA.json.outcome, 'succeeded');
+
+    // 3. AFTER A completes (cached hit): A's key+params with B's approvalId -> MUST be 409!
+    const wrongAfter = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalBId,
+    });
+    assert.equal(wrongAfter.status, 409);
+    assert.equal(wrongAfter.json.code, 'idempotency_conflict');
+
+    // Legitimate retry with A's approvalId -> 200 deduplicated
+    const rightAfterWithTicket = await execOp<Task>(daemon1.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalAId,
+    });
+    assert.equal(rightAfterWithTicket.status, 200);
+    assert.equal(rightAfterWithTicket.json.outcome, 'deduplicated');
+    assert.equal(rightAfterWithTicket.json.deduplicated, true);
+
+    // Legitimate retry WITHOUT approvalId -> 200 deduplicated (still attributed to A in audit!)
+    const rightAfterNoTicket = await execOp<Task>(daemon1.baseUrl, agentToken, askA);
+    assert.equal(rightAfterNoTicket.status, 200);
+    assert.equal(rightAfterNoTicket.json.outcome, 'deduplicated');
+    assert.equal(rightAfterNoTicket.json.deduplicated, true);
+
+    const audits1 = await human1.listOperationAudit({ operationId: 'worktree.create', limit: 50 });
+    assert.equal(
+      audits1.some(
+        (a) =>
+          a.approvalId === approvalBId &&
+          (a.outcome === 'deduplicated' || a.outcome === 'succeeded'),
+      ),
+      false,
+      'audit must NEVER attribute deduplicated/succeeded execution of A to unrelated pending ticket B',
+    );
+    const dedupAudits1 = audits1.filter((a) => a.outcome === 'deduplicated');
+    assert.ok(dedupAudits1.length >= 2);
+    for (const d of dedupAudits1) {
+      assert.equal(d.approvalId, approvalAId);
+    }
+    const pendingList = await human1.listOperationApprovals('pending');
+    assert.ok(pendingList.some((p) => p.id === approvalBId), 'ticket B must remain pending');
+  } finally {
+    gateA.resolve();
+    await daemon1.close();
+    store1.close();
+  }
+
+  // 4. AFTER Daemon restart: cached hit still rejects B's approvalId with 409, allows A and no-ticket retries
+  const store2 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon2 = await startTestDaemonServer({ store: store2, port: 0, worktreesRoot });
+  try {
+    const human2 = new QuestClient({ baseUrl: daemon2.baseUrl, token: daemon2.token });
+    const askA = {
+      operationId: 'worktree.create' as const,
+      targetId: taskId,
+      params: { branch: 'qa-one' },
+      idempotencyKey: 'same',
+    };
+
+    const wrongAfterRestart = await execOp<Task>(daemon2.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalBId,
+    });
+    assert.equal(wrongAfterRestart.status, 409);
+    assert.equal(wrongAfterRestart.json.code, 'idempotency_conflict');
+
+    const rightRestartWithTicket = await execOp<Task>(daemon2.baseUrl, agentToken, {
+      ...askA,
+      approvalId: approvalAId,
+    });
+    assert.equal(rightRestartWithTicket.status, 200);
+    assert.equal(rightRestartWithTicket.json.outcome, 'deduplicated');
+
+    const rightRestartNoTicket = await execOp<Task>(daemon2.baseUrl, agentToken, askA);
+    assert.equal(rightRestartNoTicket.status, 200);
+    assert.equal(rightRestartNoTicket.json.outcome, 'deduplicated');
+
+    const audits2 = await human2.listOperationAudit({ operationId: 'worktree.create', limit: 50 });
+    assert.equal(
+      audits2.some(
+        (a) =>
+          a.approvalId === approvalBId &&
+          (a.outcome === 'deduplicated' || a.outcome === 'succeeded'),
+      ),
+      false,
+    );
+    const dedupAudits2 = audits2.filter((a) => a.outcome === 'deduplicated');
+    for (const d of dedupAudits2) {
+      assert.equal(d.approvalId, approvalAId);
+    }
+  } finally {
+    await daemon2.close();
+    store2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

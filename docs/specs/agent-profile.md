@@ -19,8 +19,9 @@
   - `Task` 新增可选 `memberProfiles?: AgentProfile[]`，记录成员加入该任务时的配置快照。打开或运行既有任务时优先读取 `Task.memberProfiles`，确保运行、恢复、模型发现与缓存、成员增补、频道工具、步骤分工、执行记录和历史作者不随全局改名或换基座漂移。
   - 恢复原生会话前核对 `session.runtimeKind` 与任务固定基座一致；遇到不兼容运行时拒绝复用原生线程，不静默降级或覆盖历史。
 - **旧库与旧接口兼容**：
-  - 旧 `roles` 表中的真实 BaseAgent（`codex` / `acp` / `pi-rpc`）按原 `role.id` 稳定迁移为同 ID 的 `AgentProfile`，迁移可重复执行；`Snapshot.roles` 作为新建任务的兼容视图，`role.id === profile.id`。
-  - 缺乏 `memberProfiles` 的旧任务优先从该任务已有 `AgentSession` 回退固定 `runtimeKind` 与名称，其次在无会话时回退至当前对应 `role`；若关联已丢失（既无快照与会话、全局也不存在该 `roleId`），明确报错，不猜测基座或静默回退到其他角色。
+  - 旧 `roles` 表中的真实 BaseAgent（`codex` / `acp` / `pi-rpc`）按原 `role.id` 稳定迁移为同 ID 的 `AgentProfile`（`revision = 1`），`Snapshot.roles` 作为新建任务的兼容视图，`role.id === profile.id`。
+  - 首次从旧版（`user_version < 2`）升级至 v2 时，一次性为可确定的既有旧任务补齐 `Task.memberProfiles`（`revision = 1`）：优先按已有 `AgentSession` 的 `roleName` 与 `runtimeKind` 固定，其次对尚无会话的 `agent_role` 参与者按迁移当时存在且合法的真实 BaseAgent 角色固定；已运行过 v2 或重复重启时不再重写已有快照。
+  - 若旧任务因历史原因在变更全局身份或增补成员时仍缺少 `memberProfiles`，仅保留原成员历史名称、基座与 `revision = 1`，不得用当前已改名/已递增的全局 `AgentProfile` 覆盖原成员身份或冒充历史版本；对既无快照与会话、全局也不存在对应 `roleId` 的失联参与者，明确拒绝执行，不猜测基座或静默回退到其他角色。
 
 ## 权限与非目标
 

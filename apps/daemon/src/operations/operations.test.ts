@@ -1443,32 +1443,34 @@ test('M1: concurrent daemon on same SQLite preserves live executing ticket throu
     await failCloneEntered;
     assert.equal(store1.getOperationApproval(approvalId)?.status, 'executing');
 
-    // Boot a SECOND daemon on the SAME SQLite DB while daemon1 is still executing!
+    // Boot a SECOND daemon on the SAME SQLite DB while daemon1 is closing with an in-flight execution!
+    const closing1 = daemon1.close();
     store2 = new QuestStore({ dbPath, seedDemo: false });
     daemon2 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store2 });
     assert.equal(
       store2.getOperationApproval(approvalId)?.status,
       'executing',
-      'second daemon on same DB must NOT clobber live executing ticket to interrupted',
+      'second daemon on same DB must NOT clobber in-flight executing ticket while daemon1 is closing',
     );
 
     // Release daemon1 runner to fail -> ticket must finish as 'failed' (NOT stuck in 'interrupted')
     releaseFailClone();
     const execRes = await execPromise;
     assert.ok(execRes.status >= 400);
+    await closing1;
     assert.equal(
       store1.getOperationApproval(approvalId)?.status,
       'failed',
-      'failed live execution must transition cleanly from executing to failed',
+      'failed live execution during graceful close must transition cleanly from executing to failed',
     );
   } finally {
     if (daemon2) await daemon2.close();
     store2?.close();
-    await daemon1.close();
+    await daemon1.close().catch(() => {});
     store1.close();
   }
 
-  // 2. Truly dead executor (disposed engine & legacy null-pid row) MUST recover to 'interrupted' and block replay
+  // 2. Truly dead executor (exited OS PID -> ESRCH & legacy null-pid row) MUST recover to 'interrupted' and block replay
   const storeDead1 = new QuestStore({ dbPath, seedDemo: false });
   const engineDead1 = new QuestOperationEngine(storeDead1);
   const caller = {
@@ -1480,18 +1482,6 @@ test('M1: concurrent daemon on same SQLite preserves live executing ticket throu
     allowedOperations: ['project.clone' as const],
     isolationBoundary: 'controlled_tool' as const,
   };
-  let releaseOrphan!: () => void;
-  let enteredOrphan!: () => void;
-  const orphanEntered = new Promise<void>((resolve) => {
-    enteredOrphan = resolve;
-  });
-  engineDead1.registerHandler('project.clone', async () => {
-    enteredOrphan();
-    await new Promise<void>((resolve) => {
-      releaseOrphan = resolve;
-    });
-    return { id: 'never' };
-  });
 
   try {
     const req = await engineDead1.execute({
@@ -1500,18 +1490,12 @@ test('M1: concurrent daemon on same SQLite preserves live executing ticket throu
       params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1-dead', name: 'M1 Dead' },
       idempotencyKey: 'm1-dead-1',
     });
-    const deadApprovalId = req.approval!.id;
-    storeDead1.resolveOperationApproval(deadApprovalId, true, 'human:test');
-
-    const orphanPromise = engineDead1.execute({
-      caller,
-      operationId: 'project.clone',
-      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1-dead', name: 'M1 Dead' },
-      idempotencyKey: 'm1-dead-1',
-      approvalId: deadApprovalId,
-    });
-    await orphanEntered;
-    assert.equal(storeDead1.getOperationApproval(deadApprovalId)?.status, 'executing');
+    const deadTicket = req.approval!;
+    storeDead1.resolveOperationApproval(deadTicket.id, true, 'human:test');
+    // Claim with a non-existent OS PID (guaranteed ESRCH) to simulate a crashed child daemon process
+    storeDead1.consumeOperationApproval(deadTicket.id, { pid: 999_999_999, instanceId: 'crashed-inst' });
+    assert.equal(storeDead1.getOperationApproval(deadTicket.id)?.status, 'executing');
+    engineDead1.dispose();
 
     // Also create a legacy executing row with NULL executor_pid/instance_id for historical compatibility
     const legacyTicket = storeDead1.createOperationApproval({
@@ -1526,15 +1510,12 @@ test('M1: concurrent daemon on same SQLite preserves live executing ticket throu
     storeDead1.resolveOperationApproval(legacyTicket.id, true, 'human:test');
     storeDead1.consumeOperationApproval(legacyTicket.id); // NULL pid/instanceId
 
-    // Dispose engineDead1 (simulating daemon1 exit/shutdown) -> engineDead2 MUST recover both to 'interrupted'
-    engineDead1.dispose();
-
     const storeDead2 = new QuestStore({ dbPath, seedDemo: false });
     const engineDead2 = new QuestOperationEngine(storeDead2);
     try {
-      assert.equal(storeDead2.getOperationApproval(deadApprovalId)?.status, 'interrupted');
+      assert.equal(storeDead2.getOperationApproval(deadTicket.id)?.status, 'interrupted');
       assert.equal(
-        storeDead2.getOperationApproval(deadApprovalId)?.note,
+        storeDead2.getOperationApproval(deadTicket.id)?.note,
         'daemon_restarted_during_execution',
       );
       assert.equal(storeDead2.getOperationApproval(legacyTicket.id)?.status, 'interrupted');
@@ -1546,7 +1527,7 @@ test('M1: concurrent daemon on same SQLite preserves live executing ticket throu
             operationId: 'project.clone',
             params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1-dead', name: 'M1 Dead' },
             idempotencyKey: 'm1-dead-1',
-            approvalId: deadApprovalId,
+            approvalId: deadTicket.id,
           }),
         (err: unknown) =>
           typeof err === 'object' &&
@@ -1558,9 +1539,6 @@ test('M1: concurrent daemon on same SQLite preserves live executing ticket throu
       engineDead2.dispose();
       storeDead2.close();
     }
-
-    releaseOrphan();
-    await orphanPromise.catch(() => {});
   } finally {
     storeDead1.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

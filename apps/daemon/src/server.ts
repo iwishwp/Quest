@@ -5002,7 +5002,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     revokeAgentToolToken,
     async close() {
       serverClosed = true;
-      operationEngine.dispose();
       clearInterval(heartbeatTimer);
       toolTokens.clear();
       sessionToolTokenByKey.clear();
@@ -5013,6 +5012,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       for (const ws of sockets) ws.close();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      operationEngine.dispose();
     },
   };
 }

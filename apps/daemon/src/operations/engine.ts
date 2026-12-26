@@ -52,8 +52,8 @@ function isOsProcessAlive(pid: number): boolean {
     return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    // EPERM means the OS process exists but cannot be signaled; ESRCH means provably dead.
-    return code === 'EPERM';
+    // Only ESRCH proves the process is gone; treat EPERM and any unknown error conservatively as alive.
+    return code !== 'ESRCH';
   }
 }
 
@@ -61,6 +61,8 @@ export class QuestOperationEngine {
   private readonly instanceId = randomUUID();
   private readonly handlers = new Map<OperationId, OperationHandler>();
   private readonly inFlight = new Map<string, { fingerprint: string; promise: Promise<unknown> }>();
+  private activeExecutions = 0;
+  private disposed = false;
 
   constructor(
     private readonly store: QuestStore,
@@ -73,7 +75,10 @@ export class QuestOperationEngine {
   }
 
   dispose(): void {
-    ACTIVE_ENGINE_INSTANCES.delete(this.instanceId);
+    this.disposed = true;
+    if (this.activeExecutions === 0) {
+      ACTIVE_ENGINE_INSTANCES.delete(this.instanceId);
+    }
   }
 
   recoverInterruptedApprovals(): number {
@@ -679,6 +684,7 @@ export class QuestOperationEngine {
       this.inFlight.set(scopedIdemKey, { fingerprint, promise: execPromise });
     }
 
+    this.activeExecutions += 1;
     try {
       const result = (await execPromise) as T;
       if (approvedTicket) {
@@ -734,6 +740,10 @@ export class QuestOperationEngine {
       }
       throw err;
     } finally {
+      this.activeExecutions = Math.max(0, this.activeExecutions - 1);
+      if (this.disposed && this.activeExecutions === 0) {
+        ACTIVE_ENGINE_INSTANCES.delete(this.instanceId);
+      }
       if (scopedIdemKey) {
         this.inFlight.delete(scopedIdemKey);
       }

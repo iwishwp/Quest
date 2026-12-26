@@ -58,6 +58,7 @@ import {
   createApprovalSyncBus,
   isAlreadyResolvedApprovalError,
   redactSensitiveText,
+  upsertOperationApproval,
 } from './utils/operationApprovals';
 
 const ACTIVE_TASK_STORAGE_KEY = 'quest.activeTaskId';
@@ -309,14 +310,7 @@ export function App() {
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
 
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void refreshOperationApprovals({ silent: true });
-      }
-    }, 4000);
-
     return () => {
-      window.clearInterval(timer);
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       bus.close();
@@ -345,24 +339,17 @@ export function App() {
           approved,
           ...(note ? { note } : {}),
         });
-        setOperationApprovals((prev) => {
-          const idx = prev.findIndex((t) => t.id === updated.id);
-          if (idx === -1) return [updated, ...prev];
-          const next = [...prev];
-          next[idx] = updated;
-          return next;
-        });
+        setOperationApprovals((prev) => upsertOperationApproval(prev, updated));
         setApprovalFeedbackById((prev) => ({
           ...prev,
           [approvalId]: {
             kind: 'info',
             message: approved
-              ? '已批准该申请，等待申请方携带此审批票据发起执行。'
+              ? '已批准该申请，等待申请方携带此审批票据发起执行（24 小时内有效，执行前可撤销）。'
               : '已拒绝该申请，操作不会执行。',
           },
         }));
         approvalSyncBusRef.current?.notifyChanged(approvalId);
-        void refreshOperationApprovals({ silent: true });
       } catch (err) {
         if (isAlreadyResolvedApprovalError(err)) {
           await refreshOperationApprovals({ silent: true });
@@ -375,6 +362,69 @@ export function App() {
             },
           }));
           setApprovalSyncNotice('检测到审批状态在其他窗口更新，已自动同步最新结果。');
+        } else {
+          setApprovalFeedbackById((prev) => ({
+            ...prev,
+            [approvalId]: {
+              kind: 'error',
+              message: redactSensitiveText(err instanceof Error ? err.message : String(err)),
+            },
+          }));
+        }
+      } finally {
+        setResolvingApprovalIds((prev) => {
+          if (!prev.has(approvalId)) return prev;
+          const next = new Set(prev);
+          next.delete(approvalId);
+          return next;
+        });
+      }
+    },
+    [refreshOperationApprovals],
+  );
+
+  const handleRevokeOperationApproval = useCallback(
+    async (approvalId: string, note?: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      setResolvingApprovalIds((prev) => {
+        if (prev.has(approvalId)) return prev;
+        const next = new Set(prev);
+        next.add(approvalId);
+        return next;
+      });
+      setApprovalFeedbackById((prev) => {
+        if (!(approvalId in prev)) return prev;
+        const next = { ...prev };
+        delete next[approvalId];
+        return next;
+      });
+      try {
+        const updated = await client.revokeOperationApproval(
+          approvalId,
+          note ? { note } : {},
+        );
+        setOperationApprovals((prev) => upsertOperationApproval(prev, updated));
+        setApprovalFeedbackById((prev) => ({
+          ...prev,
+          [approvalId]: {
+            kind: 'info',
+            message: '已撤销该批准，原票据已失效；如需继续须发起新请求重新申请。',
+          },
+        }));
+        approvalSyncBusRef.current?.notifyChanged(approvalId);
+      } catch (err) {
+        if (isAlreadyResolvedApprovalError(err)) {
+          await refreshOperationApprovals({ silent: true });
+          approvalSyncBusRef.current?.notifyChanged(approvalId);
+          setApprovalFeedbackById((prev) => ({
+            ...prev,
+            [approvalId]: {
+              kind: 'info',
+              message: '该审批已开始执行、已撤销或已过期，已同步服务端最新状态。',
+            },
+          }));
+          setApprovalSyncNotice('检测到审批状态已变化，已自动同步服务端最新状态。');
         } else {
           setApprovalFeedbackById((prev) => ({
             ...prev,
@@ -410,7 +460,24 @@ export function App() {
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
-      void refreshOperationApprovals({ silent: true });
+      if (ev.snapshot.operationApprovals) {
+        setOperationApprovals(ev.snapshot.operationApprovals);
+        setApprovalSyncNotice(null);
+        if (
+          ev.snapshot.operationApprovals.some((t) => t.status === 'pending') &&
+          !approvalPanelDismissedRef.current
+        ) {
+          setShowApprovalPanel(true);
+        }
+      }
+      return;
+    }
+    if (ev.type === 'operation_approval.updated') {
+      setOperationApprovals((prev) => upsertOperationApproval(prev, ev.approval));
+      setApprovalSyncNotice(null);
+      if (ev.approval.status === 'pending' && !approvalPanelDismissedRef.current) {
+        setShowApprovalPanel(true);
+      }
       return;
     }
     if (ev.type === 'project.upserted') {
@@ -421,13 +488,11 @@ export function App() {
         next[idx] = ev.project;
         return next;
       });
-      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'project.deleted') {
       setProjects((prev) => prev.filter((p) => p.id !== ev.projectId));
       setActiveProjectFilter((prev) => (prev === ev.projectId ? 'all' : prev));
-      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'agent_availability.updated') {
@@ -459,7 +524,6 @@ export function App() {
         next[idx] = ev.task;
         return next;
       });
-      void refreshOperationApprovals({ silent: true });
       return;
     }
     if (ev.type === 'link.created') {
@@ -632,6 +696,11 @@ export function App() {
       setBridges(snap.bridges);
       setGitlabConfig(snap.gitlabConfig);
       setMessagesByTask(snap.messagesByTask);
+      const initialApprovals = snap.operationApprovals ?? [];
+      setOperationApprovals(initialApprovals);
+      if (initialApprovals.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
+        setShowApprovalPanel(true);
+      }
       const restoredTaskId = readStoredActiveTaskId();
       if (restoredTaskId && snap.tasks.some((t) => t.id === restoredTaskId)) {
         setActiveTaskId(restoredTaskId);
@@ -641,17 +710,13 @@ export function App() {
       setClientReady(true);
       setErrorBanner(null);
       client.connect();
-      void Promise.all([
-        client.listOperationApprovals().catch(() => [] as OperationApprovalTicket[]),
-        client.listOperations().catch(() => [] as OperationDefinition[]),
-      ]).then(([tickets, defs]) => {
-        if (isCancelled() || clientRef.current !== client) return;
-        setOperationApprovals(tickets);
-        setOperationDefinitions(defs);
-        if (tickets.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
-          setShowApprovalPanel(true);
-        }
-      });
+      void client
+        .listOperations()
+        .catch(() => [] as OperationDefinition[])
+        .then((defs) => {
+          if (isCancelled() || clientRef.current !== client) return;
+          setOperationDefinitions(defs);
+        });
     },
     [applyEvent, resetSessionAndShowPairing],
   );
@@ -1246,6 +1311,7 @@ export function App() {
               refreshing={refreshingApprovals}
               onRefresh={() => refreshOperationApprovals()}
               onResolve={handleResolveOperationApproval}
+              onRevoke={handleRevokeOperationApproval}
               onSelectTask={(id) => setActiveTaskId(id)}
               onClose={() => {
                 approvalPanelDismissedRef.current = true;
@@ -1374,6 +1440,7 @@ export function App() {
                 refreshingApprovals={refreshingApprovals}
                 onRefreshOperationApprovals={() => refreshOperationApprovals()}
                 onResolveOperationApproval={handleResolveOperationApproval}
+                onRevokeOperationApproval={handleRevokeOperationApproval}
               />
             </div>
           </div>

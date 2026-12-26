@@ -13,6 +13,7 @@ import {
   redactSensitiveText,
   resolveApprovalTargetSummary,
   sortOperationApprovals,
+  upsertOperationApproval,
 } from './operationApprovals';
 
 function makeTicket(overrides: Partial<OperationApprovalTicket> = {}): OperationApprovalTicket {
@@ -79,6 +80,8 @@ const sampleTasks: Task[] = [
 test('distinguishes approved, executing, interrupted, succeeded, legacy consumed (unknown), rejected, and failed', () => {
   const pending = getApprovalStatusMeta('pending');
   const approved = getApprovalStatusMeta('approved');
+  const revoked = getApprovalStatusMeta('revoked');
+  const expired = getApprovalStatusMeta('expired');
   const executing = getApprovalStatusMeta('executing');
   const interrupted = getApprovalStatusMeta('interrupted');
   const succeeded = getApprovalStatusMeta('succeeded');
@@ -88,10 +91,16 @@ test('distinguishes approved, executing, interrupted, succeeded, legacy consumed
 
   assert.equal(pending.isActionable, true);
   assert.equal(approved.isActionable, false);
+  assert.equal(revoked.isActionable, false);
+  assert.equal(expired.isActionable, false);
   assert.equal(executing.isActionable, false);
   assert.equal(interrupted.isActionable, false);
   assert.match(approved.label, /已批准/);
-  assert.match(approved.detail, /尚未执行/);
+  assert.match(approved.detail, /24 小时/);
+  assert.match(revoked.label, /已撤销/);
+  assert.match(revoked.detail, /新请求/);
+  assert.match(expired.label, /已过期/);
+  assert.match(expired.detail, /24 小时/);
   assert.match(executing.label, /执行中/);
   assert.match(executing.detail, /尚未确认/);
   assert.match(interrupted.label, /执行中断/);
@@ -294,7 +303,28 @@ test('detects already-resolved errors, credential failures, and platform credent
     ),
     true,
   );
+  assert.equal(
+    isAlreadyResolvedApprovalError(
+      new Error('Quest API POST /api/operation-approvals/apr_1/revoke failed (409): {"code":"approval_already_executing"}'),
+    ),
+    true,
+  );
+  assert.equal(
+    isAlreadyResolvedApprovalError(
+      new Error('Quest API POST /api/operation-approvals/apr_1/revoke failed (409): {"code":"approval_expired"}'),
+    ),
+    true,
+  );
   assert.equal(isAlreadyResolvedApprovalError(new Error('network timeout')), false);
+
+  // upsertOperationApproval inserts new tickets and replaces existing ones by id
+  const initial = [makeTicket({ id: 'apr_1', status: 'pending' })];
+  const updated = upsertOperationApproval(initial, makeTicket({ id: 'apr_1', status: 'revoked' }));
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].status, 'revoked');
+  const inserted = upsertOperationApproval(updated, makeTicket({ id: 'apr_2', status: 'expired' }));
+  assert.equal(inserted.length, 2);
+  assert.equal(inserted[0].id, 'apr_2');
 
   assert.equal(isCredentialRelatedFailure('fatal: could not read Username for https://github.com'), true);
   assert.equal(isCredentialRelatedFailure('Permission denied (publickey).'), true);

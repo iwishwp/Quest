@@ -128,6 +128,7 @@ interface TaskPanelProps {
   refreshingApprovals: boolean;
   onRefreshOperationApprovals: () => Promise<void>;
   onResolveOperationApproval: (approvalId: string, approved: boolean, note?: string) => Promise<void>;
+  onRevokeOperationApproval?: (approvalId: string, note?: string) => Promise<void>;
 }
 
 function formatControlError(error: unknown): string {
@@ -293,6 +294,7 @@ export function TaskPanel({
   refreshingApprovals,
   onRefreshOperationApprovals,
   onResolveOperationApproval,
+  onRevokeOperationApproval,
 }: TaskPanelProps) {
   const [worktreeError, setWorktreeError] = useState<string | null>(null);
   const [assigningProject, setAssigningProject] = useState(false);
@@ -1416,6 +1418,7 @@ export function TaskPanel({
                           resolving={resolvingApprovalIds.has(ticket.id)}
                           feedback={approvalFeedbackById[ticket.id] ?? null}
                           onResolve={onResolveOperationApproval}
+                          onRevoke={onRevokeOperationApproval}
                           onSelectTask={onSelectTask}
                         />
                       ))}
@@ -1835,6 +1838,7 @@ export function TaskPanel({
                   refreshing={refreshingApprovals}
                   onRefresh={onRefreshOperationApprovals}
                   onResolve={onResolveOperationApproval}
+                  onRevoke={onRevokeOperationApproval}
                   onSelectTask={onSelectTask}
                 />
               </div>

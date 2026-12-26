@@ -22,6 +22,7 @@ interface ApprovalSidePanelProps {
   refreshing: boolean;
   onRefresh: () => Promise<void>;
   onResolve: (approvalId: string, approved: boolean, note?: string) => Promise<void>;
+  onRevoke?: (approvalId: string, note?: string) => Promise<void>;
   onSelectTask?: (taskId: string) => void;
   onClose?: () => void;
   embedded?: boolean;
@@ -39,6 +40,7 @@ export function ApprovalSidePanel({
   refreshing,
   onRefresh,
   onResolve,
+  onRevoke,
   onSelectTask,
   onClose,
   embedded = false,
@@ -172,6 +174,7 @@ export function ApprovalSidePanel({
               feedback={feedbackById[ticket.id] ?? null}
               compact={embedded}
               onResolve={onResolve}
+              onRevoke={onRevoke}
               onSelectTask={onSelectTask}
             />
           ))

@@ -173,7 +173,7 @@ export function getApprovalStatusMeta(status: OperationApprovalStatus): Approval
       return {
         label: '待人工批准',
         shortLabel: '待批准',
-        detail: '等待有权的人明确点击批准或拒绝；在对话中回复“同意”不会放行。',
+        detail: '待审批一直保留，等待有权的人明确点击批准或拒绝；在对话中回复“同意”不会放行。',
         badgeClass: 'bg-brand-subtle text-accent border border-divider',
         dotClass: 'bg-accent',
         isActionable: true,
@@ -182,9 +182,27 @@ export function getApprovalStatusMeta(status: OperationApprovalStatus): Approval
       return {
         label: '已批准 · 待执行',
         shortLabel: '已批准',
-        detail: '人工已放行该票据，但操作尚未执行；等待申请方携带此审批票据调用执行。',
+        detail: '人工已放行该票据，自批准起 24 小时内未开始执行将自动过期；执行开始前可在卡片内撤销。',
         badgeClass: 'bg-surface-subtle text-info border border-divider',
         dotClass: 'bg-info',
+        isActionable: false,
+      };
+    case 'revoked':
+      return {
+        label: '已撤销',
+        shortLabel: '已撤销',
+        detail: '人类已在执行开始前显式撤销此批准；原票据已失效，可用新请求重新申请。',
+        badgeClass: 'bg-danger-light text-danger border border-divider',
+        dotClass: 'bg-danger',
+        isActionable: false,
+      };
+    case 'expired':
+      return {
+        label: '已过期',
+        shortLabel: '已过期',
+        detail: '自批准起已满 24 小时且尚未开始执行，原票据已自动失效；可用新请求重新申请。',
+        badgeClass: 'bg-surface-subtle text-content-tertiary border border-divider',
+        dotClass: 'bg-content-tertiary',
         isActionable: false,
       };
     case 'executing':
@@ -501,8 +519,10 @@ export function sortOperationApprovals(
     approved: 3,
     failed: 4,
     consumed: 5,
-    rejected: 6,
-    succeeded: 7,
+    expired: 6,
+    revoked: 7,
+    rejected: 8,
+    succeeded: 9,
   };
   return [...tickets].sort((a, b) => {
     const rDiff = rank[a.status] - rank[b.status];
@@ -511,11 +531,27 @@ export function sortOperationApprovals(
   });
 }
 
+export function upsertOperationApproval(
+  tickets: OperationApprovalTicket[],
+  ticket: OperationApprovalTicket,
+): OperationApprovalTicket[] {
+  const idx = tickets.findIndex((t) => t.id === ticket.id);
+  if (idx === -1) return [ticket, ...tickets];
+  const next = [...tickets];
+  next[idx] = ticket;
+  return next;
+}
+
 export function isAlreadyResolvedApprovalError(error: unknown): boolean {
   const raw = error instanceof Error ? error.message : String(error);
   return (
     raw.includes('approval_not_found_or_already_resolved') ||
+    raw.includes('approval_already_revoked') ||
+    raw.includes('approval_expired') ||
+    raw.includes('approval_already_executing') ||
+    raw.includes('approval_not_revocable') ||
     raw.includes('(404)') ||
+    raw.includes('(409)') ||
     raw.includes('already_resolved')
   );
 }

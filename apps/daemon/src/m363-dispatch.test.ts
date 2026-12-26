@@ -313,3 +313,20 @@ for (const mode of ['slow', 'slowFail'] as const) {
     assert.match(turns.at(-1)!.prompt, /queued two/);
   });
 }
+
+test('first dispatch prompt excludes startup edits and the next turn receives them', async t => {
+  const { client, store, input, conv, turns, releaseStart } = await fixture(t, 'slow');
+  const pending = await client.requestAssistantDispatch(conv, input);
+  await client.resolveOperationApproval(pending.approvalId, { approved: true });
+  const { taskId } = await client.resumeAssistantDispatch(pending.id);
+  assert.ok(taskId);
+  await client.updateTaskSteps(taskId, { steps: [{ title: 'NEW_UNAPPROVED_STEP' }] });
+  releaseStart();
+  await waitFor(() => store.getAssistantDispatch(pending.id)?.status === 'dispatched');
+  assert.match(turns[0].prompt, /edited work/);
+  assert.doesNotMatch(turns[0].prompt, /NEW_UNAPPROVED_STEP/);
+  assert.equal(store.getTask(taskId)?.steps[0].title, 'NEW_UNAPPROVED_STEP');
+  await client.sendMessage(taskId, { content: 'follow up', targetRoleId: input.targetRoleId });
+  await waitFor(() => turns.length === 2);
+  assert.match(turns[1].prompt, /NEW_UNAPPROVED_STEP/);
+});

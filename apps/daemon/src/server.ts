@@ -1600,13 +1600,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           const startupId = 'starting-' + randomUUID();
           const key = `${taskId}:${targetRole.id}`;
           const isCodex = targetRole.runtimeKind === 'codex';
+          // Dispatch creation drains synchronously. Pin the initial context before runtime
+          // startup yields, so edits during startup produce a delta on the next turn.
+          const dispatchContext = delivery.id.startsWith('delegate-')
+            ? { task, sessions: store.getTaskSessions(taskId), roles: getTaskMemberRoles(taskId) }
+            : undefined;
           activeTaskRun.set(taskId, {
             roleId: targetRole.id,
             roleName: targetRole.name,
             runtimeKind: targetRole.runtimeKind,
             startupId,
             directoryKey,
-            dispatchWaiters: delivery.id.startsWith('delegate-') ? new Set<string>() : undefined,
+            dispatchWaiters: dispatchContext ? new Set<string>() : undefined,
             deliveryId: delivery.id,
             cancelled: false,
           });
@@ -1652,26 +1657,27 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               continue;
             }
 
-            const currentTask = store.getTask(taskId) ?? task;
-            const currentSessions = store.getTaskSessions(taskId);
-            const latestSession = currentSessions.find((s) => s.roleId === session.roleId) ?? session;
-            const { prompt, contextHash } = buildDeliveryPrompt({
-              task: currentTask,
-              recipientRole: role,
-              session: latestSession,
-              sessions: currentSessions,
+            dispatchService.beforeTurn(delivery);
+            const context = dispatchContext ?? {
+              task: store.getTask(taskId) ?? task,
+              sessions: store.getTaskSessions(taskId),
               roles: getTaskMemberRoles(taskId),
+            };
+            const promptSession = context.sessions.find((s) => s.roleId === session.roleId) ?? session;
+            const { prompt, contextHash } = buildDeliveryPrompt({
+              ...context,
+              recipientRole: dispatchContext ? targetRole : role,
+              session: promptSession,
               messageContent: sourceMsg.content,
               quotes: sourceMsg.quotes,
               isSteer: false,
               channelToolsMode: handle.channelToolsMode ?? 'none',
             });
 
-            dispatchService.beforeTurn(delivery);
             turnAttempted = true;
             const replyText = await handle.sendTurn(prompt);
 
-            const afterSession = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? latestSession;
+            const afterSession = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? promptSession;
             afterSession.contextInitialized = true;
             afterSession.lastTaskContextHash = contextHash;
             broadcast(store.upsertSession(afterSession));

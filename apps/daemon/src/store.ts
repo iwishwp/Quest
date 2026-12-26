@@ -6,6 +6,8 @@ import type {
   AgentAvailability,
   AgentGroup,
   AgentOperationGrantView,
+  AgentProfile,
+  AgentProfileRuntimeKind,
   AgentRole,
   AgentSession,
   ApprovalRequest,
@@ -472,7 +474,56 @@ export interface StoredAgentGrant extends AgentOperationGrantView {
 
 const DAEMON_VERSION = '0.2.0';
 const MAX_RETAINED_EVENTS = 2000;
-const CURRENT_SCHEMA_VERSION = 1;
+const CURRENT_SCHEMA_VERSION = 2;
+
+export interface TrustedBaseAgentTemplate {
+  runtimeKind: AgentProfileRuntimeKind;
+  command: string;
+  args: string[];
+  modelVendor: string;
+}
+
+export const TRUSTED_BASE_AGENT_TEMPLATES: Record<AgentProfileRuntimeKind, TrustedBaseAgentTemplate> = {
+  codex: {
+    runtimeKind: 'codex',
+    command: 'codex',
+    args: ['app-server'],
+    modelVendor: 'OpenAI',
+  },
+  acp: {
+    runtimeKind: 'acp',
+    command: 'agy',
+    args: ['acp', '--stdio'],
+    modelVendor: 'Google',
+  },
+  'pi-rpc': {
+    runtimeKind: 'pi-rpc',
+    command: 'pi',
+    args: ['--mode', 'rpc'],
+    modelVendor: 'Pi',
+  },
+};
+
+export function isAgentProfileRuntimeKind(value: unknown): value is AgentProfileRuntimeKind {
+  return value === 'codex' || value === 'acp' || value === 'pi-rpc';
+}
+
+export function buildTrustedRoleFromProfile(
+  profile: AgentProfile,
+  existingRole?: AgentRole,
+): AgentRole {
+  const tpl = TRUSTED_BASE_AGENT_TEMPLATES[profile.runtimeKind];
+  return {
+    id: profile.id,
+    name: profile.name,
+    runtimeKind: profile.runtimeKind,
+    command: tpl.command,
+    args: [...tpl.args],
+    modelVendor: tpl.modelVendor,
+    ...(existingRole?.systemPrompt ? { systemPrompt: existingRole.systemPrompt } : {}),
+    ...(existingRole?.providerBot ? { providerBot: existingRole.providerBot } : {}),
+  };
+}
 
 export class QuestStore {
   private readonly db: DatabaseSync;
@@ -502,6 +553,14 @@ export class QuestStore {
       CREATE TABLE IF NOT EXISTS roles (
         id TEXT PRIMARY KEY,
         json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        runtime_kind TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS agent_groups (
         id TEXT PRIMARY KEY,
@@ -734,6 +793,25 @@ export class QuestStore {
     }
   }
 
+  private syncProfilesFromRoles(): void {
+    const rows = this.db.prepare('SELECT json FROM roles').all() as { json: string }[];
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO agent_profiles (id, name, runtime_kind, revision, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    );
+    const now = Date.now();
+    for (let i = 0; i < rows.length; i += 1) {
+      const role = JSON.parse(rows[i].json) as AgentRole;
+      if (!isAgentProfileRuntimeKind(role.runtimeKind)) continue;
+      const name = role.name?.trim() || role.id;
+      stmt.run(role.id, name, role.runtimeKind, now + i, now + i);
+    }
+  }
+
+  private migrateV1ToV2(): void {
+    this.syncProfilesFromRoles();
+  }
+
   private runMigrations(fromVersion: number): void {
     if (fromVersion >= CURRENT_SCHEMA_VERSION) return;
     this.db.exec('BEGIN IMMEDIATE;');
@@ -741,6 +819,10 @@ export class QuestStore {
       if (fromVersion < 1) {
         this.migrateV0ToV1();
         this.setSchemaVersion(1);
+      }
+      if (fromVersion < 2) {
+        this.migrateV1ToV2();
+        this.setSchemaVersion(2);
       }
       this.db.exec('COMMIT;');
     } catch (err) {
@@ -850,11 +932,14 @@ export class QuestStore {
 
     const schemaVersion = this.getSchemaVersion();
     if (roleCount === 0) {
+      this.syncProfilesFromRoles();
       if (schemaVersion < CURRENT_SCHEMA_VERSION) {
         this.setSchemaVersion(CURRENT_SCHEMA_VERSION);
       }
     } else if (schemaVersion < CURRENT_SCHEMA_VERSION) {
       this.runMigrations(schemaVersion);
+    } else {
+      this.syncProfilesFromRoles();
     }
 
     const taskCount = (this.db.prepare('SELECT COUNT(*) as c FROM tasks').get() as { c: number }).c;
@@ -1430,6 +1515,150 @@ export class QuestStore {
     this.db
       .prepare('INSERT OR REPLACE INTO roles (id, json) VALUES (?, ?)')
       .run(role.id, JSON.stringify(role));
+    if (isAgentProfileRuntimeKind(role.runtimeKind)) {
+      const now = Date.now();
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO agent_profiles (id, name, runtime_kind, revision, created_at, updated_at)
+           VALUES (?, ?, ?, 1, ?, ?)`,
+        )
+        .run(role.id, role.name?.trim() || role.id, role.runtimeKind, now, now);
+    }
+  }
+
+  getProfiles(): AgentProfile[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, runtime_kind, revision
+         FROM agent_profiles
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      name: string;
+      runtime_kind: AgentProfileRuntimeKind;
+      revision: number;
+    }>;
+    return rows
+      .filter((r) => isAgentProfileRuntimeKind(r.runtime_kind))
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        runtimeKind: r.runtime_kind,
+        revision: Number(r.revision),
+      }));
+  }
+
+  getProfile(profileId: string): AgentProfile | undefined {
+    const row = this.db
+      .prepare('SELECT id, name, runtime_kind, revision FROM agent_profiles WHERE id = ?')
+      .get(profileId) as
+      | {
+          id: string;
+          name: string;
+          runtime_kind: AgentProfileRuntimeKind;
+          revision: number;
+        }
+      | undefined;
+    if (!row || !isAgentProfileRuntimeKind(row.runtime_kind)) return undefined;
+    return {
+      id: row.id,
+      name: row.name,
+      runtimeKind: row.runtime_kind,
+      revision: Number(row.revision),
+    };
+  }
+
+  createProfile(input: {
+    name: string;
+    runtimeKind: AgentProfileRuntimeKind;
+  }): { profile: AgentProfile; role: AgentRole; event: QuestEvent } {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const now = Date.now();
+      const profile: AgentProfile = {
+        id: `prof-${randomUUID().slice(0, 8)}`,
+        name: input.name,
+        runtimeKind: input.runtimeKind,
+        revision: 1,
+      };
+      const role = buildTrustedRoleFromProfile(profile);
+      this.db
+        .prepare(
+          `INSERT INTO agent_profiles (id, name, runtime_kind, revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(profile.id, profile.name, profile.runtimeKind, profile.revision, now, now);
+      this.db
+        .prepare('INSERT INTO roles (id, json) VALUES (?, ?)')
+        .run(role.id, JSON.stringify(role));
+      const event = this.recordEvent({ type: 'profile.upserted', profile, role });
+      this.db.exec('COMMIT;');
+      return { profile, role, event };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  updateProfile(input: {
+    id: string;
+    name: string;
+    runtimeKind: AgentProfileRuntimeKind;
+    expectedRevision: number;
+  }):
+    | { status: 'updated'; profile: AgentProfile; role: AgentRole; previousRuntimeKind: AgentProfileRuntimeKind; event: QuestEvent }
+    | { status: 'not_found' }
+    | { status: 'conflict'; currentRevision: number } {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.getProfile(input.id);
+      if (!existing) {
+        this.db.exec('ROLLBACK;');
+        return { status: 'not_found' };
+      }
+      if (existing.revision !== input.expectedRevision) {
+        this.db.exec('ROLLBACK;');
+        return { status: 'conflict', currentRevision: existing.revision };
+      }
+      const now = Date.now();
+      const nextRevision = existing.revision + 1;
+      const res = this.db
+        .prepare(
+          `UPDATE agent_profiles
+           SET name = ?, runtime_kind = ?, revision = ?, updated_at = ?
+           WHERE id = ? AND revision = ?`,
+        )
+        .run(input.name, input.runtimeKind, nextRevision, now, input.id, input.expectedRevision);
+      if (Number(res.changes ?? 0) === 0) {
+        const latest = this.getProfile(input.id);
+        this.db.exec('ROLLBACK;');
+        return { status: 'conflict', currentRevision: latest?.revision ?? existing.revision };
+      }
+      const profile: AgentProfile = {
+        id: existing.id,
+        name: input.name,
+        runtimeKind: input.runtimeKind,
+        revision: nextRevision,
+      };
+      const existingRole = this.getRole(existing.id);
+      const role = buildTrustedRoleFromProfile(profile, existingRole);
+      this.db
+        .prepare('INSERT OR REPLACE INTO roles (id, json) VALUES (?, ?)')
+        .run(role.id, JSON.stringify(role));
+      const event = this.recordEvent({ type: 'profile.upserted', profile, role });
+      this.db.exec('COMMIT;');
+      return {
+        status: 'updated',
+        profile,
+        role,
+        previousRuntimeKind: existing.runtimeKind,
+        event,
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   getAgentGroups(): AgentGroup[] {
@@ -1797,6 +2026,7 @@ export class QuestStore {
 
   getSnapshot(extras?: {
     roles?: AgentRole[];
+    profiles?: AgentProfile[];
     agentAvailability?: AgentAvailability[];
     legacyDemoData?: LegacyDemoDataSummary;
     bridges?: ChannelBridgeInfo[];
@@ -1814,6 +2044,7 @@ export class QuestStore {
       tasks,
       links: this.getLinks(),
       roles: extras?.roles ?? this.getRoles(),
+      profiles: extras?.profiles ?? this.getProfiles(),
       agentAvailability: extras?.agentAvailability ?? [],
       ...(extras?.legacyDemoData ? { legacyDemoData: extras.legacyDemoData } : {}),
       agentGroups: this.getAgentGroups(),
@@ -1958,6 +2189,7 @@ export class QuestStore {
     cwd?: string;
     worktreeRequired?: boolean;
     participants?: TaskParticipant[];
+    memberProfiles?: AgentProfile[];
     inheritedArtifacts?: Task['artifacts'];
   }): { task: Task; event: QuestEvent } {
     const now = Date.now();
@@ -1974,6 +2206,9 @@ export class QuestStore {
       status: 'todo',
       cwd: input.cwd ?? process.cwd(),
       participants: input.participants ?? [{ type: 'human', id: 'human-a', name: '你' }],
+      ...(input.memberProfiles && input.memberProfiles.length > 0
+        ? { memberProfiles: input.memberProfiles.map((p) => ({ ...p })) }
+        : {}),
       steps: [
         { id: `step-${randomUUID().slice(0, 6)}`, title: '初始化任务上下文', status: 'done', updatedAt: now },
         { id: `step-${randomUUID().slice(0, 6)}`, title: '等待成员或 Bot 执行', status: 'pending', updatedAt: now },

@@ -588,6 +588,7 @@ export class QuestStore {
         target_id TEXT,
         params_fingerprint TEXT NOT NULL,
         params_summary_json TEXT,
+        binding_json TEXT,
         scoped_idempotency_key TEXT,
         executor_pid INTEGER,
         executor_instance_id TEXT,
@@ -644,6 +645,9 @@ export class QuestStore {
     }
     if (!aprCols.some((c) => c.name === 'executor_instance_id')) {
       this.db.exec('ALTER TABLE operation_approvals ADD COLUMN executor_instance_id TEXT;');
+    }
+    if (!aprCols.some((c) => c.name === 'binding_json')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN binding_json TEXT;');
     }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_operation_approvals_idem ON operation_approvals(scoped_idempotency_key);',
@@ -1073,6 +1077,7 @@ export class QuestStore {
     targetId?: string;
     paramsFingerprint: string;
     paramsSummary?: Record<string, unknown>;
+    binding?: Record<string, unknown>;
     scopedIdempotencyKey?: string;
   }): OperationApprovalTicket {
     const ticket: OperationApprovalTicket = {
@@ -1091,8 +1096,8 @@ export class QuestStore {
     this.db
       .prepare(
         `INSERT INTO operation_approvals
-         (id, operation_id, requester_kind, requester_id, requester_name, scope_kind, target_id, params_fingerprint, params_summary_json, scoped_idempotency_key, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, operation_id, requester_kind, requester_id, requester_name, scope_kind, target_id, params_fingerprint, params_summary_json, binding_json, scoped_idempotency_key, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         ticket.id,
@@ -1104,6 +1109,7 @@ export class QuestStore {
         ticket.targetId ?? null,
         ticket.paramsFingerprint,
         ticket.paramsSummary ? JSON.stringify(ticket.paramsSummary) : null,
+        input.binding ? JSON.stringify(input.binding) : null,
         input.scopedIdempotencyKey ?? null,
         ticket.status,
         ticket.createdAt,
@@ -1159,6 +1165,14 @@ export class QuestStore {
       .prepare('SELECT scoped_idempotency_key FROM operation_approvals WHERE id = ?')
       .get(approvalId) as { scoped_idempotency_key: string | null } | undefined;
     return row?.scoped_idempotency_key ?? null;
+  }
+
+  getOperationApprovalBinding(approvalId: string): Record<string, unknown> | undefined {
+    const row = this.db
+      .prepare('SELECT binding_json FROM operation_approvals WHERE id = ?')
+      .get(approvalId) as { binding_json: string | null } | undefined;
+    if (!row?.binding_json) return undefined;
+    return JSON.parse(row.binding_json) as Record<string, unknown>;
   }
 
   getOperationApprovalByIdempotencyKey(scopedIdempotencyKey: string): OperationApprovalTicket | undefined {

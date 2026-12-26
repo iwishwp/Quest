@@ -44,6 +44,8 @@ import type {
   StartConsensusInput,
   Task,
   TaskLink,
+  TaskListFilterInput,
+  TaskWorktreeInfo,
   UpdateAgentGroupInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
@@ -273,6 +275,16 @@ export class QuestClient {
     return this.request<Task>('PATCH', `/api/tasks/${encodeURIComponent(taskId)}/project`, input);
   }
 
+  async listTasks(filters?: TaskListFilterInput): Promise<Task[]> {
+    const params = new URLSearchParams();
+    if (filters?.projectId) params.set('projectId', filters.projectId);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.tag) params.set('tag', filters.tag);
+    if (filters?.query) params.set('query', filters.query);
+    const qs = params.toString();
+    return this.request<Task[]>('GET', `/api/tasks${qs ? `?${qs}` : ''}`);
+  }
+
   async createTask(input: Omit<CreateTaskInput, 'clientMsgId'> & { clientMsgId?: string }): Promise<Task> {
     const payload: CreateTaskInput = {
       ...input,
@@ -315,12 +327,20 @@ export class QuestClient {
     );
   }
 
+  async getWorktree(taskId: string): Promise<TaskWorktreeInfo> {
+    return this.request<TaskWorktreeInfo>(
+      'GET',
+      `/api/tasks/${encodeURIComponent(taskId)}/worktree`,
+    );
+  }
+
   async createWorktree(taskId: string, input: CreateWorktreeInput = {}): Promise<Task> {
     return this.request<Task>('POST', `/api/tasks/${encodeURIComponent(taskId)}/worktree`, input);
   }
 
-  async archiveWorktree(taskId: string): Promise<Task> {
-    return this.request<Task>('DELETE', `/api/tasks/${encodeURIComponent(taskId)}/worktree`);
+  async archiveWorktree(taskId: string, clientMsgId?: string): Promise<Task> {
+    const qs = clientMsgId ? `?clientMsgId=${encodeURIComponent(clientMsgId)}` : '';
+    return this.request<Task>('DELETE', `/api/tasks/${encodeURIComponent(taskId)}/worktree${qs}`);
   }
 
   async getFileTree(taskId: string): Promise<{ root: string; tree: FileTreeNode[] }> {

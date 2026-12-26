@@ -87,6 +87,18 @@ export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
       agent: 'POST /api/operations/execute (require_approval)',
     },
   },
+  'task.list': {
+    id: 'task.list',
+    description: '列出当前授权范围内的 Task（支持按项目、状态、标签与关键字筛选）',
+    scopeKind: 'quest',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/tasks | GET /api/snapshot | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
   'task.read_context': {
     id: 'task.read_context',
     description: '读取单个 Task 的目标、成员、步骤、协作状态与产物摘要',
@@ -193,6 +205,42 @@ export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
     agentPolicy: 'deny',
     entries: {
       human: 'POST /api/tasks/:taskId/approvals/:messageId',
+    },
+  },
+  'worktree.read': {
+    id: 'worktree.read',
+    description: '读取单个 Task 的 Worktree 状态、运行目录与未提交改动摘要',
+    scopeKind: 'task',
+    mutatesState: false,
+    requiresIdempotency: false,
+    agentPolicy: 'allow_if_granted',
+    entries: {
+      human: 'GET /api/tasks/:taskId/worktree | GET /api/snapshot | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute',
+    },
+  },
+  'worktree.create': {
+    id: 'worktree.create',
+    description: '为单个 Task 创建独立 Git Worktree（Agent 调用须经人类批准，且不覆盖源目录或执行未审批脚本）',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'require_approval',
+    entries: {
+      human: 'POST /api/tasks/:taskId/worktree | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute (require_approval)',
+    },
+  },
+  'worktree.archive': {
+    id: 'worktree.archive',
+    description: '归档并清理单个 Task 的 Git Worktree（Agent 调用须经人类批准，且拒绝删除未提交文件）',
+    scopeKind: 'task',
+    mutatesState: true,
+    requiresIdempotency: true,
+    agentPolicy: 'require_approval',
+    entries: {
+      human: 'DELETE /api/tasks/:taskId/worktree | POST /api/operations/execute',
+      agent: 'POST /api/operations/execute (require_approval)',
     },
   },
   'agent.list_availability': {
@@ -322,7 +370,7 @@ export function computeOperationFingerprint(input: {
 }
 
 const DEFAULT_SENSITIVE_KEY_PATTERN =
-  /(token|(?:^|[_-])pat$|personalpat|secret|password|passwd|authorization|apikey|api_key|credential|private[_-]?key|bootstrap[_-]?code|cookie|session[_-]?key)/i;
+  /(token|pat(?!h)|secret|password|passwd|authorization|apikey|api_key|credential|private[_-]?key|bootstrap[_-]?code|cookie|session[_-]?key)/i;
 
 function scrubSecretStrings(input: string, secrets: string[]): string {
   let out = input;
@@ -435,7 +483,22 @@ export function evaluateOperationPolicy(opts: {
   }
 
   // 2. Scope & target checks
-  if (definition.scopeKind === 'quest') {
+  if (definition.id === 'task.list') {
+    if (caller.kind !== 'human') {
+      if (caller.scope.kind === 'task') {
+        if (targetId && targetId !== caller.scope.taskId) {
+          return { decision: 'deny', reasonCode: 'cross_task_scope_denied' };
+        }
+        if (requestedProjectId && (!targetProjectId || caller.scope.taskId && requestedProjectId !== targetProjectId)) {
+          return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
+        }
+      } else if (caller.scope.kind === 'project') {
+        if (requestedProjectId && requestedProjectId !== caller.scope.projectId) {
+          return { decision: 'deny', reasonCode: 'cross_project_scope_denied' };
+        }
+      }
+    }
+  } else if (definition.scopeKind === 'quest') {
     if (caller.scope.kind !== 'quest') {
       return { decision: 'deny', reasonCode: 'scope_denied_quest_required' };
     }

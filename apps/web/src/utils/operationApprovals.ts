@@ -64,7 +64,7 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
 
 const URL_USERINFO_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
 
-const OPERATION_META: Partial<Record<OperationId, OperationDisplayMeta>> = {
+const OPERATION_META: Record<string, OperationDisplayMeta> = {
   'project.clone': {
     title: '克隆 Git 仓库并绑定项目',
     impact: '将向本地目标目录克隆外部仓库并注册为 Quest 项目；批准后仍需由申请方携带此票据执行。',
@@ -83,6 +83,16 @@ const OPERATION_META: Partial<Record<OperationId, OperationDisplayMeta>> = {
   'task.create': {
     title: '创建新任务',
     impact: '将在 Quest 中创建新的协作任务并初始化成员会话；批准后由申请方凭票据执行。',
+    mayRequireCredentials: false,
+  },
+  'worktree.create': {
+    title: '创建任务独立工作树（Worktree）',
+    impact: '将在本地仓库为目标任务新建独立 Git 分支与工作树目录，写入本地文件系统与 Git 元数据；批准后由申请方凭票据执行。',
+    mayRequireCredentials: false,
+  },
+  'worktree.archive': {
+    title: '归档并清理任务工作树（Worktree）',
+    impact: '将归档并移除目标任务对应的本地工作树目录；请确认未提交修改已妥善处理，批准后由申请方凭票据执行。',
     mayRequireCredentials: false,
   },
   'project.rename': {
@@ -111,6 +121,8 @@ const PARAM_LABELS: Record<string, string> = {
   remoteUrl: '仓库地址',
   targetPath: '目标目录',
   rootPath: '本地目录',
+  repoPath: '仓库目录',
+  baseRef: '基线引用',
   name: '名称',
   title: '标题',
   description: '描述',
@@ -139,7 +151,7 @@ export function getRequesterKindLabel(kind: CallerKind): string {
 }
 
 export function getOperationDisplayMeta(
-  operationId: OperationId,
+  operationId: OperationId | string,
   definitions?: OperationDefinition[],
 ): OperationDisplayMeta {
   const known = OPERATION_META[operationId];
@@ -169,18 +181,36 @@ export function getApprovalStatusMeta(status: OperationApprovalStatus): Approval
       return {
         label: '已批准 · 待执行',
         shortLabel: '已批准',
-        detail: '人工已放行该票据，但操作尚未执行完成；等待申请方携带此审批票据调用执行。',
+        detail: '人工已放行该票据，但操作尚未执行；等待申请方携带此审批票据调用执行。',
         badgeClass: 'bg-surface-subtle text-info border border-divider',
         dotClass: 'bg-info',
         isActionable: false,
       };
-    case 'consumed':
+    case 'executing':
       return {
-        label: '已执行完成',
-        shortLabel: '已执行',
-        detail: '申请方已使用此批准票据完成操作执行；同一票据不会重复执行。',
+        label: '执行中',
+        shortLabel: '执行中',
+        detail: '申请方已核销此票据，操作正在后台执行，尚未确认最终结果；若服务曾重启且长时间无变化，请核实目标状态。',
+        badgeClass: 'bg-surface-subtle text-info border border-divider',
+        dotClass: 'bg-info',
+        isActionable: false,
+      };
+    case 'succeeded':
+      return {
+        label: '执行成功',
+        shortLabel: '执行成功',
+        detail: '申请方已使用此批准票据完成操作执行并确认成功；同一票据不会重复执行。',
         badgeClass: 'bg-surface-subtle text-success border border-divider',
         dotClass: 'bg-success',
+        isActionable: false,
+      };
+    case 'consumed':
+      return {
+        label: '已核销 · 结果未知',
+        shortLabel: '结果未知',
+        detail: '该票据处于旧版已核销状态，缺少执行成功的最终证据；请先核实目标状态再决定是否重新申请。',
+        badgeClass: 'bg-surface-subtle text-accent border border-divider',
+        dotClass: 'bg-accent',
         isActionable: false,
       };
     case 'rejected':
@@ -202,6 +232,46 @@ export function getApprovalStatusMeta(status: OperationApprovalStatus): Approval
         isActionable: false,
       };
   }
+}
+
+function isOpaqueRedactedValue(raw: unknown): boolean {
+  if (typeof raw !== 'string') return true;
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  return trimmed === '[REDACTED]' || trimmed === '[已脱敏]' || trimmed === '[TRUNCATED]';
+}
+
+export function getApprovalBlockers(ticket: OperationApprovalTicket): string[] {
+  const opId = String(ticket.operationId);
+  const summary = ticket.paramsSummary ?? {};
+  const blockers: string[] = [];
+
+  if (opId === 'project.clone') {
+    if (isOpaqueRedactedValue(summary.remoteUrl)) {
+      blockers.push('仓库地址缺失或被完全脱敏');
+    }
+    if (isOpaqueRedactedValue(summary.targetPath)) {
+      blockers.push('目标目录缺失或被脱敏');
+    }
+  } else if (opId === 'project.bind') {
+    if (isOpaqueRedactedValue(summary.rootPath)) {
+      blockers.push('本地目录路径缺失或被脱敏');
+    }
+  } else if (opId === 'project.remove') {
+    if (isOpaqueRedactedValue(ticket.targetId) && isOpaqueRedactedValue(summary.projectId)) {
+      blockers.push('目标项目标识缺失');
+    }
+  } else if (opId === 'task.create') {
+    if (isOpaqueRedactedValue(summary.title)) {
+      blockers.push('任务标题缺失或被脱敏');
+    }
+  } else if (opId === 'worktree.create' || opId === 'worktree.archive') {
+    if (isOpaqueRedactedValue(ticket.targetId) && isOpaqueRedactedValue(summary.taskId)) {
+      blockers.push('目标任务标识缺失');
+    }
+  }
+
+  return blockers;
 }
 
 function formatParamValue(value: unknown): { text: string; redacted: boolean } {
@@ -265,7 +335,8 @@ export function resolveApprovalTargetSummary(
   const summaryTaskId = readSummaryString(ticket.paramsSummary, 'taskId');
   const summaryProjectId = readSummaryString(ticket.paramsSummary, 'projectId');
 
-  if (ticket.scopeKind === 'task') {
+  const opId = String(ticket.operationId);
+  if (ticket.scopeKind === 'task' || opId === 'worktree.create' || opId === 'worktree.archive') {
     const taskId = ticket.targetId ?? summaryTaskId;
     const task = taskId ? tasks.find((t) => t.id === taskId) : undefined;
     const project = task?.projectId ? projects.find((p) => p.id === task.projectId) : undefined;
@@ -275,7 +346,7 @@ export function resolveApprovalTargetSummary(
       targetSubLabel: project ? `项目：${project.name}` : taskId && !task ? '任务未找到或已移除' : undefined,
       linkedTaskId: task?.id ?? taskId,
       linkedProjectId: task?.projectId,
-      isTaskless: false,
+      isTaskless: !task && !taskId,
     };
   }
 
@@ -320,7 +391,10 @@ export function resolveApprovalTargetSummary(
 }
 
 export function doesApprovalMatchTask(ticket: OperationApprovalTicket, task: Task): boolean {
-  if (ticket.scopeKind === 'task' && ticket.targetId === task.id) return true;
+  const opId = String(ticket.operationId);
+  if ((ticket.scopeKind === 'task' || opId === 'worktree.create' || opId === 'worktree.archive') && ticket.targetId === task.id) {
+    return true;
+  }
   const summaryTaskId = readSummaryString(ticket.paramsSummary, 'taskId');
   if (summaryTaskId && summaryTaskId === task.id) return true;
   if (task.projectId) {
@@ -343,10 +417,12 @@ export function sortOperationApprovals(
 ): OperationApprovalTicket[] {
   const rank: Record<OperationApprovalStatus, number> = {
     pending: 0,
-    approved: 1,
-    failed: 2,
-    rejected: 3,
+    executing: 1,
+    approved: 2,
+    failed: 3,
     consumed: 4,
+    rejected: 5,
+    succeeded: 6,
   };
   return [...tickets].sort((a, b) => {
     const rDiff = rank[a.status] - rank[b.status];
@@ -393,10 +469,10 @@ export function getCredentialGuidance(
     return {
       platformLabel: 'macOS',
       available,
-      providerLabel: desktopAuth?.providerLabel || 'macOS 钥匙串（Keychain）与本机 Git 凭据助手',
+      providerLabel: desktopAuth?.providerLabel || 'macOS Keychain（系统安全存储）与本机 Git 凭据助手',
       summary: available
-        ? '当前桌面环境支持系统级凭据加密；私有仓库克隆将复用本机 Git 凭据助手或 SSH Agent，不在 Quest 中收集明文密码。'
-        : '当前浏览器会话无法直接调用受保护系统认证弹窗；请先在本机完成 Git 凭据配置，Quest 不会降级为明文密码框。',
+        ? '仅检测到桌面端系统安全存储（safeStorage）可用，不代表本机 Git 凭据或 SSH 密钥已配置；私有仓库克隆仍依赖本机 Git Credential Helper 或 SSH Agent，Quest 不收集明文密码。'
+        : '当前环境无法直接调用受保护系统认证窗口；请先在本机确认 Git 凭据助手或 SSH 密钥已配置，Quest 不会降级为明文密码框。',
       steps: [
         'HTTPS 仓库：在终端执行 git config --global credential.helper osxkeychain 并提前完成一次登录，或配置 SSH 密钥。',
         'SSH 仓库：确保 ssh-agent 已加载对应私钥（ssh-add --apple-use-keychain）。',
@@ -410,10 +486,10 @@ export function getCredentialGuidance(
     return {
       platformLabel: 'Windows',
       available,
-      providerLabel: desktopAuth?.providerLabel || 'Windows 凭据管理器 / Git Credential Manager',
+      providerLabel: desktopAuth?.providerLabel || 'Windows 凭据加密（DPAPI）与 Git Credential Manager',
       summary: available
-        ? '当前桌面环境支持 Windows 系统凭据加密；私有仓库克隆将复用 Git Credential Manager 或 SSH Agent，不在 Quest 中收集明文密码。'
-        : '当前浏览器会话无法直接调用受保护系统认证窗口；请先配置 Git Credential Manager 或 SSH 密钥，Quest 不会收集明文密码。',
+        ? '仅检测到 Windows 系统安全存储（safeStorage）可用，不代表本机 Git Credential Manager 或 SSH 密钥已配置；私有仓库克隆前请先确认本机 Git 凭据已就绪，Quest 不收集明文密码。'
+        : '当前环境无法直接调用受保护系统认证窗口；请先配置 Git Credential Manager 或 SSH 密钥，Quest 不会收集明文密码。',
       steps: [
         'HTTPS 仓库：确认已安装并启用 Git Credential Manager（git config --global credential.helper manager）。',
         'SSH 仓库：在 OpenSSH Authentication Agent 中加载密钥后重试。',
@@ -428,8 +504,8 @@ export function getCredentialGuidance(
     available,
     providerLabel: desktopAuth?.providerLabel || '系统 Secret Service（libsecret / KWallet）与本机 Git 凭据助手',
     summary: available
-      ? '当前桌面环境支持系统凭据服务；私有仓库克隆将复用本机 Git 凭据助手或 SSH Agent，不在 Quest 中收集明文密码。'
-      : '当前环境未检测到可用的受保护系统凭据服务（常见于浏览器或无 Secret Service 的 Linux 会话）；请先配置本机 Git 凭据助手或 SSH Agent，Quest 不提供明文密码输入。',
+      ? '仅检测到 Linux 系统安全存储（safeStorage）可用，不代表本机 Git 凭据助手或 SSH 密钥已配置；私有仓库克隆前请先确认 git-credential-libsecret 或 SSH Agent 已就绪，Quest 不收集明文密码。'
+      : '当前环境未检测到可用的受保护系统安全存储（常见于浏览器或无 Secret Service 的 Linux 会话）；请先配置本机 Git 凭据助手或 SSH Agent，Quest 不提供明文密码输入。',
     steps: [
       'HTTPS 仓库：配置 git-credential-libsecret 或 Git Credential Manager，并在系统钥匙串解锁后完成一次认证。',
       'SSH 仓库：使用 SSH 地址并在 ssh-agent 中加载密钥（ssh-add）。',

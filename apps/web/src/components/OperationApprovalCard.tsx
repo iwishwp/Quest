@@ -18,6 +18,7 @@ import { useState } from 'react';
 import type { DesktopSystemAuthStatus } from '../utils/desktopBridge';
 import {
   formatApprovalParamsSummary,
+  getApprovalBlockers,
   getApprovalStatusMeta,
   getCredentialGuidance,
   getOperationDisplayMeta,
@@ -69,6 +70,8 @@ export function OperationApprovalCard({
   const statusMeta = getApprovalStatusMeta(ticket.status);
   const target = resolveApprovalTargetSummary(ticket, tasks, projects);
   const params = formatApprovalParamsSummary(ticket.paramsSummary);
+  const approvalBlockers = statusMeta.isActionable ? getApprovalBlockers(ticket) : [];
+  const approveBlocked = approvalBlockers.length > 0;
   const credentialFailure = ticket.status === 'failed' && isCredentialRelatedFailure(ticket.note);
   const needsCredentialNotice = opMeta.mayRequireCredentials || credentialFailure;
   const credentialGuidance = needsCredentialNotice ? getCredentialGuidance(desktopAuthStatus) : null;
@@ -77,6 +80,7 @@ export function OperationApprovalCard({
 
   const handleAction = async (approved: boolean) => {
     if (resolving || !statusMeta.isActionable) return;
+    if (approved && approveBlocked) return;
     const trimmed = note.trim();
     await onResolve(ticket.id, approved, trimmed || undefined);
     setNote('');
@@ -306,10 +310,23 @@ export function OperationApprovalCard({
             />
           ) : null}
 
+          {approveBlocked ? (
+            <div
+              role="alert"
+              data-approval-blind-blocked="true"
+              className="rounded-md border border-divider bg-danger-light text-danger px-2.5 py-1.5 text-xs flex items-start gap-1.5"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span className="break-words">
+                关键目标信息不足（{approvalBlockers.join('、')}），禁止盲批；请拒绝并核实参数后重新申请。
+              </span>
+            </div>
+          ) : null}
+
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
-              disabled={resolving}
+              disabled={resolving || approveBlocked}
               onClick={() => void handleAction(true)}
               className="inline-flex items-center gap-1.5 bg-content-primary text-surface-bg rounded-btn px-3 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-40"
             >
@@ -334,11 +351,15 @@ export function OperationApprovalCard({
             <span>
               {ticket.status === 'approved'
                 ? '已放行，等待申请方执行'
-                : ticket.status === 'consumed'
-                  ? '已执行完成'
-                  : ticket.status === 'rejected'
-                    ? '已拒绝'
-                    : '执行失败'}
+                : ticket.status === 'executing'
+                  ? '操作执行中，尚未确认结果'
+                  : ticket.status === 'succeeded'
+                    ? '执行成功'
+                    : ticket.status === 'consumed'
+                      ? '已核销，结果未知（请核实）'
+                      : ticket.status === 'rejected'
+                        ? '已拒绝'
+                        : '批准后执行失败'}
             </span>
           </span>
           {ticket.createdAt ? <span className="font-mono">{formatShortTime(ticket.createdAt)}</span> : null}

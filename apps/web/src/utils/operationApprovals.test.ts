@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { OperationApprovalTicket, Project, Task } from '@quest/protocol';
 import {
   formatApprovalParamsSummary,
+  getApprovalBlockers,
   getApprovalStatusMeta,
   getApprovalsForTask,
   getCredentialGuidance,
@@ -75,18 +76,25 @@ const sampleTasks: Task[] = [
   },
 ];
 
-test('distinguishes approved (awaiting execution) from consumed (executed) and failed', () => {
+test('distinguishes approved, executing, succeeded, legacy consumed (unknown), rejected, and failed', () => {
   const pending = getApprovalStatusMeta('pending');
   const approved = getApprovalStatusMeta('approved');
+  const executing = getApprovalStatusMeta('executing');
+  const succeeded = getApprovalStatusMeta('succeeded');
   const consumed = getApprovalStatusMeta('consumed');
   const rejected = getApprovalStatusMeta('rejected');
   const failed = getApprovalStatusMeta('failed');
 
   assert.equal(pending.isActionable, true);
   assert.equal(approved.isActionable, false);
+  assert.equal(executing.isActionable, false);
   assert.match(approved.label, /已批准/);
   assert.match(approved.detail, /尚未执行/);
-  assert.match(consumed.label, /已执行/);
+  assert.match(executing.label, /执行中/);
+  assert.match(executing.detail, /尚未确认/);
+  assert.match(succeeded.label, /执行成功/);
+  assert.match(consumed.label, /结果未知/);
+  assert.ok(!consumed.label.includes('执行完成') && !consumed.label.includes('成功'));
   assert.match(rejected.label, /已拒绝/);
   assert.match(failed.label, /执行失败/);
 });
@@ -161,11 +169,13 @@ test('matches approvals to the right task without leaking across tasks and flags
   assert.equal(cloneSummary.targetLabel, '/tmp/a');
 });
 
-test('sorts pending approvals first, then approved, failed, rejected, consumed', () => {
+test('sorts pending approvals first, then executing, approved, failed, consumed, rejected, succeeded', () => {
   const tickets = [
+    makeTicket({ id: 's', status: 'succeeded', createdAt: 700 }),
     makeTicket({ id: 'c', status: 'consumed', createdAt: 500 }),
     makeTicket({ id: 'p1', status: 'pending', createdAt: 100 }),
     makeTicket({ id: 'a', status: 'approved', createdAt: 400 }),
+    makeTicket({ id: 'e', status: 'executing', createdAt: 150 }),
     makeTicket({ id: 'p2', status: 'pending', createdAt: 300 }),
     makeTicket({ id: 'r', status: 'rejected', createdAt: 600 }),
     makeTicket({ id: 'f', status: 'failed', createdAt: 200 }),
@@ -173,8 +183,54 @@ test('sorts pending approvals first, then approved, failed, rejected, consumed',
 
   assert.deepEqual(
     sortOperationApprovals(tickets).map((t) => t.id),
-    ['p2', 'p1', 'a', 'f', 'r', 'c'],
+    ['p2', 'p1', 'e', 'a', 'f', 'c', 'r', 's'],
   );
+});
+
+test('blocks blind approval when critical target or params are missing or redacted', () => {
+  const redactedClone = makeTicket({
+    operationId: 'project.clone',
+    paramsSummary: { remoteUrl: 'https://[REDACTED]@example.com/repo.git', targetPath: '[REDACTED]' },
+  });
+  const cloneBlockers = getApprovalBlockers(redactedClone);
+  assert.ok(cloneBlockers.length > 0);
+  assert.match(cloneBlockers.join(' '), /目标目录/);
+
+  const visibleClone = makeTicket({
+    operationId: 'project.clone',
+    paramsSummary: { remoteUrl: 'https://[REDACTED]@example.com/repo.git', targetPath: '/tmp/ok-dir' },
+  });
+  assert.deepEqual(getApprovalBlockers(visibleClone), []);
+
+  const redactedBind = makeTicket({
+    operationId: 'project.bind',
+    paramsSummary: { rootPath: '[REDACTED]' },
+  });
+  assert.ok(getApprovalBlockers(redactedBind).length > 0);
+});
+
+test('supports worktree.create and worktree.archive Chinese risk labels and task matching', () => {
+  const createMeta = getOperationDisplayMeta('worktree.create');
+  const archiveMeta = getOperationDisplayMeta('worktree.archive');
+  assert.match(createMeta.title, /工作树|Worktree/);
+  assert.match(createMeta.impact, /分支|工作树/);
+  assert.match(archiveMeta.title, /归档|工作树/);
+  assert.match(archiveMeta.impact, /未提交/);
+
+  const wtTicket = makeTicket({
+    id: 'apr_wt',
+    operationId: 'worktree.create' as OperationApprovalTicket['operationId'],
+    scopeKind: 'task',
+    targetId: 'task_1',
+    paramsSummary: { branch: 'feat/wt' },
+  });
+  assert.deepEqual(
+    getApprovalsForTask([wtTicket], sampleTasks[0]).map((t) => t.id),
+    ['apr_wt'],
+  );
+  const summary = resolveApprovalTargetSummary(wtTicket, sampleTasks, sampleProjects);
+  assert.equal(summary.isTaskless, false);
+  assert.equal(summary.targetLabel, 'Q-01 审批交互验证');
 });
 
 test('detects already-resolved errors, credential failures, and platform credential guidance', () => {
@@ -201,6 +257,7 @@ test('detects already-resolved errors, credential failures, and platform credent
   });
   assert.equal(winGuidance.platformLabel, 'Windows');
   assert.equal(winGuidance.available, true);
+  assert.match(winGuidance.summary, /不代表本机 Git/);
 
   const linuxFallback = getCredentialGuidance({
     platform: 'linux',

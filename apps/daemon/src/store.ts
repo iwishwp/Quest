@@ -1720,7 +1720,14 @@ export class QuestStore {
     runtimeKind: AgentProfileRuntimeKind;
     expectedRevision: number;
   }):
-    | { status: 'updated'; profile: AgentProfile; role: AgentRole; previousRuntimeKind: AgentProfileRuntimeKind; event: QuestEvent }
+    | {
+        status: 'updated';
+        profile: AgentProfile;
+        role: AgentRole;
+        previousRuntimeKind: AgentProfileRuntimeKind;
+        event: QuestEvent;
+        groupEvents: QuestEvent[];
+      }
     | { status: 'not_found' }
     | { status: 'conflict'; currentRevision: number } {
     this.db.exec('BEGIN IMMEDIATE;');
@@ -1762,6 +1769,43 @@ export class QuestStore {
         .prepare('INSERT OR REPLACE INTO roles (id, json) VALUES (?, ?)')
         .run(role.id, JSON.stringify(role));
       const event = this.recordEvent({ type: 'profile.upserted', profile, role });
+
+      // When switching BaseAgent (runtimeKind changed), clear stale model/reasoningEffort from
+      // AgentGroup presets referencing this profile while preserving roleId, responsibility,
+      // other members (including potentially conflicting members), and pure-rename presets.
+      const groupEvents: QuestEvent[] = [];
+      if (existing.runtimeKind !== input.runtimeKind) {
+        const groups = this.getAgentGroups();
+        const updateGroupStmt = this.db.prepare(
+          'UPDATE agent_groups SET json = ?, updated_at = ? WHERE id = ?',
+        );
+        for (const group of groups) {
+          let changed = false;
+          const nextMembers = group.members.map((m) => {
+            if (
+              m.roleId === existing.id &&
+              (m.model !== undefined || m.reasoningEffort !== undefined)
+            ) {
+              changed = true;
+              return {
+                roleId: m.roleId,
+                ...(m.responsibility ? { responsibility: m.responsibility } : {}),
+              };
+            }
+            return m;
+          });
+          if (changed) {
+            const updatedGroup: AgentGroup = {
+              ...group,
+              members: nextMembers,
+              updatedAt: now,
+            };
+            updateGroupStmt.run(JSON.stringify(updatedGroup), now, updatedGroup.id);
+            groupEvents.push(this.recordEvent({ type: 'agent_group.upserted', group: updatedGroup }));
+          }
+        }
+      }
+
       this.db.exec('COMMIT;');
       return {
         status: 'updated',
@@ -1769,6 +1813,7 @@ export class QuestStore {
         role,
         previousRuntimeKind: existing.runtimeKind,
         event,
+        groupEvents,
       };
     } catch (err) {
       this.db.exec('ROLLBACK;');

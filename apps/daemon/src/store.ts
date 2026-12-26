@@ -808,8 +808,121 @@ export class QuestStore {
     }
   }
 
+  private pinLegacyTaskMemberProfiles(): void {
+    const taskRows = this.db.prepare('SELECT id, json FROM tasks').all() as Array<{
+      id: string;
+      json: string;
+    }>;
+    const roleMap = new Map(this.getRoles().map((r) => [r.id, r]));
+    const updateTaskStmt = this.db.prepare('UPDATE tasks SET json = ? WHERE id = ?');
+
+    for (const row of taskRows) {
+      const task = JSON.parse(row.json) as Task;
+      if (Array.isArray(task.memberProfiles) && task.memberProfiles.length > 0) {
+        continue;
+      }
+
+      const sessions = this.getTaskSessions(task.id);
+      const participantById = new Map(
+        (task.participants ?? [])
+          .filter((p) => p.type === 'agent_role')
+          .map((p) => [p.id, p]),
+      );
+
+      const pinned: AgentProfile[] = [];
+      const seen = new Set<string>();
+
+      // 1. Pin from existing sessions first (most authoritative historical record)
+      for (const s of sessions) {
+        if (seen.has(s.roleId)) continue;
+        seen.add(s.roleId);
+        if (!isAgentProfileRuntimeKind(s.runtimeKind)) continue;
+        const participant = participantById.get(s.roleId);
+        const role = roleMap.get(s.roleId);
+        const name =
+          s.roleName?.trim() ||
+          participant?.name?.trim() ||
+          role?.name?.trim() ||
+          s.roleId;
+        pinned.push({
+          id: s.roleId,
+          name,
+          runtimeKind: s.runtimeKind,
+          revision: 1,
+        });
+      }
+
+      // 2. Pin from agent_role participants that have no session yet, only when a valid
+      //    real BaseAgent role exists at migration time (never guess orphaned/missing roles)
+      for (const p of task.participants ?? []) {
+        if (p.type !== 'agent_role' || seen.has(p.id)) continue;
+        seen.add(p.id);
+        const role = roleMap.get(p.id);
+        if (!role || !isAgentProfileRuntimeKind(role.runtimeKind)) continue;
+        const name = p.name?.trim() || role.name?.trim() || p.id;
+        pinned.push({
+          id: p.id,
+          name,
+          runtimeKind: role.runtimeKind,
+          revision: 1,
+        });
+      }
+
+      if (pinned.length > 0) {
+        task.memberProfiles = pinned;
+        updateTaskStmt.run(JSON.stringify(task), task.id);
+      }
+    }
+  }
+
+  private pinUnpinnedLegacyTasksForProfileBeforeUpdate(existing: AgentProfile): void {
+    const taskRows = this.db.prepare('SELECT id, json FROM tasks').all() as Array<{
+      id: string;
+      json: string;
+    }>;
+    const updateTaskStmt = this.db.prepare('UPDATE tasks SET json = ? WHERE id = ?');
+
+    for (const row of taskRows) {
+      const task = JSON.parse(row.json) as Task;
+      const existingPinned = Array.isArray(task.memberProfiles) ? task.memberProfiles : [];
+      if (existingPinned.some((p) => p.id === existing.id)) {
+        continue;
+      }
+
+      const session = this.getTaskSessions(task.id).find((s) => s.roleId === existing.id);
+      const participant = (task.participants ?? []).find(
+        (p) => p.type === 'agent_role' && p.id === existing.id,
+      );
+
+      let snapshot: AgentProfile | undefined;
+      if (session && isAgentProfileRuntimeKind(session.runtimeKind)) {
+        snapshot = {
+          id: existing.id,
+          name: session.roleName?.trim() || participant?.name?.trim() || existing.name,
+          runtimeKind: session.runtimeKind,
+          revision: 1,
+        };
+      } else if (participant && existing.revision === 1) {
+        // Only pin participant-only tasks before the profile's first mutation (revision === 1),
+        // never fabricating a historical snapshot from a later mutated revision.
+        snapshot = {
+          id: existing.id,
+          name: participant.name?.trim() || existing.name,
+          runtimeKind: existing.runtimeKind,
+          revision: 1,
+        };
+      }
+
+      if (snapshot) {
+        task.memberProfiles = [...existingPinned, snapshot];
+        updateTaskStmt.run(JSON.stringify(task), task.id);
+      }
+    }
+  }
+
   private migrateV1ToV2(): void {
     this.syncProfilesFromRoles();
+    this.pinLegacyTaskMemberProfiles();
   }
 
   private runMigrations(fromVersion: number): void {
@@ -1621,6 +1734,8 @@ export class QuestStore {
         this.db.exec('ROLLBACK;');
         return { status: 'conflict', currentRevision: existing.revision };
       }
+      // Pin any still-unpinned legacy tasks referencing this profile before mutating global state
+      this.pinUnpinnedLegacyTasksForProfileBeforeUpdate(existing);
       const now = Date.now();
       const nextRevision = existing.revision + 1;
       const res = this.db

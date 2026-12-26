@@ -1093,9 +1093,30 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           id: role.id,
           name: role.name,
           runtimeKind: role.runtimeKind,
-          revision: current?.revision ?? 1,
+          revision: 1,
         });
       }
+    }
+    return out;
+  };
+
+  const snapshotPinnedExistingMembers = (task: Task, existingRoles: AgentRole[]): AgentProfile[] => {
+    const existingById = new Map((task.memberProfiles ?? []).map((p) => [p.id, { ...p }]));
+    const out: AgentProfile[] = [];
+    for (const role of existingRoles) {
+      const pinned = existingById.get(role.id);
+      if (pinned) {
+        out.push(pinned);
+        continue;
+      }
+      if (!isAgentProfileRuntimeKind(role.runtimeKind)) continue;
+      // Preserve historical pinned identity without overwriting name/revision from current global profile
+      out.push({
+        id: role.id,
+        name: role.name,
+        runtimeKind: role.runtimeKind,
+        revision: 1,
+      });
     }
     return out;
   };
@@ -4359,10 +4380,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const existingRoles = getTaskMemberRoles(taskId);
         const [{ role, member }] = validateMembers([body], existingRoles);
 
-        const nextMemberProfiles =
-          task.memberProfiles && task.memberProfiles.length > 0
-            ? [...task.memberProfiles]
-            : snapshotProfilesForRoles(existingRoles);
+        const nextMemberProfiles = snapshotPinnedExistingMembers(task, existingRoles);
         const [addedProfile] = snapshotProfilesForRoles([role]);
         if (addedProfile && !nextMemberProfiles.some((p) => p.id === addedProfile.id)) {
           nextMemberProfiles.push(addedProfile);

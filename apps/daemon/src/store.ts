@@ -11,6 +11,10 @@ import type {
   AgentRole,
   AgentSession,
   ApprovalRequest,
+  AssistantConfig,
+  AssistantConversation,
+  AssistantRuntimeCapability,
+  AssistantState,
   CallerKind,
   ChannelBridgeInfo,
   ChannelMessage,
@@ -42,6 +46,7 @@ import {
   sanitizeOperationApprovalTicket,
   verifySecretHash,
 } from './operations/registry.js';
+import { getAssistantRuntimeCapabilities } from './assistant/runtime-policy.js';
 
 export const DEFAULT_MAX_AUTO_HANDOFFS = 5;
 
@@ -561,6 +566,7 @@ export function buildTrustedRoleFromProfile(
 }
 
 export class QuestStore {
+  readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private explicitPairingTokenHash: string | null = null;
@@ -568,6 +574,7 @@ export class QuestStore {
 
   constructor(opts: StoreOptions) {
     this.now = opts.now ?? (() => Date.now());
+    this.dbPath = opts.dbPath;
     if (opts.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
     }
@@ -714,7 +721,36 @@ export class QuestStore {
         idempotency_key TEXT,
         params_summary_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS assistant_config (
+        id TEXT PRIMARY KEY,
+        profile_json TEXT NOT NULL,
+        configured_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assistant_conversations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        project_ids_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        archived_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assistant_sessions (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assistant_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        json TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_assistant_messages_conv ON assistant_messages(conversation_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_assistant_sessions_conv ON assistant_sessions(conversation_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
       CREATE INDEX IF NOT EXISTS idx_links_from ON task_links(from_task_id);
       CREATE INDEX IF NOT EXISTS idx_links_to ON task_links(to_task_id);
@@ -2470,6 +2506,7 @@ export class QuestStore {
       },
       messagesByTask,
       operationApprovals: this.listOperationApprovals(),
+      assistant: this.getAssistantState(getAssistantRuntimeCapabilities()),
     };
   }
 
@@ -2618,6 +2655,21 @@ export class QuestStore {
             .run(task.id, JSON.stringify(task), task.updatedAt);
           detachedTaskIds.push(task.id);
           events.push(this.recordEvent({ type: 'task.upserted', task }));
+        }
+      }
+      const allAssistantConvs = this.getAssistantConversations();
+      for (const conv of allAssistantConvs) {
+        if (conv.projectIds.includes(projectId)) {
+          conv.projectIds = conv.projectIds.filter((id) => id !== projectId);
+          conv.updatedAt = Date.now();
+          this.db
+            .prepare(
+              `UPDATE assistant_conversations
+               SET project_ids_json = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(JSON.stringify(conv.projectIds), conv.updatedAt, conv.id);
+          events.push(this.recordEvent({ type: 'assistant.conversation_upserted', conversation: conv }));
         }
       }
       events.push(this.recordEvent({ type: 'project.deleted', projectId }));
@@ -2865,5 +2917,190 @@ export class QuestStore {
       approval,
     });
     return { message: msg, event };
+  }
+
+  // ==========================================================================
+  // M3.6.2 Personal Assistant Persistence
+  // ==========================================================================
+
+  getAssistantConfig(): AssistantConfig | null {
+    const row = this.db
+      .prepare('SELECT id, profile_json, configured_at, updated_at FROM assistant_config LIMIT 1')
+      .get() as
+      | { id: string; profile_json: string; configured_at: number; updated_at: number }
+      | undefined;
+    if (!row) return null;
+    const profile = JSON.parse(row.profile_json) as AgentProfile;
+    return {
+      profileId: row.id,
+      profile,
+      configuredAt: Number(row.configured_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  saveAssistantConfig(config: AssistantConfig): QuestEvent {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO assistant_config (id, profile_json, configured_at, updated_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        config.profileId,
+        JSON.stringify(config.profile),
+        config.configuredAt,
+        config.updatedAt,
+      );
+    return this.recordEvent({ type: 'assistant.config_updated', config });
+  }
+
+  getAssistantConversations(): AssistantConversation[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, kind, title, project_ids_json, status, archived_at, created_at, updated_at
+         FROM assistant_conversations
+         ORDER BY CASE WHEN kind = 'default' THEN 0 ELSE 1 END, updated_at DESC`,
+      )
+      .all() as Array<{
+      id: string;
+      kind: 'default' | 'topic';
+      title: string;
+      project_ids_json: string;
+      status: 'active' | 'archived';
+      archived_at: number | null;
+      created_at: number;
+      updated_at: number;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      projectIds: JSON.parse(row.project_ids_json) as string[],
+      status: row.status,
+      ...(row.archived_at != null ? { archivedAt: Number(row.archived_at) } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  getAssistantConversation(conversationId: string): AssistantConversation | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id, kind, title, project_ids_json, status, archived_at, created_at, updated_at
+         FROM assistant_conversations
+         WHERE id = ?`,
+      )
+      .get(conversationId) as
+      | {
+          id: string;
+          kind: 'default' | 'topic';
+          title: string;
+          project_ids_json: string;
+          status: 'active' | 'archived';
+          archived_at: number | null;
+          created_at: number;
+          updated_at: number;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      projectIds: JSON.parse(row.project_ids_json) as string[],
+      status: row.status,
+      ...(row.archived_at != null ? { archivedAt: Number(row.archived_at) } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  upsertAssistantConversation(conversation: AssistantConversation): QuestEvent {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO assistant_conversations
+         (id, kind, title, project_ids_json, status, archived_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        conversation.id,
+        conversation.kind,
+        conversation.title,
+        JSON.stringify(conversation.projectIds),
+        conversation.status,
+        conversation.archivedAt ?? null,
+        conversation.createdAt,
+        conversation.updatedAt,
+      );
+    return this.recordEvent({ type: 'assistant.conversation_upserted', conversation });
+  }
+
+  getAssistantSessions(): AgentSession[] {
+    const rows = this.db.prepare('SELECT json FROM assistant_sessions').all() as Array<{ json: string }>;
+    return rows.map((row) => JSON.parse(row.json) as AgentSession);
+  }
+
+  getAssistantSession(conversationId: string): AgentSession | undefined {
+    const row = this.db
+      .prepare('SELECT json FROM assistant_sessions WHERE conversation_id = ?')
+      .get(conversationId) as { json: string } | undefined;
+    return row ? (JSON.parse(row.json) as AgentSession) : undefined;
+  }
+
+  upsertAssistantSession(session: AgentSession): QuestEvent {
+    session.updatedAt = Date.now();
+    this.db
+      .prepare('INSERT OR REPLACE INTO assistant_sessions (id, conversation_id, json) VALUES (?, ?, ?)')
+      .run(session.id, session.taskId, JSON.stringify(session));
+    return this.recordEvent({ type: 'assistant.session_upserted', session });
+  }
+
+  getAssistantMessages(conversationId: string): ChannelMessage[] {
+    const rows = this.db
+      .prepare('SELECT json FROM assistant_messages WHERE conversation_id = ? ORDER BY created_at ASC')
+      .all(conversationId) as Array<{ json: string }>;
+    return rows.map((row) => JSON.parse(row.json) as ChannelMessage);
+  }
+
+  appendAssistantMessage(message: ChannelMessage): QuestEvent {
+    this.db
+      .prepare('INSERT OR REPLACE INTO assistant_messages (id, conversation_id, created_at, json) VALUES (?, ?, ?, ?)')
+      .run(message.id, message.taskId, message.createdAt, JSON.stringify(message));
+    return this.recordEvent({ type: 'assistant.message_appended', message });
+  }
+
+  updateAssistantMessage(message: ChannelMessage): QuestEvent {
+    this.db
+      .prepare('INSERT OR REPLACE INTO assistant_messages (id, conversation_id, created_at, json) VALUES (?, ?, ?, ?)')
+      .run(message.id, message.taskId, message.createdAt, JSON.stringify(message));
+    return this.recordEvent({ type: 'assistant.message_updated', message });
+  }
+
+  getAssistantState(capabilities: AssistantRuntimeCapability[]): AssistantState {
+    const conversations = this.getAssistantConversations();
+    const messagesByConversation: Record<string, ChannelMessage[]> = {};
+    for (const conv of conversations) {
+      messagesByConversation[conv.id] = this.getAssistantMessages(conv.id);
+    }
+    return {
+      config: this.getAssistantConfig(),
+      capabilities,
+      conversations,
+      sessions: this.getAssistantSessions(),
+      messagesByConversation,
+    };
+  }
+
+  recoverInterruptedAssistantSessions(): QuestEvent[] {
+    const events: QuestEvent[] = [];
+    for (const session of this.getAssistantSessions()) {
+      if (session.status === 'working' || session.activeTurnId) {
+        session.activeTurnId = undefined;
+        session.status = 'idle';
+        session.statusDetail = '服务已重启，等待下次对话恢复会话';
+        events.push(this.upsertAssistantSession(session));
+      }
+    }
+    return events;
   }
 }

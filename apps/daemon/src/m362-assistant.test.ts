@@ -1,0 +1,626 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { QuestClient } from '@quest/client';
+import type { AgentRole, Task } from '@quest/protocol';
+import { PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, PERSONAL_ASSISTANT_PROFILE_ID } from './assistant/runtime-policy.js';
+import { AcpAgentRuntime } from './runtime/acp.js';
+import { CodexRuntime } from './runtime/codex.js';
+import { MockAgentRuntime } from './runtime/mock.js';
+import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
+import type {
+  AgentCallbacks,
+  AgentChannelToolContext,
+  AgentModelConfig,
+  AgentRuntime,
+  AgentRuntimeStartOptions,
+  LiveAgentHandle,
+} from './runtime/types.js';
+import { startDaemonServer } from './server.js';
+import { QuestStore } from './store.js';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('waitFor timed out');
+}
+
+function writeFakeCodexScript(
+  dir: string,
+  opts: {
+    returnSandbox?: string;
+    returnApprovalPolicy?: string;
+    requestCommandApprovalOnTurn?: boolean;
+  } = {},
+): { scriptPath: string; argsLogPath: string; rpcLogPath: string } {
+  const argsLogPath = path.join(dir, 'codex-args.json');
+  const rpcLogPath = path.join(dir, 'codex-rpc.jsonl');
+  const scriptPath = path.join(dir, 'fake-codex.mjs');
+  const script = `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));
+
+const rl = readline.createInterface({ input: process.stdin });
+let turnSeq = 0;
+let activeThreadId = 'codex-thread-restricted-1';
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  fs.appendFileSync(${JSON.stringify(rpcLogPath)}, trimmed + '\\n');
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { userAgent: 'fake-codex' } });
+    return;
+  }
+  if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+    activeThreadId = msg.params?.threadId || 'codex-thread-restricted-1';
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: activeThreadId },
+        sandbox: { type: ${JSON.stringify(opts.returnSandbox ?? 'readOnly')} },
+        approvalPolicy: ${JSON.stringify(opts.returnApprovalPolicy ?? 'never')},
+      },
+    });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    const turnId = 'turn-' + (++turnSeq);
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: 'turn/started', params: { threadId: activeThreadId, turn: { id: turnId } } });
+    if (${JSON.stringify(Boolean(opts.requestCommandApprovalOnTurn))}) {
+      send({
+        id: 9001,
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId: activeThreadId,
+          turnId,
+          command: 'rm -rf /tmp/should-be-blocked',
+          cwd: process.cwd(),
+        },
+      });
+      return;
+    }
+    send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: activeThreadId, turnId, delta: '受限回复完成' },
+    });
+    send({
+      method: 'turn/completed',
+      params: { threadId: activeThreadId, turn: { id: turnId, status: 'completed' } },
+    });
+    return;
+  }
+  if (msg.id === 9001 && msg.result) {
+    const decision = msg.result.decision;
+    send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: activeThreadId, turnId: 'turn-' + turnSeq, delta: 'approval_decision=' + decision },
+    });
+    send({
+      method: 'turn/completed',
+      params: { threadId: activeThreadId, turn: { id: 'turn-' + turnSeq, status: 'completed' } },
+    });
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  return { scriptPath, argsLogPath, rpcLogPath };
+}
+
+test('M3.6.2 runtime policy: Codex enforces disabled shell + read-only sandbox + never approval, fails closed if unverified, and auto-declines command approvals', async () => {
+  const tmpDir = makeTempDir('quest-m362-codex-');
+  try {
+    // 1. Happy path: verified readOnly + never + auto-decline command approval
+    const { scriptPath, argsLogPath, rpcLogPath } = writeFakeCodexScript(tmpDir, {
+      returnSandbox: 'readOnly',
+      returnApprovalPolicy: 'never',
+      requestCommandApprovalOnTurn: true,
+    });
+    const runtime = new CodexRuntime();
+    const role: AgentRole = {
+      id: PERSONAL_ASSISTANT_PROFILE_ID,
+      name: '个人助理',
+      runtimeKind: 'codex',
+      command: process.execPath,
+      args: [scriptPath, 'app-server'],
+    };
+    const task: Task = {
+      id: PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID,
+      code: 'ASSISTANT',
+      tags: [],
+      title: '默认对话',
+      description: '',
+      status: 'in_progress',
+      cwd: tmpDir,
+      participants: [],
+      steps: [],
+      artifacts: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    let approvalPrompted = false;
+    const handle = await runtime.start(
+      task,
+      role,
+      {
+        onStatus: () => {},
+        onDelta: () => {},
+        onProcess: () => {},
+        onApprovalRequest: async () => {
+          approvalPrompted = true;
+          return true;
+        },
+        onExternalSessionId: () => {},
+      },
+      undefined,
+      undefined,
+      undefined,
+      { executionPolicy: 'assistant_restricted' },
+    );
+    try {
+      const reply = await handle.sendTurn('尝试执行命令');
+      assert.equal(approvalPrompted, false, 'restricted assistant must never prompt/allow command approval');
+      assert.match(reply, /approval_decision=decline/);
+
+      const cliArgs = JSON.parse(fs.readFileSync(argsLogPath, 'utf8')) as string[];
+      assert.ok(cliArgs.includes('--disable'));
+      assert.ok(cliArgs.includes('shell_tool'));
+      assert.ok(cliArgs.includes('unified_exec'));
+
+      const rpcLines = fs
+        .readFileSync(rpcLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { method?: string; params?: Record<string, unknown> });
+      const threadStart = rpcLines.find((r) => r.method === 'thread/start');
+      assert.equal(threadStart?.params?.sandbox, 'read-only');
+      assert.equal(threadStart?.params?.approvalPolicy, 'never');
+    } finally {
+      handle.stop();
+    }
+
+    // 2. Fail-closed: if server returns workspaceWrite instead of readOnly, reject immediately!
+    const badDir = makeTempDir('quest-m362-codex-bad-');
+    try {
+      const bad = writeFakeCodexScript(badDir, {
+        returnSandbox: 'workspaceWrite',
+        returnApprovalPolicy: 'on-request',
+      });
+      await assert.rejects(
+        () =>
+          runtime.start(
+            task,
+            { ...role, args: [bad.scriptPath, 'app-server'] },
+            {
+              onStatus: () => {},
+              onDelta: () => {},
+              onProcess: () => {},
+              onApprovalRequest: async () => false,
+              onExternalSessionId: () => {},
+            },
+            undefined,
+            undefined,
+            undefined,
+            { executionPolicy: 'assistant_restricted' },
+          ),
+        /ASSISTANT_RESTRICTION_UNVERIFIED/,
+      );
+    } finally {
+      fs.rmSync(badDir, { recursive: true, force: true });
+    }
+
+    // 3. ACP, Pi-RPC, and Mock all reject assistant_restricted without spawning
+    const noopCb: AgentCallbacks = {
+      onStatus: () => {},
+      onDelta: () => {},
+      onProcess: () => {},
+      onApprovalRequest: async () => false,
+      onExternalSessionId: () => {},
+    };
+    await assert.rejects(
+      () =>
+        new AcpAgentRuntime().start(
+          task,
+          { ...role, runtimeKind: 'acp', command: 'nonexistent-acp', args: [] },
+          noopCb,
+          undefined,
+          undefined,
+          undefined,
+          { executionPolicy: 'assistant_restricted' },
+        ),
+      /ASSISTANT_RESTRICTION_UNSUPPORTED/,
+    );
+    await assert.rejects(
+      () =>
+        new PiRpcAgentRuntime().start(
+          task,
+          { ...role, runtimeKind: 'pi-rpc', command: 'nonexistent-pi', args: [] },
+          noopCb,
+          undefined,
+          undefined,
+          undefined,
+          { executionPolicy: 'assistant_restricted' },
+        ),
+      /ASSISTANT_RESTRICTION_UNSUPPORTED/,
+    );
+    await assert.rejects(
+      () =>
+        new MockAgentRuntime().start(
+          task,
+          { ...role, runtimeKind: 'mock', command: 'mock', args: [] },
+          noopCb,
+          undefined,
+          undefined,
+          undefined,
+          { executionPolicy: 'assistant_restricted' },
+        ),
+      /ASSISTANT_RESTRICTION_UNSUPPORTED/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.6.2 end-to-end: independent profile, isolated sessions, multi-project topics without auto-auth, archive isolation, restart persistence & recovery confirmation, and normal messages cannot approve', async () => {
+  const tmpDir = makeTempDir('quest-m362-e2e-');
+  const dbPath = path.join(tmpDir, 'quest.db');
+  const projDirA = path.join(tmpDir, 'proj-alpha');
+  const projDirB = path.join(tmpDir, 'proj-beta');
+  fs.mkdirSync(projDirA, { recursive: true });
+  fs.mkdirSync(projDirB, { recursive: true });
+
+  const startRecords: Array<{
+    taskId: string;
+    cwd?: string;
+    roleId: string;
+    threadId?: string;
+    hasChannelTools: boolean;
+    executionPolicy?: string;
+  }> = [];
+  const sentPromptsByConv: Record<string, string[]> = {};
+  let failResumeOnNextStart = false;
+  let threadCounter = 0;
+
+  const makeFakeRestrictedCodexRuntime = (): AgentRuntime => ({
+    kind: 'codex',
+    async start(
+      task: Task,
+      role: AgentRole,
+      callbacks: AgentCallbacks,
+      threadId?: string,
+      _modelConfig?: AgentModelConfig,
+      channelTools?: AgentChannelToolContext,
+      options?: AgentRuntimeStartOptions,
+    ): Promise<LiveAgentHandle> {
+      startRecords.push({
+        taskId: task.id,
+        cwd: task.cwd,
+        roleId: role.id,
+        threadId,
+        hasChannelTools: Boolean(channelTools),
+        executionPolicy: options?.executionPolicy,
+      });
+      if (threadId && failResumeOnNextStart) {
+        throw new Error(`thread_not_found: 找不到原生线程 ${threadId}`);
+      }
+      const extId = threadId ?? `ext-thread-${++threadCounter}`;
+      callbacks.onExternalSessionId(extId);
+      callbacks.onStatus('idle');
+      return {
+        channelToolsMode: 'none',
+        async sendTurn(prompt: string): Promise<string> {
+          (sentPromptsByConv[task.id] ??= []).push(prompt);
+          callbacks.onStatus('working', '思考中', `turn-${Date.now()}`);
+          const reply = `[${extId}] 收到: ${prompt}`;
+          callbacks.onDelta(reply);
+          callbacks.onStatus('idle');
+          return reply;
+        },
+        stop() {},
+      };
+    },
+  });
+
+  // --- Boot #1 ---
+  const store1 = new QuestStore({ dbPath });
+  const srv1 = await startDaemonServer({
+    store: store1,
+    port: 0,
+    runtimes: { codex: makeFakeRestrictedCodexRuntime() },
+  });
+
+  let topicZeroId = '';
+  let topicMultiId = '';
+  let projectAId = '';
+  let projectBId = '';
+  let normalTaskId = '';
+
+  try {
+    const client = new QuestClient({ baseUrl: srv1.baseUrl, token: srv1.token });
+
+    // 1. Before setup: capabilities show codex supported, acp & pi-rpc disabled
+    const initial = await client.getAssistantState();
+    assert.equal(initial.config, null);
+    assert.equal(initial.capabilities.find((c) => c.runtimeKind === 'codex')?.supported, true);
+    assert.equal(initial.capabilities.find((c) => c.runtimeKind === 'acp')?.supported, false);
+    assert.equal(initial.capabilities.find((c) => c.runtimeKind === 'pi-rpc')?.supported, false);
+
+    // 2. Reject unsupported base agent on setup
+    await assert.rejects(
+      () => client.setupAssistant({ name: '个人助理', runtimeKind: 'acp' }),
+      /400/,
+    );
+    await assert.rejects(
+      () => client.setupAssistant({ name: '个人助理', runtimeKind: 'pi-rpc' }),
+      /400/,
+    );
+
+    // 3. Setup with codex -> independent profile, does not touch dev/review profiles
+    const devProfilesBefore = await client.listProfiles();
+    const setupRes = await client.setupAssistant({ name: '我的助理', runtimeKind: 'codex' });
+    assert.equal(setupRes.config.profileId, PERSONAL_ASSISTANT_PROFILE_ID);
+    assert.equal(setupRes.config.profile.name, '我的助理');
+    assert.equal(setupRes.config.profile.revision, 1);
+    assert.equal(setupRes.conversation.id, PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID);
+    assert.equal(setupRes.conversation.kind, 'default');
+
+    const devProfilesAfter = await client.listProfiles();
+    assert.deepEqual(
+      devProfilesAfter.map((p) => p.id),
+      devProfilesBefore.map((p) => p.id),
+      'dev/review profiles must not be polluted or reused by personal assistant',
+    );
+
+    // 4. Bind two projects & create a normal Task under projA
+    const projA = await client.bindProject({ rootPath: projDirA, name: 'Alpha' });
+    const projB = await client.bindProject({ rootPath: projDirB, name: 'Beta' });
+    projectAId = projA.id;
+    projectBId = projB.id;
+
+    const normalTask = await client.createTask({
+      projectId: projA.id,
+      title: '普通开发任务',
+      description: '验证归档专题不影响任务',
+      roleId: devProfilesBefore[0]?.id,
+    });
+    normalTaskId = normalTask.id;
+
+    // 5. Create Topic with 0 projects and Topic with 2 projects; verify NO auto-authorization grants created
+    const grantsBefore = await client.listAgentGrants();
+    const topicZero = await client.createAssistantTopic({ title: '无项目专题', projectIds: [] });
+    const topicMulti = await client.createAssistantTopic({
+      title: '跨项目专题',
+      projectIds: [projA.id, projB.id],
+    });
+    topicZeroId = topicZero.id;
+    topicMultiId = topicMulti.id;
+    assert.deepEqual(topicZero.projectIds, []);
+    assert.deepEqual(topicMulti.projectIds, [projA.id, projB.id]);
+
+    const grantsAfter = await client.listAgentGrants();
+    assert.equal(
+      grantsAfter.length,
+      grantsBefore.length,
+      'associating projects with a topic must never auto-create operation grants',
+    );
+
+    // 6. Send messages in default & topicMulti -> shared identity, independent sessions, restricted policy, isolated cwd, no cross-session context
+    const defUserMsg = await client.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '默认对话里的秘密信息 SECRET_DEFAULT_ONLY',
+    });
+    await waitFor(async () => {
+      const st = await client.getAssistantState();
+      return (st.messagesByConversation[PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID] ?? []).some(
+        (m) => m.kind === 'agent',
+      );
+    });
+
+    // Attempt to quote default conversation's message from topicMulti -> must be ignored (strict isolation)
+    await client.sendAssistantMessage(topicMulti.id, {
+      content: '跨项目专题讨论 TOPIC_MULTI_ONLY',
+      quoteMessageIds: [defUserMsg.id],
+    });
+    await waitFor(async () => {
+      const st = await client.getAssistantState();
+      return (st.messagesByConversation[topicMulti.id] ?? []).some((m) => m.kind === 'agent');
+    });
+
+    const stateAfterChat = await client.getAssistantState();
+    const defSess = stateAfterChat.sessions.find((s) => s.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID);
+    const topicSess = stateAfterChat.sessions.find((s) => s.taskId === topicMulti.id);
+    assert.ok(defSess?.externalSessionId);
+    assert.ok(topicSess?.externalSessionId);
+    assert.equal(defSess?.roleId, PERSONAL_ASSISTANT_PROFILE_ID);
+    assert.equal(topicSess?.roleId, PERSONAL_ASSISTANT_PROFILE_ID);
+    assert.notEqual(defSess?.id, topicSess?.id);
+    assert.notEqual(defSess?.externalSessionId, topicSess?.externalSessionId);
+
+    // Verify no cross-session context leaked into topicMulti prompt
+    const topicPrompts = sentPromptsByConv[topicMulti.id] ?? [];
+    assert.equal(topicPrompts.length, 1);
+    assert.ok(!topicPrompts[0].includes('SECRET_DEFAULT_ONLY'));
+
+    // Verify every assistant runtime start used restricted policy, no channelTools, and isolated cwd (not projA/projB)
+    for (const rec of startRecords) {
+      assert.equal(rec.executionPolicy, 'assistant_restricted');
+      assert.equal(rec.hasChannelTools, false);
+      assert.notEqual(rec.cwd, projDirA);
+      assert.notEqual(rec.cwd, projDirB);
+      assert.ok(rec.cwd?.endsWith('assistant-workspace'));
+    }
+
+    // 7. Normal message in assistant conversation MUST NOT approve any pending OperationApprovalTicket
+    const grantRes = await client.createAgentGrant({
+      label: 'external-agent-test',
+      scopeKind: 'quest',
+      allowedOperations: ['project.bind'],
+    });
+    const extClient = new QuestClient({ baseUrl: srv1.baseUrl, token: grantRes.token });
+    const bindDirC = path.join(tmpDir, 'proj-gamma');
+    fs.mkdirSync(bindDirC, { recursive: true });
+    const opRes = await extClient.executeOperation({
+      operationId: 'project.bind',
+      params: { rootPath: bindDirC, name: 'Gamma' },
+      idempotencyKey: 'idem-gamma-1',
+    });
+    assert.equal(opRes.outcome, 'pending_approval');
+    assert.ok(opRes.approval?.id);
+
+    await client.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '批准 同意 approve',
+    });
+    await waitFor(async () => {
+      const st = await client.getAssistantState();
+      return (
+        (st.messagesByConversation[PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID] ?? []).filter(
+          (m) => m.kind === 'agent',
+        ).length >= 2
+      );
+    });
+    const tickets = await client.listOperationApprovals();
+    const ticket = tickets.find((t) => t.id === opRes.approval!.id);
+    assert.equal(ticket?.status, 'pending', 'normal assistant chat message must never approve operation tickets');
+
+    // 8. Archiving default conversation is rejected; archiving topicMulti succeeds & does NOT affect normal Task
+    await assert.rejects(
+      () => client.archiveAssistantConversation(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID),
+      /400/,
+    );
+    const archivedTopic = await client.archiveAssistantConversation(topicMulti.id);
+    assert.equal(archivedTopic.status, 'archived');
+    assert.ok(archivedTopic.archivedAt);
+
+    // Sending to archived topic is rejected
+    await assert.rejects(
+      () => client.sendAssistantMessage(topicMulti.id, { content: '归档后不能发' }),
+      /409/,
+    );
+    // Normal Task under projA is untouched
+    const snapAfterArchive = await client.getSnapshot();
+    const normalTaskAfter = snapAfterArchive.tasks.find((t) => t.id === normalTaskId);
+    assert.ok(normalTaskAfter);
+    assert.equal(normalTaskAfter.status, normalTask.status);
+  } finally {
+    await srv1.close();
+    store1.close();
+  }
+
+  // --- Boot #2: Daemon Restart Persistence & Native Thread Recovery Failure -> Explicit Reopen ---
+  failResumeOnNextStart = true;
+  const store2 = new QuestStore({ dbPath });
+  const srv2 = await startDaemonServer({
+    store: store2,
+    port: 0,
+    runtimes: { codex: makeFakeRestrictedCodexRuntime() },
+  });
+
+  try {
+    const client2 = new QuestClient({ baseUrl: srv2.baseUrl, token: srv2.token });
+    const restored = await client2.getAssistantState();
+
+    // Persistence verified across restart
+    assert.equal(restored.config?.profile.name, '我的助理');
+    assert.equal(restored.conversations.length, 3);
+    assert.equal(restored.conversations.find((c) => c.id === topicMultiId)?.status, 'archived');
+    assert.deepEqual(
+      restored.conversations.find((c) => c.id === topicMultiId)?.projectIds,
+      [projectAId, projectBId],
+    );
+    const restoredDefMessages = restored.messagesByConversation[PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID] ?? [];
+    assert.ok(restoredDefMessages.length >= 4);
+    const restoredDefSess = restored.sessions.find(
+      (s) => s.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID,
+    );
+    assert.ok(restoredDefSess?.externalSessionId);
+    const oldExternalId = restoredDefSess!.externalSessionId!;
+
+    // Trigger resume failure on send -> must inform user, set recoveryError, NOT silently reopen
+    await client2.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '重启后的第一条消息',
+    });
+    await waitFor(async () => {
+      const st = await client2.getAssistantState();
+      const s = st.sessions.find((x) => x.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID);
+      return Boolean(s?.recoveryError);
+    });
+
+    const failedState = await client2.getAssistantState();
+    const failedSess = failedState.sessions.find(
+      (s) => s.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID,
+    );
+    assert.equal(failedSess?.externalSessionId, oldExternalId, 'must NOT silently clear or replace externalSessionId');
+    assert.match(failedSess?.recoveryError ?? '', /thread_not_found/);
+
+    // Subsequent send while in recoveryError is blocked until user confirms reopen
+    await assert.rejects(
+      () =>
+        client2.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+          content: '未确认重开前不能发',
+        }),
+      /409/,
+    );
+
+    // Wrong expectedExternalSessionId is rejected
+    await assert.rejects(
+      () =>
+        client2.reopenAssistantSession(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+          expectedExternalSessionId: 'wrong-thread-id',
+        }),
+      /409/,
+    );
+
+    // Confirmed reopen clears externalSessionId + recoveryError, preserves ALL history, and enables new conversation
+    failResumeOnNextStart = false;
+    const reopenedSess = await client2.reopenAssistantSession(
+      PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID,
+      { expectedExternalSessionId: oldExternalId },
+    );
+    assert.equal(reopenedSess.externalSessionId, undefined);
+    assert.equal(reopenedSess.recoveryError, undefined);
+    assert.equal(reopenedSess.status, 'idle');
+
+    // Now sending works on a fresh native thread and old Quest history is still preserved!
+    await client2.sendAssistantMessage(PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID, {
+      content: '确认重开后的消息',
+    });
+    await waitFor(async () => {
+      const st = await client2.getAssistantState();
+      return (st.messagesByConversation[PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID] ?? []).some(
+        (m) => m.kind === 'agent' && m.content.includes('确认重开后的消息'),
+      );
+    });
+    const finalState = await client2.getAssistantState();
+    const finalMessages = finalState.messagesByConversation[PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID] ?? [];
+    assert.ok(
+      finalMessages.some((m) => m.content.includes('SECRET_DEFAULT_ONLY')),
+      'prior Quest history must be preserved after confirmed reopen',
+    );
+    const finalSess = finalState.sessions.find(
+      (s) => s.taskId === PERSONAL_ASSISTANT_DEFAULT_CONVERSATION_ID,
+    );
+    assert.ok(finalSess?.externalSessionId);
+    assert.notEqual(finalSess?.externalSessionId, oldExternalId);
+    assert.ok(finalState.conversations.some((c) => c.id === topicZeroId));
+  } finally {
+    await srv2.close();
+    store2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

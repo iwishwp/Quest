@@ -2,7 +2,14 @@ import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentModelOption, AgentRole, Task } from '@quest/protocol';
 import type { McpServerCommandSpec } from '../channel/mcp-server.js';
-import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import type {
+  AgentCallbacks,
+  AgentChannelToolContext,
+  AgentModelConfig,
+  AgentRuntime,
+  AgentRuntimeStartOptions,
+  LiveAgentHandle,
+} from './types.js';
 import { spawnCli } from './availability.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
 import { SteerNotDispatchedError } from './types.js';
@@ -22,6 +29,8 @@ interface RpcResult {
   thread?: { id: string };
   turn?: { id: string };
   data?: CodexModelEntry[];
+  approvalPolicy?: string;
+  sandbox?: { type?: string } | string;
 }
 
 interface Envelope {
@@ -56,6 +65,25 @@ const EFFORT_LABELS: Record<string, string> = {
 
 const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
 
+const CODEX_RESTRICTED_DISABLED_FEATURES = ['shell_tool', 'unified_exec'] as const;
+
+export function buildRestrictedCodexArgs(baseArgs: string[]): string[] {
+  const args = [...baseArgs];
+  for (const feature of CODEX_RESTRICTED_DISABLED_FEATURES) {
+    let alreadyDisabled = false;
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] === '--disable' && args[i + 1] === feature) {
+        alreadyDisabled = true;
+        break;
+      }
+    }
+    if (!alreadyDisabled) {
+      args.push('--disable', feature);
+    }
+  }
+  return args;
+}
+
 export class CodexRuntime implements AgentRuntime {
   readonly kind = 'codex' as const;
 
@@ -66,16 +94,21 @@ export class CodexRuntime implements AgentRuntime {
     threadId?: string,
     modelConfig?: AgentModelConfig,
     channelTools?: AgentChannelToolContext,
+    options?: AgentRuntimeStartOptions,
   ) {
     const cwd = task.worktree && !task.worktree.archived ? task.worktree.path : task.cwd;
     if (!cwd || cwd.startsWith('~')) throw Error('Codex 需要有效的任务工作目录');
+    const restricted = options?.executionPolicy === 'assistant_restricted';
+    const launchArgs = restricted
+      ? buildRestrictedCodexArgs(role.args)
+      : role.args;
     // Never inject QUEST_TOOL_TOKEN or QUEST_PAIRING_TOKEN into the main Codex process environment;
     // register the local MCP server via thread/start and thread/resume config instead.
-    const child = spawnCli(role.command, role.args, {
+    const child = spawnCli(role.command, launchArgs, {
       cwd,
       env: buildSanitizedRuntimeEnv(),
     });
-    const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer);
+    const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer, restricted);
     try {
       await handle.connect(cwd, threadId);
       return handle;
@@ -131,6 +164,7 @@ class CodexHandle implements LiveAgentHandle {
     private cb: AgentCallbacks,
     modelConfig?: AgentModelConfig,
     private readonly mcpServer?: McpServerCommandSpec,
+    private readonly restricted = false,
   ) {
     this.channelToolsMode = mcpServer ? 'mcp' : 'none';
     this.model = modelConfig?.model || undefined;
@@ -246,11 +280,21 @@ class CodexHandle implements LiveAgentHandle {
     const result = await this.rpc(threadId ? 'thread/resume' : 'thread/start', {
       cwd,
       threadId,
-      approvalPolicy: 'on-request',
-      sandbox: 'workspace-write',
+      approvalPolicy: this.restricted ? 'never' : 'on-request',
+      sandbox: this.restricted ? 'read-only' : 'workspace-write',
       model: this.model || process.env.QUEST_CODEX_MODEL || undefined,
       ...(mcpConfig ? { config: mcpConfig } : {}),
     });
+    if (this.restricted) {
+      const sandboxType = typeof result.sandbox === 'string' ? result.sandbox : result.sandbox?.type;
+      const isReadOnly = sandboxType === 'readOnly' || sandboxType === 'read-only';
+      const isNeverApproval = result.approvalPolicy === 'never';
+      if (!isReadOnly || !isNeverApproval) {
+        throw Error(
+          `ASSISTANT_RESTRICTION_UNVERIFIED: Codex 运行时未确认只读沙箱（${String(sandboxType ?? 'unknown')}）与禁止提权策略（${String(result.approvalPolicy ?? 'unknown')}），已安全中止启动`,
+        );
+      }
+    }
     if (!result.thread?.id) throw Error('Missing Codex thread ID');
     this.threadId = result.thread.id;
     this.cb.onExternalSessionId(this.threadId);
@@ -311,6 +355,11 @@ class CodexHandle implements LiveAgentHandle {
       if (!current?.id || data?.threadId !== this.threadId || data.turnId !== current.id ||
           (!command && m.method !== 'item/fileChange/requestApproval')) {
         this.write({ id: m.id, error: { code: -32601, message: 'Unsupported request' } });
+        return;
+      }
+      if (this.restricted) {
+        this.cb.onProcess('个人助理只读策略已自动拒绝命令或文件修改请求');
+        this.write({ id: m.id, result: { decision: 'decline' } });
         return;
       }
       const title = command ? 'Codex 请求执行命令' : 'Codex 请求修改文件';

@@ -1340,11 +1340,12 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
   }
 });
 
-test('B1: redactParamsForAudit preserves targetPath/rootPath while redacting PAT, password, and URL credentials', () => {
+test('B1: redactParamsForAudit preserves targetPath/rootPath while redacting PAT, password, Quest tokens, and URL credentials', () => {
   const redacted = redactParamsForAudit({
     remoteUrl: 'https://alice:super-secret-pw@git.example.com/org/private.git',
     targetPath: '/tmp/workspace/repo',
     rootPath: '/tmp/workspace/existing',
+    leakedPath: '/tmp/workspace/qag_SYNTHETICPLACEHOLDER',
     personalPat: 'glpat-1234567890',
     pat: 'plain-pat-value',
     gitlab_pat: 'another-pat',
@@ -1353,11 +1354,98 @@ test('B1: redactParamsForAudit preserves targetPath/rootPath while redacting PAT
 
   assert.equal(redacted?.targetPath, '/tmp/workspace/repo');
   assert.equal(redacted?.rootPath, '/tmp/workspace/existing');
+  assert.equal(redacted?.leakedPath, '/tmp/workspace/[REDACTED]');
   assert.equal(redacted?.remoteUrl, 'https://[REDACTED]@git.example.com/org/private.git');
   assert.equal(redacted?.personalPat, '[REDACTED]');
   assert.equal(redacted?.pat, '[REDACTED]');
   assert.equal(redacted?.gitlab_pat, '[REDACTED]');
   assert.equal(redacted?.password, '[REDACTED]');
+});
+
+test('M1: restarting daemon engine transitions stale executing tickets to interrupted without auto-replay', async () => {
+  const tmpDir = makeTempDir('quest-m1-interrupted-');
+  const dbPath = path.join(tmpDir, 'quest.sqlite');
+  const caller = {
+    kind: 'external_agent' as const,
+    principalId: 'grant:m1-test',
+    displayName: 'Crash Test Agent',
+    entry: 'agent_api' as const,
+    scope: { kind: 'quest' as const },
+    allowedOperations: ['project.clone' as const],
+    isolationBoundary: 'controlled_tool' as const,
+  };
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const engine1 = new QuestOperationEngine(store1);
+  let releaseNever!: () => void;
+  let enteredResolve!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enteredResolve = resolve;
+  });
+  engine1.registerHandler('project.clone', async () => {
+    enteredResolve();
+    await new Promise<void>((resolve) => {
+      releaseNever = resolve;
+    });
+    return { id: 'never' };
+  });
+
+  let approvalId = '';
+  try {
+    const req = await engine1.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1', name: 'M1 Repo' },
+      idempotencyKey: 'm1-crash-1',
+    });
+    approvalId = req.approval!.id;
+    store1.resolveOperationApproval(approvalId, true, 'human:test');
+
+    // Start execution and hold mid-flight so DB row is persisted as 'executing'
+    const inFlight = engine1.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1', name: 'M1 Repo' },
+      idempotencyKey: 'm1-crash-1',
+      approvalId,
+    });
+    await entered;
+    assert.equal(store1.getOperationApproval(approvalId)?.status, 'executing');
+
+    // Simulate process exit / restart: open new store & engine on the same SQLite DB
+    const store2 = new QuestStore({ dbPath, seedDemo: false });
+    const engine2 = new QuestOperationEngine(store2);
+    try {
+      const recovered = store2.getOperationApproval(approvalId);
+      assert.equal(recovered?.status, 'interrupted');
+      assert.equal(recovered?.note, 'daemon_restarted_during_execution');
+
+      // Retrying with the interrupted approvalId MUST fail with 409 approval_execution_interrupted (no auto-replay)
+      await assert.rejects(
+        () =>
+          engine2.execute({
+            caller,
+            operationId: 'project.clone',
+            params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1', name: 'M1 Repo' },
+            idempotencyKey: 'm1-crash-1',
+            approvalId,
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code?: string }).code === 'approval_execution_interrupted',
+      );
+    } finally {
+      store2.close();
+    }
+
+    releaseNever();
+    await inFlight.catch(() => {});
+  } finally {
+    store1.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('B2: slow approved operation reports executing mid-flight before transitioning to succeeded or failed', async () => {

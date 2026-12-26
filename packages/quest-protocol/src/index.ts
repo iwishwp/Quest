@@ -752,6 +752,7 @@ export type OperationApprovalStatus =
   | 'rejected'
   | 'executing'
   | 'succeeded'
+  | 'interrupted'
   | 'consumed'
   | 'failed';
 

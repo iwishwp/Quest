@@ -1240,6 +1240,17 @@ export class QuestStore {
     return this.getOperationApproval(approvalId) ?? null;
   }
 
+  recoverInterruptedOperationApprovals(note = 'daemon_restarted_during_execution'): number {
+    const res = this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = 'interrupted', note = COALESCE(note, ?)
+         WHERE status = 'executing'`,
+      )
+      .run(note);
+    return Number(res.changes ?? 0);
+  }
+
   appendOperationAudit(record: OperationAuditRecord): void {
     this.db
       .prepare(

@@ -334,6 +334,7 @@ function scrubSecretStrings(input: string, secrets: string[]): string {
   out = out.replace(/(https?:\/\/|ssh:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@');
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
   out = out.replace(/\b(?:glpat|ghp|gho|ghs|sk)-[A-Za-z0-9_-]{6,}\b/gi, '[REDACTED]');
+  out = out.replace(/\b(?:qboot|qhs|qag|github_pat)_[A-Za-z0-9_-]{6,}\b/g, '[REDACTED]');
   return out;
 }
 

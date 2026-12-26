@@ -47,7 +47,12 @@ export class QuestOperationEngine {
   private readonly handlers = new Map<OperationId, OperationHandler>();
   private readonly inFlight = new Map<string, { fingerprint: string; promise: Promise<unknown> }>();
 
-  constructor(private readonly store: QuestStore) {}
+  constructor(private readonly store: QuestStore) {
+    // M1: Any approval ticket left in 'executing' on startup belongs to a dead/restarted
+    // daemon process with no active executor. Transition it to 'interrupted' (unknown outcome)
+    // before serving requests so it neither hangs as 'executing' nor auto-replays.
+    this.store.recoverInterruptedOperationApprovals();
+  }
 
   registerHandler<T>(operationId: OperationId, handler: OperationHandler<T>): void {
     this.handlers.set(operationId, handler as OperationHandler);
@@ -527,13 +532,15 @@ export class QuestOperationEngine {
 
       if (ticket.status !== 'approved') {
         const reasonCode =
-          ticket.status === 'executing' ||
-          ticket.status === 'succeeded' ||
-          ticket.status === 'consumed'
-            ? 'approval_already_consumed'
-            : ticket.status === 'failed'
-              ? 'approval_execution_failed'
-              : 'approval_rejected';
+          ticket.status === 'interrupted'
+            ? 'approval_execution_interrupted'
+            : ticket.status === 'executing' ||
+                ticket.status === 'succeeded' ||
+                ticket.status === 'consumed'
+              ? 'approval_already_consumed'
+              : ticket.status === 'failed'
+                ? 'approval_execution_failed'
+                : 'approval_rejected';
         const audit = this.recordAudit({
           operationId: def.id,
           actorKind: req.caller.kind,

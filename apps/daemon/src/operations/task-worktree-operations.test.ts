@@ -1342,3 +1342,180 @@ test('M3.5.4 B review concurrency: Promise.all same-key same-params shares 1 app
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('M3.5.4 B review Major: Promise.allSettled 5x approved execution coalesces to 1 succeeded + 4 deduplicated, failures never fake success, and distinct tasks do not block each other', async () => {
+  const root = makeTempDir('quest-m354-concurrent-exec-');
+  const repoClean = path.join(root, 'repo-clean');
+  const repoScript = path.join(root, 'repo-script');
+  const worktreesRoot = path.join(root, 'worktrees');
+  const setupMarker = path.join(root, 'SHOULD_NOT_RUN');
+  initTempGitRepo(repoClean);
+  initTempGitRepo(repoScript, {
+    setupScript: `#!/usr/bin/env bash\necho "ran" > "${setupMarker.replace(/\\/g, '/')}"\n`,
+  });
+
+  const slowTaskGate = createDeferred<void>();
+  const slowTaskEntered = createDeferred<void>();
+  let gatedTaskId = '';
+  const createCallCountByTask: Record<string, number> = {};
+
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    worktreesRoot,
+    createWorktree: async (opts) => {
+      createCallCountByTask[opts.taskId] = (createCallCountByTask[opts.taskId] ?? 0) + 1;
+      if (opts.taskId === gatedTaskId) {
+        slowTaskEntered.resolve();
+        await slowTaskGate.promise;
+      }
+      return createTaskWorktree(opts);
+    },
+  });
+
+  try {
+    const human = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const projClean = await human.bindProject({ rootPath: repoClean, name: 'Clean Repo' });
+    const projScript = await human.bindProject({ rootPath: repoScript, name: 'Script Repo' });
+
+    const taskSame = await human.createTask({
+      projectId: projClean.id,
+      title: 'Concurrent Approved Exec Task',
+      description: '5路并发续办去重验证',
+    });
+    const taskFail = await human.createTask({
+      projectId: projScript.id,
+      title: 'Concurrent Approved Failure Task',
+      description: '失败不误报成功验证',
+    });
+    const taskSlowA = await human.createTask({
+      projectId: projClean.id,
+      title: 'Slow Task A',
+      description: '跨任务互不阻塞 A',
+    });
+    const taskFastB = await human.createTask({
+      projectId: projClean.id,
+      title: 'Fast Task B',
+      description: '跨任务互不阻塞 B',
+    });
+    gatedTaskId = taskSlowA.id;
+
+    const grant = await human.createAgentGrant({
+      label: 'concurrent-exec-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['worktree.read', 'worktree.create', 'worktree.archive'],
+    });
+
+    // 1. Exact Reviewer repro: 5x Promise.allSettled on approved worktree.create -> 1 succeeded + 4 deduplicated, 0 409!
+    const askSame = {
+      operationId: 'worktree.create' as const,
+      targetId: taskSame.id,
+      params: { branch: 'qa-exec-one' },
+      idempotencyKey: 'exec-same',
+    };
+    const pendingSame = await execOp<Task>(daemon.baseUrl, grant.token, askSame);
+    assert.equal(pendingSame.status, 202);
+    const sameApprovalId = pendingSame.json.approval!.id;
+    await human.resolveOperationApproval(sameApprovalId, { approved: true });
+
+    const settled5 = await Promise.allSettled(
+      Array.from({ length: 5 }, () =>
+        execOp<Task>(daemon.baseUrl, grant.token, { ...askSame, approvalId: sameApprovalId }),
+      ),
+    );
+    const responses5 = settled5.map((r) => {
+      assert.equal(r.status, 'fulfilled');
+      return r.value;
+    });
+    for (const res of responses5) {
+      assert.equal(res.status, 200, `expected 200, got ${res.status}: ${JSON.stringify(res.json)}`);
+    }
+    const succeededCount = responses5.filter((r) => r.json.outcome === 'succeeded').length;
+    const dedupCount = responses5.filter(
+      (r) => r.json.outcome === 'deduplicated' && r.json.deduplicated === true,
+    ).length;
+    assert.equal(succeededCount, 1);
+    assert.equal(dedupCount, 4);
+    assert.equal(createCallCountByTask[taskSame.id], 1, 'createWorktree must run exactly once');
+    const instanceIds = new Set(responses5.map((r) => r.json.result?.worktree?.instanceId));
+    assert.equal(instanceIds.size, 1);
+
+    // 2. Concurrent approved execution that FAILS (unapproved .quest/setup.sh) -> all 5 fail with 403, zero false successes
+    const askFail = {
+      operationId: 'worktree.create' as const,
+      targetId: taskFail.id,
+      params: { branch: 'qa-exec-fail' },
+      idempotencyKey: 'exec-fail',
+    };
+    const pendingFail = await execOp<Task>(daemon.baseUrl, grant.token, askFail);
+    assert.equal(pendingFail.status, 202);
+    const failApprovalId = pendingFail.json.approval!.id;
+    await human.resolveOperationApproval(failApprovalId, { approved: true });
+
+    const failResults = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        execOp<Task>(daemon.baseUrl, grant.token, { ...askFail, approvalId: failApprovalId }),
+      ),
+    );
+    for (const r of failResults) {
+      assert.equal(r.status, 403);
+      assert.equal(r.json.code, 'worktree_setup_script_requires_human');
+    }
+    assert.equal(fs.existsSync(setupMarker), false);
+    assert.equal((await human.getWorktree(taskFail.id)).worktree, null);
+
+    // 3. Different tasks do NOT block each other, while tampered same-key concurrent call is rejected 409
+    const askSlowA = {
+      operationId: 'worktree.create' as const,
+      targetId: taskSlowA.id,
+      params: { branch: 'qa-slow-a' },
+      idempotencyKey: 'exec-cross-task',
+    };
+    const askFastB = {
+      operationId: 'worktree.create' as const,
+      targetId: taskFastB.id,
+      params: { branch: 'qa-fast-b' },
+      idempotencyKey: 'exec-cross-task',
+    };
+    const pendingA = await execOp<Task>(daemon.baseUrl, grant.token, askSlowA);
+    const pendingB = await execOp<Task>(daemon.baseUrl, grant.token, askFastB);
+    const approvalAId = pendingA.json.approval!.id;
+    const approvalBId = pendingB.json.approval!.id;
+    await human.resolveOperationApproval(approvalAId, { approved: true });
+    await human.resolveOperationApproval(approvalBId, { approved: true });
+
+    const slowPromise = execOp<Task>(daemon.baseUrl, grant.token, {
+      ...askSlowA,
+      approvalId: approvalAId,
+    });
+    await slowTaskEntered.promise;
+
+    // Tampered concurrent call on Task A with same idempotencyKey -> 409 idempotency_conflict
+    const tamperedA = await execOp<Task>(daemon.baseUrl, grant.token, {
+      ...askSlowA,
+      params: { branch: 'qa-slow-a-tampered' },
+      approvalId: approvalAId,
+    });
+    assert.equal(tamperedA.status, 409);
+    assert.equal(tamperedA.json.code, 'idempotency_conflict');
+
+    // Task B executes and finishes immediately while Task A is still gated!
+    const fastRes = await execOp<Task>(daemon.baseUrl, grant.token, {
+      ...askFastB,
+      approvalId: approvalBId,
+    });
+    assert.equal(fastRes.status, 200);
+    assert.equal(fastRes.json.result?.worktree?.branch, 'qa-fast-b');
+
+    slowTaskGate.resolve();
+    const slowRes = await slowPromise;
+    assert.equal(slowRes.status, 200);
+    assert.equal(slowRes.json.result?.worktree?.branch, 'qa-slow-a');
+  } finally {
+    slowTaskGate.resolve();
+    await daemon.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,7 @@ import {
   getOperationDisplayMeta,
   isAlreadyResolvedApprovalError,
   isCredentialRelatedFailure,
+  mergeOperationApprovalsList,
   redactSensitiveText,
   resolveApprovalTargetSummary,
   sortOperationApprovals,
@@ -317,14 +318,53 @@ test('detects already-resolved errors, credential failures, and platform credent
   );
   assert.equal(isAlreadyResolvedApprovalError(new Error('network timeout')), false);
 
-  // upsertOperationApproval inserts new tickets and replaces existing ones by id
-  const initial = [makeTicket({ id: 'apr_1', status: 'pending' })];
-  const updated = upsertOperationApproval(initial, makeTicket({ id: 'apr_1', status: 'revoked' }));
-  assert.equal(updated.length, 1);
-  assert.equal(updated[0].status, 'revoked');
-  const inserted = upsertOperationApproval(updated, makeTicket({ id: 'apr_2', status: 'expired' }));
-  assert.equal(inserted.length, 2);
-  assert.equal(inserted[0].id, 'apr_2');
+  // upsertOperationApproval inserts new tickets and enforces monotonic lifecycle transitions (M1)
+  const initial = [makeTicket({ id: 'apr_1', status: 'pending', createdAt: 1000 })];
+  const approved = upsertOperationApproval(
+    initial,
+    makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }),
+  );
+  assert.equal(approved.length, 1);
+  assert.equal(approved[0].status, 'approved');
+
+  const revoked = upsertOperationApproval(
+    approved,
+    makeTicket({ id: 'apr_1', status: 'revoked', createdAt: 1000, resolvedAt: 2000, revokedAt: 3000 }),
+  );
+  assert.equal(revoked[0].status, 'revoked');
+
+  // Late HTTP `approved` response MUST NOT regress `revoked` back to `approved`
+  const afterLateApproved = upsertOperationApproval(
+    revoked,
+    makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }),
+  );
+  assert.equal(afterLateApproved[0].status, 'revoked');
+
+  // Late `pending` MUST NOT regress `approved` or `executing`
+  const executing = upsertOperationApproval(
+    approved,
+    makeTicket({ id: 'apr_1', status: 'executing', createdAt: 1000, resolvedAt: 2000 }),
+  );
+  assert.equal(executing[0].status, 'executing');
+  assert.equal(
+    upsertOperationApproval(executing, makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }))[0].status,
+    'executing',
+  );
+
+  // mergeOperationApprovalsList MUST NOT regress newer WS state or drop newly-arrived WS tickets
+  const wsCurrent = [
+    makeTicket({ id: 'apr_1', status: 'revoked', createdAt: 1000, resolvedAt: 2000, revokedAt: 3000 }),
+    makeTicket({ id: 'apr_ws_new', status: 'pending', createdAt: 4000 }),
+  ];
+  const slowHttpList = [
+    makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }),
+    makeTicket({ id: 'apr_old', status: 'expired', createdAt: 500, expiredAt: 900 }),
+  ];
+  const merged = mergeOperationApprovalsList(wsCurrent, slowHttpList);
+  const mergedById = Object.fromEntries(merged.map((t) => [t.id, t]));
+  assert.equal(mergedById.apr_1.status, 'revoked');
+  assert.equal(mergedById.apr_ws_new.status, 'pending');
+  assert.equal(mergedById.apr_old.status, 'expired');
 
   assert.equal(isCredentialRelatedFailure('fatal: could not read Username for https://github.com'), true);
   assert.equal(isCredentialRelatedFailure('Permission denied (publickey).'), true);

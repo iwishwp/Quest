@@ -531,15 +531,83 @@ export function sortOperationApprovals(
   });
 }
 
+export function getApprovalLifecycleStage(status: OperationApprovalStatus): number {
+  switch (status) {
+    case 'pending':
+      return 0;
+    case 'approved':
+      return 1;
+    case 'executing':
+      return 2;
+    case 'rejected':
+    case 'revoked':
+    case 'expired':
+    case 'succeeded':
+    case 'failed':
+    case 'interrupted':
+    case 'consumed':
+      return 3;
+  }
+}
+
+function getApprovalLatestTimestamp(ticket: OperationApprovalTicket): number {
+  return Math.max(
+    ticket.createdAt ?? 0,
+    ticket.resolvedAt ?? 0,
+    ticket.revokedAt ?? 0,
+    ticket.expiredAt ?? 0,
+  );
+}
+
+export function pickFresherApprovalTicket(
+  existing: OperationApprovalTicket,
+  incoming: OperationApprovalTicket,
+): OperationApprovalTicket {
+  const existingStage = getApprovalLifecycleStage(existing.status);
+  const incomingStage = getApprovalLifecycleStage(incoming.status);
+  if (incomingStage < existingStage) {
+    return existing;
+  }
+  if (incomingStage > existingStage) {
+    return incoming;
+  }
+  const existingTs = getApprovalLatestTimestamp(existing);
+  const incomingTs = getApprovalLatestTimestamp(incoming);
+  if (incomingTs < existingTs) {
+    return existing;
+  }
+  return incoming;
+}
+
 export function upsertOperationApproval(
   tickets: OperationApprovalTicket[],
   ticket: OperationApprovalTicket,
 ): OperationApprovalTicket[] {
   const idx = tickets.findIndex((t) => t.id === ticket.id);
   if (idx === -1) return [ticket, ...tickets];
+  const merged = pickFresherApprovalTicket(tickets[idx], ticket);
+  if (merged === tickets[idx]) return tickets;
   const next = [...tickets];
-  next[idx] = ticket;
+  next[idx] = merged;
   return next;
+}
+
+export function mergeOperationApprovalsList(
+  current: OperationApprovalTicket[],
+  incomingList: OperationApprovalTicket[],
+): OperationApprovalTicket[] {
+  const byId = new Map<string, OperationApprovalTicket>();
+  for (const ticket of current) {
+    byId.set(ticket.id, ticket);
+  }
+  for (const incoming of incomingList) {
+    const existing = byId.get(incoming.id);
+    byId.set(
+      incoming.id,
+      existing ? pickFresherApprovalTicket(existing, incoming) : incoming,
+    );
+  }
+  return Array.from(byId.values());
 }
 
 export function isAlreadyResolvedApprovalError(error: unknown): boolean {

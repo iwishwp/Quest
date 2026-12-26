@@ -57,6 +57,7 @@ import {
 import {
   createApprovalSyncBus,
   isAlreadyResolvedApprovalError,
+  mergeOperationApprovalsList,
   redactSensitiveText,
   upsertOperationApproval,
 } from './utils/operationApprovals';
@@ -220,6 +221,7 @@ export function App() {
   const approvalPanelDismissedRef = useRef(false);
   const approvalsFetchInFlightRef = useRef(false);
   const approvalSyncBusRef = useRef<ReturnType<typeof createApprovalSyncBus> | null>(null);
+  const sessionGenRef = useRef(0);
 
   const loadRoleModels = useCallback(async (roleId: string, refresh = false) => {
     if (!roleId || !clientRef.current) return;
@@ -271,12 +273,14 @@ export function App() {
 
   const refreshOperationApprovals = useCallback(async (opts?: { silent?: boolean }) => {
     const client = clientRef.current;
+    const gen = sessionGenRef.current;
     if (!client || approvalsFetchInFlightRef.current) return;
     approvalsFetchInFlightRef.current = true;
     if (!opts?.silent) setRefreshingApprovals(true);
     try {
       const tickets = await client.listOperationApprovals();
-      setOperationApprovals(tickets);
+      if (sessionGenRef.current !== gen || clientRef.current !== client) return;
+      setOperationApprovals((prev) => mergeOperationApprovalsList(prev, tickets));
       setApprovalSyncNotice(null);
       if (tickets.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
         setShowApprovalPanel(true);
@@ -284,8 +288,10 @@ export function App() {
     } catch {
       // Non-fatal background sync error; preserve last known tickets
     } finally {
-      approvalsFetchInFlightRef.current = false;
-      if (!opts?.silent) setRefreshingApprovals(false);
+      if (sessionGenRef.current === gen && clientRef.current === client) {
+        approvalsFetchInFlightRef.current = false;
+        if (!opts?.silent) setRefreshingApprovals(false);
+      }
     }
   }, []);
 
@@ -321,6 +327,7 @@ export function App() {
   const handleResolveOperationApproval = useCallback(
     async (approvalId: string, approved: boolean, note?: string) => {
       const client = clientRef.current;
+      const gen = sessionGenRef.current;
       if (!client) return;
       setResolvingApprovalIds((prev) => {
         if (prev.has(approvalId)) return prev;
@@ -339,6 +346,7 @@ export function App() {
           approved,
           ...(note ? { note } : {}),
         });
+        if (sessionGenRef.current !== gen || clientRef.current !== client) return;
         setOperationApprovals((prev) => upsertOperationApproval(prev, updated));
         setApprovalFeedbackById((prev) => ({
           ...prev,
@@ -351,8 +359,10 @@ export function App() {
         }));
         approvalSyncBusRef.current?.notifyChanged(approvalId);
       } catch (err) {
+        if (sessionGenRef.current !== gen || clientRef.current !== client) return;
         if (isAlreadyResolvedApprovalError(err)) {
           await refreshOperationApprovals({ silent: true });
+          if (sessionGenRef.current !== gen || clientRef.current !== client) return;
           approvalSyncBusRef.current?.notifyChanged(approvalId);
           setApprovalFeedbackById((prev) => ({
             ...prev,
@@ -372,12 +382,14 @@ export function App() {
           }));
         }
       } finally {
-        setResolvingApprovalIds((prev) => {
-          if (!prev.has(approvalId)) return prev;
-          const next = new Set(prev);
-          next.delete(approvalId);
-          return next;
-        });
+        if (sessionGenRef.current === gen && clientRef.current === client) {
+          setResolvingApprovalIds((prev) => {
+            if (!prev.has(approvalId)) return prev;
+            const next = new Set(prev);
+            next.delete(approvalId);
+            return next;
+          });
+        }
       }
     },
     [refreshOperationApprovals],
@@ -386,6 +398,7 @@ export function App() {
   const handleRevokeOperationApproval = useCallback(
     async (approvalId: string, note?: string) => {
       const client = clientRef.current;
+      const gen = sessionGenRef.current;
       if (!client) return;
       setResolvingApprovalIds((prev) => {
         if (prev.has(approvalId)) return prev;
@@ -404,6 +417,7 @@ export function App() {
           approvalId,
           note ? { note } : {},
         );
+        if (sessionGenRef.current !== gen || clientRef.current !== client) return;
         setOperationApprovals((prev) => upsertOperationApproval(prev, updated));
         setApprovalFeedbackById((prev) => ({
           ...prev,
@@ -414,8 +428,10 @@ export function App() {
         }));
         approvalSyncBusRef.current?.notifyChanged(approvalId);
       } catch (err) {
+        if (sessionGenRef.current !== gen || clientRef.current !== client) return;
         if (isAlreadyResolvedApprovalError(err)) {
           await refreshOperationApprovals({ silent: true });
+          if (sessionGenRef.current !== gen || clientRef.current !== client) return;
           approvalSyncBusRef.current?.notifyChanged(approvalId);
           setApprovalFeedbackById((prev) => ({
             ...prev,
@@ -435,12 +451,14 @@ export function App() {
           }));
         }
       } finally {
-        setResolvingApprovalIds((prev) => {
-          if (!prev.has(approvalId)) return prev;
-          const next = new Set(prev);
-          next.delete(approvalId);
-          return next;
-        });
+        if (sessionGenRef.current === gen && clientRef.current === client) {
+          setResolvingApprovalIds((prev) => {
+            if (!prev.has(approvalId)) return prev;
+            const next = new Set(prev);
+            next.delete(approvalId);
+            return next;
+          });
+        }
       }
     },
     [refreshOperationApprovals],
@@ -461,7 +479,9 @@ export function App() {
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
       if (ev.snapshot.operationApprovals) {
-        setOperationApprovals(ev.snapshot.operationApprovals);
+        setOperationApprovals((prev) =>
+          mergeOperationApprovalsList(prev, ev.snapshot.operationApprovals!),
+        );
         setApprovalSyncNotice(null);
         if (
           ev.snapshot.operationApprovals.some((t) => t.status === 'pending') &&
@@ -619,6 +639,8 @@ export function App() {
   }, [refreshOperationApprovals]);
 
   const resetSessionAndShowPairing = useCallback((message: string) => {
+    sessionGenRef.current += 1;
+    approvalsFetchInFlightRef.current = false;
     initialBootstrapPromise = null;
     clientRef.current?.disconnect();
     clientRef.current = null;
@@ -664,6 +686,9 @@ export function App() {
 
   const connectWithHumanToken = useCallback(
     async (token: string, isCancelled: () => boolean) => {
+      sessionGenRef.current += 1;
+      const gen = sessionGenRef.current;
+      approvalsFetchInFlightRef.current = false;
       clientRef.current?.disconnect();
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const client = new QuestClient({
@@ -675,12 +700,12 @@ export function App() {
       client.onConnectionState(setConnectionState);
       client.onEvent(applyEvent);
       client.onUnauthorized(() => {
-        if (clientRef.current !== client) return;
+        if (clientRef.current !== client || sessionGenRef.current !== gen) return;
         resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
       });
 
       const snap = await client.getSnapshot();
-      if (isCancelled()) {
+      if (isCancelled() || sessionGenRef.current !== gen || clientRef.current !== client) {
         client.disconnect();
         return;
       }

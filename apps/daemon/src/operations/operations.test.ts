@@ -17,6 +17,8 @@ import { CodexRuntime } from '../runtime/codex.js';
 import { PiRpcAgentRuntime } from '../runtime/pi-rpc.js';
 import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
+import { QuestOperationEngine } from './engine.js';
+import { redactParamsForAudit } from './registry.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1335,5 +1337,314 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
     await daemon2.close();
     store2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('B1: redactParamsForAudit preserves targetPath/rootPath while redacting PAT, password, Quest tokens, and URL credentials', () => {
+  const redacted = redactParamsForAudit({
+    remoteUrl: 'https://alice:super-secret-pw@git.example.com/org/private.git',
+    targetPath: '/tmp/workspace/repo',
+    rootPath: '/tmp/workspace/existing',
+    leakedPath: '/tmp/workspace/qag_SYNTHETICPLACEHOLDER',
+    personalPat: 'glpat-1234567890',
+    pat: 'plain-pat-value',
+    gitlab_pat: 'another-pat',
+    password: 'my-password',
+  });
+
+  assert.equal(redacted?.targetPath, '/tmp/workspace/repo');
+  assert.equal(redacted?.rootPath, '/tmp/workspace/existing');
+  assert.equal(redacted?.leakedPath, '/tmp/workspace/[REDACTED]');
+  assert.equal(redacted?.remoteUrl, 'https://[REDACTED]@git.example.com/org/private.git');
+  assert.equal(redacted?.personalPat, '[REDACTED]');
+  assert.equal(redacted?.pat, '[REDACTED]');
+  assert.equal(redacted?.gitlab_pat, '[REDACTED]');
+  assert.equal(redacted?.password, '[REDACTED]');
+});
+
+test('M1: concurrent daemon on same SQLite preserves live executing ticket through failure/success while dead executor recovers to interrupted', async () => {
+  const tmpDir = makeTempDir('quest-m1-live-vs-dead-');
+  const dbPath = path.join(tmpDir, 'quest.sqlite');
+  const clonesDir = path.join(tmpDir, 'clones');
+  fs.mkdirSync(clonesDir, { recursive: true });
+
+  // 1. Codex repro: daemon1 holds gitCloneRunner -> executing -> daemon2 starts on SAME DB -> stays executing -> daemon1 fails -> failed!
+  let releaseFailClone!: () => void;
+  let enteredFailClone!: () => void;
+  const failCloneEntered = new Promise<void>((resolve) => {
+    enteredFailClone = resolve;
+  });
+  const failCloneGate = new Promise<void>((resolve) => {
+    releaseFailClone = resolve;
+  });
+
+  const store1 = new QuestStore({ dbPath, seedDemo: false });
+  const daemon1 = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store: store1,
+    gitCloneRunner: async () => {
+      enteredFailClone();
+      await failCloneGate;
+      const err = new Error('fatal: simulated clone failure after second daemon boot') as Error & {
+        stderr?: string;
+      };
+      err.stderr = 'fatal: simulated clone failure';
+      throw err;
+    },
+  });
+
+  let store2: QuestStore | null = null;
+  let daemon2: Awaited<ReturnType<typeof startDaemonServer>> | null = null;
+  try {
+    const human1 = new QuestClient({ baseUrl: daemon1.baseUrl, token: daemon1.token });
+    const grantRes = await human1.createAgentGrant({
+      label: 'M1 Concurrent Agent',
+      scopeKind: 'quest',
+      allowedOperations: ['project.clone'],
+    });
+    const agentToken = grantRes.token;
+    const cloneTarget = path.join(clonesDir, 'fail-target');
+
+    const reqRes = await fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'project.clone',
+        params: {
+          remoteUrl: 'https://synthetic.example.test/org/repo.git',
+          targetPath: cloneTarget,
+          name: 'M1 Live Fail',
+        },
+        idempotencyKey: 'm1-live-fail-1',
+      }),
+    });
+    assert.equal(reqRes.status, 202);
+    const reqBody = (await reqRes.json()) as ExecuteOperationResponse;
+    const approvalId = reqBody.approval!.id;
+
+    await human1.resolveOperationApproval(approvalId, { approved: true });
+
+    // Start slow execution on daemon1
+    const execPromise = fetch(`${daemon1.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'project.clone',
+        params: {
+          remoteUrl: 'https://synthetic.example.test/org/repo.git',
+          targetPath: cloneTarget,
+          name: 'M1 Live Fail',
+        },
+        idempotencyKey: 'm1-live-fail-1',
+        approvalId,
+      }),
+    });
+    await failCloneEntered;
+    assert.equal(store1.getOperationApproval(approvalId)?.status, 'executing');
+
+    // Boot a SECOND daemon on the SAME SQLite DB while daemon1 is closing with an in-flight execution!
+    const closing1 = daemon1.close();
+    store2 = new QuestStore({ dbPath, seedDemo: false });
+    daemon2 = await startDaemonServer({ host: '127.0.0.1', port: 0, store: store2 });
+    assert.equal(
+      store2.getOperationApproval(approvalId)?.status,
+      'executing',
+      'second daemon on same DB must NOT clobber in-flight executing ticket while daemon1 is closing',
+    );
+
+    // Release daemon1 runner to fail -> ticket must finish as 'failed' (NOT stuck in 'interrupted')
+    releaseFailClone();
+    const execRes = await execPromise;
+    assert.ok(execRes.status >= 400);
+    await closing1;
+    assert.equal(
+      store1.getOperationApproval(approvalId)?.status,
+      'failed',
+      'failed live execution during graceful close must transition cleanly from executing to failed',
+    );
+  } finally {
+    if (daemon2) await daemon2.close();
+    store2?.close();
+    await daemon1.close().catch(() => {});
+    store1.close();
+  }
+
+  // 2. Truly dead executor (exited OS PID -> ESRCH & legacy null-pid row) MUST recover to 'interrupted' and block replay
+  const storeDead1 = new QuestStore({ dbPath, seedDemo: false });
+  const engineDead1 = new QuestOperationEngine(storeDead1);
+  const caller = {
+    kind: 'external_agent' as const,
+    principalId: 'grant:m1-dead',
+    displayName: 'Dead Executor Agent',
+    entry: 'agent_api' as const,
+    scope: { kind: 'quest' as const },
+    allowedOperations: ['project.clone' as const],
+    isolationBoundary: 'controlled_tool' as const,
+  };
+
+  try {
+    const req = await engineDead1.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1-dead', name: 'M1 Dead' },
+      idempotencyKey: 'm1-dead-1',
+    });
+    const deadTicket = req.approval!;
+    storeDead1.resolveOperationApproval(deadTicket.id, true, 'human:test');
+    // Claim with a non-existent OS PID (guaranteed ESRCH) to simulate a crashed child daemon process
+    storeDead1.consumeOperationApproval(deadTicket.id, { pid: 999_999_999, instanceId: 'crashed-inst' });
+    assert.equal(storeDead1.getOperationApproval(deadTicket.id)?.status, 'executing');
+    engineDead1.dispose();
+
+    // Also create a legacy executing row with NULL executor_pid/instance_id for historical compatibility
+    const legacyTicket = storeDead1.createOperationApproval({
+      operationId: 'project.clone',
+      requesterKind: 'external_agent',
+      requesterId: 'grant:legacy',
+      requesterName: 'Legacy Agent',
+      scopeKind: 'quest',
+      paramsFingerprint: 'legacyfp1234',
+      paramsSummary: { remoteUrl: 'https://example.com/l.git', targetPath: '/tmp/legacy' },
+    });
+    storeDead1.resolveOperationApproval(legacyTicket.id, true, 'human:test');
+    storeDead1.consumeOperationApproval(legacyTicket.id); // NULL pid/instanceId
+
+    const storeDead2 = new QuestStore({ dbPath, seedDemo: false });
+    const engineDead2 = new QuestOperationEngine(storeDead2);
+    try {
+      assert.equal(storeDead2.getOperationApproval(deadTicket.id)?.status, 'interrupted');
+      assert.equal(
+        storeDead2.getOperationApproval(deadTicket.id)?.note,
+        'daemon_restarted_during_execution',
+      );
+      assert.equal(storeDead2.getOperationApproval(legacyTicket.id)?.status, 'interrupted');
+
+      await assert.rejects(
+        () =>
+          engineDead2.execute({
+            caller,
+            operationId: 'project.clone',
+            params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/m1-dead', name: 'M1 Dead' },
+            idempotencyKey: 'm1-dead-1',
+            approvalId: deadTicket.id,
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code?: string }).code === 'approval_execution_interrupted',
+      );
+    } finally {
+      engineDead2.dispose();
+      storeDead2.close();
+    }
+  } finally {
+    storeDead1.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('B2: slow approved operation reports executing mid-flight before transitioning to succeeded or failed', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const engine = new QuestOperationEngine(store);
+  const caller = {
+    kind: 'external_agent' as const,
+    principalId: 'grant:slow-test',
+    displayName: 'Slow Test Agent',
+    entry: 'agent_api' as const,
+    scope: { kind: 'quest' as const },
+    allowedOperations: ['project.clone' as const],
+    isolationBoundary: 'controlled_tool' as const,
+  };
+
+  let releaseSuccess!: () => void;
+  let releaseFail!: () => void;
+  let inSuccessHandler!: () => void;
+  let inFailHandler!: () => void;
+  const enteredSuccess = new Promise<void>((resolve) => {
+    inSuccessHandler = resolve;
+  });
+  const enteredFail = new Promise<void>((resolve) => {
+    inFailHandler = resolve;
+  });
+
+  engine.registerHandler('project.clone', async (ctx: { params: Record<string, unknown> }) => {
+    if (ctx.params.name === 'slow-ok') {
+      inSuccessHandler();
+      await new Promise<void>((resolve) => {
+        releaseSuccess = resolve;
+      });
+      return { id: 'proj_slow_ok' };
+    }
+    inFailHandler();
+    await new Promise<void>((resolve) => {
+      releaseFail = resolve;
+    });
+    throw new Error('git clone failed after delay');
+  });
+
+  try {
+    // 1. Slow success path: pending -> approved -> executing (mid-flight) -> succeeded
+    const reqOk = await engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/ok', name: 'slow-ok' },
+      idempotencyKey: 'slow-ok-1',
+    });
+    assert.equal(reqOk.outcome, 'pending_approval');
+    const okId = reqOk.approval!.id;
+    assert.equal(reqOk.approval!.paramsSummary?.targetPath, '/tmp/ok');
+
+    store.resolveOperationApproval(okId, true, 'human:test');
+    assert.equal(store.getOperationApproval(okId)?.status, 'approved');
+
+    const okPromise = engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/ok', name: 'slow-ok' },
+      idempotencyKey: 'slow-ok-1',
+      approvalId: okId,
+    });
+    await enteredSuccess;
+    assert.equal(
+      store.getOperationApproval(okId)?.status,
+      'executing',
+      'ticket must be executing (not succeeded/consumed) while handler is in flight',
+    );
+    releaseSuccess();
+    const okResult = await okPromise;
+    assert.equal(okResult.outcome, 'succeeded');
+    assert.equal(okResult.approval?.status, 'succeeded');
+    assert.equal(store.getOperationApproval(okId)?.status, 'succeeded');
+
+    // 2. Slow failure path: pending -> approved -> executing (mid-flight) -> failed
+    const reqFail = await engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/b.git', targetPath: '/tmp/fail', name: 'slow-fail' },
+      idempotencyKey: 'slow-fail-1',
+    });
+    const failId = reqFail.approval!.id;
+    store.resolveOperationApproval(failId, true, 'human:test');
+
+    const failPromise = engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/b.git', targetPath: '/tmp/fail', name: 'slow-fail' },
+      idempotencyKey: 'slow-fail-1',
+      approvalId: failId,
+    });
+    await enteredFail;
+    assert.equal(
+      store.getOperationApproval(failId)?.status,
+      'executing',
+      'failing ticket must report executing while still running',
+    );
+    releaseFail();
+    await assert.rejects(() => failPromise, /git clone failed after delay/);
+    assert.equal(store.getOperationApproval(failId)?.status, 'failed');
+  } finally {
+    store.close();
   }
 });

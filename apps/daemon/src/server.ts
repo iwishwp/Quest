@@ -399,7 +399,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const token = store.createHumanSession('daemon-local').token;
   const initialBootstrapCode = `qboot_${randomBytes(16).toString('hex')}`;
   let pendingBootstrapCodeHash: string | null = hashSecret(initialBootstrapCode);
-  const operationEngine = new QuestOperationEngine(store);
+  const operationEngine = new QuestOperationEngine(store, { recoverOnInit: false });
 
   const runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>> = {
     codex: new CodexRuntime(),
@@ -5444,13 +5444,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    wss.once('error', reject);
-    server.listen(requestedPort, host, () => {
-      wss.off('error', reject);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      wss.once('error', reject);
+      server.listen(requestedPort, host, () => {
+        wss.off('error', reject);
+        resolve();
+      });
     });
-  });
+  } catch (err) {
+    operationEngine.dispose();
+    throw err;
+  }
+
+  // Only recover orphaned 'executing' approvals AFTER binding the port, and only for dead executors.
+  operationEngine.recoverInterruptedApprovals();
 
   const heartbeatTimer = setInterval(() => {
     const hb: QuestEvent = { type: 'heartbeat', seq: store.getCurrentSeq(), ts: Date.now() };
@@ -5483,6 +5491,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       for (const ws of sockets) ws.close();
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      operationEngine.dispose();
     },
   };
 }

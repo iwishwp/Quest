@@ -11,11 +11,19 @@ export interface DesktopRuntimeInfo {
   platform: string;
 }
 
+export interface DesktopSystemAuthStatus {
+  platform: string;
+  encryptionAvailable: boolean;
+  providerLabel: string;
+  detail: string;
+}
+
 export interface QuestDesktopBridge {
   readonly isDesktop: true;
   readonly platform: string;
   selectDirectory(options?: SelectDirectoryOptions): Promise<string | null>;
   getRuntimeInfo(): Promise<DesktopRuntimeInfo>;
+  getSystemAuthStatus(): Promise<DesktopSystemAuthStatus>;
 }
 
 const bridge: QuestDesktopBridge = Object.freeze({
@@ -33,6 +41,8 @@ const bridge: QuestDesktopBridge = Object.freeze({
   },
   getRuntimeInfo: (): Promise<DesktopRuntimeInfo> =>
     ipcRenderer.invoke('quest:runtime-info') as Promise<DesktopRuntimeInfo>,
+  getSystemAuthStatus: (): Promise<DesktopSystemAuthStatus> =>
+    ipcRenderer.invoke('quest:system-auth-status') as Promise<DesktopSystemAuthStatus>,
 });
 
 contextBridge.exposeInMainWorld('questDesktop', bridge);

@@ -59,7 +59,22 @@ export type OperationHandler<T = unknown> = (ctx: {
   approvedBinding?: Record<string, unknown>;
 }) => Promise<T> | T;
 
+const ACTIVE_ENGINE_INSTANCES = new Set<string>();
+
+function isOsProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // Only ESRCH proves the process is gone; treat EPERM and any unknown error conservatively as alive.
+    return code !== 'ESRCH';
+  }
+}
+
 export class QuestOperationEngine {
+  private readonly instanceId = randomUUID();
   private readonly handlers = new Map<OperationId, OperationHandler>();
   private readonly approvalBindingResolvers = new Map<OperationId, ApprovalBindingResolver>();
   private readonly inFlight = new Map<
@@ -70,8 +85,35 @@ export class QuestOperationEngine {
     string,
     { fingerprint: string; promise: Promise<{ ticket: OperationApprovalTicket }> }
   >();
+  private activeExecutions = 0;
+  private disposed = false;
 
-  constructor(private readonly store: QuestStore) {}
+  constructor(
+    private readonly store: QuestStore,
+    opts?: { recoverOnInit?: boolean },
+  ) {
+    ACTIVE_ENGINE_INSTANCES.add(this.instanceId);
+    if (opts?.recoverOnInit !== false) {
+      this.recoverInterruptedApprovals();
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.activeExecutions === 0) {
+      ACTIVE_ENGINE_INSTANCES.delete(this.instanceId);
+    }
+  }
+
+  recoverInterruptedApprovals(): number {
+    return this.store.recoverInterruptedOperationApprovals(({ pid, instanceId }) => {
+      if (pid === null) return false;
+      if (pid === process.pid) {
+        return Boolean(instanceId && ACTIVE_ENGINE_INSTANCES.has(instanceId));
+      }
+      return isOsProcessAlive(pid);
+    });
+  }
 
   registerHandler<T>(
     operationId: OperationId,
@@ -774,11 +816,15 @@ export class QuestOperationEngine {
 
       if (ticket.status !== 'approved') {
         const reasonCode =
-          ticket.status === 'consumed'
-            ? 'approval_already_consumed'
-            : ticket.status === 'failed'
-              ? 'approval_execution_failed'
-              : 'approval_rejected';
+          ticket.status === 'interrupted'
+            ? 'approval_execution_interrupted'
+            : ticket.status === 'executing' ||
+                ticket.status === 'succeeded' ||
+                ticket.status === 'consumed'
+              ? 'approval_already_consumed'
+              : ticket.status === 'failed'
+                ? 'approval_execution_failed'
+                : 'approval_rejected';
         const audit = this.recordAudit({
           operationId: def.id,
           actorKind: req.caller.kind,
@@ -921,8 +967,12 @@ export class QuestOperationEngine {
           }
         }
 
-        // Atomically claim the approved ticket so concurrent retries cannot execute twice.
-        const claimed = this.store.consumeOperationApproval(pendingApprovedTicket.id);
+        // Atomically claim the approved ticket with this executor's OS PID and instance ID
+        // so concurrent retries cannot execute twice and recovery only interrupts dead executors.
+        const claimed = this.store.consumeOperationApproval(pendingApprovedTicket.id, {
+          pid: process.pid,
+          instanceId: this.instanceId,
+        });
         if (!claimed) {
           throw new OperationError(
             409,
@@ -953,8 +1003,13 @@ export class QuestOperationEngine {
       });
     }
 
+    this.activeExecutions += 1;
     try {
       const result = await execPromise;
+      if (approvedTicket) {
+        approvedTicket =
+          this.store.markOperationApprovalSucceeded(approvedTicket.id) ?? approvedTicket;
+      }
       if (scopedIdemKey) {
         this.store.saveIdempotent(scopedIdemKey, result, fingerprint);
       }
@@ -1006,6 +1061,10 @@ export class QuestOperationEngine {
       }
       throw err;
     } finally {
+      this.activeExecutions = Math.max(0, this.activeExecutions - 1);
+      if (this.disposed && this.activeExecutions === 0) {
+        ACTIVE_ENGINE_INSTANCES.delete(this.instanceId);
+      }
       if (scopedIdemKey) {
         this.inFlight.delete(scopedIdemKey);
       }

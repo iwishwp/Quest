@@ -590,6 +590,8 @@ export class QuestStore {
         params_summary_json TEXT,
         binding_json TEXT,
         scoped_idempotency_key TEXT,
+        executor_pid INTEGER,
+        executor_instance_id TEXT,
         status TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         resolved_at INTEGER,
@@ -637,6 +639,12 @@ export class QuestStore {
     const aprCols = this.db.prepare('PRAGMA table_info(operation_approvals)').all() as Array<{ name: string }>;
     if (!aprCols.some((c) => c.name === 'scoped_idempotency_key')) {
       this.db.exec('ALTER TABLE operation_approvals ADD COLUMN scoped_idempotency_key TEXT;');
+    }
+    if (!aprCols.some((c) => c.name === 'executor_pid')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN executor_pid INTEGER;');
+    }
+    if (!aprCols.some((c) => c.name === 'executor_instance_id')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN executor_instance_id TEXT;');
     }
     if (!aprCols.some((c) => c.name === 'binding_json')) {
       this.db.exec('ALTER TABLE operation_approvals ADD COLUMN binding_json TEXT;');
@@ -1226,9 +1234,26 @@ export class QuestStore {
     return this.getOperationApproval(approvalId) ?? null;
   }
 
-  consumeOperationApproval(approvalId: string): OperationApprovalTicket | null {
+  consumeOperationApproval(
+    approvalId: string,
+    executor?: { pid: number; instanceId: string },
+  ): OperationApprovalTicket | null {
     const res = this.db
-      .prepare("UPDATE operation_approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'")
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = 'executing', executor_pid = ?, executor_instance_id = ?
+         WHERE id = ? AND status = 'approved'`,
+      )
+      .run(executor?.pid ?? null, executor?.instanceId ?? null, approvalId);
+    if (!Number(res.changes ?? 0)) return null;
+    return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  markOperationApprovalSucceeded(approvalId: string): OperationApprovalTicket | null {
+    const res = this.db
+      .prepare(
+        "UPDATE operation_approvals SET status = 'succeeded' WHERE id = ? AND status IN ('executing', 'consumed')",
+      )
       .run(approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
@@ -1236,10 +1261,47 @@ export class QuestStore {
 
   markOperationApprovalFailed(approvalId: string, note?: string): OperationApprovalTicket | null {
     const res = this.db
-      .prepare("UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status = 'consumed'")
+      .prepare(
+        "UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status IN ('executing', 'consumed')",
+      )
       .run(note ?? null, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  recoverInterruptedOperationApprovals(
+    isExecutorAlive: (executor: { pid: number | null; instanceId: string | null }) => boolean,
+    note = 'daemon_restarted_during_execution',
+  ): number {
+    const rows = this.db
+      .prepare(
+        `SELECT id, executor_pid, executor_instance_id
+         FROM operation_approvals
+         WHERE status = 'executing'`,
+      )
+      .all() as Array<{
+      id: string;
+      executor_pid: number | null;
+      executor_instance_id: string | null;
+    }>;
+
+    let recovered = 0;
+    const updateStmt = this.db.prepare(
+      `UPDATE operation_approvals
+       SET status = 'interrupted', note = COALESCE(note, ?)
+       WHERE id = ?
+         AND status = 'executing'
+         AND COALESCE(executor_instance_id, '') = COALESCE(?, '')`,
+    );
+
+    for (const row of rows) {
+      if (isExecutorAlive({ pid: row.executor_pid, instanceId: row.executor_instance_id })) {
+        continue;
+      }
+      const res = updateStmt.run(note, row.id, row.executor_instance_id ?? '');
+      recovered += Number(res.changes ?? 0);
+    }
+    return recovered;
   }
 
   appendOperationAudit(record: OperationAuditRecord): void {

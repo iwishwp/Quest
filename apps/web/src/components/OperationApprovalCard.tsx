@@ -76,6 +76,8 @@ export function OperationApprovalCard({
   const needsCredentialNotice = opMeta.mayRequireCredentials || credentialFailure;
   const credentialGuidance = needsCredentialNotice ? getCredentialGuidance(desktopAuthStatus) : null;
   const sanitizedNote = ticket.note ? redactSensitiveText(ticket.note) : undefined;
+  const safeRequesterName = redactSensitiveText(ticket.requesterName);
+  const safeRequesterId = redactSensitiveText(ticket.requesterId);
   const fingerprintPreview = ticket.paramsFingerprint.slice(0, 12);
 
   const handleAction = async (approved: boolean) => {
@@ -127,8 +129,8 @@ export function OperationApprovalCard({
             <span className="px-1.5 py-0.5 rounded-md bg-surface-card border border-divider text-[10px] text-content-secondary shrink-0">
               {getRequesterKindLabel(ticket.requesterKind)}
             </span>
-            <span className="text-content-primary font-medium truncate" title={ticket.requesterId}>
-              {ticket.requesterName}
+            <span className="text-content-primary font-medium truncate" title={safeRequesterId}>
+              {safeRequesterName}
             </span>
           </div>
         </div>
@@ -353,13 +355,15 @@ export function OperationApprovalCard({
                 ? '已放行，等待申请方执行'
                 : ticket.status === 'executing'
                   ? '操作执行中，尚未确认结果'
-                  : ticket.status === 'succeeded'
-                    ? '执行成功'
-                    : ticket.status === 'consumed'
-                      ? '已核销，结果未知（请核实）'
-                      : ticket.status === 'rejected'
-                        ? '已拒绝'
-                        : '批准后执行失败'}
+                  : ticket.status === 'interrupted'
+                    ? '执行中断，结果未知（需人工核对）'
+                    : ticket.status === 'succeeded'
+                      ? '执行成功'
+                      : ticket.status === 'consumed'
+                        ? '已核销，结果未知（请核实）'
+                        : ticket.status === 'rejected'
+                          ? '已拒绝'
+                          : '批准后执行失败'}
             </span>
           </span>
           {ticket.createdAt ? <span className="font-mono">{formatShortTime(ticket.createdAt)}</span> : null}

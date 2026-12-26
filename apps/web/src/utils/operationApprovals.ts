@@ -122,6 +122,7 @@ const PARAM_LABELS: Record<string, string> = {
   targetPath: '目标目录',
   rootPath: '本地目录',
   repoPath: '仓库目录',
+  worktreePath: '工作树目录',
   baseRef: '基线引用',
   name: '名称',
   title: '标题',
@@ -204,6 +205,15 @@ export function getApprovalStatusMeta(status: OperationApprovalStatus): Approval
         dotClass: 'bg-success',
         isActionable: false,
       };
+    case 'interrupted':
+      return {
+        label: '执行中断 · 结果未知',
+        shortLabel: '执行中断',
+        detail: '服务在操作执行期间重启或中断，最终结果未知；系统不会自动重放，请先人工核对目标状态再决定是否重新申请。',
+        badgeClass: 'bg-surface-subtle text-accent border border-divider',
+        dotClass: 'bg-accent',
+        isActionable: false,
+      };
     case 'consumed':
       return {
         label: '已核销 · 结果未知',
@@ -234,11 +244,39 @@ export function getApprovalStatusMeta(status: OperationApprovalStatus): Approval
   }
 }
 
-function isOpaqueRedactedValue(raw: unknown): boolean {
-  if (typeof raw !== 'string') return true;
+function toVisibleString(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed) return true;
-  return trimmed === '[REDACTED]' || trimmed === '[已脱敏]' || trimmed === '[TRUNCATED]';
+  if (!trimmed) return '';
+  if (trimmed === '[REDACTED]') return '[已脱敏]';
+  return redactSensitiveText(trimmed);
+}
+
+function hasRedactionOrTruncation(visible: string): boolean {
+  if (!visible) return true;
+  return (
+    visible.includes('[REDACTED]') ||
+    visible.includes('[已脱敏]') ||
+    visible.includes('[TRUNCATED]') ||
+    visible.endsWith('…')
+  );
+}
+
+function isMissingOrIncompleteVisible(raw: unknown): boolean {
+  const visible = toVisibleString(raw);
+  return hasRedactionOrTruncation(visible);
+}
+
+function isIncompleteRemoteUrl(raw: unknown): boolean {
+  const visible = toVisibleString(raw);
+  if (!visible) return true;
+  // Allow only URL userinfo redaction (e.g. https://[REDACTED]@host/org/repo.git)
+  // while still blocking if host/path itself is redacted or truncated.
+  const withoutUserinfoRedaction = visible.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/)(?:\[REDACTED\]|\[已脱敏\])@/i,
+    '$1',
+  );
+  return hasRedactionOrTruncation(withoutUserinfoRedaction);
 }
 
 export function getApprovalBlockers(ticket: OperationApprovalTicket): string[] {
@@ -247,27 +285,58 @@ export function getApprovalBlockers(ticket: OperationApprovalTicket): string[] {
   const blockers: string[] = [];
 
   if (opId === 'project.clone') {
-    if (isOpaqueRedactedValue(summary.remoteUrl)) {
-      blockers.push('仓库地址缺失或被完全脱敏');
+    if (isIncompleteRemoteUrl(summary.remoteUrl)) {
+      blockers.push('仓库地址缺失、被脱敏或被截断');
     }
-    if (isOpaqueRedactedValue(summary.targetPath)) {
-      blockers.push('目标目录缺失或被脱敏');
+    if (isMissingOrIncompleteVisible(summary.targetPath)) {
+      blockers.push('目标目录缺失、含脱敏片段或被截断');
     }
   } else if (opId === 'project.bind') {
-    if (isOpaqueRedactedValue(summary.rootPath)) {
-      blockers.push('本地目录路径缺失或被脱敏');
+    if (isMissingOrIncompleteVisible(summary.rootPath)) {
+      blockers.push('本地目录路径缺失、含脱敏片段或被截断');
     }
   } else if (opId === 'project.remove') {
-    if (isOpaqueRedactedValue(ticket.targetId) && isOpaqueRedactedValue(summary.projectId)) {
-      blockers.push('目标项目标识缺失');
+    if (
+      isMissingOrIncompleteVisible(ticket.targetId) &&
+      isMissingOrIncompleteVisible(summary.projectId)
+    ) {
+      blockers.push('目标项目标识缺失或被脱敏');
     }
   } else if (opId === 'task.create') {
-    if (isOpaqueRedactedValue(summary.title)) {
-      blockers.push('任务标题缺失或被脱敏');
+    if (isMissingOrIncompleteVisible(summary.title)) {
+      blockers.push('任务标题缺失、含脱敏片段或被截断');
     }
-  } else if (opId === 'worktree.create' || opId === 'worktree.archive') {
-    if (isOpaqueRedactedValue(ticket.targetId) && isOpaqueRedactedValue(summary.taskId)) {
-      blockers.push('目标任务标识缺失');
+  } else if (opId === 'worktree.create') {
+    if (
+      isMissingOrIncompleteVisible(ticket.targetId) &&
+      isMissingOrIncompleteVisible(summary.taskId)
+    ) {
+      blockers.push('目标任务标识缺失或被脱敏');
+    }
+    if (summary.targetPath !== undefined && isMissingOrIncompleteVisible(summary.targetPath)) {
+      blockers.push('工作树目标目录含脱敏片段或被截断');
+    }
+    if (summary.repoPath !== undefined && isMissingOrIncompleteVisible(summary.repoPath)) {
+      blockers.push('仓库目录含脱敏片段或被截断');
+    }
+    if (summary.branch !== undefined && isMissingOrIncompleteVisible(summary.branch)) {
+      blockers.push('目标分支名含脱敏片段或被截断');
+    }
+  } else if (opId === 'worktree.archive') {
+    if (
+      isMissingOrIncompleteVisible(ticket.targetId) &&
+      isMissingOrIncompleteVisible(summary.taskId)
+    ) {
+      blockers.push('目标任务标识缺失或被脱敏');
+    }
+    if (summary.worktreePath !== undefined && isMissingOrIncompleteVisible(summary.worktreePath)) {
+      blockers.push('工作树目录含脱敏片段或被截断');
+    }
+    if (summary.targetPath !== undefined && isMissingOrIncompleteVisible(summary.targetPath)) {
+      blockers.push('工作树目标目录含脱敏片段或被截断');
+    }
+    if (summary.branch !== undefined && isMissingOrIncompleteVisible(summary.branch)) {
+      blockers.push('目标分支名含脱敏片段或被截断');
     }
   }
 
@@ -340,10 +409,16 @@ export function resolveApprovalTargetSummary(
     const taskId = ticket.targetId ?? summaryTaskId;
     const task = taskId ? tasks.find((t) => t.id === taskId) : undefined;
     const project = task?.projectId ? projects.find((p) => p.id === task.projectId) : undefined;
+    const rawTargetLabel = task ? `${task.code} ${task.title}` : taskId || '未指定任务';
+    const rawSubLabel = project
+      ? `项目：${project.name}`
+      : taskId && !task
+        ? '任务未找到或已移除'
+        : undefined;
     return {
       scopeLabel: '任务范围',
-      targetLabel: task ? `${task.code} ${task.title}` : taskId || '未指定任务',
-      targetSubLabel: project ? `项目：${project.name}` : taskId && !task ? '任务未找到或已移除' : undefined,
+      targetLabel: redactSensitiveText(rawTargetLabel),
+      targetSubLabel: rawSubLabel ? redactSensitiveText(rawSubLabel) : undefined,
       linkedTaskId: task?.id ?? taskId,
       linkedProjectId: task?.projectId,
       isTaskless: !task && !taskId,
@@ -353,10 +428,11 @@ export function resolveApprovalTargetSummary(
   if (ticket.scopeKind === 'project') {
     const projectId = ticket.targetId ?? summaryProjectId;
     const project = projectId ? projects.find((p) => p.id === projectId) : undefined;
+    const rawTargetLabel = project ? project.name : projectId || '未指定项目';
     return {
       scopeLabel: '项目范围',
-      targetLabel: project ? project.name : projectId || '未指定项目',
-      targetSubLabel: project?.rootPath,
+      targetLabel: redactSensitiveText(rawTargetLabel),
+      targetSubLabel: project?.rootPath ? redactSensitiveText(project.rootPath) : undefined,
       linkedTaskId: summaryTaskId,
       linkedProjectId: project?.id ?? projectId,
       isTaskless: !summaryTaskId,
@@ -373,17 +449,20 @@ export function resolveApprovalTargetSummary(
     readSummaryString(ticket.paramsSummary, 'title') ||
     readSummaryString(ticket.paramsSummary, 'targetPath') ||
     readSummaryString(ticket.paramsSummary, 'rootPath') ||
-    (readSummaryString(ticket.paramsSummary, 'remoteUrl')
-      ? redactSensitiveText(readSummaryString(ticket.paramsSummary, 'remoteUrl')!)
-      : undefined) ||
+    readSummaryString(ticket.paramsSummary, 'remoteUrl') ||
     ticket.targetId;
+
+  const rawTargetLabel = linkedProject
+    ? linkedProject.name
+    : explicitTarget || 'Quest 工作区';
+  const rawSubLabel = linkedTask
+    ? `关联任务：${linkedTask.code} ${linkedTask.title}`
+    : undefined;
 
   return {
     scopeLabel: 'Quest 项目/全局',
-    targetLabel: linkedProject
-      ? linkedProject.name
-      : explicitTarget || 'Quest 工作区',
-    targetSubLabel: linkedTask ? `关联任务：${linkedTask.code} ${linkedTask.title}` : undefined,
+    targetLabel: redactSensitiveText(rawTargetLabel),
+    targetSubLabel: rawSubLabel ? redactSensitiveText(rawSubLabel) : undefined,
     linkedTaskId: linkedTask?.id ?? summaryTaskId,
     linkedProjectId: linkedProject?.id ?? summaryProjectId,
     isTaskless: !linkedTask && !summaryTaskId,
@@ -418,11 +497,12 @@ export function sortOperationApprovals(
   const rank: Record<OperationApprovalStatus, number> = {
     pending: 0,
     executing: 1,
-    approved: 2,
-    failed: 3,
-    consumed: 4,
-    rejected: 5,
-    succeeded: 6,
+    interrupted: 2,
+    approved: 3,
+    failed: 4,
+    consumed: 5,
+    rejected: 6,
+    succeeded: 7,
   };
   return [...tickets].sort((a, b) => {
     const rDiff = rank[a.status] - rank[b.status];

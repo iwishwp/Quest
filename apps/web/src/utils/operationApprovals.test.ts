@@ -76,10 +76,11 @@ const sampleTasks: Task[] = [
   },
 ];
 
-test('distinguishes approved, executing, succeeded, legacy consumed (unknown), rejected, and failed', () => {
+test('distinguishes approved, executing, interrupted, succeeded, legacy consumed (unknown), rejected, and failed', () => {
   const pending = getApprovalStatusMeta('pending');
   const approved = getApprovalStatusMeta('approved');
   const executing = getApprovalStatusMeta('executing');
+  const interrupted = getApprovalStatusMeta('interrupted');
   const succeeded = getApprovalStatusMeta('succeeded');
   const consumed = getApprovalStatusMeta('consumed');
   const rejected = getApprovalStatusMeta('rejected');
@@ -88,10 +89,14 @@ test('distinguishes approved, executing, succeeded, legacy consumed (unknown), r
   assert.equal(pending.isActionable, true);
   assert.equal(approved.isActionable, false);
   assert.equal(executing.isActionable, false);
+  assert.equal(interrupted.isActionable, false);
   assert.match(approved.label, /已批准/);
   assert.match(approved.detail, /尚未执行/);
   assert.match(executing.label, /执行中/);
   assert.match(executing.detail, /尚未确认/);
+  assert.match(interrupted.label, /执行中断/);
+  assert.match(interrupted.label, /结果未知/);
+  assert.match(interrupted.detail, /不会自动重放/);
   assert.match(succeeded.label, /执行成功/);
   assert.match(consumed.label, /结果未知/);
   assert.ok(!consumed.label.includes('执行完成') && !consumed.label.includes('成功'));
@@ -187,7 +192,7 @@ test('sorts pending approvals first, then executing, approved, failed, consumed,
   );
 });
 
-test('blocks blind approval when critical target or params are missing or redacted', () => {
+test('blocks blind approval when critical target or params are missing, partially redacted, or truncated', () => {
   const redactedClone = makeTicket({
     operationId: 'project.clone',
     paramsSummary: { remoteUrl: 'https://[REDACTED]@example.com/repo.git', targetPath: '[REDACTED]' },
@@ -196,6 +201,30 @@ test('blocks blind approval when critical target or params are missing or redact
   assert.ok(cloneBlockers.length > 0);
   assert.match(cloneBlockers.join(' '), /目标目录/);
 
+  // Partial redaction (token in last path segment) must block blind approval AND never leak in target summary
+  const partialRedactedClone = makeTicket({
+    operationId: 'project.clone',
+    paramsSummary: {
+      remoteUrl: 'https://example.com/repo.git',
+      targetPath: '/tmp/work/qag_SYNTHETICPLACEHOLDER',
+    },
+  });
+  assert.ok(getApprovalBlockers(partialRedactedClone).length > 0);
+  const partialTarget = resolveApprovalTargetSummary(partialRedactedClone, sampleTasks, sampleProjects);
+  assert.ok(!partialTarget.targetLabel.includes('qag_SYNTHETICPLACEHOLDER'));
+  assert.ok(partialTarget.targetLabel.includes('[已脱敏]'));
+
+  // Truncated path must also block blind approval
+  const truncatedClone = makeTicket({
+    operationId: 'project.clone',
+    paramsSummary: {
+      remoteUrl: 'https://example.com/repo.git',
+      targetPath: '/tmp/very/long/path/truncated…',
+    },
+  });
+  assert.ok(getApprovalBlockers(truncatedClone).length > 0);
+
+  // Normal paths with URL userinfo redaction only must NOT be blocked
   const visibleClone = makeTicket({
     operationId: 'project.clone',
     paramsSummary: { remoteUrl: 'https://[REDACTED]@example.com/repo.git', targetPath: '/tmp/ok-dir' },
@@ -207,6 +236,31 @@ test('blocks blind approval when critical target or params are missing or redact
     paramsSummary: { rootPath: '[REDACTED]' },
   });
   assert.ok(getApprovalBlockers(redactedBind).length > 0);
+
+  // worktree.create targetPath/branch & worktree.archive worktreePath/branch checks
+  const badWtCreate = makeTicket({
+    operationId: 'worktree.create' as OperationApprovalTicket['operationId'],
+    scopeKind: 'task',
+    targetId: 'task_1',
+    paramsSummary: { targetPath: '/tmp/wt/[REDACTED]', branch: 'feat/qag_SYNTHETICPLACEHOLDER' },
+  });
+  assert.equal(getApprovalBlockers(badWtCreate).length, 2);
+
+  const badWtArchive = makeTicket({
+    operationId: 'worktree.archive' as OperationApprovalTicket['operationId'],
+    scopeKind: 'task',
+    targetId: 'task_1',
+    paramsSummary: { worktreePath: '/tmp/wt/truncated…', branch: 'feat/ok' },
+  });
+  assert.equal(getApprovalBlockers(badWtArchive).length, 1);
+
+  const okWtArchive = makeTicket({
+    operationId: 'worktree.archive' as OperationApprovalTicket['operationId'],
+    scopeKind: 'task',
+    targetId: 'task_1',
+    paramsSummary: { worktreePath: '/tmp/wt/task-1', branch: 'feat/ok' },
+  });
+  assert.deepEqual(getApprovalBlockers(okWtArchive), []);
 });
 
 test('supports worktree.create and worktree.archive Chinese risk labels and task matching', () => {

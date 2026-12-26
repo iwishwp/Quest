@@ -8,8 +8,8 @@
 
 ## M3.5.5 已落地（Web、桌面端与最小后端契约修复）
 
-- **统一审批卡片与防盲批**：在当前 Task 对话区与可持续对话的侧边待处理审批区呈现 `OperationApprovalTicket` 卡片（覆盖无关联 Task 的项目/全局申请，以及 `worktree.create` / `worktree.archive` 等任务级审批，不另建独立收件箱）。修复 `registry.ts` 脱敏规则对 `targetPath` / `rootPath` 的误伤，保留审计脱敏的同时确保人类审批卡可见必要目标与具体影响；关键目标信息缺失或被脱敏时禁止盲批（仅允许拒绝）。
-- **准确执行生命周期与多端同步**：后端核销票据时先置为 `executing`（执行中），仅在执行器确认完成后转 `succeeded`（执行成功），失败转 `failed`（批准后执行失败）；旧版 `consumed` 状态显示为“已核销 · 结果未知”，不无证据声明成功。聊天回复不放行；重复确认或冲突返回 `404` 时自动回拉服务端最新状态；支持同源多窗口同步与刷新/重启恢复。
+- **统一审批卡片与防盲批**：在当前 Task 对话区与可持续对话的侧边待处理审批区呈现 `OperationApprovalTicket` 卡片（覆盖无关联 Task 的项目/全局申请，以及 `worktree.create` / `worktree.archive` 等任务级审批，不另建独立收件箱）。修复 `registry.ts` 脱敏规则对 `targetPath` / `rootPath` 的误伤并同步清理持久化摘要中的 `qboot_` / `qhs_` / `qag_` 令牌，所有卡片展示路径（目标行、参数摘要、申请者与备注）统一脱敏；关键目标或路径（含 `project.clone`、`project.bind`、`worktree.create`、`worktree.archive`）缺失、部分脱敏或被截断时均禁止盲批（仅允许拒绝）。
+- **准确执行生命周期、崩溃恢复与多端同步**：后端核销票据时先置为 `executing`（执行中），仅在执行器确认完成后转 `succeeded`（执行成功），失败转 `failed`（批准后执行失败）；Daemon 重启恢复时将残留的 `executing` 票据转为 `interrupted`（执行中断 · 结果未知，需人工核对，禁止自动重放）；旧版 `consumed` 状态显示为“已核销 · 结果未知”，不无证据声明成功。聊天回复不放行；重复确认或冲突返回 `404` 时自动回拉服务端最新状态；支持同源多窗口同步与刷新/重启恢复。
 - **凭据最小边界**：不自建明文密码或令牌输入框；桌面端只读窄接口 `quest:system-auth-status` 仅反映 Electron `safeStorage` 系统安全存储可用性，不将其当作本机 Git 凭据已配置的证据；Web 与桌面端按 Windows / Linux / macOS 给出 Git 凭据助手或 SSH Agent 配置指引。
 
 ## 待补齐的后端契约（M3.5.5 未模拟）

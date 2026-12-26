@@ -393,3 +393,50 @@ test('detects already-resolved errors, credential failures, and platform credent
   assert.equal(linuxFallback.available, false);
   assert.match(linuxFallback.summary, /不提供明文密码/);
 });
+
+test('assistant task creation requires an exact full review, ordinary task creation still uses its title', () => {
+  const description = '方案正文'.repeat(85) + '尾部';
+  const input = {
+    clientMsgId: 'request', sourceMessageId: 'source', projectId: 'proj_1', title: '任务', description,
+    members: [{ roleId: 'dev', responsibility: '开发' }], targetRoleId: 'dev',
+  };
+  const paramsSummary = {
+    conversationId: 'topic', projectId: input.projectId, projectName: 'Quest Core', cwd: '/tmp/quest-core',
+    title: input.title, description: description.slice(0, 240) + '…', members: input.members,
+    targetRoleId: 'dev', recipient: '开发者',
+  };
+  const ticket = makeTicket({
+    operationId: 'task.create', requesterKind: 'agent_session',
+    requesterId: 'assistant:profile-personal-assistant:topic', targetId: input.projectId, paramsSummary,
+  });
+  const review = {
+    dispatch: {
+      id: 'dispatch', approvalId: ticket.id, conversationId: 'topic', input,
+      status: 'pending_approval' as const, createdAt: 1, updatedAt: 1,
+    },
+    roles: [{ id: 'dev', name: '开发者', runtimeKind: 'codex' as const, command: '', args: [] }],
+    project: sampleProjects[0],
+  };
+  assert.deepEqual(getApprovalBlockers(makeTicket({
+    operationId: 'task.create', paramsSummary: { title: '普通任务', description: '摘要…' },
+  })), []);
+  assert.ok(getApprovalBlockers(ticket).length);
+  assert.ok(getApprovalBlockers({ ...ticket, paramsSummary: { title: input.title } }).length);
+  assert.deepEqual(getApprovalBlockers(ticket, review), []);
+  assert.ok(getApprovalBlockers({ ...ticket, id: 'different' }, review).length);
+  assert.ok(getApprovalBlockers(ticket, { ...review, project: undefined }).length);
+  for (const patch of [
+    { description: '其他内容…' }, { title: '[REDACTED]' }, { recipient: '其他人' },
+    { members: [] }, { members: [{ roleId: 'dev', responsibility: '[TRUNCATED]' }] },
+    { cwd: '/tmp/other' }, { projectId: 'other' }, { targetRoleId: 'other' }, { conversationId: 'other' },
+  ]) {
+    assert.ok(getApprovalBlockers({ ...ticket, paramsSummary: { ...paramsSummary, ...patch } }, review).length);
+  }
+  for (const suffix of ['…', '[REDACTED]', '[已脱敏]', '[TRUNCATED]', 'Bearer fixtureValue',
+    'https://fake@example.invalid', 'token=fixtureValue', 'qhs_fixtureValue']) {
+    const modified = { ...input, description: description + ' ' + suffix };
+    assert.ok(getApprovalBlockers(ticket, {
+      ...review, dispatch: { ...review.dispatch, input: modified },
+    }).length);
+  }
+});

@@ -1,4 +1,5 @@
 import type {
+  AgentRole,
   CallerKind,
   OperationApprovalStatus,
   OperationApprovalTicket,
@@ -7,6 +8,7 @@ import type {
   Project,
   Task,
 } from '@quest/protocol';
+import type { AssistantDispatch } from './assistantDispatch';
 import type { DesktopSystemAuthStatus } from './desktopBridge';
 
 export interface OperationDisplayMeta {
@@ -297,7 +299,78 @@ function isIncompleteRemoteUrl(raw: unknown): boolean {
   return hasRedactionOrTruncation(withoutUserinfoRedaction);
 }
 
-export function getApprovalBlockers(ticket: OperationApprovalTicket): string[] {
+export function isAssistantDispatchTicket(ticket: OperationApprovalTicket): boolean {
+  const summary = ticket.paramsSummary;
+  return ticket.operationId === 'task.create' && (
+    ticket.requesterId.startsWith('assistant:') ||
+    Boolean(summary && 'conversationId' in summary && 'targetRoleId' in summary)
+  );
+}
+
+export interface DispatchReview {
+  dispatch: AssistantDispatch;
+  project?: Project;
+  roles: AgentRole[];
+}
+
+// Match the daemon's free-text scrubbing even when the secret starts after its summary cutoff.
+export function redactDispatchText(text: string): string {
+  return redactSensitiveText(text)
+    .replace(/((?:https?|ssh):\/\/)[^@\s/]+@/gi, '$1[已脱敏]@')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[已脱敏]')
+    .replace(/\b(?:glpat|ghp|gho|ghs|sk)-[A-Za-z0-9_-]{6,}\b/gi, '[已脱敏]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_-]{6,}\b/g, '[已脱敏]')
+    .replace(/\b(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)["']?\s*[:=]\s*[^\r\n]+/gi, '[已脱敏]');
+}
+
+function completeDispatchText(value: unknown): value is string {
+  return typeof value === 'string' && !hasRedactionOrTruncation(value.trim()) &&
+    redactDispatchText(value) === value;
+}
+
+// The audit summary clips strings at 240 UTF-16 code units. Only an exact prefix of
+// a separately available, fully visible value can explain that truncation.
+function matchesSummary(full: unknown, summary: unknown): boolean {
+  if (!completeDispatchText(full)) return false;
+  return summary === (full.length > 240 ? full.slice(0, 240) + '…' : full);
+}
+
+function matchesDispatch(ticket: OperationApprovalTicket, review: DispatchReview): boolean {
+  const { dispatch, project, roles } = review;
+  const { input, conversationId } = dispatch;
+  const summary = ticket.paramsSummary;
+  if (!summary || !project || !ticket.id || ticket.id !== dispatch.approvalId ||
+    ticket.operationId !== 'task.create' || ticket.requesterKind !== 'agent_session' ||
+    ticket.requesterId !== 'assistant:profile-personal-assistant:' + conversationId ||
+    ticket.targetId !== input.projectId || project.id !== input.projectId) return false;
+
+  const recipient = roles.find((role) => role.id === input.targetRoleId);
+  if (!matchesSummary(conversationId, summary.conversationId) ||
+    !matchesSummary(input.title, summary.title) || !matchesSummary(input.description, summary.description) ||
+    !matchesSummary(input.projectId, summary.projectId) || !matchesSummary(project.name, summary.projectName) ||
+    !matchesSummary(project.rootPath, summary.cwd) || !matchesSummary(input.targetRoleId, summary.targetRoleId) ||
+    !matchesSummary(recipient?.name, summary.recipient)) return false;
+
+  const members = summary.members;
+  if (!Array.isArray(members) || !Array.isArray(input.members) || members.length !== input.members.length ||
+    new Set(input.members.map((m) => m.roleId)).size !== input.members.length ||
+    !input.members.some((m) => m.roleId === input.targetRoleId)) return false;
+  return input.members.every((member, index) => {
+    const bound = members[index];
+    if (!bound || typeof bound !== 'object' || Array.isArray(bound) ||
+      !completeDispatchText(roles.find((role) => role.id === member.roleId)?.name)) return false;
+    const keys = Object.keys(member);
+    return keys.length === Object.keys(bound).length && keys.every((key) =>
+      ['roleId', 'model', 'reasoningEffort', 'responsibility'].includes(key) &&
+      matchesSummary(member[key as keyof typeof member], bound[key]));
+  });
+}
+
+export function getApprovalBlockers(ticket: OperationApprovalTicket, review?: DispatchReview): string[] {
+  if (review || isAssistantDispatchTicket(ticket)) {
+    if (!review) return ['请前往个人助理的「委派记录」核对完整方案'];
+    return matchesDispatch(ticket, review) ? [] : ['委派方案与票据不符、缺失、已脱敏或被截断'];
+  }
   const opId = String(ticket.operationId);
   const summary = ticket.paramsSummary ?? {};
   const blockers: string[] = [];

@@ -78,6 +78,7 @@ import {
 import {
   createApprovalSyncBus,
   isAlreadyResolvedApprovalError,
+  isAssistantDispatchTicket,
   mergeOperationApprovalsList,
   redactSensitiveText,
   upsertOperationApproval,
@@ -548,7 +549,9 @@ export function App() {
           [approvalId]: {
             kind: 'info',
             message: approved
-              ? '已批准该申请，等待申请方携带此审批票据发起执行（24 小时内有效，执行前可撤销）。'
+              ? isAssistantDispatchTicket(updated)
+                ? '已批准委派。请在 24 小时内核对方案并点击「继续派发」，派发前可撤销。'
+                : '已批准该申请，等待申请方携带此审批票据发起执行（24 小时内有效，执行前可撤销）。'
               : '已拒绝该申请，操作不会执行。',
           },
         }));
@@ -680,12 +683,14 @@ export function App() {
       setGitlabConfig(ev.snapshot.gitlabConfig);
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
-      if (ev.snapshot.operationApprovals) {
-        setOperationApprovals((prev) =>
-          mergeOperationApprovalsList(prev, ev.snapshot.operationApprovals!),
-        );
-        setApprovalSyncNotice(null);
-      }
+      const incoming = ev.snapshot.operationApprovals ?? [];
+      const currentIds = new Set(incoming.map((ticket) => ticket.id));
+      // A reconnect can replace the authorized dispatch list and tickets independently.
+      setOperationApprovals((prev) => mergeOperationApprovalsList(
+        prev.filter((ticket) => !isAssistantDispatchTicket(ticket) || currentIds.has(ticket.id)),
+        incoming,
+      ));
+      if (ev.snapshot.operationApprovals) setApprovalSyncNotice(null);
       setAssistantState(ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE);
       setAssistantStreaming({});
       return;
@@ -1376,8 +1381,14 @@ export function App() {
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
   // 委派票据只在能完整核对内容、收件人和归档状态的委派记录内操作。
-  const dispatchTickets = new Set(assistantState.dispatches?.map((d) => d.approvalId));
-  const generalApprovals = operationApprovals.filter((ticket) => !dispatchTickets.has(ticket.id));
+  const dispatchTickets = new Map<string, string | null>();
+  for (const { approvalId, id } of assistantState.dispatches ?? []) {
+    dispatchTickets.set(approvalId, dispatchTickets.has(approvalId) ? null : id);
+  }
+  const generalApprovals = operationApprovals.filter((ticket) =>
+    !isAssistantDispatchTicket(ticket) || !dispatchTickets.get(ticket.id));
+  const dispatchApprovals = operationApprovals.filter((ticket) =>
+    isAssistantDispatchTicket(ticket) && dispatchTickets.get(ticket.id));
   const pendingOperationApprovalsCount = generalApprovals.filter((t) => t.status === 'pending').length;
 
   useEffect(() => {
@@ -1850,7 +1861,7 @@ export function App() {
                   onResolve: handleResolveOperationApproval, onRevoke: handleRevokeOperationApproval,
                   onSelectTask: setActiveTaskId,
                 },
-                tickets: operationApprovals, resolving: resolvingApprovalIds,
+                tickets: dispatchApprovals, resolving: resolvingApprovalIds,
                 feedback: approvalFeedbackById, sessions,
                 drafts: dispatchDrafts,
                 setDraft: (key, draft) => {

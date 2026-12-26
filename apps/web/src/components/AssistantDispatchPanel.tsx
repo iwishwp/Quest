@@ -6,7 +6,7 @@ import { type ComponentProps, useState } from 'react';
 import { resolveRoleDisplayName } from '../utils/agentDisplay';
 import { findDuplicateBaseAgents } from '../utils/agentProfiles';
 import type { AssistantDispatch, AssistantDispatchInput } from '../utils/assistantDispatch';
-import { getApprovalStatusMeta, redactSensitiveText } from '../utils/operationApprovals';
+import { getApprovalBlockers, getApprovalStatusMeta, redactDispatchText } from '../utils/operationApprovals';
 import { CompactSelect } from './CompactSelect';
 import { MemberListEditor } from './MemberListEditor';
 import { OperationApprovalCard, type OperationApprovalCardProps } from './OperationApprovalCard';
@@ -77,7 +77,7 @@ function DispatchEditor({ source, controls, conversation, projects }: Props & { 
       await controls.request(conversation.id, input);
       setDraft(key);
     } catch (err) {
-      setDraft(key, { input, error: redactSensitiveText(String(err)) });
+      setDraft(key, { input, error: redactDispatchText(String(err)) });
     }
   }
 
@@ -132,9 +132,11 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
   const session = task && sessions.find((s) => s.taskId === task.id && s.roleId === input.targetRoleId);
   const ticket = tickets.find((t) => t.id === approvalId);
   const pending = item.status === 'pending_approval';
+  const review = { dispatch: item, project, roles: editor.roles };
+  const verified = ticket && getApprovalBlockers(ticket, review).length === 0;
   const writable = origin?.status === 'active' && conversation.status === 'active';
   const expired = ticket?.status === 'approved' && ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now();
-  const canResume = writable && pending && ticket?.status === 'approved' && !expired;
+  const canResume = verified && writable && pending && ticket?.status === 'approved' && !expired;
   const label = pending && ticket
     ? expired ? '已过期' : '审批 · ' + getApprovalStatusMeta(ticket.status).label
     : dispatchLabels[item.status];
@@ -150,7 +152,7 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
     try {
       await controls.resume(item);
     } catch (err) {
-      setError(redactSensitiveText(String(err)));
+      setError(redactDispatchText(String(err)));
     } finally {
       setBusy(false);
     }
@@ -159,25 +161,35 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
   return (
     <article className="space-y-2 rounded-card border border-divider bg-surface-card p-4">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h3 className="font-semibold text-sm">{input.title}</h3>
+        <h3 className="font-semibold text-sm whitespace-pre-wrap">{verified ? input.title : '委派详情不可用'}</h3>
         <span role="status" className="rounded-md bg-surface-subtle px-2 py-1">{label}</span>
       </div>
-      <p className="text-content-secondary">{origin?.title ?? item.conversationId} · {new Date(item.createdAt).toLocaleString()} · {project?.name ?? input.projectId} {project?.rootPath}</p>
-      <p>唯一初始收件人 · {roleName(input.targetRoleId)}（{input.targetRoleId}）</p>
-      <details open={pending}>
-        <summary className="cursor-pointer text-content-secondary">任务描述、投递内容与分工</summary>
-        <p className="my-2 whitespace-pre-wrap rounded-md bg-surface-inset p-2">{input.description}</p>
-        {input.members.map((m) => (
-          <p key={m.roleId}>{roleName(m.roleId)}（{m.roleId}） · {[m.responsibility || '未指定分工', m.model, m.reasoningEffort].filter(Boolean).join(' · ')}</p>
-        ))}
-      </details>
+      <p className="text-content-secondary">{redactDispatchText(origin?.title ?? item.conversationId)} · {new Date(item.createdAt).toLocaleString()}</p>
+      {!verified ? (
+        <p role={pending ? 'alert' : undefined} className={pending ? 'text-danger' : 'text-content-secondary'}>
+          完整方案缺失、已脱敏或与审批票据不符。{pending ? '请核对最新委派记录，暂不能批准或继续派发。' : '已隐藏原方案。'}
+        </p>
+      ) : (
+        <div className="space-y-1 whitespace-pre-wrap">
+          <p>项目 · {redactDispatchText(project?.name ?? input.projectId)}（{redactDispatchText(input.projectId)}）</p>
+          <p>工作目录 · {redactDispatchText(project?.rootPath ?? '不可用')}</p>
+          <p>唯一初始收件人 · {redactDispatchText(roleName(input.targetRoleId))}（{redactDispatchText(input.targetRoleId)}）</p>
+          {input.members.map((m) => (
+            <p key={m.roleId}>
+              {redactDispatchText(roleName(m.roleId))}（{redactDispatchText(m.roleId)}）
+              {' · 分工 ' + redactDispatchText(m.responsibility || '未指定')}
+              {' · 模型 ' + redactDispatchText(m.model || '默认')}
+              {' · 思考档位 ' + redactDispatchText(m.reasoningEffort || '默认')}
+            </p>
+          ))}
+          <p>任务描述与投递内容</p>
+          <p className="rounded-md bg-surface-inset p-2">{redactDispatchText(input.description.trim())}</p>
+        </div>
+      )}
       {!writable ? <p>来源已归档或不可用，仅可查看。</p> : null}
       {pending && writable && !expired && ticket ? (
         <>
-          {ticket.status === 'pending' || canResume ? (
-            <p>批准后需点「继续派发」才会创建任务并启动收件人 Agent。聊天回复无法批准。</p>
-          ) : null}
-          <OperationApprovalCard key={approvalId} {...approval} projects={projects} ticket={ticket}
+          <OperationApprovalCard key={approvalId} {...approval} projects={projects} ticket={ticket} dispatchReview={review}
             resolving={busy || resolving.has(approvalId)} feedback={controls.feedback[approvalId]} />
           {canResume ? (
             <button type="button" className={action} disabled={busy || resolving.has(approvalId)}
@@ -187,7 +199,7 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
         </>
       ) : null}
       {item.errorCode || item.status === 'failed' || item.status === 'interrupted' ? (
-        <p role="alert" className="text-danger">{redactSensitiveText(item.errorCode || ticket?.note || '未返回具体原因，请核对执行记录。')}</p>
+        <p role="alert" className="text-danger">{redactDispatchText(item.errorCode || ticket?.note || '未返回具体原因，请核对执行记录。')}</p>
       ) : null}
       {task ? (
         <div className="border-t border-divider pt-2 space-y-1">
@@ -195,12 +207,12 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
             ? '已完成 ' + task.steps.filter((s) => s.status === 'done').length + '/' + task.steps.length + ' 步'
             : '暂无步骤'}</p>
           {task.steps.filter((step) => step.status === 'blocked' || step.status === 'in_progress').map((step) => (
-            <p key={step.id}>{step.status === 'blocked' ? '受阻' : '进行中'} · {redactSensitiveText(step.title)}</p>
+            <p key={step.id}>{step.status === 'blocked' ? '受阻' : '进行中'} · {redactDispatchText(step.title)}</p>
           ))}
-          {session ? <p>收件人 · {sessionLabels[session.status]} {redactSensitiveText(session.statusDetail || session.recoveryError || '')}</p> : null}
+          {session ? <p>收件人 · {sessionLabels[session.status]} {redactDispatchText(session.statusDetail || session.recoveryError || '')}</p> : null}
           <button type="button" onClick={() => approval.onSelectTask?.(task.id)}
             className="inline-flex items-center gap-1 rounded-btn border border-divider px-2 py-1 hover:bg-surface-subtle">
-            打开原任务 {task.code} · {task.title}<ArrowUpRight className="w-3.5 h-3.5" />
+            打开原任务 {task.code} · {redactDispatchText(task.title)}<ArrowUpRight className="w-3.5 h-3.5" />
           </button>
         </div>
       ) : taskId ? <p>当前未获取到原任务，无法显示进度。</p> : null}

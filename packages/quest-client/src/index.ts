@@ -8,6 +8,9 @@ import type {
   AgentSession,
   ApproveMergeMrInput,
   AssignTaskProjectInput,
+  AssistantConfig,
+  AssistantConversation,
+  AssistantState,
   BindProjectInput,
   ChannelMessage,
   CloneProjectInput,
@@ -15,6 +18,7 @@ import type {
   CreateAgentGrantResponse,
   CreateAgentGroupInput,
   CreateAgentProfileInput,
+  CreateAssistantTopicInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
@@ -36,12 +40,15 @@ import type {
   QuestEvent,
   ReconcileDeliveryInput,
   RenameProjectInput,
+  ReopenAssistantSessionInput,
   ReopenSessionInput,
   ResolveApprovalInput,
   ResolveOperationApprovalInput,
   RevokeOperationApprovalInput,
   SaveGitLabConfigInput,
+  SendAssistantMessageInput,
   SendMessageInput,
+  SetupAssistantInput,
   Snapshot,
   SpawnTaskInput,
   StartConsensusInput,
@@ -51,6 +58,9 @@ import type {
   TaskWorktreeInfo,
   UpdateAgentGroupInput,
   UpdateAgentProfileInput,
+  UpdateAssistantConversationInput,
+  UpdateAssistantProfileInput,
+  UpdateAssistantSessionConfigInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
@@ -607,6 +617,119 @@ export class QuestClient {
 
   async revokeCurrentSession(): Promise<{ revoked: boolean }> {
     return this.request<{ revoked: boolean }>('POST', '/api/auth/sessions/revoke');
+  }
+
+  // ============================================================================
+  // M3.6.2 Personal Assistant & Topic Conversations
+  // ============================================================================
+
+  async getAssistantState(): Promise<AssistantState> {
+    return this.request<AssistantState>('GET', '/api/assistant');
+  }
+
+  async setupAssistant(
+    input: SetupAssistantInput,
+  ): Promise<{ config: AssistantConfig; conversation: AssistantConversation }> {
+    const payload: SetupAssistantInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<{ config: AssistantConfig; conversation: AssistantConversation }>(
+      'POST',
+      '/api/assistant/setup',
+      payload,
+    );
+  }
+
+  async updateAssistantProfile(input: UpdateAssistantProfileInput): Promise<AssistantConfig> {
+    return this.request<AssistantConfig>('PATCH', '/api/assistant/profile', input);
+  }
+
+  async createAssistantTopic(
+    input: Omit<CreateAssistantTopicInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<AssistantConversation> {
+    const payload: CreateAssistantTopicInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<AssistantConversation>('POST', '/api/assistant/conversations', payload);
+  }
+
+  async updateAssistantConversation(
+    conversationId: string,
+    input: UpdateAssistantConversationInput,
+  ): Promise<AssistantConversation> {
+    return this.request<AssistantConversation>(
+      'PATCH',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}`,
+      input,
+    );
+  }
+
+  async archiveAssistantConversation(conversationId: string): Promise<AssistantConversation> {
+    return this.request<AssistantConversation>(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/archive`,
+      {},
+    );
+  }
+
+  async sendAssistantMessage(
+    conversationId: string,
+    input: Omit<SendAssistantMessageInput, 'clientMsgId'> & { clientMsgId?: string },
+  ): Promise<ChannelMessage> {
+    const payload: SendAssistantMessageInput = {
+      ...input,
+      clientMsgId: input.clientMsgId ?? makeClientMsgId(),
+    };
+    return this.request<ChannelMessage>(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/messages`,
+      payload,
+    );
+  }
+
+  async updateAssistantSessionConfig(
+    conversationId: string,
+    input: UpdateAssistantSessionConfigInput,
+  ): Promise<AgentSession> {
+    return this.request<AgentSession>(
+      'PATCH',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/session-config`,
+      input,
+    );
+  }
+
+  async interruptAssistant(conversationId: string, turnId: string): Promise<{ accepted: boolean }> {
+    return this.request<{ accepted: boolean }>(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/interrupt`,
+      { turnId },
+    );
+  }
+
+  async retryAssistantResume(conversationId: string): Promise<AgentSession> {
+    return this.request<AgentSession>(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/retry-resume`,
+      {},
+    );
+  }
+
+  async reopenAssistantSession(
+    conversationId: string,
+    input: ReopenAssistantSessionInput,
+  ): Promise<AgentSession> {
+    return this.request<AgentSession>(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/reopen`,
+      input,
+    );
+  }
+
+  async getAssistantModels(refresh = false): Promise<AgentRoleModelsResponse> {
+    const qs = refresh ? '?refresh=1' : '';
+    return this.request<AgentRoleModelsResponse>('GET', `/api/assistant/models${qs}`);
   }
 
   connect(): void {

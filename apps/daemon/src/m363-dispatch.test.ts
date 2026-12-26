@@ -410,3 +410,54 @@ test('interrupting a waiting task during startup releases the directory to the n
   assert.equal(turns.length, 2);
   assert.match(turns[1].prompt, /next work/);
 });
+
+for (const action of ['confirm_delivered', 'cancel'] as const) {
+  const delivered = action === 'confirm_delivered';
+  const status = delivered ? 'dispatched' : 'failed';
+  const deliveryStatus = delivered ? 'delivered' : 'failed';
+
+  for (const legacy of [false, true]) {
+    test(`dispatch reflects ${action} via ${legacy ? 'legacy restart recovery' : 'HTTP and WS'} without replay`, async t => {
+      const { client, input, conv, store, restart, turns, starts } = await fixture(t, 'unknown');
+      const { id, approvalId } = await client.requestAssistantDispatch(conv, input);
+      await client.resolveOperationApproval(approvalId, { approved: true });
+      const { taskId } = await client.resumeAssistantDispatch(id);
+      assert.ok(taskId);
+      await waitFor(() => store.getAssistantDispatch(id)?.status === 'interrupted');
+      const before = store.getTask(taskId)!;
+      assert.equal(store.getDelivery(id)?.status, 'pending_reconcile');
+      const check = async (reader: QuestClient) => {
+        const snapshot = await reader.getSnapshot();
+        const task = snapshot.tasks.find(item => item.id === taskId)!;
+        assert.equal(task.status, before.status);
+        assert.deepEqual(task.steps, before.steps);
+        const dispatch = snapshot.assistant?.dispatches?.find(item => item.id === id);
+        assert.equal(dispatch?.status, status);
+        assert.equal(dispatch.reconciliation, action);
+        assert.equal(dispatch.errorCode, undefined);
+        assert.deepEqual(await reader.resumeAssistantDispatch(id), dispatch);
+        await assert.rejects(reader.reconcileDelivery(taskId, id, { action: 'retry' }), /dispatch_retry_denied/);
+      };
+      if (legacy) {
+        // Older versions persisted only the delivery, including an arbitrary user note.
+        store.updateDelivery(id, delivery => {
+          delivery.status = deliveryStatus;
+          delivery.statusDetail = 'manual note';
+        });
+      } else {
+        const events: QuestEvent[] = [];
+        client.onEvent(event => events.push(event));
+        client.connect();
+        await waitFor(() => events.some(e => e.type === 'assistant.dispatch_upserted' && e.dispatch.status === 'interrupted'));
+        await client.reconcileDelivery(taskId, id, { action, note: 'manual note' });
+        assert.equal(store.getDelivery(id)?.status, deliveryStatus);
+        await check(client);
+        await waitFor(() => events.some(e => e.type === 'assistant.dispatch_upserted' &&
+          e.dispatch.id === id && e.dispatch.status === status && e.dispatch.reconciliation === action));
+      }
+      await check(await restart());
+      assert.deepEqual(starts, [taskId]);
+      assert.equal(turns.length, 1);
+    });
+  }
+}

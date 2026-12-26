@@ -5593,8 +5593,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           return;
         }
 
+        const isDispatch = !!store.getAssistantDispatch(deliveryId);
         if (body.action === 'retry') {
-          if (store.getAssistantDispatch(deliveryId)) {
+          if (isDispatch) {
             sendJson(res, 409, { error: 'dispatch_retry_denied: 请先核实原任务，必要时另发消息。' });
             return;
           }
@@ -5631,13 +5632,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           const updated = store.updateDelivery(deliveryId, (d) => {
             d.status = 'delivered';
             d.deliveredAt = Date.now();
-            d.statusDetail = body.note?.trim() || '已人工确认完成';
+            if (isDispatch) d.reconciliation = 'confirm_delivered';
+            d.statusDetail = body.note?.trim() || (isDispatch ? '人工确认已投递' : '已人工确认完成');
           });
           if (!updated) {
             sendJson(res, 404, { error: 'delivery_not_found' });
             return;
           }
-          broadcast(updated.event);
+          publishDelivery(updated);
           store.saveIdempotent(body.clientMsgId, updated.message, reconcileFingerprint);
           sendJson(res, 200, updated.message);
           return;
@@ -5650,13 +5652,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         const updated = store.updateDelivery(deliveryId, (d) => {
           d.status = 'failed';
+          if (isDispatch) d.reconciliation = 'cancel';
           d.statusDetail = body.note?.trim() || '已取消投递';
         });
         if (!updated) {
           sendJson(res, 404, { error: 'delivery_not_found' });
           return;
         }
-        broadcast(updated.event);
+        publishDelivery(updated);
         store.saveIdempotent(body.clientMsgId, updated.message, reconcileFingerprint);
         sendJson(res, 200, updated.message);
         return;

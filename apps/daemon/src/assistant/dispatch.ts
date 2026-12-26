@@ -216,7 +216,19 @@ export class AssistantDispatchService {
   deliveryChanged(delivery: ChannelMessageDelivery): void {
     if (!delivery.id.startsWith('delegate-')) return;
     const dispatch = this.deps.store.getAssistantDispatch(delivery.id);
-    if (!dispatch || dispatch.status !== 'dispatching') return;
+    if (!dispatch || dispatch.taskId !== delivery.taskId || dispatch.input.targetRoleId !== delivery.roleId) return;
+    const uncertain = dispatch.status === 'interrupted' && dispatch.errorCode === 'delivery_uncertain';
+    if (!uncertain && dispatch.status !== 'dispatching') return;
+    // Older pending_reconcile dispatches can only reach a terminal delivery by human
+    // decision (retry is forbidden). Never interpret a free-form note as a decision.
+    if (uncertain || delivery.reconciliation) {
+      const reconciliation = delivery.status === 'delivered' ? 'confirm_delivered'
+        : delivery.status === 'failed' ? 'cancel' : undefined;
+      if (!reconciliation || (delivery.reconciliation && delivery.reconciliation !== reconciliation)) return;
+      this.save({ ...dispatch, reconciliation, errorCode: undefined,
+        status: reconciliation === 'confirm_delivered' ? 'dispatched' : 'failed' });
+      return;
+    }
     if (delivery.status === 'delivered') this.save({ ...dispatch, status: 'dispatched' });
     if (delivery.status === 'failed') {
       const code = /^(EXECUTION_[A-Z_]+|conversation_archived|dispatch_binding_changed|project_directory_busy):/
@@ -242,10 +254,13 @@ export class AssistantDispatchService {
   recover(): void {
     const { store } = this.deps;
     for (const dispatch of store.getAssistantDispatches()) {
-      if (dispatch.status === 'dispatching') {
+      if (dispatch.status === 'dispatching' ||
+          (dispatch.status === 'interrupted' && dispatch.errorCode === 'delivery_uncertain')) {
         const delivery = store.getDelivery(dispatch.id);
         if (delivery) this.deliveryChanged(delivery);
-        else this.save({ ...dispatch, status: 'interrupted', errorCode: 'delivery_uncertain' });
+        else if (dispatch.status === 'dispatching') {
+          this.save({ ...dispatch, status: 'interrupted', errorCode: 'delivery_uncertain' });
+        }
       } else if (dispatch.status === 'pending_approval') {
         const ticket = store.getOperationApproval(dispatch.approvalId);
         if (ticket) this.approvalChanged(ticket);

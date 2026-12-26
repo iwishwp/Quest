@@ -294,7 +294,10 @@ export interface ChannelMessageQuote {
   createdAt: number;
 }
 
+export type DispatchReconciliation = 'confirm_delivered' | 'cancel';
+
 export interface ChannelMessageDelivery {
+  reconciliation?: DispatchReconciliation;
   id: string;
   messageId: string;
   taskId: string;
@@ -960,6 +963,8 @@ export interface AssistantDispatchInput {
 }
 
 export interface AssistantDispatch {
+  /** Human decision on the initial delivery only, independent of task progress. */
+  reconciliation?: DispatchReconciliation;
   id: string;
   conversationId: string;
   input: AssistantDispatchInput;

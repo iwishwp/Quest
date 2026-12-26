@@ -29,6 +29,8 @@ async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' 
   let now = Date.now();
   let releaseStart!: () => void;
   const startupGate = new Promise<void>(resolve => { releaseStart = resolve; });
+  let releaseFirst!: (fail?: boolean) => void;
+  const firstGate = new Promise<boolean>(resolve => { releaseFirst = (fail = false) => resolve(fail); });
   const runtime: AgentRuntime = {
     kind: 'codex',
     async start(task, role, callbacks, _thread, _model, tools, options) {
@@ -43,15 +45,21 @@ async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' 
         await startupGate;
         if (mode === 'slowFail') throw new Error('synthetic startup error');
       }
+      if (task.title === 'interrupt-start') await firstGate;
       if (mode === 'fail') throw new Error('synthetic startup error');
       return {
         async sendTurn(prompt) {
           turns.push({ role: role.id, prompt });
+          if (task.title === 'first' && prompt.includes('first work')) {
+            callbacks.onStatus('working', 'running', 'first-turn');
+            if (await firstGate) throw new Error('first turn failed');
+          }
           if (mode === 'unknown') throw new Error('lost response');
           if (mode === 'hang') return new Promise<string>(() => {});
           callbacks.onStatus('idle');
           return 'synthetic result';
         },
+        async steer(_turnId, prompt) { turns.push({ role: role.id, prompt }); },
         stop() {},
       };
     },
@@ -89,7 +97,7 @@ async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' 
     targetRoleId: 'role-codex',
   };
   return {
-    ...current, turns, starts, otherRoot, input, releaseStart, conv: conversation.id, rootPath,
+    ...current, turns, starts, otherRoot, input, releaseStart, releaseFirst, conv: conversation.id, rootPath,
     expire() { now += 25 * 3600_000; },
     async restart() {
       await current.close();
@@ -329,4 +337,76 @@ test('first dispatch prompt excludes startup edits and the next turn receives th
   await client.sendMessage(taskId, { content: 'follow up', targetRoleId: input.targetRoleId });
   await waitFor(() => turns.length === 2);
   assert.match(turns[1].prompt, /NEW_UNAPPROVED_STEP/);
+});
+
+for (const outcome of ['success', 'failure'] as const) {
+  test(`same-directory tasks inherit dispatch ordering through first waiter ${outcome}`, async t => {
+    const { client, conv, input, starts, turns, store, releaseStart, releaseFirst, otherRoot } = await fixture(t, 'slow');
+    const pending = await client.requestAssistantDispatch(conv, input);
+    await client.resolveOperationApproval(pending.approvalId, { approved: true });
+    const { taskId } = await client.resumeAssistantDispatch(pending.id);
+    assert.ok(taskId);
+    const roleId = input.targetRoleId;
+    const create = (title: string, cwd?: string) =>
+      client.createTask({ title, description: '', roleId, projectId: input.projectId, cwd });
+    const send = async (id: string, content: string) => {
+      const msg = await client.sendMessage(id, { targetRoleId: roleId, content });
+      return msg.deliveries![0].id;
+    };
+    const first = await create('first');
+    const second = await create('second');
+    const firstDelivery = await send(first.id, 'first work');
+    const secondDelivery = await send(second.id, 'second work');
+    assert.equal(turns.length, 0);
+    releaseStart();
+    await waitFor(() => turns.length >= 2);
+    assert.deepEqual(starts, [taskId, first.id]);
+    assert.equal(store.getDelivery(secondDelivery)?.status, 'queued');
+
+    const late = await create('late');
+    const cancelled = await create('cancelled');
+    const cancelledDelivery = await send(cancelled.id, 'cancel me');
+    const followUp = await send(first.id, 'follow-up work');
+    const lateDelivery = await send(late.id, 'late work');
+    await client.reconcileDelivery(cancelled.id, cancelledDelivery, { action: 'cancel' });
+    const other = await create('other', otherRoot);
+    const independent = await send(other.id, 'independent work');
+    await waitFor(() => store.getDelivery(independent)?.status === 'delivered');
+    assert.deepEqual(starts, [taskId, first.id, other.id]);
+    assert.equal(store.getDelivery(lateDelivery)?.status, 'queued');
+    releaseFirst(outcome === 'failure');
+    await waitFor(() => store.getDelivery(lateDelivery)?.status === 'delivered');
+    assert.equal(store.getDelivery(firstDelivery)?.status, outcome === 'failure' ? 'failed' : 'delivered');
+    assert.equal(store.getDelivery(cancelledDelivery)?.status, 'failed');
+    assert.equal(store.getDelivery(followUp)?.status, 'delivered');
+    assert.equal(turns.length, 6);
+    assert.match(turns[3].prompt, /second work/);
+    assert.match(turns[4].prompt, /follow-up work/);
+    assert.match(turns[5].prompt, /late work/);
+  });
+}
+
+test('interrupting a waiting task during startup releases the directory to the next task', async t => {
+  const { client, conv, input, starts, turns, store, releaseStart, releaseFirst } = await fixture(t, 'slow');
+  const roleId = input.targetRoleId;
+  const pending = await client.requestAssistantDispatch(conv, input);
+  await client.resolveOperationApproval(pending.approvalId, { approved: true });
+  const { taskId } = await client.resumeAssistantDispatch(pending.id);
+  const create = (title: string) =>
+    client.createTask({ title, description: '', roleId, projectId: input.projectId });
+  const first = await create('interrupt-start');
+  const second = await create('second');
+  const firstMsg = await client.sendMessage(first.id, { targetRoleId: roleId, content: 'cancel during startup' });
+  const nextMsg = await client.sendMessage(second.id, { targetRoleId: roleId, content: 'next work' });
+  releaseStart();
+  await waitFor(() => starts.includes(first.id));
+  const startupId = store.getTaskSessions(first.id)[0].activeTurnId;
+  assert.ok(startupId);
+  assert.equal((await client.interrupt(first.id, roleId, startupId)).accepted, true);
+  assert.deepEqual(starts, [taskId, first.id]);
+  releaseFirst();
+  await waitFor(() => store.getDelivery(nextMsg.deliveries![0].id)?.status === 'delivered');
+  assert.equal(store.getDelivery(firstMsg.deliveries![0].id)?.status, 'failed');
+  assert.equal(turns.length, 2);
+  assert.match(turns[1].prompt, /next work/);
 });

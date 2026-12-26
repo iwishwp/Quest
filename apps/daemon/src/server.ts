@@ -984,7 +984,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return resolveTaskBaseCwd(task);
   };
 
-  const dispatchWaitDetail = '同一工作目录正在执行助理委派，已排队等待';
+  const dispatchWaitDetail = '同一工作目录有助理委派或前序任务，已排队等待';
   const dispatchWaitersFor = (directoryKey: string): Set<string> | undefined => {
     for (const run of activeTaskRun.values()) {
       if (run.directoryKey === directoryKey && run.dispatchWaiters) return run.dispatchWaiters;
@@ -1536,13 +1536,38 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     dispatchService.deliveryChanged(update.delivery);
   };
 
-  const drainTaskQueue = (taskId: string): void => {
+  interface DirectoryHandoff {
+    directoryKey: string;
+    waiters: Set<string>;
+  }
+
+  // Select by the persisted delivery order, including follow-ups on the previous
+  // owner. A cancelled head must not reserve a turn or let a newer message jump ahead.
+  const handOffDirectory = (queue: DirectoryHandoff): void => {
+    const candidates = [];
+    for (const id of queue.waiters) {
+      const order = store.getNextQueuedDeliveryOrder(id);
+      if (order === undefined) queue.waiters.delete(id);
+      else candidates.push({ id, order });
+    }
+    candidates.sort((a, b) => a.order - b.order);
+    for (const { id } of candidates) {
+      queue.waiters.delete(id);
+      drainTaskQueue(id, queue);
+      // The claim happens synchronously before runtime startup. Skip tasks that
+      // moved directories or are no longer runnable (e.g. pending worktree).
+      if (activeTaskRun.get(id)?.dispatchWaiters === queue.waiters) break;
+    }
+  };
+
+  const drainTaskQueue = (taskId: string, inherited?: DirectoryHandoff): void => {
     if (drainingTasks.has(taskId) || activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) return;
     drainingTasks.add(taskId);
 
     void (async () => {
+      let handoff: DirectoryHandoff | undefined;
       try {
-        while (true) {
+        while (!handoff) {
           if (activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) break;
           const delivery = store.getNextQueuedDelivery(taskId);
           if (!delivery) break;
@@ -1611,7 +1636,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             runtimeKind: targetRole.runtimeKind,
             startupId,
             directoryKey,
-            dispatchWaiters: dispatchContext ? new Set<string>() : undefined,
+            dispatchWaiters: dispatchContext ? new Set<string>()
+              : inherited?.directoryKey === directoryKey ? inherited.waiters : undefined,
             deliveryId: delivery.id,
             cancelled: false,
           });
@@ -1744,12 +1770,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const finished = activeTaskRun.get(taskId);
             if (finished?.startupId === startupId) {
               activeTaskRun.delete(taskId);
-              if (!serverClosed) finished.dispatchWaiters?.forEach(drainTaskQueue);
+              if (finished.dispatchWaiters) {
+                finished.dispatchWaiters.add(taskId);
+                handoff = { directoryKey, waiters: finished.dispatchWaiters };
+              }
             }
           }
         }
       } finally {
         drainingTasks.delete(taskId);
+        if (handoff && !serverClosed) handOffDirectory(handoff);
       }
     })();
   };
@@ -4716,7 +4746,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
         const directoryKey = canonicalPathKey(resolveTaskRoot(taskId)!);
         if (dispatchWaitersFor(directoryKey)) {
-          sendJson(res, 409, { error: 'project_directory_busy: 同目录助理委派执行中，请稍后恢复会话' });
+          sendJson(res, 409, { error: 'project_directory_busy: 同目录助理委派或前序任务执行中，请稍后恢复会话' });
           return;
         }
         const startupId = 'resuming-' + randomUUID();
@@ -5250,9 +5280,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           const msgId = `msg-${randomUUID().slice(0, 8)}`;
           const currentRun = activeTaskRun.get(taskId);
 
-          // Check whether in-flight Steer is applicable
+          // Automatic steering must not insert new work ahead of directory waiters.
           let steerFallbackDetail: string | undefined;
-          if (requestedMode !== 'queue') {
+          if (currentRun?.dispatchWaiters?.size && requestedMode === 'auto' && !body.steerTurnId) {
+            steerFallbackDetail = dispatchWaitDetail;
+          } else if (requestedMode !== 'queue') {
             const singleRole = recipientRoles.length === 1 ? recipientRoles[0] : undefined;
             const singleKey = singleRole ? `${taskId}:${singleRole.id}` : '';
             const singleSession = singleRole

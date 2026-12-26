@@ -2824,6 +2824,13 @@ export class QuestStore {
     return row ? (JSON.parse(row.json) as ChannelMessageDelivery) : undefined;
   }
 
+  getNextQueuedDeliveryOrder(taskId: string): number | undefined {
+    const row = this.db
+      .prepare("SELECT seq_order FROM message_deliveries WHERE task_id = ? AND status = 'queued' ORDER BY seq_order LIMIT 1")
+      .get(taskId) as { seq_order: number } | undefined;
+    return row?.seq_order;
+  }
+
   getNextQueuedDelivery(taskId: string): ChannelMessageDelivery | undefined {
     const row = this.db
       .prepare("SELECT json FROM message_deliveries WHERE task_id = ? AND status = 'queued' ORDER BY seq_order ASC LIMIT 1")

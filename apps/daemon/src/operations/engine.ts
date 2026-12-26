@@ -43,15 +43,47 @@ export type OperationHandler<T = unknown> = (ctx: {
   idempotencyKey?: string;
 }) => Promise<T> | T;
 
+const ACTIVE_ENGINE_INSTANCES = new Set<string>();
+
+function isOsProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM means the OS process exists but cannot be signaled; ESRCH means provably dead.
+    return code === 'EPERM';
+  }
+}
+
 export class QuestOperationEngine {
+  private readonly instanceId = randomUUID();
   private readonly handlers = new Map<OperationId, OperationHandler>();
   private readonly inFlight = new Map<string, { fingerprint: string; promise: Promise<unknown> }>();
 
-  constructor(private readonly store: QuestStore) {
-    // M1: Any approval ticket left in 'executing' on startup belongs to a dead/restarted
-    // daemon process with no active executor. Transition it to 'interrupted' (unknown outcome)
-    // before serving requests so it neither hangs as 'executing' nor auto-replays.
-    this.store.recoverInterruptedOperationApprovals();
+  constructor(
+    private readonly store: QuestStore,
+    opts?: { recoverOnInit?: boolean },
+  ) {
+    ACTIVE_ENGINE_INSTANCES.add(this.instanceId);
+    if (opts?.recoverOnInit !== false) {
+      this.recoverInterruptedApprovals();
+    }
+  }
+
+  dispose(): void {
+    ACTIVE_ENGINE_INSTANCES.delete(this.instanceId);
+  }
+
+  recoverInterruptedApprovals(): number {
+    return this.store.recoverInterruptedOperationApprovals(({ pid, instanceId }) => {
+      if (pid === null) return false;
+      if (pid === process.pid) {
+        return Boolean(instanceId && ACTIVE_ENGINE_INSTANCES.has(instanceId));
+      }
+      return isOsProcessAlive(pid);
+    });
   }
 
   registerHandler<T>(operationId: OperationId, handler: OperationHandler<T>): void {
@@ -590,8 +622,12 @@ export class QuestOperationEngine {
         );
       }
 
-      // Atomically claim the approved ticket so concurrent retries cannot execute twice.
-      const claimed = this.store.consumeOperationApproval(ticket.id);
+      // Atomically claim the approved ticket with this executor's OS PID and instance ID
+      // so concurrent retries cannot execute twice and recovery only interrupts dead executors.
+      const claimed = this.store.consumeOperationApproval(ticket.id, {
+        pid: process.pid,
+        instanceId: this.instanceId,
+      });
       if (!claimed) {
         throw new OperationError(
           409,

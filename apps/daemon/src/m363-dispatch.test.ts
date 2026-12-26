@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { QuestClient } from '@quest/client';
+import type { AssistantDispatchInput, QuestEvent } from '@quest/protocol';
+import type { AgentRuntime } from './runtime/types.js';
+import { startDaemonServer } from './server.js';
+import { QuestStore } from './store.js';
+
+async function waitFor(check: () => boolean) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (check()) return;
+    await delay(20);
+  }
+  assert.fail('expected dispatch state not reached');
+}
+
+async function fixture(t: TestContext, mode: 'ok' | 'fail' | 'hang' | 'unknown' | 'slow' = 'ok') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest dispatch '));
+  const rootPath = path.join(dir, '示例 project');
+  fs.mkdirSync(rootPath);
+  const turns: { role: string; prompt: string }[] = [];
+  let now = Date.now();
+  let releaseStart!: () => void;
+  const startupGate = new Promise<void>(resolve => { releaseStart = resolve; });
+  const runtime: AgentRuntime = {
+    kind: 'codex',
+    async start(task, role, callbacks, _thread, _model, tools, options) {
+      if (options?.executionPolicy === 'assistant_restricted') {
+        assert.equal(tools, undefined);
+        assert.notEqual(task.cwd, rootPath);
+        return { async sendTurn() { return 'private plan'; }, stop() {} };
+      }
+      assert.equal(task.cwd, rootPath);
+      if (mode === 'slow') await startupGate;
+      if (mode === 'fail') throw new Error('synthetic startup error');
+      return {
+        async sendTurn(prompt) {
+          turns.push({ role: role.id, prompt });
+          if (mode === 'unknown') throw new Error('lost response');
+          if (mode === 'hang') return new Promise<string>(() => {});
+          callbacks.onStatus('idle');
+          return 'synthetic result';
+        },
+        stop() {},
+      };
+    },
+  };
+  async function boot() {
+    const store = new QuestStore({ dbPath: path.join(dir, 'quest.db'), now: () => now });
+    const server = await startDaemonServer({
+      store, port: 0, credentialsPath: path.join(dir, 'credentials.json'), now: () => now,
+      runtimes: { codex: runtime, acp: { ...runtime, kind: 'acp' } },
+      probeAvailability: async role => ({
+        roleId: role.id, roleName: role.name, runtimeKind: role.runtimeKind, command: 'fake',
+        status: 'available', checkedAt: now, detail: 'synthetic',
+      }),
+    });
+    const client = new QuestClient({ baseUrl: server.baseUrl, token: server.token });
+    return { store, server, client, async close() {
+      client.disconnect();
+      await server.close();
+      store.close();
+    } };
+  }
+  let current = await boot();
+  t.after(async () => {
+    await current.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { client } = current;
+  const { conversation } = await client.setupAssistant({ name: '助理', runtimeKind: 'codex' });
+  const project = await client.bindProject({ name: '测试', rootPath });
+  const source = await client.sendAssistantMessage(conversation.id, { content: 'PRIVATE_DO_NOT_FORWARD' });
+  const input: AssistantDispatchInput = {
+    clientMsgId: 'req-1', sourceMessageId: source.id, projectId: project.id,
+    title: 'edited title', description: 'edited work',
+    members: [{ roleId: 'role-agy-coder' }, { roleId: 'role-codex', responsibility: '检查' }],
+    targetRoleId: 'role-codex',
+  };
+  return {
+    ...current, turns, input, releaseStart, conv: conversation.id, rootPath,
+    expire() { now += 25 * 3600_000; },
+    async restart() {
+      await current.close();
+      current = await boot();
+      return current.client;
+    },
+  };
+}
+
+test('only explicit approval and resume create one task, wake one recipient and replay events', async t => {
+  const { client, store, input, conv, turns, restart, rootPath } = await fixture(t);
+  const before = await client.getSnapshot();
+  const grants = await client.listAgentGrants();
+  const [first, second] = await Promise.all([1, 2].map(() => client.requestAssistantDispatch(conv, input)));
+  assert.deepEqual(first, second);
+  assert.equal(first.status, 'pending_approval');
+  await assert.rejects(client.requestAssistantDispatch(conv, { ...input, title: 'changed' }), /idempotency_conflict/);
+  await client.sendAssistantMessage(conv, { content: '批准' });
+  await assert.rejects(client.resumeAssistantDispatch(first.id), /approval_required/);
+  const tickets = await client.listOperationApprovals();
+  assert.equal(tickets.length, 1);
+  assert.equal(tickets[0].status, 'pending');
+  assert.equal(tickets[0].paramsSummary?.cwd, rootPath);
+  assert.equal(tickets[0].paramsSummary?.targetRoleId, input.targetRoleId);
+  await client.resolveOperationApproval(first.approvalId, { approved: true });
+  assert.equal(store.getTasks().length, before.tasks.length);
+  const events: QuestEvent[] = [];
+  client.onEvent(event => events.push(event));
+  client.connect();
+  await waitFor(() => events.some(e => e.type === 'assistant.dispatch_upserted' && e.dispatch.id === first.id));
+  const results = await Promise.all(Array.from({ length: 6 }, () => client.resumeAssistantDispatch(first.id)));
+  assert.ok(results[0].taskId, JSON.stringify(results[0]));
+  assert.ok(results.every(r => r.taskId === results[0].taskId));
+  await waitFor(() => events.some(e => e.type === 'assistant.dispatch_upserted' && e.dispatch.status === 'dispatched'));
+  const snapshot = await client.getSnapshot();
+  assert.equal(snapshot.tasks.length, before.tasks.length + 1);
+  const task = snapshot.tasks.find(task => task.id === results[0].taskId)!;
+  assert.equal(task.title, input.title);
+  assert.equal(task.projectId, input.projectId);
+  assert.equal(snapshot.assistant?.dispatches?.[0].taskId, task.id);
+  assert.deepEqual(snapshot.messagesByTask[task.id][0].targetRoleIds, [input.targetRoleId]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].role, input.targetRoleId);
+  assert.match(turns[0].prompt, /edited work/);
+  assert.doesNotMatch(turns[0].prompt, /PRIVATE_DO_NOT_FORWARD|private plan/);
+  assert.deepEqual(await client.listAgentGrants(), grants);
+  const next = await restart();
+  assert.equal((await next.resumeAssistantDispatch(first.id)).taskId, task.id);
+  assert.equal((await next.requestAssistantDispatch(conv, input)).status, 'dispatched');
+  assert.equal(turns.length, 1);
+});
+
+test('rejects cross-conversation, extra fields, agent approval and substituted recipients', async t => {
+  const { client, server, conv, input, turns } = await fixture(t);
+  const topic = await client.createAssistantTopic({ title: 'other' });
+  await assert.rejects(client.requestAssistantDispatch(topic.id, input), /invalid_source/);
+  for (const patch of [{ members: [] }, { targetRoleId: 'other' }, { cwd: '..' }, { approved: true }]) {
+    await assert.rejects(client.requestAssistantDispatch(conv, { ...input, ...patch }), /invalid_dispatch/);
+  }
+  const grant = await client.createAgentGrant({ label: 'test', scopeKind: 'quest', allowedOperations: ['task.create'] });
+  const agent = new QuestClient({ baseUrl: server.baseUrl, token: grant.token });
+  const pending = await client.requestAssistantDispatch(conv, input);
+  await assert.rejects(agent.requestAssistantDispatch(conv, input));
+  await assert.rejects(agent.resolveOperationApproval(pending.approvalId, { approved: true }));
+  await assert.rejects(agent.resumeAssistantDispatch(pending.id));
+  await assert.rejects(agent.getAssistantState());
+  await client.resolveOperationApproval(pending.approvalId, { approved: true });
+  await assert.rejects(agent.executeOperation({
+    operationId: 'task.create', targetId: input.projectId, idempotencyKey: pending.id,
+    approvalId: pending.approvalId, params: { ...input },
+  }));
+  await client.updateAssistantProfile({ name: '新助理', runtimeKind: 'codex', expectedRevision: 1 });
+  const failed = await client.resumeAssistantDispatch(pending.id);
+  assert.equal(failed.errorCode, 'dispatch_binding_changed');
+  assert.equal(failed.taskId, undefined);
+  assert.equal(turns.length, 0);
+});
+
+test('rejection, revocation, expiry and topic archive prevent dispatch', async t => {
+  const { client, input, expire, turns } = await fixture(t);
+  const topic = await client.createAssistantTopic({ title: '专题' });
+  const source = await client.sendAssistantMessage(topic.id, { content: 'private' });
+  for (const status of ['rejected', 'revoked', 'expired', 'failed']) {
+    const pending = await client.requestAssistantDispatch(topic.id, {
+      ...input, sourceMessageId: source.id, clientMsgId: status,
+    });
+    await client.resolveOperationApproval(pending.approvalId, { approved: status !== 'rejected' });
+    if (status === 'revoked') await client.revokeOperationApproval(pending.approvalId);
+    if (status === 'expired') expire();
+    if (status === 'failed') await client.archiveAssistantConversation(topic.id);
+    const result = await client.resumeAssistantDispatch(pending.id);
+    assert.equal(result.status, status);
+    assert.equal(result.taskId, undefined);
+  }
+  assert.equal(turns.length, 0);
+});
+
+for (const mode of ['hang', 'fail', 'unknown'] as const) {
+  test(`topic dispatch after restart preserves ${mode} outcome without replay`, async t => {
+    const { client, input, restart, turns } = await fixture(t, mode);
+    const topic = await client.createAssistantTopic({ title: '专题' });
+    const source = await client.sendAssistantMessage(topic.id, { content: 'private' });
+    const pending = await client.requestAssistantDispatch(topic.id, { ...input, sourceMessageId: source.id });
+    await client.resolveOperationApproval(pending.approvalId, { approved: true });
+    const next = await restart();
+    const result = await next.resumeAssistantDispatch(pending.id);
+    assert.ok(result.taskId, JSON.stringify(result));
+    const recovered = await restart();
+    const final = await recovered.resumeAssistantDispatch(pending.id);
+    assert.equal(final.taskId, result.taskId);
+    assert.equal(final.status, mode === 'fail' ? 'failed' : 'interrupted');
+    await assert.rejects(recovered.reconcileDelivery(result.taskId, pending.id, { action: 'retry' }), /dispatch_retry_denied/);
+    assert.equal(turns.length, mode === 'fail' ? 0 : 1);
+  });
+}
+
+test('refuses parallel dispatch into a busy project directory without consuming approval', async t => {
+  const { client, conv, turns, input } = await fixture(t, 'hang');
+  const first = await client.requestAssistantDispatch(conv, input);
+  const other = await client.requestAssistantDispatch(conv, { ...input, clientMsgId: 'parallel' });
+  for (const d of [first, other]) await client.resolveOperationApproval(d.approvalId, { approved: true });
+  await client.resumeAssistantDispatch(first.id);
+  await assert.rejects(client.resumeAssistantDispatch(other.id), /project_directory_busy/);
+  assert.equal((await client.listOperationApprovals()).find(a => a.id === other.approvalId)?.status, 'approved');
+  assert.equal(turns.length, 1);
+});
+
+test('changed member revision and project identity invalidate the approved plan', async t => {
+  const { client, input, conv, turns } = await fixture(t);
+  for (const change of ['member', 'project']) {
+    const pending = await client.requestAssistantDispatch(conv, { ...input, clientMsgId: change });
+    await client.resolveOperationApproval(pending.approvalId, { approved: true });
+    if (change === 'member') {
+      const profile = (await client.listProfiles()).find(p => p.id === input.targetRoleId)!;
+      await client.updateProfile(profile.id, {
+        name: '新成员', runtimeKind: profile.runtimeKind, expectedRevision: profile.revision,
+      });
+    } else {
+      await client.renameProject(input.projectId, { name: 'renamed' });
+    }
+    const result = await client.resumeAssistantDispatch(pending.id);
+    assert.equal(result.errorCode, 'dispatch_binding_changed');
+    assert.equal(result.taskId, undefined);
+  }
+  assert.equal(turns.length, 0);
+});
+
+test('archiving during startup blocks the first turn even after task creation', async t => {
+  const { client, store, turns, input, releaseStart } = await fixture(t, 'slow');
+  const topic = await client.createAssistantTopic({ title: '专题' });
+  const source = await client.sendAssistantMessage(topic.id, { content: 'private' });
+  const pending = await client.requestAssistantDispatch(topic.id, { ...input, sourceMessageId: source.id });
+  await client.resolveOperationApproval(pending.approvalId, { approved: true });
+  const created = await client.resumeAssistantDispatch(pending.id);
+  assert.ok(created.taskId);
+  await client.archiveAssistantConversation(topic.id);
+  releaseStart();
+  await waitFor(() => store.getAssistantDispatch(pending.id)?.status === 'failed');
+  assert.equal(store.getAssistantDispatch(pending.id)?.errorCode, 'conversation_archived');
+  assert.equal(turns.length, 0);
+  assert.equal((await client.resumeAssistantDispatch(pending.id)).taskId, created.taskId);
+});
+
+test('failure writing the initial delivery rolls back the task and sessions', async t => {
+  const { client, store, turns, conv, input } = await fixture(t);
+  const pending = await client.requestAssistantDispatch(conv, input);
+  await client.resolveOperationApproval(pending.approvalId, { approved: true });
+  const before = await client.getSnapshot();
+  t.mock.method(store, 'appendMessageWithDeliveries', () => { throw new Error('simulated storage error'); });
+  const failed = await client.resumeAssistantDispatch(pending.id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.taskId, undefined);
+  const after = await client.getSnapshot();
+  assert.deepEqual(after.tasks, before.tasks);
+  assert.deepEqual(after.sessions, before.sessions);
+  assert.equal(turns.length, 0);
+});

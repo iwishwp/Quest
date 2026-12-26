@@ -13,6 +13,7 @@ import type {
   ApprovalRequest,
   AssistantConfig,
   AssistantConversation,
+  AssistantDispatch,
   AssistantRuntimeCapability,
   AssistantState,
   CallerKind,
@@ -720,6 +721,11 @@ export class QuestStore {
         approval_id TEXT,
         idempotency_key TEXT,
         params_summary_json TEXT
+      );
+      CREATE TABLE IF NOT EXISTS assistant_dispatches (
+        id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL UNIQUE,
+        json TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS assistant_config (
         id TEXT PRIMARY KEY,
@@ -2789,7 +2795,7 @@ export class QuestStore {
   }
 
   appendMessageWithDeliveries(message: ChannelMessage): QuestEvent {
-    this.db.exec('BEGIN IMMEDIATE;');
+    this.db.exec('SAVEPOINT append_message;');
     try {
       this.db
         .prepare('INSERT OR REPLACE INTO messages (id, task_id, created_at, json) VALUES (?, ?, ?, ?)')
@@ -2803,10 +2809,10 @@ export class QuestStore {
           .run(d.id, d.messageId, d.taskId, d.roleId, d.status, order, d.createdAt, d.updatedAt, JSON.stringify(d));
       }
       const event = this.recordEvent({ type: 'message.appended', message });
-      this.db.exec('COMMIT;');
+      this.db.exec('RELEASE append_message;');
       return event;
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      this.db.exec('ROLLBACK TO append_message; RELEASE append_message;');
       throw err;
     }
   }
@@ -3055,6 +3061,12 @@ export class QuestStore {
     return this.recordEvent({ type: 'assistant.session_upserted', session });
   }
 
+  getAssistantMessage(conversationId: string, messageId: string): ChannelMessage | undefined {
+    const row = this.db.prepare('SELECT json FROM assistant_messages WHERE conversation_id = ? AND id = ?')
+      .get(conversationId, messageId) as { json: string } | undefined;
+    return row && JSON.parse(row.json) as ChannelMessage;
+  }
+
   getAssistantMessages(conversationId: string): ChannelMessage[] {
     const rows = this.db
       .prepare('SELECT json FROM assistant_messages WHERE conversation_id = ? ORDER BY created_at ASC')
@@ -3076,6 +3088,47 @@ export class QuestStore {
     return this.recordEvent({ type: 'assistant.message_updated', message });
   }
 
+  getAssistantDispatches(): AssistantDispatch[] {
+    const rows = this.db.prepare('SELECT json FROM assistant_dispatches ORDER BY rowid').all() as { json: string }[];
+    return rows.map(row => JSON.parse(row.json) as AssistantDispatch);
+  }
+
+  getDispatchForApproval(approvalId: string): AssistantDispatch | undefined {
+    const row = this.db.prepare('SELECT json FROM assistant_dispatches WHERE approval_id = ?').get(approvalId) as
+      | { json: string }
+      | undefined;
+    return row && JSON.parse(row.json) as AssistantDispatch;
+  }
+
+  getAssistantDispatch(id: string): AssistantDispatch | undefined {
+    const row = this.db.prepare('SELECT json FROM assistant_dispatches WHERE id = ?').get(id) as
+      | { json: string }
+      | undefined;
+    return row && JSON.parse(row.json) as AssistantDispatch;
+  }
+
+  // Buffer events until task, sessions, first delivery and dispatch link are all durable.
+  commitAssistantDispatch(write: (emit: (event: QuestEvent) => void) => void): QuestEvent[] {
+    const events: QuestEvent[] = [];
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      write(event => events.push(event));
+      this.db.exec('COMMIT');
+      return events;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  saveAssistantDispatch(dispatch: AssistantDispatch): QuestEvent {
+    this.db.prepare(
+      `INSERT INTO assistant_dispatches (id, approval_id, json) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET json = excluded.json`,
+    ).run(dispatch.id, dispatch.approvalId, JSON.stringify(dispatch));
+    return this.recordEvent({ type: 'assistant.dispatch_upserted', dispatch });
+  }
+
   getAssistantState(capabilities: AssistantRuntimeCapability[]): AssistantState {
     const conversations = this.getAssistantConversations();
     const messagesByConversation: Record<string, ChannelMessage[]> = {};
@@ -3084,6 +3137,7 @@ export class QuestStore {
     }
     return {
       config: this.getAssistantConfig(),
+      dispatches: this.getAssistantDispatches(),
       capabilities,
       conversations,
       sessions: this.getAssistantSessions(),

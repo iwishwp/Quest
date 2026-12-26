@@ -16,6 +16,7 @@ import type {
   AgentSession,
   ApproveMergeMrInput,
   AssignTaskProjectInput,
+  AssistantDispatchInput,
   BindProjectInput,
   CallerEntry,
   CallerIdentity,
@@ -77,6 +78,7 @@ import { OperationError, QuestOperationEngine } from './operations/engine.js';
 import {
   canonicalizeForHash,
   DEFAULT_AGENT_SESSION_OPERATIONS,
+  isAssistantDispatchCaller,
   listOperationDefinitions,
   sanitizeApprovalNote,
   validateGrantableOperations,
@@ -93,6 +95,7 @@ import {
   type GitCommandRunner,
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
+import { AssistantDispatchService } from './assistant/dispatch.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
@@ -949,6 +952,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const emitOperationApprovalUpdated = (ticket: OperationApprovalTicket): QuestEvent => {
     const ev = store.recordEvent({ type: 'operation_approval.updated', approval: ticket });
     broadcast(ev);
+    dispatchService.approvalChanged(ticket);
     return ev;
   };
 
@@ -1517,6 +1521,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return { session, handle: wrappedHandle };
   };
 
+  const publishDelivery = (update: { event: QuestEvent; delivery: ChannelMessageDelivery }): void => {
+    broadcast(update.event);
+    dispatchService.deliveryChanged(update.delivery);
+  };
+
   const drainTaskQueue = (taskId: string): void => {
     if (drainingTasks.has(taskId) || activeTaskRun.has(taskId) || pendingWorktreeOps.has(taskId)) return;
     drainingTasks.add(taskId);
@@ -1537,7 +1546,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               d.status = 'failed';
               d.statusDetail = '任务、消息或成员已不存在';
             });
-            if (failed) broadcast(failed.event);
+            if (failed) publishDelivery(failed);
             continue;
           }
 
@@ -1585,6 +1594,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
           if (deliveringUpdate) broadcast(deliveringUpdate.event);
 
+          let turnAttempted = false;
           try {
             const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
             const role = resolveTaskMemberRole(task, session.roleId) ?? targetRole;
@@ -1614,7 +1624,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 d.statusDetail = '启动时已中断（未送达）';
                 d.responseMessageId = cancelAgentMsg.id;
               });
-              if (cancelDelivery) broadcast(cancelDelivery.event);
+              if (cancelDelivery) publishDelivery(cancelDelivery);
               continue;
             }
 
@@ -1633,6 +1643,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               channelToolsMode: handle.channelToolsMode ?? 'none',
             });
 
+            dispatchService.beforeTurn(delivery);
+            turnAttempted = true;
             const replyText = await handle.sendTurn(prompt);
 
             const afterSession = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? latestSession;
@@ -1659,9 +1671,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               d.deliveredAt = Date.now();
               d.statusDetail = replyText.includes('[已中断]') ? '已投递（回合已中断）' : '已投递';
             });
-            if (completedUpdate) broadcast(completedUpdate.event);
+            if (completedUpdate) publishDelivery(completedUpdate);
           } catch (err) {
-            const safeReason = formatExecutionError(err, 'turn');
+            const safeReason = err instanceof OperationError && delivery.id.startsWith('delegate-')
+              ? `${err.code}: 派发条件已变化，未向成员发送消息`
+              : formatExecutionError(err, 'turn');
             if (isCodex || err instanceof SessionResumeError) {
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
@@ -1675,10 +1689,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             }
             const failedDelivery = store.updateDelivery(delivery.id, (d) => {
-              d.status = 'failed';
-              d.statusDetail = safeReason;
+              const uncertain = turnAttempted && delivery.id.startsWith('delegate-');
+              d.status = uncertain ? 'pending_reconcile' : 'failed';
+              d.statusDetail = uncertain ? '派发结果待核实，请先检查原任务，未自动重放' : safeReason;
             });
-            if (failedDelivery) broadcast(failedDelivery.event);
+            if (failedDelivery) publishDelivery(failedDelivery);
 
             const content =
               err instanceof SessionResumeError
@@ -1968,7 +1983,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return task;
   };
 
-  const applyCreateTask = (input: Omit<CreateTaskInput, 'clientMsgId'>): Task => {
+  const applyCreateTask = (input: Omit<CreateTaskInput, 'clientMsgId'>, emit = broadcast): Task => {
     if (!input.title?.trim()) {
       throw new OperationError(400, 'invalid_arguments', 'title is required');
     }
@@ -1998,7 +2013,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       participants,
       ...(memberProfiles.length > 0 ? { memberProfiles } : {}),
     });
-    broadcast(event);
+    emit(event);
 
     for (const { role, member } of resolvedMembers) {
       const session: AgentSession = {
@@ -2013,7 +2028,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         status: 'idle',
         updatedAt: Date.now(),
       };
-      broadcast(store.upsertSession(session));
+      emit(store.upsertSession(session));
     }
     return task;
   };
@@ -2242,7 +2257,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return applyTaskStepsUpdate(targetId, params.steps);
   });
 
-  operationEngine.registerHandler('task.create', ({ params }) => {
+  const dispatchService = new AssistantDispatchService({
+    store, engine: operationEngine, broadcast, now, validateMembers,
+    createTask: applyCreateTask,
+    drain: drainTaskQueue,
+    directoryBusy: (path, exceptTaskId) => store.getTasks().some(task =>
+      task.id !== exceptTaskId && hasActiveOrStartingSession(task.id) &&
+      canonicalPathKey(resolveTaskRoot(task.id)!) === canonicalPathKey(path)),
+  });
+
+  operationEngine.registerHandler('task.create', ({ caller, params, idempotencyKey }) => {
+    if (isAssistantDispatchCaller(caller)) {
+      return dispatchService.create(idempotencyKey!);
+    }
     return applyCreateTask(params as Omit<CreateTaskInput, 'clientMsgId'>);
   });
 
@@ -3559,7 +3586,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                     ? 'task.resolve_approval'
                     : req.method === 'GET' && pathname === '/api/tasks'
                       ? 'task.list'
-                      : req.method === 'POST' && pathname === '/api/tasks'
+                      : req.method === 'POST' && (pathname === '/api/tasks' || pathname.includes('/dispatches'))
                         ? 'task.create'
                         : req.method === 'GET' && /^\/api\/tasks\/[^/]+\/worktree$/.test(pathname)
                           ? 'worktree.read'
@@ -3609,6 +3636,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const body = await readJsonBody<ResolveOperationApprovalInput>(req);
         if (typeof body.approved !== 'boolean') {
           sendJson(res, 400, { error: 'approved (boolean) is required' });
+          return;
+        }
+        if (!authenticateHumanBearer(extractBearer(req))) {
+          sendJson(res, 401, { error: 'unauthorized' });
           return;
         }
         const safeNote = sanitizeApprovalNote(body.note, [token, initialBootstrapCode]);
@@ -3822,6 +3853,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           await probeAndCacheAvailability({ refresh: false, broadcastUpdate: false });
         }
         sendJson(res, 200, buildSnapshot());
+        return;
+      }
+
+      const requestDispatch = pathname.match(/^\/api\/assistant\/conversations\/([^/]+)\/dispatches$/);
+      const resumeDispatch = pathname.match(/^\/api\/assistant\/dispatches\/([^/]+)\/resume$/);
+      if (req.method === 'POST' && (requestDispatch || resumeDispatch)) {
+        const body = await readJsonBody<AssistantDispatchInput>(req);
+        if (!authenticateHumanBearer(extractBearer(req))) {
+          sendJson(res, 401, { error: 'unauthorized' });
+          return;
+        }
+        if (requestDispatch) {
+          sendJson(res, 200, await dispatchService.request(decodeURIComponent(requestDispatch[1]), body));
+        } else if (!body || Object.keys(body).length) {
+          sendJson(res, 400, { error: 'unexpected_dispatch_parameters' });
+        } else {
+          sendJson(res, 200, await dispatchService.resume(decodeURIComponent(resumeDispatch![1]), humanCaller!));
+        }
         return;
       }
 
@@ -5475,6 +5524,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
 
         if (body.action === 'retry') {
+          if (store.getAssistantDispatch(deliveryId)) {
+            sendJson(res, 409, { error: 'dispatch_retry_denied: 请先核实原任务，必要时另发消息。' });
+            return;
+          }
           if (existing.status !== 'pending_reconcile' && existing.status !== 'failed') {
             sendJson(res, 409, { error: 'delivery_not_retryable: 仅待确认或失败的投递可重新投递' });
             return;
@@ -5848,6 +5901,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   // Only recover orphaned 'executing' approvals AFTER binding the port, and only for dead executors.
   operationEngine.recoverInterruptedApprovals();
+  dispatchService.recover();
   // Expire any approved tickets that crossed their 24h TTL while Daemon was offline.
   operationEngine.expireStaleApprovals();
 

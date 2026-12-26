@@ -37,6 +37,8 @@ export interface OperationExecutionRequest {
   idempotencyKey?: string;
   approvalId?: string;
   secretsToRedact?: string[];
+  /** Internal only. Commit the approval and its originating record together. */
+  persistApproval?: (insert: () => OperationApprovalTicket) => OperationApprovalTicket;
 }
 
 export interface ApprovalBindingResult {
@@ -218,7 +220,7 @@ export class QuestOperationEngine {
           ? this.store.getTask(req.caller.scope.taskId)?.projectId
           : undefined;
     const requestedProjectId =
-      (def.id === 'task.assign_project' || def.id === 'task.list') &&
+      (def.id === 'task.assign_project' || def.id === 'task.list' || def.id === 'task.create') &&
       typeof params.projectId === 'string' &&
       params.projectId.trim()
         ? params.projectId.trim()
@@ -664,7 +666,7 @@ export class QuestOperationEngine {
             }
           }
 
-          const created = this.store.createOperationApproval({
+          const insert = () => this.store.createOperationApproval({
             operationId: def.id,
             requesterKind: req.caller.kind,
             requesterId: req.caller.principalId,
@@ -676,6 +678,7 @@ export class QuestOperationEngine {
             ...(resolvedBinding ? { binding: resolvedBinding.binding } : {}),
             ...(scopedIdemKey ? { scopedIdempotencyKey: scopedIdemKey } : {}),
           });
+          const created = req.persistApproval ? req.persistApproval(insert) : insert();
           this.onApprovalChanged?.(created);
           return { ticket: created, ticketSummary, deduplicated: false };
         };

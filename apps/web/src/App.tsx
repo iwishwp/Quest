@@ -53,7 +53,8 @@ import { SettingsModal } from './components/SettingsModal';
 import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
-import { upsertDispatch, type DispatchEvent, type DispatchState } from './utils/assistantDispatch';
+import type { DispatchDrafts } from './components/AssistantDispatchPanel';
+import { dispatchClient, upsertDispatch, type DispatchEvent, type DispatchState } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
   classifyProfileError,
@@ -267,6 +268,7 @@ export function App() {
     readStoredAssistantConvId(),
   );
   const [assistantState, setAssistantState] = useState<DispatchState>(EMPTY_ASSISTANT_STATE);
+  const [dispatchDrafts, setDispatchDrafts] = useState<DispatchDrafts>({});
   const [assistantDrafts, setAssistantDrafts] = useState<Record<string, string>>({});
   const [assistantQuotes, setAssistantQuotes] = useState<Record<string, ChannelMessageQuote[]>>({});
   const [assistantStreaming, setAssistantStreaming] = useState<Record<string, MemberStreamingEntry>>({});
@@ -478,9 +480,6 @@ export function App() {
       if (sessionGenRef.current !== gen || clientRef.current !== client) return;
       setOperationApprovals((prev) => mergeOperationApprovalsList(prev, tickets));
       setApprovalSyncNotice(null);
-      if (tickets.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
-        setShowApprovalPanel(true);
-      }
     } catch {
       // Non-fatal background sync error; preserve last known tickets
     } finally {
@@ -686,12 +685,6 @@ export function App() {
           mergeOperationApprovalsList(prev, ev.snapshot.operationApprovals!),
         );
         setApprovalSyncNotice(null);
-        if (
-          ev.snapshot.operationApprovals.some((t) => t.status === 'pending') &&
-          !approvalPanelDismissedRef.current
-        ) {
-          setShowApprovalPanel(true);
-        }
       }
       setAssistantState(ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE);
       setAssistantStreaming({});
@@ -700,9 +693,6 @@ export function App() {
     if (ev.type === 'operation_approval.updated') {
       setOperationApprovals((prev) => upsertOperationApproval(prev, ev.approval));
       setApprovalSyncNotice(null);
-      if (ev.approval.status === 'pending' && !approvalPanelDismissedRef.current) {
-        setShowApprovalPanel(true);
-      }
       return;
     }
     if (ev.type === 'profile.upserted') {
@@ -989,6 +979,7 @@ export function App() {
     setActiveView('tasks');
     setActiveAssistantConvId('assistant-default');
     setAssistantState(EMPTY_ASSISTANT_STATE);
+    setDispatchDrafts({});
     setAssistantDrafts({});
     setAssistantQuotes({});
     setAssistantStreaming({});
@@ -1088,9 +1079,6 @@ export function App() {
       setMessagesByTask(snap.messagesByTask);
       const initialApprovals = snap.operationApprovals ?? [];
       setOperationApprovals(initialApprovals);
-      if (initialApprovals.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
-        setShowApprovalPanel(true);
-      }
       if (snap.assistant) {
         setAssistantState(snap.assistant);
         setAssistantStreaming({});
@@ -1387,7 +1375,16 @@ export function App() {
   };
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null;
-  const pendingOperationApprovalsCount = operationApprovals.filter((t) => t.status === 'pending').length;
+  // 委派票据只在能完整核对内容、收件人和归档状态的委派记录内操作。
+  const dispatchTickets = new Set(assistantState.dispatches?.map((d) => d.approvalId));
+  const generalApprovals = operationApprovals.filter((ticket) => !dispatchTickets.has(ticket.id));
+  const pendingOperationApprovalsCount = generalApprovals.filter((t) => t.status === 'pending').length;
+
+  useEffect(() => {
+    if (pendingOperationApprovalsCount && !approvalPanelDismissedRef.current) {
+      setShowApprovalPanel(true);
+    }
+  }, [pendingOperationApprovalsCount]);
 
   const toggleApprovalPanel = () => {
     setShowApprovalPanel((prev) => {
@@ -1842,6 +1839,57 @@ export function App() {
             <AssistantWorkspace
               key={sessionEpoch}
               assistant={assistantState}
+              dispatchControls={{
+                editor: {
+                  roles, agentGroups, modelsByRole, loadingModelsByRole, modelErrorByRole,
+                  onLoadRoleModels: loadRoleModels, availabilityByRole, recheckingAvailability,
+                  onRecheckAvailability: handleRecheckAvailability,
+                },
+                approval: {
+                  tasks, definitions: operationDefinitions, desktopAuthStatus,
+                  onResolve: handleResolveOperationApproval, onRevoke: handleRevokeOperationApproval,
+                  onSelectTask: setActiveTaskId,
+                },
+                tickets: operationApprovals, resolving: resolvingApprovalIds,
+                feedback: approvalFeedbackById, sessions,
+                drafts: dispatchDrafts,
+                setDraft: (key, draft) => {
+                  if (sessionEpochRef.current !== sessionEpoch) return;
+                  setDispatchDrafts((prev) => {
+                    const next = { ...prev };
+                    if (draft) next[key] = draft;
+                    else delete next[key];
+                    return next;
+                  });
+                },
+                request: async (conversationId, input) => {
+                  const client = clientRef.current;
+                  if (sessionEpochRef.current !== sessionEpoch) return;
+                  const item = await dispatchClient(client).requestAssistantDispatch(conversationId, input);
+                  if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) return;
+                  setAssistantState((prev) => upsertDispatch(prev, item));
+                  void refreshOperationApprovals({ silent: true });
+                },
+                resume: async ({ id, approvalId }) => {
+                  const client = clientRef.current;
+                  if (sessionEpochRef.current !== sessionEpoch || resolvingApprovalIds.has(approvalId)) return;
+                  // 默认对话和来源专题共享同一张票据，切换视图也不能重复续办或同时撤销。
+                  setResolvingApprovalIds((prev) => new Set(prev).add(approvalId));
+                  try {
+                    const item = await dispatchClient(client).resumeAssistantDispatch(id);
+                    if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) return;
+                    setAssistantState((prev) => upsertDispatch(prev, item));
+                  } finally {
+                    if (sessionEpochRef.current === sessionEpoch) {
+                      setResolvingApprovalIds((prev) => {
+                        const next = new Set(prev);
+                        next.delete(approvalId);
+                        return next;
+                      });
+                    }
+                  }
+                },
+              }}
               projects={projects}
               activeConversationId={activeAssistantConvId}
               onSelectConversation={(convId) => {
@@ -1975,7 +2023,7 @@ export function App() {
 
           {showApprovalPanel ? (
             <ApprovalSidePanel
-              approvals={operationApprovals}
+              approvals={generalApprovals}
               definitions={operationDefinitions}
               tasks={tasks}
               projects={projects}
@@ -2106,7 +2154,7 @@ export function App() {
                   if (!clientRef.current) return;
                   await clientRef.current.resolveApproval(activeTask.id, messageId, { approved });
                 }}
-                operationApprovals={operationApprovals}
+                operationApprovals={generalApprovals}
                 operationDefinitions={operationDefinitions}
                 desktopAuthStatus={desktopAuthStatus}
                 resolvingApprovalIds={resolvingApprovalIds}

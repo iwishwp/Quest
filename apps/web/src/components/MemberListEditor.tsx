@@ -37,6 +37,7 @@ interface MemberListEditorProps {
   onOpenManageGroups?: () => void;
   onOpenManageProfiles?: () => void;
   minMembers?: number;
+  emptyHint?: string;
 }
 
 export function MemberListEditor({
@@ -54,6 +55,7 @@ export function MemberListEditor({
   onOpenManageGroups,
   onOpenManageProfiles,
   minMembers = 1,
+  emptyHint = '当前未选择 Agent 成员（可从下方添加 BaseAgent，或先创建纯记录任务待环境就绪后再添加成员）。',
 }: MemberListEditorProps) {
   const availabilityList = Object.values(availabilityByRole ?? {});
   const [groupCopyError, setGroupCopyError] = useState<string | null>(null);
@@ -225,7 +227,7 @@ export function MemberListEditor({
         ) : null}
         {members.length === 0 ? (
           <div className="rounded-md border border-divider bg-surface-subtle/60 px-3 py-2 text-xs text-content-secondary">
-            当前未选择 Agent 成员（可从下方添加 BaseAgent，或先创建纯记录任务待环境就绪后再添加成员）。
+            {emptyHint}
           </div>
         ) : null}
         {members.map((member, index) => {

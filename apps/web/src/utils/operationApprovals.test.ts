@@ -10,9 +10,11 @@ import {
   getOperationDisplayMeta,
   isAlreadyResolvedApprovalError,
   isCredentialRelatedFailure,
+  mergeOperationApprovalsList,
   redactSensitiveText,
   resolveApprovalTargetSummary,
   sortOperationApprovals,
+  upsertOperationApproval,
 } from './operationApprovals';
 
 function makeTicket(overrides: Partial<OperationApprovalTicket> = {}): OperationApprovalTicket {
@@ -79,6 +81,8 @@ const sampleTasks: Task[] = [
 test('distinguishes approved, executing, interrupted, succeeded, legacy consumed (unknown), rejected, and failed', () => {
   const pending = getApprovalStatusMeta('pending');
   const approved = getApprovalStatusMeta('approved');
+  const revoked = getApprovalStatusMeta('revoked');
+  const expired = getApprovalStatusMeta('expired');
   const executing = getApprovalStatusMeta('executing');
   const interrupted = getApprovalStatusMeta('interrupted');
   const succeeded = getApprovalStatusMeta('succeeded');
@@ -88,10 +92,16 @@ test('distinguishes approved, executing, interrupted, succeeded, legacy consumed
 
   assert.equal(pending.isActionable, true);
   assert.equal(approved.isActionable, false);
+  assert.equal(revoked.isActionable, false);
+  assert.equal(expired.isActionable, false);
   assert.equal(executing.isActionable, false);
   assert.equal(interrupted.isActionable, false);
   assert.match(approved.label, /已批准/);
-  assert.match(approved.detail, /尚未执行/);
+  assert.match(approved.detail, /24 小时/);
+  assert.match(revoked.label, /已撤销/);
+  assert.match(revoked.detail, /新请求/);
+  assert.match(expired.label, /已过期/);
+  assert.match(expired.detail, /24 小时/);
   assert.match(executing.label, /执行中/);
   assert.match(executing.detail, /尚未确认/);
   assert.match(interrupted.label, /执行中断/);
@@ -294,7 +304,67 @@ test('detects already-resolved errors, credential failures, and platform credent
     ),
     true,
   );
+  assert.equal(
+    isAlreadyResolvedApprovalError(
+      new Error('Quest API POST /api/operation-approvals/apr_1/revoke failed (409): {"code":"approval_already_executing"}'),
+    ),
+    true,
+  );
+  assert.equal(
+    isAlreadyResolvedApprovalError(
+      new Error('Quest API POST /api/operation-approvals/apr_1/revoke failed (409): {"code":"approval_expired"}'),
+    ),
+    true,
+  );
   assert.equal(isAlreadyResolvedApprovalError(new Error('network timeout')), false);
+
+  // upsertOperationApproval inserts new tickets and enforces monotonic lifecycle transitions (M1)
+  const initial = [makeTicket({ id: 'apr_1', status: 'pending', createdAt: 1000 })];
+  const approved = upsertOperationApproval(
+    initial,
+    makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }),
+  );
+  assert.equal(approved.length, 1);
+  assert.equal(approved[0].status, 'approved');
+
+  const revoked = upsertOperationApproval(
+    approved,
+    makeTicket({ id: 'apr_1', status: 'revoked', createdAt: 1000, resolvedAt: 2000, revokedAt: 3000 }),
+  );
+  assert.equal(revoked[0].status, 'revoked');
+
+  // Late HTTP `approved` response MUST NOT regress `revoked` back to `approved`
+  const afterLateApproved = upsertOperationApproval(
+    revoked,
+    makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }),
+  );
+  assert.equal(afterLateApproved[0].status, 'revoked');
+
+  // Late `pending` MUST NOT regress `approved` or `executing`
+  const executing = upsertOperationApproval(
+    approved,
+    makeTicket({ id: 'apr_1', status: 'executing', createdAt: 1000, resolvedAt: 2000 }),
+  );
+  assert.equal(executing[0].status, 'executing');
+  assert.equal(
+    upsertOperationApproval(executing, makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }))[0].status,
+    'executing',
+  );
+
+  // mergeOperationApprovalsList MUST NOT regress newer WS state or drop newly-arrived WS tickets
+  const wsCurrent = [
+    makeTicket({ id: 'apr_1', status: 'revoked', createdAt: 1000, resolvedAt: 2000, revokedAt: 3000 }),
+    makeTicket({ id: 'apr_ws_new', status: 'pending', createdAt: 4000 }),
+  ];
+  const slowHttpList = [
+    makeTicket({ id: 'apr_1', status: 'approved', createdAt: 1000, resolvedAt: 2000 }),
+    makeTicket({ id: 'apr_old', status: 'expired', createdAt: 500, expiredAt: 900 }),
+  ];
+  const merged = mergeOperationApprovalsList(wsCurrent, slowHttpList);
+  const mergedById = Object.fromEntries(merged.map((t) => [t.id, t]));
+  assert.equal(mergedById.apr_1.status, 'revoked');
+  assert.equal(mergedById.apr_ws_new.status, 'pending');
+  assert.equal(mergedById.apr_old.status, 'expired');
 
   assert.equal(isCredentialRelatedFailure('fatal: could not read Username for https://github.com'), true);
   assert.equal(isCredentialRelatedFailure('Permission denied (publickey).'), true);

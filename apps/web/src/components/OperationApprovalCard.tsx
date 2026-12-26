@@ -6,9 +6,11 @@ import type {
 } from '@quest/protocol';
 import {
   AlertTriangle,
+  Ban,
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   KeyRound,
   ShieldAlert,
   ShieldCheck,
@@ -38,6 +40,7 @@ export interface OperationApprovalCardProps {
   feedback?: { kind: 'info' | 'error'; message: string } | null;
   compact?: boolean;
   onResolve: (approvalId: string, approved: boolean, note?: string) => Promise<void>;
+  onRevoke?: (approvalId: string, note?: string) => Promise<void>;
   onSelectTask?: (taskId: string) => void;
 }
 
@@ -45,6 +48,20 @@ function formatShortTime(ts?: number): string {
   if (!ts) return '';
   try {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function formatDateTime(ts?: number): string {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleString([], {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
   } catch {
     return '';
   }
@@ -60,10 +77,13 @@ export function OperationApprovalCard({
   feedback,
   compact = false,
   onResolve,
+  onRevoke,
   onSelectTask,
 }: OperationApprovalCardProps) {
   const [note, setNote] = useState('');
   const [showNoteInput, setShowNoteInput] = useState(false);
+  const [revokeNote, setRevokeNote] = useState('');
+  const [showRevokeNoteInput, setShowRevokeNoteInput] = useState(false);
   const [showCredentialHelp, setShowCredentialHelp] = useState(false);
 
   const opMeta = getOperationDisplayMeta(ticket.operationId, definitions);
@@ -80,6 +100,9 @@ export function OperationApprovalCard({
   const safeRequesterId = redactSensitiveText(ticket.requesterId);
   const fingerprintPreview = ticket.paramsFingerprint.slice(0, 12);
 
+  const statusUpdatedAt = ticket.revokedAt ?? ticket.expiredAt ?? ticket.resolvedAt;
+  const canRevoke = ticket.status === 'approved' && Boolean(onRevoke);
+
   const handleAction = async (approved: boolean) => {
     if (resolving || !statusMeta.isActionable) return;
     if (approved && approveBlocked) return;
@@ -87,6 +110,14 @@ export function OperationApprovalCard({
     await onResolve(ticket.id, approved, trimmed || undefined);
     setNote('');
     setShowNoteInput(false);
+  };
+
+  const handleRevoke = async () => {
+    if (resolving || !canRevoke || !onRevoke) return;
+    const trimmed = revokeNote.trim();
+    await onRevoke(ticket.id, trimmed || undefined);
+    setRevokeNote('');
+    setShowRevokeNoteInput(false);
   };
 
   return (
@@ -209,8 +240,14 @@ export function OperationApprovalCard({
         </p>
         <p className="text-[11px] text-content-tertiary">
           {statusMeta.detail}
-          {ticket.resolvedAt ? `（更新于 ${formatShortTime(ticket.resolvedAt)}）` : ''}
+          {statusUpdatedAt ? `（更新于 ${formatShortTime(statusUpdatedAt)}）` : ''}
         </p>
+        {ticket.status === 'approved' && ticket.expiresAt ? (
+          <div className="inline-flex items-center gap-1 text-[11px] text-content-secondary font-mono">
+            <Clock className="w-3 h-3 text-info shrink-0" />
+            <span>有效期至 {formatDateTime(ticket.expiresAt)}（满 24 小时未开始执行将自动过期）</span>
+          </div>
+        ) : null}
         {sanitizedNote ? (
           <div
             role={ticket.status === 'failed' ? 'alert' : undefined}
@@ -346,6 +383,53 @@ export function OperationApprovalCard({
             </button>
           </div>
         </div>
+      ) : canRevoke ? (
+        <div className="flex flex-col gap-2 pt-0.5 border-t border-divider/60">
+          <div className="flex items-center justify-between gap-2 text-[11px] text-content-tertiary">
+            <span className="inline-flex items-center gap-1 min-w-0">
+              <ShieldCheck className="w-3.5 h-3.5 text-info shrink-0" />
+              <span className="truncate">仅人类可在执行开始前撤销；Agent 与对话无法撤销</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowRevokeNoteInput((v) => !v)}
+              className="text-content-secondary hover:text-content-primary shrink-0"
+            >
+              {showRevokeNoteInput ? '隐藏备注' : '添加备注'}
+            </button>
+          </div>
+
+          {showRevokeNoteInput ? (
+            <input
+              type="text"
+              value={revokeNote}
+              onChange={(e) => setRevokeNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                  e.stopPropagation();
+                  setShowRevokeNoteInput(false);
+                }
+              }}
+              placeholder="可选撤销备注（请勿输入密码或令牌）"
+              aria-label="撤销备注"
+              className="w-full border border-divider rounded-md px-2.5 py-1.5 text-xs bg-surface-bg text-content-primary focus:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+            />
+          ) : null}
+
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <button
+              type="button"
+              data-approval-revoke={ticket.id}
+              disabled={resolving}
+              onClick={() => void handleRevoke()}
+              className="inline-flex items-center gap-1.5 border border-divider rounded-btn px-3 py-1.5 text-xs text-danger hover:bg-danger-light bg-surface-bg disabled:opacity-40"
+            >
+              <Ban className="w-3.5 h-3.5" />
+              <span>{resolving ? '撤销中…' : '撤销批准'}</span>
+            </button>
+            {ticket.createdAt ? <span className="text-[11px] font-mono text-content-tertiary">{formatShortTime(ticket.createdAt)}</span> : null}
+          </div>
+        </div>
       ) : (
         <div className="flex items-center justify-between gap-2 text-[11px] text-content-tertiary pt-0.5 border-t border-divider/60">
           <span className="inline-flex items-center gap-1">
@@ -353,17 +437,21 @@ export function OperationApprovalCard({
             <span>
               {ticket.status === 'approved'
                 ? '已放行，等待申请方执行'
-                : ticket.status === 'executing'
-                  ? '操作执行中，尚未确认结果'
-                  : ticket.status === 'interrupted'
-                    ? '执行中断，结果未知（需人工核对）'
-                    : ticket.status === 'succeeded'
-                      ? '执行成功'
-                      : ticket.status === 'consumed'
-                        ? '已核销，结果未知（请核实）'
-                        : ticket.status === 'rejected'
-                          ? '已拒绝'
-                          : '批准后执行失败'}
+                : ticket.status === 'revoked'
+                  ? '已撤销，可用新请求重新申请'
+                  : ticket.status === 'expired'
+                    ? '已过期（满 24 小时未执行），可用新请求重新申请'
+                    : ticket.status === 'executing'
+                      ? '操作执行中，尚未确认结果'
+                      : ticket.status === 'interrupted'
+                        ? '执行中断，结果未知（需人工核对）'
+                        : ticket.status === 'succeeded'
+                          ? '执行成功'
+                          : ticket.status === 'consumed'
+                            ? '已核销，结果未知（请核实）'
+                            : ticket.status === 'rejected'
+                              ? '已拒绝'
+                              : '批准后执行失败'}
             </span>
           </span>
           {ticket.createdAt ? <span className="font-mono">{formatShortTime(ticket.createdAt)}</span> : null}

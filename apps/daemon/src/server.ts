@@ -39,6 +39,7 @@ import type {
   LegacyDemoCleanupResult,
   LocalBootstrapExchangeInput,
   OperationApprovalStatus,
+  OperationApprovalTicket,
   OperationId,
   PostReviewCommentInput,
   Project,
@@ -48,6 +49,7 @@ import type {
   ReopenSessionInput,
   ResolveApprovalInput,
   ResolveOperationApprovalInput,
+  RevokeOperationApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
   SpawnTaskInput,
@@ -76,6 +78,7 @@ import {
   canonicalizeForHash,
   DEFAULT_AGENT_SESSION_OPERATIONS,
   listOperationDefinitions,
+  sanitizeApprovalNote,
   validateGrantableOperations,
   verifySecretHash,
   hashSecret,
@@ -130,6 +133,10 @@ export interface DaemonServerOptions {
   gitCloneRunner?: GitCommandRunner;
   createWorktree?: typeof createTaskWorktree;
   archiveWorktree?: typeof archiveTaskWorktree;
+  /** Optional clock provider for deterministic expiration & event timestamp tests. */
+  now?: () => number;
+  /** Optional sweep interval (ms) for expiring stale approved operation tickets. Defaults to 30s. */
+  approvalSweepIntervalMs?: number;
 }
 
 export interface RunningDaemon {
@@ -401,12 +408,19 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const host = opts.host ?? '127.0.0.1';
   const requestedPort = opts.port ?? 4317;
   const store = opts.store;
+  const now = opts.now ?? (() => Date.now());
   // B1: Always issue an independent revocable human session for daemon.token (even when
   // an explicit pairingToken is configured for bootstrap exchange).
   const token = store.createHumanSession('daemon-local').token;
   const initialBootstrapCode = `qboot_${randomBytes(16).toString('hex')}`;
   let pendingBootstrapCodeHash: string | null = hashSecret(initialBootstrapCode);
-  const operationEngine = new QuestOperationEngine(store, { recoverOnInit: false });
+  const operationEngine = new QuestOperationEngine(store, {
+    recoverOnInit: false,
+    now,
+    onApprovalChanged: (ticket) => {
+      emitOperationApprovalUpdated(ticket);
+    },
+  });
 
   const runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>> = {
     codex: new CodexRuntime(),
@@ -577,6 +591,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   const gitlabService = new GitLabService(gitlabCreds);
 
   const buildSnapshot = () => {
+    operationEngine.expireStaleApprovals();
     const enabledRoles = getEnabledRoles();
     return store.getSnapshot({
       roles: enabledRoles,
@@ -928,6 +943,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     for (const ws of sockets) {
       if (ws.readyState === ws.OPEN) ws.send(raw);
     }
+  };
+
+  const emitOperationApprovalUpdated = (ticket: OperationApprovalTicket): QuestEvent => {
+    const ev = store.recordEvent({ type: 'operation_approval.updated', approval: ticket });
+    broadcast(ev);
+    return ev;
   };
 
   const resolveTaskBaseCwd = (task: Task): string => {
@@ -3567,6 +3588,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }
 
       if (req.method === 'GET' && pathname === '/api/operation-approvals') {
+        operationEngine.expireStaleApprovals();
         const statusParam = url.searchParams.get('status')?.trim() as OperationApprovalStatus | undefined;
         sendJson(res, 200, store.listOperationApprovals(statusParam || undefined));
         return;
@@ -3580,16 +3602,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'approved (boolean) is required' });
           return;
         }
+        const safeNote = sanitizeApprovalNote(body.note, [token, initialBootstrapCode]);
         const resolved = store.resolveOperationApproval(
           approvalId,
           body.approved,
           humanCaller!.principalId,
-          body.note?.trim() || undefined,
+          safeNote,
         );
         if (!resolved) {
           sendJson(res, 404, { error: 'approval_not_found_or_already_resolved' });
           return;
         }
+        emitOperationApprovalUpdated(resolved);
         operationEngine.auditExternalExecution({
           caller: humanCaller!,
           operationId: 'task.resolve_approval',
@@ -3597,10 +3621,71 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           decision: 'allow',
           outcome: 'succeeded',
           approvalId: resolved.id,
-          params: { approved: body.approved, note: body.note },
+          params: { approved: body.approved, ...(safeNote ? { note: safeNote } : {}) },
           secretsToRedact: [token, initialBootstrapCode],
         });
         sendJson(res, 200, resolved);
+        return;
+      }
+
+      const opApprovalRevokeMatch = pathname.match(/^\/api\/operation-approvals\/([^/]+)\/revoke$/);
+      if (req.method === 'POST' && opApprovalRevokeMatch) {
+        const approvalId = decodeURIComponent(opApprovalRevokeMatch[1]);
+        const body = await readJsonBody<RevokeOperationApprovalInput>(req);
+        const note = sanitizeApprovalNote(body?.note, [token, initialBootstrapCode]);
+        const revoked = store.revokeOperationApproval(
+          approvalId,
+          humanCaller!.principalId,
+          note,
+          now(),
+        );
+        if (!revoked.ok) {
+          if (revoked.newlyExpired && revoked.ticket) {
+            emitOperationApprovalUpdated(revoked.ticket);
+          }
+          if (revoked.reason === 'not_found') {
+            sendJson(res, 404, { error: 'approval_not_found', code: 'approval_not_found' });
+            return;
+          }
+          const reasonCode =
+            revoked.reason === 'expired'
+              ? 'approval_expired'
+              : revoked.reason === 'already_revoked'
+                ? 'approval_already_revoked'
+                : revoked.reason === 'already_executing'
+                  ? 'approval_already_executing'
+                  : 'approval_not_revocable';
+          operationEngine.auditExternalExecution({
+            caller: humanCaller!,
+            operationId: 'task.resolve_approval',
+            targetId: revoked.ticket?.targetId,
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode,
+            approvalId,
+            params: { action: 'revoke', ...(note ? { note } : {}) },
+            secretsToRedact: [token, initialBootstrapCode],
+          });
+          sendJson(res, 409, {
+            error: reasonCode,
+            code: reasonCode,
+            ...(revoked.ticket ? { approval: revoked.ticket } : {}),
+          });
+          return;
+        }
+        emitOperationApprovalUpdated(revoked.ticket);
+        operationEngine.auditExternalExecution({
+          caller: humanCaller!,
+          operationId: 'task.resolve_approval',
+          targetId: revoked.ticket.targetId,
+          decision: 'allow',
+          outcome: 'succeeded',
+          reasonCode: 'approval_revoked_by_human',
+          approvalId: revoked.ticket.id,
+          params: { action: 'revoke', ...(note ? { note } : {}) },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, revoked.ticket);
         return;
       }
 
@@ -5707,24 +5792,32 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return;
     }
 
+    // M2: Run expiration sweep and initial replay/snapshot BEFORE registering ws in `sockets`
+    // so a reconnecting client never receives a live broadcast of a newly-expired event ahead of
+    // (and duplicated by) its afterSeq replay stream.
+    const afterSeqParam = url.searchParams.get('afterSeq');
+    if (afterSeqParam !== null) {
+      operationEngine.expireStaleApprovals();
+      const afterSeq = Number(afterSeqParam);
+      const { events, needsSnapshot } = store.getEventsAfter(afterSeq);
+      if (needsSnapshot) {
+        const snap = buildSnapshot();
+        ws.send(JSON.stringify({ type: 'snapshot', snapshot: snap, seq: snap.seq, ts: now() }));
+      } else {
+        for (const ev of events) ws.send(JSON.stringify(ev));
+      }
+    }
+
+    if (ws.readyState !== ws.OPEN) {
+      return;
+    }
+
     sockets.add(ws);
     wsSessionMap.set(ws, wsHuman.grantId);
     ws.on('close', () => {
       sockets.delete(ws);
       wsSessionMap.delete(ws);
     });
-
-    const afterSeqParam = url.searchParams.get('afterSeq');
-    if (afterSeqParam !== null) {
-      const afterSeq = Number(afterSeqParam);
-      const { events, needsSnapshot } = store.getEventsAfter(afterSeq);
-      if (needsSnapshot) {
-        const snap = buildSnapshot();
-        ws.send(JSON.stringify({ type: 'snapshot', snapshot: snap, seq: snap.seq, ts: Date.now() }));
-      } else {
-        for (const ev of events) ws.send(JSON.stringify(ev));
-      }
-    }
   });
 
   try {
@@ -5742,11 +5835,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   // Only recover orphaned 'executing' approvals AFTER binding the port, and only for dead executors.
   operationEngine.recoverInterruptedApprovals();
+  // Expire any approved tickets that crossed their 24h TTL while Daemon was offline.
+  operationEngine.expireStaleApprovals();
 
   const heartbeatTimer = setInterval(() => {
-    const hb: QuestEvent = { type: 'heartbeat', seq: store.getCurrentSeq(), ts: Date.now() };
+    const hb: QuestEvent = { type: 'heartbeat', seq: store.getCurrentSeq(), ts: now() };
     broadcast(hb);
   }, 15_000);
+
+  const approvalSweepIntervalMs =
+    typeof opts.approvalSweepIntervalMs === 'number' && opts.approvalSweepIntervalMs > 0
+      ? opts.approvalSweepIntervalMs
+      : 30_000;
+  const approvalSweepTimer = setInterval(() => {
+    if (!serverClosed) {
+      operationEngine.expireStaleApprovals();
+    }
+  }, approvalSweepIntervalMs);
+  approvalSweepTimer.unref?.();
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : requestedPort;
@@ -5765,6 +5871,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     async close() {
       serverClosed = true;
       clearInterval(heartbeatTimer);
+      clearInterval(approvalSweepTimer);
       toolTokens.clear();
       sessionToolTokenByKey.clear();
       wsSessionMap.clear();

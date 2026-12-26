@@ -36,7 +36,12 @@ import type {
   TaskParticipant,
   TaskStatus,
 } from '@quest/protocol';
-import { hashSecret, verifySecretHash } from './operations/registry.js';
+import {
+  hashSecret,
+  sanitizeApprovalNote,
+  sanitizeOperationApprovalTicket,
+  verifySecretHash,
+} from './operations/registry.js';
 
 export const DEFAULT_MAX_AUTO_HANDOFFS = 5;
 
@@ -71,7 +76,37 @@ export interface StoreOptions {
   /** Test-only: seed legacy demo tasks & role-demo-bot for migration/compatibility tests. Never enable in production. */
   seedDemo?: boolean;
   pairingToken?: string;
+  /** Optional clock provider for deterministic expiration & event timestamp tests. */
+  now?: () => number;
 }
+
+export const OPERATION_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+
+export type OperationApprovalClaimResult =
+  | { ok: true; ticket: OperationApprovalTicket }
+  | {
+      ok: false;
+      reason:
+        | 'not_found'
+        | 'expired'
+        | 'revoked'
+        | 'already_consumed'
+        | 'rejected'
+        | 'failed'
+        | 'interrupted'
+        | 'pending';
+      ticket?: OperationApprovalTicket;
+      newlyExpired?: boolean;
+    };
+
+export type OperationApprovalRevokeResult =
+  | { ok: true; ticket: OperationApprovalTicket }
+  | {
+      ok: false;
+      reason: 'not_found' | 'expired' | 'already_revoked' | 'already_executing' | 'not_revocable';
+      ticket?: OperationApprovalTicket;
+      newlyExpired?: boolean;
+    };
 
 const LEGACY_DEMO_LINK_ID = 'link-101-102';
 const LEGACY_DEMO_ROLE_ID = 'role-demo-bot';
@@ -527,10 +562,12 @@ export function buildTrustedRoleFromProfile(
 
 export class QuestStore {
   private readonly db: DatabaseSync;
+  private readonly now: () => number;
   private explicitPairingTokenHash: string | null = null;
   private explicitPairingTokenRaw: string | null = null;
 
   constructor(opts: StoreOptions) {
+    this.now = opts.now ?? (() => Date.now());
     if (opts.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
     }
@@ -655,6 +692,10 @@ export class QuestStore {
         created_at INTEGER NOT NULL,
         resolved_at INTEGER,
         resolved_by TEXT,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        revoked_by TEXT,
+        expired_at INTEGER,
         note TEXT
       );
       CREATE TABLE IF NOT EXISTS operation_audit_log (
@@ -708,6 +749,26 @@ export class QuestStore {
     if (!aprCols.some((c) => c.name === 'binding_json')) {
       this.db.exec('ALTER TABLE operation_approvals ADD COLUMN binding_json TEXT;');
     }
+    if (!aprCols.some((c) => c.name === 'expires_at')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN expires_at INTEGER;');
+    }
+    if (!aprCols.some((c) => c.name === 'revoked_at')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN revoked_at INTEGER;');
+    }
+    if (!aprCols.some((c) => c.name === 'revoked_by')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN revoked_by TEXT;');
+    }
+    if (!aprCols.some((c) => c.name === 'expired_at')) {
+      this.db.exec('ALTER TABLE operation_approvals ADD COLUMN expired_at INTEGER;');
+    }
+    // Backfill legacy approved tickets that predate expires_at without touching pending, executing, or terminal rows.
+    this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET expires_at = COALESCE(resolved_at, created_at) + ?
+         WHERE status = 'approved' AND expires_at IS NULL`,
+      )
+      .run(OPERATION_APPROVAL_TTL_MS);
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_operation_approvals_idem ON operation_approvals(scoped_idempotency_key);',
     );
@@ -1289,7 +1350,7 @@ export class QuestStore {
       paramsFingerprint: input.paramsFingerprint,
       ...(input.paramsSummary ? { paramsSummary: input.paramsSummary } : {}),
       status: 'pending',
-      createdAt: Date.now(),
+      createdAt: this.now(),
     };
     this.db
       .prepare(
@@ -1329,9 +1390,19 @@ export class QuestStore {
     created_at: number;
     resolved_at: number | null;
     resolved_by: string | null;
+    expires_at: number | null;
+    revoked_at: number | null;
+    revoked_by: string | null;
+    expired_at: number | null;
     note: string | null;
   }): OperationApprovalTicket {
-    return {
+    const effectiveExpiresAt =
+      row.expires_at !== null
+        ? row.expires_at
+        : row.status === 'approved'
+          ? (row.resolved_at ?? row.created_at) + OPERATION_APPROVAL_TTL_MS
+          : null;
+    const ticket: OperationApprovalTicket = {
       id: row.id,
       operationId: row.operation_id,
       requesterKind: row.requester_kind,
@@ -1347,8 +1418,13 @@ export class QuestStore {
       createdAt: row.created_at,
       ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
       ...(row.resolved_by ? { resolvedBy: row.resolved_by } : {}),
+      ...(effectiveExpiresAt !== null ? { expiresAt: effectiveExpiresAt } : {}),
+      ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
+      ...(row.revoked_by ? { revokedBy: row.revoked_by } : {}),
+      ...(row.expired_at !== null ? { expiredAt: row.expired_at } : {}),
       ...(row.note ? { note: row.note } : {}),
     };
+    return sanitizeOperationApprovalTicket(ticket);
   }
 
   getOperationApproval(approvalId: string): OperationApprovalTicket | undefined {
@@ -1420,31 +1496,196 @@ export class QuestStore {
     note?: string,
   ): OperationApprovalTicket | null {
     const nextStatus: OperationApprovalStatus = approved ? 'approved' : 'rejected';
-    const resolvedAt = Date.now();
+    const resolvedAt = this.now();
+    const expiresAt = approved ? resolvedAt + OPERATION_APPROVAL_TTL_MS : null;
+    const safeNote = sanitizeApprovalNote(note) ?? null;
     const res = this.db
       .prepare(
         `UPDATE operation_approvals
-         SET status = ?, resolved_at = ?, resolved_by = ?, note = ?
+         SET status = ?, resolved_at = ?, resolved_by = ?, expires_at = ?, note = ?
          WHERE id = ? AND status = 'pending'`,
       )
-      .run(nextStatus, resolvedAt, resolvedBy, note ?? null, approvalId);
+      .run(nextStatus, resolvedAt, resolvedBy, expiresAt, safeNote, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  expireStaleOperationApprovals(nowMs?: number): OperationApprovalTicket[] {
+    const currentNow = nowMs ?? this.now();
+    const candidates = this.db
+      .prepare(
+        `SELECT id FROM operation_approvals
+         WHERE status = 'approved'
+           AND COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?) <= ?`,
+      )
+      .all(OPERATION_APPROVAL_TTL_MS, currentNow) as Array<{ id: string }>;
+    if (candidates.length === 0) return [];
+
+    const updateStmt = this.db.prepare(
+      `UPDATE operation_approvals
+       SET status = 'expired',
+           expires_at = COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?),
+           expired_at = COALESCE(expired_at, ?)
+       WHERE id = ?
+         AND status = 'approved'
+         AND COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?) <= ?`,
+    );
+
+    const expired: OperationApprovalTicket[] = [];
+    for (const candidate of candidates) {
+      const res = updateStmt.run(
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+        candidate.id,
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+      );
+      if (Number(res.changes ?? 0) > 0) {
+        const updated = this.getOperationApproval(candidate.id);
+        if (updated) expired.push(updated);
+      }
+    }
+    return expired;
+  }
+
+  revokeOperationApproval(
+    approvalId: string,
+    revokedBy: string,
+    note?: string,
+    nowMs?: number,
+  ): OperationApprovalRevokeResult {
+    const currentNow = nowMs ?? this.now();
+    const safeNote = sanitizeApprovalNote(note) ?? null;
+    const res = this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = 'revoked',
+             revoked_at = ?,
+             revoked_by = ?,
+             note = COALESCE(?, note)
+         WHERE id = ?
+           AND status = 'approved'
+           AND COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?) > ?`,
+      )
+      .run(
+        currentNow,
+        revokedBy,
+        safeNote,
+        approvalId,
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+      );
+    if (Number(res.changes ?? 0) > 0) {
+      const updated = this.getOperationApproval(approvalId);
+      if (updated) return { ok: true, ticket: updated };
+    }
+
+    const expireRes = this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = 'expired',
+             expires_at = COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?),
+             expired_at = COALESCE(expired_at, ?)
+         WHERE id = ?
+           AND status = 'approved'
+           AND COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?) <= ?`,
+      )
+      .run(
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+        approvalId,
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+      );
+    if (Number(expireRes.changes ?? 0) > 0) {
+      const expiredTicket = this.getOperationApproval(approvalId);
+      return {
+        ok: false,
+        reason: 'expired',
+        ...(expiredTicket ? { ticket: expiredTicket } : {}),
+        newlyExpired: true,
+      };
+    }
+
+    const current = this.getOperationApproval(approvalId);
+    if (!current) return { ok: false, reason: 'not_found' };
+    if (current.status === 'expired') return { ok: false, reason: 'expired', ticket: current };
+    if (current.status === 'revoked') return { ok: false, reason: 'already_revoked', ticket: current };
+    if (current.status === 'executing') return { ok: false, reason: 'already_executing', ticket: current };
+    return { ok: false, reason: 'not_revocable', ticket: current };
+  }
+
+  claimOperationApproval(
+    approvalId: string,
+    executor?: { pid: number; instanceId: string },
+    nowMs?: number,
+  ): OperationApprovalClaimResult {
+    const currentNow = nowMs ?? this.now();
+    const res = this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = 'executing', executor_pid = ?, executor_instance_id = ?
+         WHERE id = ?
+           AND status = 'approved'
+           AND COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?) > ?`,
+      )
+      .run(
+        executor?.pid ?? null,
+        executor?.instanceId ?? null,
+        approvalId,
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+      );
+    if (Number(res.changes ?? 0) > 0) {
+      const updated = this.getOperationApproval(approvalId);
+      if (updated) return { ok: true, ticket: updated };
+    }
+
+    const expireRes = this.db
+      .prepare(
+        `UPDATE operation_approvals
+         SET status = 'expired',
+             expires_at = COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?),
+             expired_at = COALESCE(expired_at, ?)
+         WHERE id = ?
+           AND status = 'approved'
+           AND COALESCE(expires_at, COALESCE(resolved_at, created_at) + ?) <= ?`,
+      )
+      .run(
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+        approvalId,
+        OPERATION_APPROVAL_TTL_MS,
+        currentNow,
+      );
+    if (Number(expireRes.changes ?? 0) > 0) {
+      const expiredTicket = this.getOperationApproval(approvalId);
+      return {
+        ok: false,
+        reason: 'expired',
+        ...(expiredTicket ? { ticket: expiredTicket } : {}),
+        newlyExpired: true,
+      };
+    }
+
+    const current = this.getOperationApproval(approvalId);
+    if (!current) return { ok: false, reason: 'not_found' };
+    if (current.status === 'expired') return { ok: false, reason: 'expired', ticket: current };
+    if (current.status === 'revoked') return { ok: false, reason: 'revoked', ticket: current };
+    if (current.status === 'pending') return { ok: false, reason: 'pending', ticket: current };
+    if (current.status === 'rejected') return { ok: false, reason: 'rejected', ticket: current };
+    if (current.status === 'failed') return { ok: false, reason: 'failed', ticket: current };
+    if (current.status === 'interrupted') return { ok: false, reason: 'interrupted', ticket: current };
+    return { ok: false, reason: 'already_consumed', ticket: current };
   }
 
   consumeOperationApproval(
     approvalId: string,
     executor?: { pid: number; instanceId: string },
+    nowMs?: number,
   ): OperationApprovalTicket | null {
-    const res = this.db
-      .prepare(
-        `UPDATE operation_approvals
-         SET status = 'executing', executor_pid = ?, executor_instance_id = ?
-         WHERE id = ? AND status = 'approved'`,
-      )
-      .run(executor?.pid ?? null, executor?.instanceId ?? null, approvalId);
-    if (!Number(res.changes ?? 0)) return null;
-    return this.getOperationApproval(approvalId) ?? null;
+    const claimed = this.claimOperationApproval(approvalId, executor, nowMs);
+    return claimed.ok ? claimed.ticket : null;
   }
 
   markOperationApprovalSucceeded(approvalId: string): OperationApprovalTicket | null {
@@ -1458,19 +1699,20 @@ export class QuestStore {
   }
 
   markOperationApprovalFailed(approvalId: string, note?: string): OperationApprovalTicket | null {
+    const safeNote = sanitizeApprovalNote(note) ?? null;
     const res = this.db
       .prepare(
         "UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status IN ('executing', 'consumed')",
       )
-      .run(note ?? null, approvalId);
+      .run(safeNote, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
   }
 
-  recoverInterruptedOperationApprovals(
+  recoverInterruptedOperationApprovalTickets(
     isExecutorAlive: (executor: { pid: number | null; instanceId: string | null }) => boolean,
     note = 'daemon_restarted_during_execution',
-  ): number {
+  ): OperationApprovalTicket[] {
     const rows = this.db
       .prepare(
         `SELECT id, executor_pid, executor_instance_id
@@ -1483,7 +1725,7 @@ export class QuestStore {
       executor_instance_id: string | null;
     }>;
 
-    let recovered = 0;
+    const recovered: OperationApprovalTicket[] = [];
     const updateStmt = this.db.prepare(
       `UPDATE operation_approvals
        SET status = 'interrupted', note = COALESCE(note, ?)
@@ -1497,9 +1739,19 @@ export class QuestStore {
         continue;
       }
       const res = updateStmt.run(note, row.id, row.executor_instance_id ?? '');
-      recovered += Number(res.changes ?? 0);
+      if (Number(res.changes ?? 0) > 0) {
+        const updated = this.getOperationApproval(row.id);
+        if (updated) recovered.push(updated);
+      }
     }
     return recovered;
+  }
+
+  recoverInterruptedOperationApprovals(
+    isExecutorAlive: (executor: { pid: number | null; instanceId: string | null }) => boolean,
+    note = 'daemon_restarted_during_execution',
+  ): number {
+    return this.recoverInterruptedOperationApprovalTickets(isExecutorAlive, note).length;
   }
 
   appendOperationAudit(record: OperationAuditRecord): void {
@@ -2217,6 +2469,7 @@ export class QuestStore {
         roleBots: [],
       },
       messagesByTask,
+      operationApprovals: this.listOperationApprovals(),
     };
   }
 
@@ -2232,15 +2485,58 @@ export class QuestStore {
       .prepare('SELECT json FROM events WHERE seq > ? ORDER BY seq ASC')
       .all(afterSeq) as { json: string }[];
     return {
-      events: rows.map((r) => JSON.parse(r.json) as QuestEvent),
+      events: rows.map((r) => this.sanitizePersistedEvent(JSON.parse(r.json) as QuestEvent)),
       needsSnapshot: false,
     };
   }
 
+  private sanitizeEventPayload<T extends QuestEventPayload>(payload: T): T {
+    if (payload.type === 'operation_approval.updated') {
+      return {
+        ...payload,
+        approval: sanitizeOperationApprovalTicket(payload.approval),
+      };
+    }
+    if (payload.type === 'snapshot' && payload.snapshot.operationApprovals) {
+      return {
+        ...payload,
+        snapshot: {
+          ...payload.snapshot,
+          operationApprovals: payload.snapshot.operationApprovals.map((t) =>
+            sanitizeOperationApprovalTicket(t),
+          ),
+        },
+      };
+    }
+    return payload;
+  }
+
+  private sanitizePersistedEvent(ev: QuestEvent): QuestEvent {
+    if (ev.type === 'operation_approval.updated') {
+      return {
+        ...ev,
+        approval: sanitizeOperationApprovalTicket(ev.approval),
+      };
+    }
+    if (ev.type === 'snapshot' && ev.snapshot.operationApprovals) {
+      return {
+        ...ev,
+        snapshot: {
+          ...ev.snapshot,
+          operationApprovals: ev.snapshot.operationApprovals.map((t) =>
+            sanitizeOperationApprovalTicket(t),
+          ),
+        },
+      };
+    }
+    return ev;
+  }
+
   recordEvent(payload: QuestEventPayload): QuestEvent {
     const nextSeq = this.getCurrentSeq() + 1;
-    const ts = Date.now();
-    const event: QuestEvent = { ...payload, seq: nextSeq, ts };
+    const ts = this.now();
+    const safePayload = this.sanitizeEventPayload(payload);
+    const event: QuestEvent = { ...safePayload, seq: nextSeq, ts };
     this.db.prepare("UPDATE meta SET value = ? WHERE key = 'seq'").run(String(nextSeq));
     this.db.prepare('INSERT INTO events (seq, ts, json) VALUES (?, ?, ?)').run(nextSeq, ts, JSON.stringify(event));
     if (nextSeq > MAX_RETAINED_EVENTS) {

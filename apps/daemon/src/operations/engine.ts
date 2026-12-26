@@ -15,6 +15,7 @@ import {
   evaluateOperationPolicy,
   getOperationDefinition,
   redactParamsForAudit,
+  sanitizeOperationApprovalTicket,
 } from './registry.js';
 
 export class OperationError extends Error {
@@ -87,11 +88,19 @@ export class QuestOperationEngine {
   >();
   private activeExecutions = 0;
   private disposed = false;
+  private readonly now: () => number;
+  private readonly onApprovalChanged?: (ticket: OperationApprovalTicket) => void;
 
   constructor(
     private readonly store: QuestStore,
-    opts?: { recoverOnInit?: boolean },
+    opts?: {
+      recoverOnInit?: boolean;
+      now?: () => number;
+      onApprovalChanged?: (ticket: OperationApprovalTicket) => void;
+    },
   ) {
+    this.now = opts?.now ?? (() => Date.now());
+    this.onApprovalChanged = opts?.onApprovalChanged;
     ACTIVE_ENGINE_INSTANCES.add(this.instanceId);
     if (opts?.recoverOnInit !== false) {
       this.recoverInterruptedApprovals();
@@ -106,13 +115,25 @@ export class QuestOperationEngine {
   }
 
   recoverInterruptedApprovals(): number {
-    return this.store.recoverInterruptedOperationApprovals(({ pid, instanceId }) => {
+    const recovered = this.store.recoverInterruptedOperationApprovalTickets(({ pid, instanceId }) => {
       if (pid === null) return false;
       if (pid === process.pid) {
         return Boolean(instanceId && ACTIVE_ENGINE_INSTANCES.has(instanceId));
       }
       return isOsProcessAlive(pid);
     });
+    for (const ticket of recovered) {
+      this.onApprovalChanged?.(ticket);
+    }
+    return recovered.length;
+  }
+
+  expireStaleApprovals(): OperationApprovalTicket[] {
+    const expired = this.store.expireStaleOperationApprovals(this.now());
+    for (const ticket of expired) {
+      this.onApprovalChanged?.(ticket);
+    }
+    return expired;
   }
 
   registerHandler<T>(
@@ -129,7 +150,7 @@ export class QuestOperationEngine {
   private recordAudit(record: Omit<OperationAuditRecord, 'id' | 'ts'>): OperationAuditRecord {
     const full: OperationAuditRecord = {
       id: `aud-${randomUUID().slice(0, 10)}`,
-      ts: Date.now(),
+      ts: this.now(),
       ...record,
     };
     this.store.appendOperationAudit(full);
@@ -404,6 +425,7 @@ export class QuestOperationEngine {
     let persistedBinding: Record<string, unknown> | undefined;
     const bindingResolver = this.approvalBindingResolvers.get(def.id);
     if (policy.decision === 'require_approval') {
+      this.expireStaleApprovals();
       const approvalId = req.approvalId?.trim();
 
       // M2: Persistently bind (actor, operation, target, params, idempotencyKey) from the very first approval request.
@@ -515,7 +537,7 @@ export class QuestOperationEngine {
               operationId: def.id,
               decision: 'require_approval',
               outcome: 'pending_approval',
-              approval: sharedTicket,
+              approval: sanitizeOperationApprovalTicket(sharedTicket, req.secretsToRedact),
               deduplicated: true,
               auditId: audit.id,
             };
@@ -545,7 +567,7 @@ export class QuestOperationEngine {
               operationId: def.id,
               decision: 'require_approval',
               outcome: 'pending_approval',
-              approval: boundTicket,
+              approval: sanitizeOperationApprovalTicket(boundTicket, req.secretsToRedact),
               deduplicated: true,
               auditId: audit.id,
             };
@@ -553,9 +575,13 @@ export class QuestOperationEngine {
           const reasonCode =
             boundTicket.status === 'rejected'
               ? 'approval_rejected'
-              : boundTicket.status === 'failed'
-                ? 'approval_execution_failed'
-                : 'approval_outcome_unknown';
+              : boundTicket.status === 'revoked'
+                ? 'approval_revoked'
+                : boundTicket.status === 'expired'
+                  ? 'approval_expired'
+                  : boundTicket.status === 'failed'
+                    ? 'approval_execution_failed'
+                    : 'approval_outcome_unknown';
           const audit = this.recordAudit({
             operationId: def.id,
             actorKind: req.caller.kind,
@@ -650,6 +676,7 @@ export class QuestOperationEngine {
             ...(resolvedBinding ? { binding: resolvedBinding.binding } : {}),
             ...(scopedIdemKey ? { scopedIdempotencyKey: scopedIdemKey } : {}),
           });
+          this.onApprovalChanged?.(created);
           return { ticket: created, ticketSummary, deduplicated: false };
         };
 
@@ -692,7 +719,7 @@ export class QuestOperationEngine {
           operationId: def.id,
           decision: 'require_approval',
           outcome: 'pending_approval',
-          approval: ticket,
+          approval: sanitizeOperationApprovalTicket(ticket, req.secretsToRedact),
           ...(deduplicated ? { deduplicated: true } : {}),
           auditId: audit.id,
         };
@@ -809,22 +836,32 @@ export class QuestOperationEngine {
           operationId: def.id,
           decision: 'require_approval',
           outcome: 'pending_approval',
-          approval: ticket,
+          approval: sanitizeOperationApprovalTicket(ticket, req.secretsToRedact),
           auditId: audit.id,
         };
       }
 
       if (ticket.status !== 'approved') {
         const reasonCode =
-          ticket.status === 'interrupted'
-            ? 'approval_execution_interrupted'
-            : ticket.status === 'executing' ||
-                ticket.status === 'succeeded' ||
-                ticket.status === 'consumed'
-              ? 'approval_already_consumed'
-              : ticket.status === 'failed'
-                ? 'approval_execution_failed'
-                : 'approval_rejected';
+          ticket.status === 'revoked'
+            ? 'approval_revoked'
+            : ticket.status === 'expired'
+              ? 'approval_expired'
+              : ticket.status === 'interrupted'
+                ? 'approval_execution_interrupted'
+                : ticket.status === 'executing' ||
+                    ticket.status === 'succeeded' ||
+                    ticket.status === 'consumed'
+                  ? 'approval_already_consumed'
+                  : ticket.status === 'failed'
+                    ? 'approval_execution_failed'
+                    : 'approval_rejected';
+        const errorMessage =
+          ticket.status === 'revoked'
+            ? 'approval_revoked: 审批已被人类撤销，无法放行，请使用新请求重新申请'
+            : ticket.status === 'expired'
+              ? 'approval_expired: 审批已超过 24 小时有效期且未开始执行，请使用新请求重新申请'
+              : `${reasonCode}: 审批状态为 ${ticket.status}，无法放行`;
         const audit = this.recordAudit({
           operationId: def.id,
           actorKind: req.caller.kind,
@@ -839,12 +876,7 @@ export class QuestOperationEngine {
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(paramsSummary ? { paramsSummary } : {}),
         });
-        throw new OperationError(
-          409,
-          reasonCode,
-          `${reasonCode}: 审批状态为 ${ticket.status}，无法放行`,
-          audit.id,
-        );
+        throw new OperationError(409, reasonCode, errorMessage, audit.id);
       }
 
       // M2a: Reverse-check persisted scoped_idempotency_key before consuming the approved ticket so
@@ -967,20 +999,57 @@ export class QuestOperationEngine {
           }
         }
 
-        // Atomically claim the approved ticket with this executor's OS PID and instance ID
-        // so concurrent retries cannot execute twice and recovery only interrupts dead executors.
-        const claimed = this.store.consumeOperationApproval(pendingApprovedTicket.id, {
-          pid: process.pid,
-          instanceId: this.instanceId,
-        });
-        if (!claimed) {
-          throw new OperationError(
-            409,
-            'approval_already_consumed',
-            'approval_already_consumed: 该批准已被执行',
-          );
+        // Atomically claim the approved ticket with this executor's OS PID, instance ID, and current clock
+        // so concurrent revocations, expirations, and retries are strictly mutually exclusive.
+        const claimed = this.store.claimOperationApproval(
+          pendingApprovedTicket.id,
+          {
+            pid: process.pid,
+            instanceId: this.instanceId,
+          },
+          this.now(),
+        );
+        if (!claimed.ok) {
+          if (claimed.newlyExpired && claimed.ticket) {
+            this.onApprovalChanged?.(claimed.ticket);
+          }
+          const reasonCode =
+            claimed.reason === 'expired'
+              ? 'approval_expired'
+              : claimed.reason === 'revoked'
+                ? 'approval_revoked'
+                : claimed.reason === 'interrupted'
+                  ? 'approval_execution_interrupted'
+                  : claimed.reason === 'failed'
+                    ? 'approval_execution_failed'
+                    : claimed.reason === 'rejected'
+                      ? 'approval_rejected'
+                      : 'approval_already_consumed';
+          const message =
+            claimed.reason === 'expired'
+              ? 'approval_expired: 审批已超过 24 小时有效期且未开始执行，请使用新请求重新申请'
+              : claimed.reason === 'revoked'
+                ? 'approval_revoked: 审批已被人类撤销，无法放行，请使用新请求重新申请'
+                : 'approval_already_consumed: 该批准已被执行';
+          const audit = this.recordAudit({
+            operationId: def.id,
+            actorKind: req.caller.kind,
+            actorId: req.caller.principalId,
+            entry: req.caller.entry,
+            scopeKind: def.scopeKind,
+            ...(targetId ? { targetId } : {}),
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode,
+            approvalId: pendingApprovedTicket.id,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            ...(paramsSummary ? { paramsSummary } : {}),
+          });
+          bindingDeniedAuditRecorded = true;
+          throw new OperationError(409, reasonCode, message, audit.id);
         }
-        approvedTicket = claimed;
+        approvedTicket = claimed.ticket;
+        this.onApprovalChanged?.(claimed.ticket);
       }
 
       return (await handler({
@@ -1007,8 +1076,11 @@ export class QuestOperationEngine {
     try {
       const result = await execPromise;
       if (approvedTicket) {
-        approvedTicket =
-          this.store.markOperationApprovalSucceeded(approvedTicket.id) ?? approvedTicket;
+        const succeeded = this.store.markOperationApprovalSucceeded(approvedTicket.id);
+        if (succeeded) {
+          approvedTicket = succeeded;
+          this.onApprovalChanged?.(succeeded);
+        }
       }
       if (scopedIdemKey) {
         this.store.saveIdempotent(scopedIdemKey, result, fingerprint);
@@ -1031,7 +1103,9 @@ export class QuestOperationEngine {
         decision: approvedTicket ? 'allow' : policy.decision,
         outcome: 'succeeded',
         result,
-        ...(approvedTicket ? { approval: approvedTicket } : {}),
+        ...(approvedTicket
+          ? { approval: sanitizeOperationApprovalTicket(approvedTicket, req.secretsToRedact) }
+          : {}),
         auditId: audit.id,
       };
     } catch (err) {
@@ -1039,7 +1113,10 @@ export class QuestOperationEngine {
         const reasonCode =
           err instanceof OperationError ? err.code : 'execution_failed';
         if (approvedTicket) {
-          this.store.markOperationApprovalFailed(approvedTicket.id, reasonCode);
+          const failed = this.store.markOperationApprovalFailed(approvedTicket.id, reasonCode);
+          if (failed) {
+            this.onApprovalChanged?.(failed);
+          }
         }
         const audit = this.recordAudit({
           operationId: def.id,

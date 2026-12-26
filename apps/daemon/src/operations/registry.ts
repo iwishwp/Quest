@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type {
   CallerIdentity,
+  OperationApprovalTicket,
   OperationDecision,
   OperationDefinition,
   OperationId,
@@ -415,11 +416,48 @@ function scrubSecretStrings(input: string, secrets: string[]): string {
       out = out.split(secret).join('[REDACTED]');
     }
   }
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    '[REDACTED]',
+  );
   out = out.replace(/(https?:\/\/|ssh:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@');
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
   out = out.replace(/\b(?:glpat|ghp|gho|ghs|sk)-[A-Za-z0-9_-]{6,}\b/gi, '[REDACTED]');
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{8,}\b/g, '[REDACTED]');
   out = out.replace(/\b(?:qboot|qhs|qag|github_pat)_[A-Za-z0-9_-]{6,}\b/g, '[REDACTED]');
   return out;
+}
+
+export function redactSensitiveText(input: string, secrets: string[] = []): string {
+  return scrubSecretStrings(input, secrets);
+}
+
+export function sanitizeApprovalNote(
+  note: string | undefined,
+  secrets: string[] = [],
+): string | undefined {
+  if (typeof note !== 'string') return undefined;
+  const trimmed = note.trim();
+  if (!trimmed) return undefined;
+  return scrubSecretStrings(trimmed, secrets);
+}
+
+export function sanitizeOperationApprovalTicket(
+  ticket: OperationApprovalTicket,
+  secrets: string[] = [],
+): OperationApprovalTicket {
+  const def = getOperationDefinition(ticket.operationId);
+  const safeNote = sanitizeApprovalNote(ticket.note, secrets);
+  const safeParamsSummary = ticket.paramsSummary
+    ? redactParamsForAudit(ticket.paramsSummary, def?.sensitiveFields ?? [], secrets)
+    : undefined;
+  return {
+    ...ticket,
+    requesterId: scrubSecretStrings(ticket.requesterId, secrets),
+    requesterName: scrubSecretStrings(ticket.requesterName, secrets),
+    ...(safeParamsSummary ? { paramsSummary: safeParamsSummary } : {}),
+    ...(safeNote !== undefined ? { note: safeNote } : {}),
+  };
 }
 
 function redactRecursive(

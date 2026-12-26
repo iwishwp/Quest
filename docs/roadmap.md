@@ -26,8 +26,8 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 | M3.5.2 | [Electron 桌面端](adr/0008-desktop.md)复用 Web，启动并管理本地 Daemon（已通过 [PR #5](https://github.com/iwishwp/Quest/pull/5) 合入 `main` `27df18a`；Linux 桌面复验已完成，Windows、macOS 实机与安装包待后续验证） |
 | M3.5.3 | [项目](specs/projects.md)支持本地绑定、克隆与任务归属，验证 GUI 和 Agent 调用（已通过 [PR #6](https://github.com/iwishwp/Quest/pull/6) 合入 `main` `6204c09`；Linux Web/桌面与 Agent 联调已验证，Windows、macOS 桌面仍待实测） |
 | M3.5.4 | 提供 [Quest CLI](specs/quest-cli.md) 与 Skill，逐步覆盖[任务、工作树](specs/task-worktree-operations.md)和进度管理，保留 MCP（M3.5.4 A 已通过 [PR #7](https://github.com/iwishwp/Quest/pull/7) 合入 `main` `5b8f4f8`；M3.5.4 B 任务与工作树后台操作已通过 [PR #8](https://github.com/iwishwp/Quest/pull/8) 合入 `main` `951a5b0`；Windows、macOS 实机仍待验证） |
-| M3.5.5 | [审批与凭据请求](specs/operation-approval.md)统一呈现，验证重启和跨端处理（第一批已通过 [PR #9](https://github.com/iwishwp/Quest/pull/9) 合入 `main` `b0b3796`，落地 Web/桌面端统一审批卡片、防盲批、执行态 `executing` / `succeeded` / `interrupted` / `failed` 与崩溃恢复及桌面端只读系统安全存储状态窄接口；未交付项：审批实时事件/快照推送、撤销与过期态、显式关联任务字段、受保护系统凭据交互，以及 Windows、macOS 实机验证） |
-| M3.6 | 先按 [ADR 0006](adr/0006-agent-profile.md) 完成助理所需的身份迁移并验证历史归属，再实现[个人助理](specs/personal-assistant.md)（待实现）：支持默认与专题持续对话、委派及侧栏收件箱队列（后台 Agent 回报先排队、助理空闲按序批处理，区分助理可处理与待用户审批/决策/验收，保留原消息和任务入口） |
+| M3.5.5 | [审批与凭据请求](specs/operation-approval.md)统一呈现，验证重启和跨端处理（第一批已通过 [PR #9](https://github.com/iwishwp/Quest/pull/9) 合入 `main` `b0b3796`；第二批实时事件/快照推送、已批未执行显式撤销与批准后 24 小时自动过期已完成开发与复审待 PR，未合入 `main` 前不计为已交付；显式关联任务字段、受保护系统凭据交互及 Windows、macOS 实机验证仍待后续补齐） |
+| M3.6 | M3.6.1 [智能体身份管理](specs/agent-profile.md)已通过 [PR #10](https://github.com/iwishwp/Quest/pull/10) 合入 `main` `e583f2b`（按 [ADR 0006](adr/0006-agent-profile.md) 管理身份并保留既有任务执行配置）；[个人助理](specs/personal-assistant.md)首批复审中：支持默认与专题持续对话、委派及侧栏收件箱队列（后台 Agent 回报先排队、助理空闲按序批处理，区分助理可处理与待用户审批/决策/验收，保留原消息和任务入口） |
 | M3.4 | 根据实际使用完善执行管理、并行隔离和异常处理 |
 
 在审批或隔离条件就绪前，拒绝需要这些保护的操作。M3.5.4 起先用 Herdr 中的 Agent 试用已开放的能力，保留人工接管路径。

@@ -76,6 +76,14 @@ function mapHttpError(
       hint = 'This --idempotency-key is bound to a different request or approval ticket. Reuse the original parameters/ticket or choose a new key for a distinct action.';
     } else if (code === 'approval_rejected') {
       hint = 'The human operator rejected this approval request. Do not blindly retry.';
+    } else if (code === 'approval_revoked') {
+      hint = 'The human operator revoked this approval before execution. Submit a new request with a new --idempotency-key if still needed.';
+    } else if (code === 'approval_expired') {
+      hint = 'This approval expired (valid for 24 hours after approval). Submit a new request with a new --idempotency-key to request approval again.';
+    } else if (code === 'approval_execution_interrupted') {
+      hint = 'Execution was interrupted after daemon restart and outcome is unknown. Verify target state before submitting a new request.';
+    } else if (code === 'approval_execution_failed') {
+      hint = 'Previous execution with this approval failed. Inspect the cause and submit a new request with a new --idempotency-key.';
     } else if (code === 'approval_already_consumed') {
       hint = 'This approval ticket was already consumed. Verify the current state before taking further action.';
     }

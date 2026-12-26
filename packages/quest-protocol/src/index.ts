@@ -394,6 +394,7 @@ export interface Snapshot {
   bridges: ChannelBridgeInfo[];
   gitlabConfig: GitLabProviderConfigView;
   messagesByTask: Record<string, ChannelMessage[]>;
+  operationApprovals?: OperationApprovalTicket[];
 }
 
 export type QuestEventPayload =
@@ -410,6 +411,7 @@ export type QuestEventPayload =
   | { type: 'message.updated'; message: ChannelMessage }
   | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
+  | { type: 'operation_approval.updated'; approval: OperationApprovalTicket }
   | { type: 'snapshot'; snapshot: Snapshot }
   | { type: 'heartbeat' };
 
@@ -805,6 +807,8 @@ export type OperationApprovalStatus =
   | 'pending'
   | 'approved'
   | 'rejected'
+  | 'revoked'
+  | 'expired'
   | 'executing'
   | 'succeeded'
   | 'interrupted'
@@ -825,6 +829,10 @@ export interface OperationApprovalTicket {
   createdAt: number;
   resolvedAt?: number;
   resolvedBy?: string;
+  expiresAt?: number;
+  revokedAt?: number;
+  revokedBy?: string;
+  expiredAt?: number;
   note?: string;
 }
 
@@ -876,6 +884,10 @@ export interface ExecuteOperationResponse<T = unknown> {
 
 export interface ResolveOperationApprovalInput {
   approved: boolean;
+  note?: string;
+}
+
+export interface RevokeOperationApprovalInput {
   note?: string;
 }
 

@@ -39,6 +39,7 @@ import type {
   ReopenSessionInput,
   ResolveApprovalInput,
   ResolveOperationApprovalInput,
+  RevokeOperationApprovalInput,
   SaveGitLabConfigInput,
   SendMessageInput,
   Snapshot,
@@ -574,6 +575,17 @@ export class QuestClient {
     return this.request<OperationApprovalTicket>(
       'POST',
       `/api/operation-approvals/${encodeURIComponent(approvalId)}/resolve`,
+      input,
+    );
+  }
+
+  async revokeOperationApproval(
+    approvalId: string,
+    input: RevokeOperationApprovalInput = {},
+  ): Promise<OperationApprovalTicket> {
+    return this.request<OperationApprovalTicket>(
+      'POST',
+      `/api/operation-approvals/${encodeURIComponent(approvalId)}/revoke`,
       input,
     );
   }

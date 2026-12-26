@@ -46,6 +46,7 @@ export interface AssistantWorkspaceProps {
   onClearDraftIfUnchanged: (conversationId: string, expectedDraft: string) => void;
   quotesByConversation: Record<string, ChannelMessageQuote[]>;
   onChangeQuotes: (conversationId: string, quotes: ChannelMessageQuote[]) => void;
+  onClearQuotesIfUnchanged: (conversationId: string, expectedQuoteIds: string[]) => void;
   streamingByConversation: Record<string, MemberStreamingEntry>;
   modelsCatalog?: AgentRoleModelsResponse;
   loadingModels?: boolean;
@@ -103,6 +104,7 @@ export function AssistantWorkspace({
   onClearDraftIfUnchanged,
   quotesByConversation,
   onChangeQuotes,
+  onClearQuotesIfUnchanged,
   streamingByConversation,
   modelsCatalog,
   loadingModels,
@@ -405,7 +407,7 @@ export function AssistantWorkspace({
       });
       if (!mountedRef.current) return;
       onClearDraftIfUnchanged(sentConvId, sentDraft);
-      onChangeQuotes(sentConvId, []);
+      onClearQuotesIfUnchanged(sentConvId, quoteIds);
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(err instanceof Error ? err.message : String(err));

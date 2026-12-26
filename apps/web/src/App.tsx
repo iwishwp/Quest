@@ -1863,6 +1863,16 @@ export function App() {
                 if (sessionEpochRef.current !== sessionEpoch) return;
                 setAssistantQuotes((prev) => ({ ...prev, [convId]: quotes }));
               }}
+              onClearQuotesIfUnchanged={(convId, expectedQuoteIds) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantQuotes((prev) => {
+                  const current = prev[convId] ?? [];
+                  const unchanged =
+                    current.length === expectedQuoteIds.length &&
+                    current.every((q, idx) => q.messageId === expectedQuoteIds[idx]);
+                  return unchanged ? { ...prev, [convId]: [] } : prev;
+                });
+              }}
               streamingByConversation={assistantStreaming}
               modelsCatalog={assistantModels}
               loadingModels={assistantModelsLoading}

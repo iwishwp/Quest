@@ -571,12 +571,12 @@ export class PersonalAssistantService {
 
     // PATCH /api/assistant/profile
     if (req.method === 'PATCH' && pathname === '/api/assistant/profile') {
+      const body = await this.readJsonBody<Partial<UpdateAssistantProfileInput>>(req);
       const existingConfig = this.store.getAssistantConfig();
       if (!existingConfig) {
         this.sendJson(res, 404, { error: 'assistant_not_configured: 请先完成个人助理首次配置' });
         return true;
       }
-      const body = await this.readJsonBody<Partial<UpdateAssistantProfileInput>>(req);
       const name = typeof body.name === 'string' ? body.name.trim() : '';
       if (!name || name.length > 64) {
         this.sendJson(res, 400, { error: 'invalid_name: 个人助理名称必填且不超过 64 个字符' });
@@ -677,12 +677,12 @@ export class PersonalAssistantService {
 
     // POST /api/assistant/conversations (create topic)
     if (req.method === 'POST' && pathname === '/api/assistant/conversations') {
+      const body = await this.readJsonBody<Partial<CreateAssistantTopicInput>>(req);
       const config = this.store.getAssistantConfig();
       if (!config) {
         this.sendJson(res, 400, { error: 'assistant_not_configured: 请先完成个人助理首次配置' });
         return true;
       }
-      const body = await this.readJsonBody<Partial<CreateAssistantTopicInput>>(req);
       const clientMsgId = typeof body.clientMsgId === 'string' ? body.clientMsgId.trim() : '';
       if (!clientMsgId) {
         this.sendJson(res, 400, { error: 'client_msg_id_required: 必须提供 clientMsgId' });
@@ -741,6 +741,7 @@ export class PersonalAssistantService {
     const convMatch = pathname.match(/^\/api\/assistant\/conversations\/([^/]+)$/);
     if (req.method === 'PATCH' && convMatch) {
       const conversationId = decodeURIComponent(convMatch[1]);
+      const body = await this.readJsonBody<Partial<UpdateAssistantConversationInput>>(req);
       const conv = this.store.getAssistantConversation(conversationId);
       if (!conv) {
         this.sendJson(res, 404, { error: 'conversation_not_found' });
@@ -750,7 +751,6 @@ export class PersonalAssistantService {
         this.sendJson(res, 409, { error: 'conversation_archived: 已归档专题不可修改' });
         return true;
       }
-      const body = await this.readJsonBody<Partial<UpdateAssistantConversationInput>>(req);
       if (body.title !== undefined) {
         const nextTitle = typeof body.title === 'string' ? body.title.trim() : '';
         if (!nextTitle || nextTitle.length > 120) {
@@ -816,6 +816,7 @@ export class PersonalAssistantService {
     const sessCfgMatch = pathname.match(/^\/api\/assistant\/conversations\/([^/]+)\/session-config$/);
     if (req.method === 'PATCH' && sessCfgMatch) {
       const conversationId = decodeURIComponent(sessCfgMatch[1]);
+      const body = await this.readJsonBody<Partial<UpdateAssistantSessionConfigInput>>(req);
       const config = this.store.getAssistantConfig();
       const conv = this.store.getAssistantConversation(conversationId);
       if (!config || !conv) {
@@ -826,7 +827,6 @@ export class PersonalAssistantService {
         this.sendJson(res, 409, { error: 'conversation_archived: 已归档专题不可修改会话配置' });
         return true;
       }
-      const body = await this.readJsonBody<Partial<UpdateAssistantSessionConfigInput>>(req);
       const session = this.getOrCreateSession(conv, config);
       if (body.model !== undefined) {
         session.model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
@@ -916,6 +916,7 @@ export class PersonalAssistantService {
     const reopenMatch = pathname.match(/^\/api\/assistant\/conversations\/([^/]+)\/reopen$/);
     if (req.method === 'POST' && reopenMatch) {
       const conversationId = decodeURIComponent(reopenMatch[1]);
+      const body = await this.readJsonBody<Partial<ReopenAssistantSessionInput>>(req);
       const config = this.store.getAssistantConfig();
       const conv = this.store.getAssistantConversation(conversationId);
       if (!config || !conv) {
@@ -926,7 +927,6 @@ export class PersonalAssistantService {
         this.sendJson(res, 409, { error: 'conversation_archived: 已归档专题不可重开会话' });
         return true;
       }
-      const body = await this.readJsonBody<Partial<ReopenAssistantSessionInput>>(req);
       const expectedExternalSessionId =
         typeof body.expectedExternalSessionId === 'string'
           ? body.expectedExternalSessionId.trim()
@@ -990,6 +990,7 @@ export class PersonalAssistantService {
     const msgMatch = pathname.match(/^\/api\/assistant\/conversations\/([^/]+)\/messages$/);
     if (req.method === 'POST' && msgMatch) {
       const conversationId = decodeURIComponent(msgMatch[1]);
+      const body = await this.readJsonBody<Partial<SendAssistantMessageInput>>(req);
       const config = this.store.getAssistantConfig();
       if (!config) {
         this.sendJson(res, 400, { error: 'assistant_not_configured: 请先完成个人助理首次配置' });
@@ -1004,8 +1005,6 @@ export class PersonalAssistantService {
         this.sendJson(res, 409, { error: 'conversation_archived: 已归档专题仅供只读查看，不可发送新消息' });
         return true;
       }
-
-      const body = await this.readJsonBody<Partial<SendAssistantMessageInput>>(req);
       const clientMsgId = typeof body.clientMsgId === 'string' ? body.clientMsgId.trim() : '';
       if (!clientMsgId) {
         this.sendJson(res, 400, { error: 'client_msg_id_required: 必须提供 clientMsgId' });

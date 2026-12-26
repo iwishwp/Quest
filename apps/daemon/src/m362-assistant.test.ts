@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -993,6 +994,141 @@ test('M3.6.2 review M2: idempotency enforces operation and semantic fingerprint 
         }),
       /409/,
     );
+  } finally {
+    await srv.close();
+    store.close();
+  }
+});
+
+test('M3.6.2 review round-2 B1: split-body message/patch racing with archive returns 409 with zero write, zero runtime start, and no status/title regression', async () => {
+  let startCount = 0;
+  let sendTurnCount = 0;
+  const runtime: AgentRuntime = {
+    kind: 'codex',
+    async start(_task, _role, callbacks) {
+      startCount += 1;
+      callbacks.onExternalSessionId(`b1-r2-thread-${startCount}`);
+      callbacks.onStatus('idle');
+      return {
+        channelToolsMode: 'none',
+        async sendTurn(prompt: string) {
+          sendTurnCount += 1;
+          return `ok:${prompt}`;
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const srv = await startDaemonServer({
+    store,
+    port: 0,
+    runtimes: { codex: runtime },
+  });
+
+  function startSplitJsonRequest(
+    method: 'POST' | 'PATCH',
+    reqPath: string,
+    bodyObj: Record<string, unknown>,
+  ): {
+    sendSecondHalfAndAwaitStatus: () => Promise<{ status: number; body: string }>;
+  } {
+    const full = JSON.stringify(bodyObj);
+    const half = Math.max(2, Math.floor(full.length / 2));
+    const chunk1 = full.slice(0, half);
+    const chunk2 = full.slice(half);
+    const url = new URL(reqPath, srv.baseUrl);
+
+    let resolveResp!: (val: { status: number; body: string }) => void;
+    let rejectResp!: (err: unknown) => void;
+    const respPromise = new Promise<{ status: number; body: string }>((res, rej) => {
+      resolveResp = res;
+      rejectResp = rej;
+    });
+
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: Number(url.port),
+        path: url.pathname + url.search,
+        method,
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'application/json',
+          'Transfer-Encoding': 'chunked',
+        },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (d) => (data += String(d)));
+        res.on('end', () => resolveResp({ status: res.statusCode ?? 0, body: data }));
+      },
+    );
+    req.on('error', rejectResp);
+    req.write(chunk1);
+
+    return {
+      async sendSecondHalfAndAwaitStatus() {
+        req.end(chunk2);
+        return respPromise;
+      },
+    };
+  }
+
+  try {
+    const client = new QuestClient({ baseUrl: srv.baseUrl, token: srv.token });
+    await client.setupAssistant({ name: '个人助理', runtimeKind: 'codex' });
+    const topic = await client.createAssistantTopic({ title: '并发归档测试专题', projectIds: [] });
+
+    // 1. Start split-body POST /messages AND split-body PATCH /conversations/:id before archiving
+    const splitMsg = startSplitJsonRequest(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(topic.id)}/messages`,
+      { clientMsgId: 'split-msg-1', content: '归档前发一半的消息' },
+    );
+    const splitPatch = startSplitJsonRequest(
+      'PATCH',
+      `/api/assistant/conversations/${encodeURIComponent(topic.id)}`,
+      { title: '不应覆盖已归档专题' },
+    );
+    // Allow first chunks to hit the server handler and pause inside readJsonBody
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 2. Archive the topic while both split requests are mid-body
+    const archived = await client.archiveAssistantConversation(topic.id);
+    assert.equal(archived.status, 'archived');
+
+    // 3. Complete both split requests -> BOTH must return 409 conversation_archived
+    const [msgRes, patchRes] = await Promise.all([
+      splitMsg.sendSecondHalfAndAwaitStatus(),
+      splitPatch.sendSecondHalfAndAwaitStatus(),
+    ]);
+    assert.equal(msgRes.status, 409, `expected 409 for archived message, got ${msgRes.status}: ${msgRes.body}`);
+    assert.equal(patchRes.status, 409, `expected 409 for archived patch, got ${patchRes.status}: ${patchRes.body}`);
+
+    // 4. Verify topic stayed archived, title unchanged, zero messages written, zero runtime start/sendTurn
+    const st = await client.getAssistantState();
+    const convAfter = st.conversations.find((c) => c.id === topic.id);
+    assert.equal(convAfter?.status, 'archived');
+    assert.equal(convAfter?.title, '并发归档测试专题');
+    assert.equal((st.messagesByConversation[topic.id] ?? []).length, 0);
+    assert.equal(startCount, 0);
+    assert.equal(sendTurnCount, 0);
+
+    // 5. Verify split-body POST /messages racing with rename preserves the new title (no stale conv overwrite)
+    const topic2 = await client.createAssistantTopic({ title: '原名称', projectIds: [] });
+    const splitMsg2 = startSplitJsonRequest(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(topic2.id)}/messages`,
+      { clientMsgId: 'split-msg-2', content: '改名后送达的消息' },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    await client.updateAssistantConversation(topic2.id, { title: '新名称' });
+    const msg2Res = await splitMsg2.sendSecondHalfAndAwaitStatus();
+    assert.equal(msg2Res.status, 201);
+    const st2 = await client.getAssistantState();
+    assert.equal(st2.conversations.find((c) => c.id === topic2.id)?.title, '新名称');
   } finally {
     await srv.close();
     store.close();

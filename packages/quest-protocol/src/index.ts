@@ -746,7 +746,14 @@ export interface OperationAuditRecord {
   paramsSummary?: Record<string, unknown>;
 }
 
-export type OperationApprovalStatus = 'pending' | 'approved' | 'rejected' | 'consumed' | 'failed';
+export type OperationApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'executing'
+  | 'succeeded'
+  | 'consumed'
+  | 'failed';
 
 export interface OperationApprovalTicket {
   id: string;

@@ -17,6 +17,8 @@ import { CodexRuntime } from '../runtime/codex.js';
 import { PiRpcAgentRuntime } from '../runtime/pi-rpc.js';
 import { startTestDaemonServer as startDaemonServer } from '../test-helpers.js';
 import { QuestStore } from '../store.js';
+import { QuestOperationEngine } from './engine.js';
+import { redactParamsForAudit } from './registry.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1335,5 +1337,129 @@ test('M3.5.0 round-2 review M2a & M2b: approval reverse-checks original idempote
     await daemon2.close();
     store2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('B1: redactParamsForAudit preserves targetPath/rootPath while redacting PAT, password, and URL credentials', () => {
+  const redacted = redactParamsForAudit({
+    remoteUrl: 'https://alice:super-secret-pw@git.example.com/org/private.git',
+    targetPath: '/tmp/workspace/repo',
+    rootPath: '/tmp/workspace/existing',
+    personalPat: 'glpat-1234567890',
+    pat: 'plain-pat-value',
+    gitlab_pat: 'another-pat',
+    password: 'my-password',
+  });
+
+  assert.equal(redacted?.targetPath, '/tmp/workspace/repo');
+  assert.equal(redacted?.rootPath, '/tmp/workspace/existing');
+  assert.equal(redacted?.remoteUrl, 'https://[REDACTED]@git.example.com/org/private.git');
+  assert.equal(redacted?.personalPat, '[REDACTED]');
+  assert.equal(redacted?.pat, '[REDACTED]');
+  assert.equal(redacted?.gitlab_pat, '[REDACTED]');
+  assert.equal(redacted?.password, '[REDACTED]');
+});
+
+test('B2: slow approved operation reports executing mid-flight before transitioning to succeeded or failed', async () => {
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false });
+  const engine = new QuestOperationEngine(store);
+  const caller = {
+    kind: 'external_agent' as const,
+    principalId: 'grant:slow-test',
+    displayName: 'Slow Test Agent',
+    entry: 'agent_api' as const,
+    scope: { kind: 'quest' as const },
+    allowedOperations: ['project.clone' as const],
+    isolationBoundary: 'controlled_tool' as const,
+  };
+
+  let releaseSuccess!: () => void;
+  let releaseFail!: () => void;
+  let inSuccessHandler!: () => void;
+  let inFailHandler!: () => void;
+  const enteredSuccess = new Promise<void>((resolve) => {
+    inSuccessHandler = resolve;
+  });
+  const enteredFail = new Promise<void>((resolve) => {
+    inFailHandler = resolve;
+  });
+
+  engine.registerHandler('project.clone', async (ctx: { params: Record<string, unknown> }) => {
+    if (ctx.params.name === 'slow-ok') {
+      inSuccessHandler();
+      await new Promise<void>((resolve) => {
+        releaseSuccess = resolve;
+      });
+      return { id: 'proj_slow_ok' };
+    }
+    inFailHandler();
+    await new Promise<void>((resolve) => {
+      releaseFail = resolve;
+    });
+    throw new Error('git clone failed after delay');
+  });
+
+  try {
+    // 1. Slow success path: pending -> approved -> executing (mid-flight) -> succeeded
+    const reqOk = await engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/ok', name: 'slow-ok' },
+      idempotencyKey: 'slow-ok-1',
+    });
+    assert.equal(reqOk.outcome, 'pending_approval');
+    const okId = reqOk.approval!.id;
+    assert.equal(reqOk.approval!.paramsSummary?.targetPath, '/tmp/ok');
+
+    store.resolveOperationApproval(okId, true, 'human:test');
+    assert.equal(store.getOperationApproval(okId)?.status, 'approved');
+
+    const okPromise = engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/a.git', targetPath: '/tmp/ok', name: 'slow-ok' },
+      idempotencyKey: 'slow-ok-1',
+      approvalId: okId,
+    });
+    await enteredSuccess;
+    assert.equal(
+      store.getOperationApproval(okId)?.status,
+      'executing',
+      'ticket must be executing (not succeeded/consumed) while handler is in flight',
+    );
+    releaseSuccess();
+    const okResult = await okPromise;
+    assert.equal(okResult.outcome, 'succeeded');
+    assert.equal(okResult.approval?.status, 'succeeded');
+    assert.equal(store.getOperationApproval(okId)?.status, 'succeeded');
+
+    // 2. Slow failure path: pending -> approved -> executing (mid-flight) -> failed
+    const reqFail = await engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/b.git', targetPath: '/tmp/fail', name: 'slow-fail' },
+      idempotencyKey: 'slow-fail-1',
+    });
+    const failId = reqFail.approval!.id;
+    store.resolveOperationApproval(failId, true, 'human:test');
+
+    const failPromise = engine.execute({
+      caller,
+      operationId: 'project.clone',
+      params: { remoteUrl: 'https://example.com/b.git', targetPath: '/tmp/fail', name: 'slow-fail' },
+      idempotencyKey: 'slow-fail-1',
+      approvalId: failId,
+    });
+    await enteredFail;
+    assert.equal(
+      store.getOperationApproval(failId)?.status,
+      'executing',
+      'failing ticket must report executing while still running',
+    );
+    releaseFail();
+    await assert.rejects(() => failPromise, /git clone failed after delay/);
+    assert.equal(store.getOperationApproval(failId)?.status, 'failed');
+  } finally {
+    store.close();
   }
 });

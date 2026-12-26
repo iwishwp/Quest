@@ -527,6 +527,8 @@ export class QuestOperationEngine {
 
       if (ticket.status !== 'approved') {
         const reasonCode =
+          ticket.status === 'executing' ||
+          ticket.status === 'succeeded' ||
           ticket.status === 'consumed'
             ? 'approval_already_consumed'
             : ticket.status === 'failed'
@@ -636,6 +638,10 @@ export class QuestOperationEngine {
 
     try {
       const result = (await execPromise) as T;
+      if (approvedTicket) {
+        approvedTicket =
+          this.store.markOperationApprovalSucceeded(approvedTicket.id) ?? approvedTicket;
+      }
       if (scopedIdemKey) {
         this.store.saveIdempotent(scopedIdemKey, result, fingerprint);
       }

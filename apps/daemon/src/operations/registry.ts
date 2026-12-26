@@ -322,7 +322,7 @@ export function computeOperationFingerprint(input: {
 }
 
 const DEFAULT_SENSITIVE_KEY_PATTERN =
-  /(token|pat|secret|password|passwd|authorization|apikey|api_key|credential|private[_-]?key|bootstrap[_-]?code|cookie|session[_-]?key)/i;
+  /(token|(?:^|[_-])pat$|personalpat|secret|password|passwd|authorization|apikey|api_key|credential|private[_-]?key|bootstrap[_-]?code|cookie|session[_-]?key)/i;
 
 function scrubSecretStrings(input: string, secrets: string[]): string {
   let out = input;

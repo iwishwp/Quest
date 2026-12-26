@@ -1214,7 +1214,17 @@ export class QuestStore {
 
   consumeOperationApproval(approvalId: string): OperationApprovalTicket | null {
     const res = this.db
-      .prepare("UPDATE operation_approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'")
+      .prepare("UPDATE operation_approvals SET status = 'executing' WHERE id = ? AND status = 'approved'")
+      .run(approvalId);
+    if (!Number(res.changes ?? 0)) return null;
+    return this.getOperationApproval(approvalId) ?? null;
+  }
+
+  markOperationApprovalSucceeded(approvalId: string): OperationApprovalTicket | null {
+    const res = this.db
+      .prepare(
+        "UPDATE operation_approvals SET status = 'succeeded' WHERE id = ? AND status IN ('executing', 'consumed')",
+      )
       .run(approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
@@ -1222,7 +1232,9 @@ export class QuestStore {
 
   markOperationApprovalFailed(approvalId: string, note?: string): OperationApprovalTicket | null {
     const res = this.db
-      .prepare("UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status = 'consumed'")
+      .prepare(
+        "UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status IN ('executing', 'consumed')",
+      )
       .run(note ?? null, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;

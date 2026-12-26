@@ -1,9 +1,11 @@
 import type {
   AgentAvailability,
+  AgentGroup,
   AgentGroupMember,
   AgentProfile,
   AgentProfileRuntimeKind,
   AgentRole,
+  AgentRoleModelsResponse,
   AgentRuntimeKind,
   AgentSession,
   CreateAgentProfileInput,
@@ -394,6 +396,168 @@ export function findDuplicateBaseAgents(
     else seen.add(rt);
   }
   return [...duplicates];
+}
+
+export interface SanitizeMembersResult {
+  members: AgentGroupMember[];
+  changed: boolean;
+  clearedMemberNames: string[];
+}
+
+/**
+ * Strips stale model or reasoningEffort values that are no longer valid for a member's
+ * current BaseAgent model catalog while preserving responsibility and other fields.
+ * Only sanitizes once a matching catalog for the member's current runtimeKind is loaded.
+ */
+export function sanitizeMembersForCatalogs(
+  members: AgentGroupMember[],
+  roles: AgentRole[],
+  modelsByKey: Record<string, AgentRoleModelsResponse> = {},
+): SanitizeMembersResult {
+  let changed = false;
+  const clearedMemberNames: string[] = [];
+
+  const nextMembers = members.map((member) => {
+    if (!member.model && !member.reasoningEffort) return member;
+    const role = roles.find((r) => r.id === member.roleId);
+    if (!role) return member;
+    const catalog = modelsByKey[getRoleModelCacheKey(member.roleId)];
+    if (
+      !catalog ||
+      catalog.runtimeKind !== role.runtimeKind ||
+      !catalog.supported ||
+      catalog.models.length === 0
+    ) {
+      return member;
+    }
+
+    let nextModel = member.model;
+    let nextEffort = member.reasoningEffort;
+    let memberChanged = false;
+
+    if (nextModel && !catalog.models.some((opt) => opt.id === nextModel)) {
+      nextModel = undefined;
+      nextEffort = undefined;
+      memberChanged = true;
+    } else if (nextEffort) {
+      const targetModel =
+        (nextModel ? catalog.models.find((opt) => opt.id === nextModel) : undefined) ??
+        catalog.models.find((opt) => opt.id === catalog.defaultModelId) ??
+        catalog.models.find((opt) => opt.isDefault) ??
+        catalog.models[0];
+      const supportedEfforts = targetModel?.supportedReasoningEfforts;
+      if (
+        Array.isArray(supportedEfforts) &&
+        !supportedEfforts.some((eff) => eff.id === nextEffort)
+      ) {
+        nextEffort = undefined;
+        memberChanged = true;
+      }
+    }
+
+    if (!memberChanged) return member;
+    changed = true;
+    clearedMemberNames.push(role.name);
+    const cleaned: AgentGroupMember = { roleId: member.roleId };
+    if (nextModel) cleaned.model = nextModel;
+    if (nextEffort) cleaned.reasoningEffort = nextEffort;
+    if (member.responsibility) cleaned.responsibility = member.responsibility;
+    return cleaned;
+  });
+
+  return { members: nextMembers, changed, clearedMemberNames };
+}
+
+export type ValidateGroupCopyResult =
+  | {
+      ok: true;
+      members: AgentGroupMember[];
+      clearedMemberNames: string[];
+    }
+  | {
+      ok: false;
+      error: string;
+      missingRoleIds: string[];
+      duplicateBaseAgents: AgentRuntimeKind[];
+    };
+
+/**
+ * Validates an entire AgentGroup preset before copying into a New Task / Spawn form.
+ * Never silently drops colliding or missing members: returns ok=false with an actionable
+ * error message so the caller preserves existing form members and drafts.
+ */
+export function validateAgentGroupForCopy(
+  group: AgentGroup,
+  roles: AgentRole[],
+  modelsByKey: Record<string, AgentRoleModelsResponse> = {},
+): ValidateGroupCopyResult {
+  if (group.members.length === 0) {
+    return {
+      ok: false,
+      error: `无法复制协作组预设「${group.name}」：该预设暂无成员。已保留当前表单成员，请先在「管理预设」中修复该预设。`,
+      missingRoleIds: [],
+      duplicateBaseAgents: [],
+    };
+  }
+
+  const missingRoleIds: string[] = [];
+  const membersByRuntime = new Map<AgentRuntimeKind, string[]>();
+  const seenRoleIds = new Set<string>();
+  const duplicateRoleNames: string[] = [];
+
+  for (const m of group.members) {
+    const role = roles.find((r) => r.id === m.roleId);
+    if (!role || role.runtimeKind === 'mock') {
+      missingRoleIds.push(m.roleId);
+      continue;
+    }
+    if (seenRoleIds.has(role.id)) {
+      duplicateRoleNames.push(role.name);
+    } else {
+      seenRoleIds.add(role.id);
+    }
+    const list = membersByRuntime.get(role.runtimeKind) ?? [];
+    list.push(role.name);
+    membersByRuntime.set(role.runtimeKind, list);
+  }
+
+  const duplicateBaseAgents: AgentRuntimeKind[] = [];
+  const collisionDetails: string[] = [];
+  for (const [rt, names] of membersByRuntime.entries()) {
+    if (names.length > 1) {
+      duplicateBaseAgents.push(rt);
+      collisionDetails.push(`${names.join('、')} 均为 ${getBaseAgentLabel(rt) || rt}`);
+    }
+  }
+
+  if (missingRoleIds.length > 0 || duplicateBaseAgents.length > 0 || duplicateRoleNames.length > 0) {
+    const reasons: string[] = [];
+    if (missingRoleIds.length > 0) {
+      reasons.push(`成员 ${missingRoleIds.join('、')} 已失联或不可用`);
+    }
+    if (collisionDetails.length > 0) {
+      reasons.push(`存在重复基座（${collisionDetails.join('；')}，同一 Task 每种 BaseAgent 最多一位）`);
+    }
+    return {
+      ok: false,
+      error: `无法复制协作组预设「${group.name}」：${reasons.join('；')}。已保留当前表单成员，请先在「管理预设」中修复该预设。`,
+      missingRoleIds,
+      duplicateBaseAgents,
+    };
+  }
+
+  const copied: AgentGroupMember[] = group.members.map((m) => ({
+    roleId: m.roleId,
+    ...(m.model ? { model: m.model } : {}),
+    ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
+    ...(m.responsibility ? { responsibility: m.responsibility } : {}),
+  }));
+  const sanitized = sanitizeMembersForCatalogs(copied, roles, modelsByKey);
+  return {
+    ok: true,
+    members: sanitized.members,
+    clearedMemberNames: sanitized.clearedMemberNames,
+  };
 }
 
 export function getTaskPinnedProfiles(task: Task | undefined): AgentProfile[] {

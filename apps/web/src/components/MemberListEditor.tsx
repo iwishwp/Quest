@@ -6,7 +6,7 @@ import type {
   AgentRoleModelsResponse,
 } from '@quest/protocol';
 import { Copy, Plus, RefreshCw, Trash2, Users } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { getAvailabilityMeta } from '../utils/agentDisplay';
 import {
   findDuplicateBaseAgents,
@@ -14,6 +14,8 @@ import {
   getDistinctBaseAgentLabel,
   getRoleModelCacheKey,
   resolveAvailabilityForMember,
+  sanitizeMembersForCatalogs,
+  validateAgentGroupForCopy,
 } from '../utils/agentProfiles';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
@@ -54,6 +56,9 @@ export function MemberListEditor({
   minMembers = 1,
 }: MemberListEditorProps) {
   const availabilityList = Object.values(availabilityByRole ?? {});
+  const [groupCopyError, setGroupCopyError] = useState<string | null>(null);
+  const [staleModelNotice, setStaleModelNotice] = useState<string | null>(null);
+
   useEffect(() => {
     for (const member of members) {
       if (member.roleId && roles.some((r) => r.id === member.roleId)) {
@@ -61,6 +66,17 @@ export function MemberListEditor({
       }
     }
   }, [members, roles, onLoadRoleModels]);
+
+  // Strip stale model/effort once a matching catalog for the member's current runtimeKind loads
+  useEffect(() => {
+    const sanitized = sanitizeMembersForCatalogs(members, roles, modelsByRole);
+    if (sanitized.changed) {
+      setStaleModelNotice(
+        `成员「${sanitized.clearedMemberNames.join('、')}」的原模型或思考档位与当前基座不兼容，已自动清除并保留原分工。`,
+      );
+      onChange(sanitized.members);
+    }
+  }, [members, roles, modelsByRole, onChange]);
 
   const usedRoleIds = new Set(members.map((m) => m.roleId));
   const usedBaseAgents = new Set(
@@ -74,29 +90,29 @@ export function MemberListEditor({
   );
 
   const handleCopyGroup = (group: AgentGroup) => {
-    const copied: AgentGroupMember[] = [];
-    const seenBase = new Set<string>();
-    for (const m of group.members) {
-      const role = roles.find((r) => r.id === m.roleId);
-      if (!role || seenBase.has(role.runtimeKind)) continue;
-      seenBase.add(role.runtimeKind);
-      copied.push({
-        roleId: m.roleId,
-        ...(m.model ? { model: m.model } : {}),
-        ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
-        ...(m.responsibility ? { responsibility: m.responsibility } : {}),
-      });
+    const res = validateAgentGroupForCopy(group, roles, modelsByRole);
+    if (!res.ok) {
+      setGroupCopyError(res.error);
+      return;
     }
-    if (copied.length > 0) {
-      onChange(copied);
+    setGroupCopyError(null);
+    if (res.clearedMemberNames.length > 0) {
+      setStaleModelNotice(
+        `预设「${group.name}」中成员「${res.clearedMemberNames.join('、')}」的原模型或思考档位与当前基座不兼容，已自动清除并保留原分工。`,
+      );
+    } else {
+      setStaleModelNotice(null);
     }
+    onChange(res.members);
   };
 
   const handleAddRole = (role: AgentRole) => {
+    setGroupCopyError(null);
     onChange([...members, { roleId: role.id }]);
   };
 
   const handleUpdateMember = (index: number, patch: Partial<AgentGroupMember>) => {
+    setGroupCopyError(null);
     onChange(
       members.map((m, idx) => {
         if (idx !== index) return m;
@@ -111,6 +127,7 @@ export function MemberListEditor({
 
   const handleRemoveMember = (index: number) => {
     if (members.length <= minMembers) return;
+    setGroupCopyError(null);
     onChange(members.filter((_, idx) => idx !== index));
   };
 
@@ -167,10 +184,35 @@ export function MemberListEditor({
           ) : (
             <div className="text-[11px] text-content-tertiary">暂无协作组预设，可点击右侧创建</div>
           )}
+          {groupCopyError ? (
+            <div
+              role="alert"
+              className="rounded-md border border-divider bg-danger-light px-2.5 py-2 text-xs text-danger flex items-center justify-between gap-2 flex-wrap"
+            >
+              <span className="min-w-0">{groupCopyError}</span>
+              {onOpenManageGroups ? (
+                <button
+                  type="button"
+                  onClick={onOpenManageGroups}
+                  className="rounded-btn border border-divider bg-surface-bg px-2 py-0.5 text-[11px] text-content-primary hover:bg-surface-subtle shrink-0"
+                >
+                  修复预设
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
       <div className="flex flex-col gap-2">
+        {staleModelNotice ? (
+          <div
+            role="status"
+            className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-content-secondary"
+          >
+            {staleModelNotice}
+          </div>
+        ) : null}
         {duplicateBaseAgents.length > 0 ? (
           <div
             role="alert"

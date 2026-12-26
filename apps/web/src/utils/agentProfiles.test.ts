@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
   AgentAvailability,
+  AgentGroup,
   AgentProfile,
   AgentRole,
+  AgentRoleModelsResponse,
   AgentSession,
   CreateAgentProfileInput,
   Task,
@@ -21,9 +23,11 @@ import {
   resolveAvailabilityForMember,
   resolveTaskMemberName,
   resolveTaskMemberRuntimeKind,
+  sanitizeMembersForCatalogs,
   updateAgentProfile,
   upsertProfileInList,
   upsertRoleInList,
+  validateAgentGroupForCopy,
   type ProfileClient,
 } from './agentProfiles';
 
@@ -375,4 +379,102 @@ test('distinguishes identity name from BaseAgent label and merges profile into r
     { id: 'role-agy-coder', name: '公输', runtimeKind: 'codex', revision: 2 },
   );
   assert.equal(merged[0].runtimeKind, 'codex');
+});
+
+test('validateAgentGroupForCopy rejects duplicate BaseAgent or missing member without silent truncation', () => {
+  const roles: AgentRole[] = [
+    { id: 'p-coder', name: 'CoderFirst', runtimeKind: 'codex', command: 'codex', args: [] },
+    { id: 'p-review', name: 'ReviewSecond', runtimeKind: 'codex', command: 'codex', args: [] },
+  ];
+  const pairGroup: AgentGroup = {
+    id: 'grp-pair',
+    name: 'PairQA',
+    members: [
+      { roleId: 'p-coder', responsibility: '开发' },
+      { roleId: 'p-review', responsibility: '审查' },
+    ],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const dupRes = validateAgentGroupForCopy(pairGroup, roles);
+  assert.equal(dupRes.ok, false);
+  if (!dupRes.ok) {
+    assert.deepEqual(dupRes.duplicateBaseAgents, ['codex']);
+    assert.match(dupRes.error, /CoderFirst、ReviewSecond/);
+    assert.match(dupRes.error, /PairQA/);
+  }
+
+  const missingGroup: AgentGroup = {
+    id: 'grp-missing',
+    name: 'BrokenGroup',
+    members: [
+      { roleId: 'p-coder', responsibility: '开发' },
+      { roleId: 'p-deleted', responsibility: '审查' },
+    ],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const missingRes = validateAgentGroupForCopy(missingGroup, roles);
+  assert.equal(missingRes.ok, false);
+  if (!missingRes.ok) {
+    assert.deepEqual(missingRes.missingRoleIds, ['p-deleted']);
+    assert.match(missingRes.error, /已失联/);
+  }
+});
+
+test('sanitizeMembersForCatalogs strips stale model/effort after BaseAgent switch while preserving responsibility', () => {
+  const roles: AgentRole[] = [
+    { id: 'p-coder', name: 'CoderFirst', runtimeKind: 'codex', command: 'codex', args: [] },
+  ];
+  const catalogs: Record<string, AgentRoleModelsResponse> = {
+    [getRoleModelCacheKey('p-coder')]: {
+      roleId: 'p-coder',
+      runtimeKind: 'codex',
+      supported: true,
+      models: [
+        {
+          id: 'codex-only',
+          displayName: 'Codex Only',
+          isDefault: true,
+          supportedReasoningEfforts: [{ id: 'medium', label: 'Medium' }],
+        },
+      ],
+      defaultModelId: 'codex-only',
+    },
+  };
+
+  const res = sanitizeMembersForCatalogs(
+    [
+      {
+        roleId: 'p-coder',
+        model: 'acp-only',
+        reasoningEffort: 'high',
+        responsibility: '开发',
+      },
+    ],
+    roles,
+    catalogs,
+  );
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.clearedMemberNames, ['CoderFirst']);
+  assert.deepEqual(res.members, [{ roleId: 'p-coder', responsibility: '开发' }]);
+
+  // Also test stale effort on a valid model
+  const effortRes = sanitizeMembersForCatalogs(
+    [
+      {
+        roleId: 'p-coder',
+        model: 'codex-only',
+        reasoningEffort: 'xhigh',
+        responsibility: '开发',
+      },
+    ],
+    roles,
+    catalogs,
+  );
+  assert.equal(effortRes.changed, true);
+  assert.deepEqual(effortRes.members, [
+    { roleId: 'p-coder', model: 'codex-only', responsibility: '开发' },
+  ]);
 });

@@ -43,6 +43,7 @@ export interface AssistantWorkspaceProps {
   onSelectConversation: (conversationId: string) => void;
   draftsByConversation: Record<string, string>;
   onChangeDraft: (conversationId: string, value: string) => void;
+  onClearDraftIfUnchanged: (conversationId: string, expectedDraft: string) => void;
   quotesByConversation: Record<string, ChannelMessageQuote[]>;
   onChangeQuotes: (conversationId: string, quotes: ChannelMessageQuote[]) => void;
   streamingByConversation: Record<string, MemberStreamingEntry>;
@@ -99,6 +100,7 @@ export function AssistantWorkspace({
   onSelectConversation,
   draftsByConversation,
   onChangeDraft,
+  onClearDraftIfUnchanged,
   quotesByConversation,
   onChangeQuotes,
   streamingByConversation,
@@ -157,6 +159,14 @@ export function AssistantWorkspace({
   const [sending, setSending] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!setupRuntime && firstSupported) {
@@ -379,24 +389,30 @@ export function AssistantWorkspace({
 
   const handleSend = async () => {
     if (!activeConv || isArchived || isBusy || hasRecoveryError) return;
-    const text = activeDraft.trim();
+    const sentConvId = activeConv.id;
+    const sentDraft = activeDraft;
+    const text = sentDraft.trim();
     if (!text) return;
     setSending(true);
     setActionError(null);
     const quoteIds = activeQuotes.map((q) => q.messageId);
     try {
-      await onSendMessage(activeConv.id, {
+      await onSendMessage(sentConvId, {
         content: text,
         ...(quoteIds.length > 0 ? { quoteMessageIds: quoteIds } : {}),
         ...(activeSession?.model ? { model: activeSession.model } : {}),
         ...(activeSession?.reasoningEffort ? { reasoningEffort: activeSession.reasoningEffort } : {}),
       });
-      onChangeDraft(activeConv.id, '');
-      onChangeQuotes(activeConv.id, []);
+      if (!mountedRef.current) return;
+      onClearDraftIfUnchanged(sentConvId, sentDraft);
+      onChangeQuotes(sentConvId, []);
     } catch (err) {
+      if (!mountedRef.current) return;
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSending(false);
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
 
@@ -1180,12 +1196,16 @@ export function AssistantWorkspace({
                       title: newTopicTitle.trim(),
                       projectIds: newTopicProjectIds,
                     });
+                    if (!mountedRef.current) return;
                     setShowNewTopic(false);
                     onSelectConversation(created.id);
                   } catch (err) {
+                    if (!mountedRef.current) return;
                     setTopicError(err instanceof Error ? err.message : String(err));
                   } finally {
-                    setCreatingTopic(false);
+                    if (mountedRef.current) {
+                      setCreatingTopic(false);
+                    }
                   }
                 }}
                 className="rounded-btn bg-content-primary text-surface-bg px-3.5 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-50"

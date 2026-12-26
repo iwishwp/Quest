@@ -1843,15 +1843,26 @@ export function App() {
               assistant={assistantState}
               projects={projects}
               activeConversationId={activeAssistantConvId}
-              onSelectConversation={(convId) => setActiveAssistantConvId(convId)}
+              onSelectConversation={(convId) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setActiveAssistantConvId(convId);
+              }}
               draftsByConversation={assistantDrafts}
-              onChangeDraft={(convId, value) =>
-                setAssistantDrafts((prev) => ({ ...prev, [convId]: value }))
-              }
+              onChangeDraft={(convId, value) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantDrafts((prev) => ({ ...prev, [convId]: value }));
+              }}
+              onClearDraftIfUnchanged={(convId, expectedDraft) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantDrafts((prev) =>
+                  prev[convId] === expectedDraft ? { ...prev, [convId]: '' } : prev,
+                );
+              }}
               quotesByConversation={assistantQuotes}
-              onChangeQuotes={(convId, quotes) =>
-                setAssistantQuotes((prev) => ({ ...prev, [convId]: quotes }))
-              }
+              onChangeQuotes={(convId, quotes) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantQuotes((prev) => ({ ...prev, [convId]: quotes }));
+              }}
               streamingByConversation={assistantStreaming}
               modelsCatalog={assistantModels}
               loadingModels={assistantModelsLoading}
@@ -1859,47 +1870,61 @@ export function App() {
               onLoadModels={loadAssistantModels}
               onSetupAssistant={async (input) => {
                 const client = clientRef.current;
-                if (!client) return;
-                const epoch = sessionEpochRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
                 const res = await client.setupAssistant(input);
-                if (sessionEpochRef.current !== epoch || clientRef.current !== client) return;
+                if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) return;
                 setActiveAssistantConvId(res.conversation.id);
               }}
               onUpdateProfile={async (input) => {
-                if (!clientRef.current) return;
-                await clientRef.current.updateAssistantProfile(input);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.updateAssistantProfile(input);
               }}
               onCreateTopic={async (input) => {
-                if (!clientRef.current) throw new Error('客户端未连接');
-                return clientRef.current.createAssistantTopic(input);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) {
+                  throw new Error('客户端未连接');
+                }
+                const created = await client.createAssistantTopic(input);
+                if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) {
+                  throw new Error('会话已重置');
+                }
+                return created;
               }}
               onUpdateConversation={async (convId, input) => {
-                if (!clientRef.current) return;
-                await clientRef.current.updateAssistantConversation(convId, input);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.updateAssistantConversation(convId, input);
               }}
               onArchiveConversation={async (convId) => {
-                if (!clientRef.current) return;
-                await clientRef.current.archiveAssistantConversation(convId);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.archiveAssistantConversation(convId);
               }}
               onSendMessage={async (convId, input) => {
-                if (!clientRef.current) return;
-                await clientRef.current.sendAssistantMessage(convId, input);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.sendAssistantMessage(convId, input);
               }}
               onUpdateSessionConfig={async (convId, input) => {
-                if (!clientRef.current) return;
-                await clientRef.current.updateAssistantSessionConfig(convId, input);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.updateAssistantSessionConfig(convId, input);
               }}
               onInterrupt={async (convId, turnId) => {
-                if (!clientRef.current) return;
-                await clientRef.current.interruptAssistant(convId, turnId);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.interruptAssistant(convId, turnId);
               }}
               onRetryResume={async (convId) => {
-                if (!clientRef.current) return;
-                await clientRef.current.retryAssistantResume(convId);
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.retryAssistantResume(convId);
               }}
               onReopenSession={async (convId, expectedExternalSessionId) => {
-                if (!clientRef.current) return;
-                await clientRef.current.reopenAssistantSession(convId, {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.reopenAssistantSession(convId, {
                   expectedExternalSessionId,
                 });
               }}

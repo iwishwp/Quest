@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import { tsImport } from 'tsx/esm/api';
+
+const { computeOperationFingerprint, redactParamsForAudit } = await tsImport(
+  '../../daemon/src/operations/registry.ts', import.meta.url,
+);
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -23,6 +28,10 @@ try {
   browser = await chromium.launch({ channel: 'chrome' });
   for (const theme of ['light', 'dark']) {
     const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+    await page.exposeFunction('issueFixtureTicket', (operation) => ({
+      paramsFingerprint: computeOperationFingerprint(operation),
+      paramsSummary: redactParamsForAudit(operation.params),
+    }));
     const errors = [];
     page.on('response', (res) => { if (res.status() >= 400) console.error(res.url()); });
     page.on('pageerror', (error) => errors.push(String(error)));
@@ -58,7 +67,7 @@ try {
       await panel.getByText(/必须可见的末行/).waitFor();
       assert.ok(await approve.isEnabled());
       const visible = await panel.innerText();
-      for (const text of ['长正文'.repeat(110), 'demo path', '开发', 'model-a', 'high', '复核',
+      for (const text of ['长正文'.repeat(110), '标题末尾', '分工末尾', 'demo path', '开发', 'model-a', 'high', '复核',
         '唯一初始收件人 · 实现者', '继续派发', '启动该 Agent']) assert.ok(visible.includes(text));
       await shot('complete');
       await reconnect('no-ticket');
@@ -69,7 +78,30 @@ try {
       await page.evaluate(() => window.fixture.event('pending_approval'));
       await panel.getByText(/必须可见的末行/).waitFor();
       assert.ok(await approve.isEnabled());
-      for (const mode of ['masked', 'secret-tail', 'member-secret', 'clipped']) {
+      // Hold one valid digest, replace the plan under the same ticket and release the old answer last.
+      await page.evaluate(() => {
+        const subtle = crypto.subtle;
+        const digest = subtle.digest.bind(subtle);
+        subtle.digest = async (...args) => {
+          subtle.digest = digest;
+          window.delayedDigest = new Promise((resolve) => { window.releaseVerification = resolve; })
+            .then(() => digest(...args));
+          return window.delayedDigest;
+        };
+      });
+      await reconnect('complete');
+      await panel.getByText('正在核验完整委派方案…').waitFor();
+      assert.ok(await approve.isDisabled());
+      assert.ok(await button('拒绝').isEnabled());
+      await reconnect('description-tail');
+      await panel.getByText(/暂不能批准/).waitFor();
+      await page.evaluate(() => {
+        window.releaseVerification();
+        return window.delayedDigest;
+      });
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.ok(await approve.isDisabled());
+      for (const mode of ['title-tail', 'member-tail', 'masked', 'secret-tail', 'member-secret', 'clipped']) {
         await reconnect(mode);
         await panel.getByText(/暂不能批准/).waitFor();
         assert.ok(await approve.isDisabled());
@@ -77,6 +109,17 @@ try {
         assert.ok(await button('拒绝').isEnabled());
       }
       await shot('blocked');
+      await page.evaluate(() => {
+        const subtle = crypto.subtle;
+        const digest = subtle.digest.bind(subtle);
+        subtle.digest = async () => {
+          subtle.digest = digest;
+          throw new Error('fixture: digest unavailable');
+        };
+      });
+      await reconnect('complete');
+      await panel.getByText(/暂不能批准/).waitFor();
+      assert.ok(await approve.isDisabled());
       assert.deepEqual(await page.evaluate(() => window.calls), []);
       await click('拒绝');
       await panel.getByText(/已拒绝/).first().waitFor();
@@ -90,11 +133,31 @@ try {
       await reconnect('complete');
       await click('批准此申请');
       await button('继续派发').waitFor();
-      await reconnect('secret-tail');
-      await button('继续派发').waitFor({ state: 'detached' });
+      await page.evaluate(() => {
+        const subtle = crypto.subtle;
+        const digest = subtle.digest.bind(subtle);
+        subtle.digest = async (...args) => {
+          subtle.digest = digest;
+          await new Promise((resolve) => { window.releaseVerification = resolve; });
+          return digest(...args);
+        };
+      });
+      await reconnect('complete');
+      await panel.getByText('正在核验完整委派方案…').waitFor();
+      assert.equal(await button('继续派发').count(), 0);
+      await click(/专题甲/);
+      await reconnect('description-tail');
+      await click(/委派记录/);
+      await panel.getByText(/暂不能批准/).waitFor();
+      await page.evaluate(() => window.releaseVerification());
+      for (const mode of ['description-tail', 'title-tail', 'member-tail', 'secret-tail']) {
+        await reconnect(mode);
+        await panel.getByText(/暂不能批准/).waitFor();
+        assert.equal(await button('继续派发').count(), 0);
+      }
       assert.deepEqual(await page.evaluate(() => window.calls), [['resolve', 'long-ticket', true]]);
       assert.deepEqual(errors, []);
-      console.log(theme, 'long, missing, masked, reconnect, ordinary PASS');
+      console.log(theme, 'full fingerprint, delayed digest, long, missing, masked, reconnect, ordinary PASS');
       for (const outcome of ['success', 'reject', 'revoke', 'expire', 'failed', 'interrupted', 'archive', 'default']) {
         await page.goto(server.resolvedUrls.local[0]);
         if (theme === 'dark') await page.getByTitle('切换明暗主题').click();
@@ -186,6 +249,7 @@ try {
             await click('继续派发');
             await click(/长期讨论/);
             await click(/委派记录/);
+            await button('继续派发').waitFor();
             assert.ok(await button('继续派发').isDisabled());
             await page.evaluate(() => window.fixture.finish());
             await panel.getByText(/已完成 1\/1 步/).waitFor();

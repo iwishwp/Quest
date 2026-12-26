@@ -311,6 +311,13 @@ export interface DispatchReview {
   dispatch: AssistantDispatch;
   project?: Project;
   roles: AgentRole[];
+  verification?: DispatchVerification | null;
+}
+
+interface DispatchVerification {
+  approvalId: string;
+  payload: string;
+  fingerprint: string;
 }
 
 // Match the daemon's free-text scrubbing even when the secret starts after its summary cutoff.
@@ -328,8 +335,7 @@ function completeDispatchText(value: unknown): value is string {
     redactDispatchText(value) === value;
 }
 
-// The audit summary clips strings at 240 UTF-16 code units. Only an exact prefix of
-// a separately available, fully visible value can explain that truncation.
+// The 240-unit summary can reject mismatches, but only the fingerprint covers the tail.
 function matchesSummary(full: unknown, summary: unknown): boolean {
   if (!completeDispatchText(full)) return false;
   return summary === (full.length > 240 ? full.slice(0, 240) + '…' : full);
@@ -366,10 +372,61 @@ function matchesDispatch(ticket: OperationApprovalTicket, review: DispatchReview
   });
 }
 
+// Mirror AssistantDispatchService.operation and registry.computeOperationFingerprint.
+// The daemon owns the opaque binding (including filesystem identity). Rebuild every
+// visible parameter from the full plan instead of hashing the clipped audit summary.
+function dispatchPayload(ticket: OperationApprovalTicket, review: DispatchReview): string | undefined {
+  const { project, roles, dispatch: { conversationId, input } } = review;
+  const { binding, impact } = ticket.paramsSummary ?? {};
+  if (!project || typeof binding !== 'string' || !/^[a-f0-9]{64}$/.test(binding) ||
+    impact !== '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。' ||
+    !matchesDispatch(ticket, review)) return undefined;
+
+  const operation = {
+    actorId: ticket.requesterId,
+    operationId: ticket.operationId,
+    targetId: ticket.targetId ?? null,
+    params: {
+      binding, conversationId, title: input.title, description: input.description,
+      projectId: project.id, projectName: project.name, cwd: project.rootPath,
+      members: input.members, targetRoleId: input.targetRoleId,
+      recipient: roles.find((role) => role.id === input.targetRoleId)?.name,
+      impact,
+    },
+  };
+  return JSON.stringify(operation, (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+  });
+}
+
+export async function verifyDispatchReview(
+  ticket: OperationApprovalTicket,
+  review: DispatchReview,
+): Promise<DispatchVerification | null> {
+  try {
+    const payload = dispatchPayload(ticket, review);
+    if (!payload || !globalThis.crypto?.subtle) return null;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload));
+    const fingerprint = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    if (fingerprint !== ticket.paramsFingerprint) return null;
+    return { approvalId: ticket.id, payload, fingerprint };
+  } catch {
+    return null;
+  }
+}
+
 export function getApprovalBlockers(ticket: OperationApprovalTicket, review?: DispatchReview): string[] {
   if (review || isAssistantDispatchTicket(ticket)) {
     if (!review) return ['请前往个人助理的「委派记录」核对完整方案'];
-    return matchesDispatch(ticket, review) ? [] : ['委派方案与票据不符、缺失、已脱敏或被截断'];
+    const { verification } = review;
+    if (verification === undefined) return ['完整委派方案尚未核验'];
+    if (!verification || verification.approvalId !== ticket.id ||
+      verification.fingerprint !== ticket.paramsFingerprint ||
+      verification.payload !== dispatchPayload(ticket, review)) {
+      return ['完整方案未通过票据指纹核验'];
+    }
+    return [];
   }
   const opId = String(ticket.operationId);
   const summary = ticket.paramsSummary ?? {};

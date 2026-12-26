@@ -2,11 +2,13 @@ import type {
   AgentSession, AssistantConversation, ChannelMessage, OperationApprovalTicket, Project,
 } from '@quest/protocol';
 import { ArrowLeft, ArrowUpRight } from 'lucide-react';
-import { type ComponentProps, useState } from 'react';
+import { type ComponentProps, useEffect, useMemo, useState } from 'react';
 import { resolveRoleDisplayName } from '../utils/agentDisplay';
 import { findDuplicateBaseAgents } from '../utils/agentProfiles';
 import type { AssistantDispatch, AssistantDispatchInput } from '../utils/assistantDispatch';
-import { getApprovalBlockers, getApprovalStatusMeta, redactDispatchText } from '../utils/operationApprovals';
+import {
+  type DispatchReview, getApprovalBlockers, getApprovalStatusMeta, redactDispatchText, verifyDispatchReview,
+} from '../utils/operationApprovals';
 import { CompactSelect } from './CompactSelect';
 import { MemberListEditor } from './MemberListEditor';
 import { OperationApprovalCard, type OperationApprovalCardProps } from './OperationApprovalCard';
@@ -132,7 +134,25 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
   const session = task && sessions.find((s) => s.taskId === task.id && s.roleId === input.targetRoleId);
   const ticket = tickets.find((t) => t.id === approvalId);
   const pending = item.status === 'pending_approval';
-  const review = { dispatch: item, project, roles: editor.roles };
+  const plan = useMemo(() => ({ dispatch: item, project, roles: editor.roles }), [item, project, editor.roles]);
+  const [checked, setChecked] = useState<{
+    ticket: OperationApprovalTicket;
+    plan: DispatchReview;
+    verification: DispatchReview['verification'];
+  }>();
+  useEffect(() => {
+    if (!ticket) return;
+    let cancelled = false;
+    void verifyDispatchReview(ticket, plan).then((verification) => {
+      if (!cancelled) setChecked({ ticket, plan, verification });
+    });
+    return () => { cancelled = true; };
+  }, [ticket, plan]);
+  // Invalidate synchronously on the first render after an event, before effects run.
+  const verification = checked && checked.ticket === ticket && checked.plan === plan
+    ? checked.verification : undefined;
+  const review = { ...plan, verification };
+  const checking = ticket && verification === undefined;
   const verified = ticket && getApprovalBlockers(ticket, review).length === 0;
   const writable = origin?.status === 'active' && conversation.status === 'active';
   const expired = ticket?.status === 'approved' && ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now();
@@ -161,13 +181,15 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
   return (
     <article className="space-y-2 rounded-card border border-divider bg-surface-card p-4">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h3 className="font-semibold text-sm whitespace-pre-wrap">{verified ? input.title : '委派详情不可用'}</h3>
+        <h3 className="font-semibold text-sm whitespace-pre-wrap">{verified ? input.title : '委派记录'}</h3>
         <span role="status" className="rounded-md bg-surface-subtle px-2 py-1">{label}</span>
       </div>
       <p className="text-content-secondary">{redactDispatchText(origin?.title ?? item.conversationId)} · {new Date(item.createdAt).toLocaleString()}</p>
-      {!verified ? (
+      {checking ? (
+        <p role="status" className="text-content-secondary">正在核验完整委派方案…</p>
+      ) : !verified ? (
         <p role={pending ? 'alert' : undefined} className={pending ? 'text-danger' : 'text-content-secondary'}>
-          完整方案缺失、已脱敏或与审批票据不符。{pending ? '请核对最新委派记录，暂不能批准或继续派发。' : '已隐藏原方案。'}
+          完整方案缺失、已脱敏或未通过票据指纹核验。{pending ? '暂不能批准或继续派发。' : '已隐藏原方案。'}
         </p>
       ) : (
         <div className="space-y-1 whitespace-pre-wrap">

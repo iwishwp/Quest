@@ -360,7 +360,7 @@ export function OperationApprovalCard({
             />
           ) : null}
 
-          {approveBlocked ? (
+          {approveBlocked && !(dispatchReview && dispatchReview.verification === undefined) ? (
             <div
               role="alert"
               data-approval-blind-blocked="true"

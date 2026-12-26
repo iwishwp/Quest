@@ -47,32 +47,38 @@ function event(status, patch = {}) {
   emit({ type: 'assistant.dispatch_upserted', dispatch: item });
   return item;
 }
-function makeTicket(id, conversationId, input) {
+async function makeTicket(id, conversationId, input) {
   const { title, description, members, targetRoleId, projectId } = input;
+  const requesterId = 'assistant:profile-personal-assistant:' + conversationId;
+  const params = {
+    binding: '1'.repeat(64), title, conversationId, projectId, projectName: '示例项目', cwd: 'demo path',
+    description, members, targetRoleId, recipient: '实现者',
+    impact: '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。',
+  };
+  const { paramsFingerprint, paramsSummary } = await window.issueFixtureTicket({
+    actorId: requesterId, operationId: 'task.create', targetId: projectId, params,
+  });
   return {
-    id, operationId: 'task.create', requesterKind: 'agent_session',
-    requesterId: 'assistant:profile-personal-assistant:' + conversationId,
-    requesterName: '助理', paramsFingerprint: 'fixture', status: 'pending',
+    id, operationId: 'task.create', requesterKind: 'agent_session', requesterId,
+    requesterName: '助理', paramsFingerprint, paramsSummary, status: 'pending',
     scopeKind: 'quest', targetId: projectId, createdAt: Date.now(),
-    paramsSummary: {
-      title, conversationId, projectId, projectName: '示例项目', cwd: 'demo path',
-      description: description.length > 240 ? description.slice(0, 240) + '…' : description,
-      members, targetRoleId, recipient: '实现者',
-    },
   };
 }
 window.fixture = {
   update, event,
-  reconnect(mode) {
+  async reconnect(mode) {
     const input = {
-      sourceMessageId: 'source', clientMsgId: 'long', title: '完整核对',
+      sourceMessageId: 'source', clientMsgId: 'long', title: '长标题'.repeat(110) + '标题末尾',
       description: '长正文'.repeat(110) + '必须可见的末行', projectId: 'p',
-      members: [{ roleId: 'dev', responsibility: '开发', model: 'model-a', reasoningEffort: 'high' },
+      members: [{ roleId: 'dev', responsibility: '开发'.repeat(165) + '分工末尾', model: 'model-a', reasoningEffort: 'high' },
         { roleId: 'review', responsibility: '复核' }], targetRoleId: 'dev',
     };
     item = { ...old, id: 'long', approvalId: 'long-ticket', conversationId: 'topic', input,
       status: 'pending_approval', taskId: undefined };
-    ticket = makeTicket(item.approvalId, item.conversationId, input);
+    ticket = await makeTicket(item.approvalId, item.conversationId, input);
+    if (mode === 'title-tail') item.input.title += 'different';
+    if (mode === 'description-tail') item.input.description += 'different';
+    if (mode === 'member-tail') item.input.members[0].responsibility += 'different';
     if (mode === 'masked') {
       ticket.paramsSummary.description = '[REDACTED]';
       item.input.description = '不可泄露的正文';
@@ -117,7 +123,7 @@ Object.assign(QuestClient.prototype, {
   async requestAssistantDispatch(conversationId, input) {
     calls.push(['request', conversationId, input]);
     item = { id: 'new', approvalId: 'ticket', conversationId, input, createdAt: Date.now() };
-    ticket = makeTicket(item.approvalId, conversationId, input);
+    ticket = await makeTicket(item.approvalId, conversationId, input);
     event('pending_approval');
     update('pending');
     return item;

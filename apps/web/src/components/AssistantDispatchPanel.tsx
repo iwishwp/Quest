@@ -1,3 +1,4 @@
+import { reconciliationLabels } from '../utils/assistantDispatch';
 import type {
   AgentSession, AssistantConversation, AssistantDispatch, AssistantDispatchInput,
   ChannelMessage, OperationApprovalTicket, Project,
@@ -173,7 +174,7 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
   const canResume = verified && writable && pending && ticket?.status === 'approved' && !expired;
   const label = pending && ticket
     ? expired ? '已过期' : '审批 · ' + getApprovalStatusMeta(ticket.status).label
-    : dispatchLabels[item.status];
+    : item.reconciliation ? reconciliationLabels[item.reconciliation] : dispatchLabels[item.status];
   const roleName = (id: string) => task?.memberProfiles?.find((profile) => profile.id === id)?.name ?? resolveRoleDisplayName(id, id, editor.roles);
   async function resume() {
     if (!canResume || busy || resolving.has(approvalId)) return;
@@ -235,7 +236,9 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
           {error ? <p role="alert" className="text-danger">{error}</p> : null}
         </>
       ) : null}
-      {item.status === 'failed' || item.status === 'interrupted' ? (
+      {item.reconciliation ? (
+        <p className="text-content-secondary">人工核对仅更新投递结果，任务进度以原任务为准。</p>
+      ) : item.status === 'failed' || item.status === 'interrupted' ? (
         <p role="alert" className="text-danger">{dispatchError(item.errorCode || ticket?.note || '未返回具体原因，请核对执行记录。')}</p>
       ) : null}
       {task ? (
@@ -246,7 +249,7 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
           {task.steps.filter((step) => step.status === 'blocked' || step.status === 'in_progress').map((step) => (
             <p key={step.id}>{step.status === 'blocked' ? '受阻' : '进行中'} · {redactDispatchText(step.title)}</p>
           ))}
-          {session ? <p>收件人 · {sessionLabels[session.status]} {item.status !== 'interrupted' && redactDispatchText(session.statusDetail || session.recoveryError || '')}</p> : null}
+          {session ? <p>收件人 · {sessionLabels[session.status]} {item.status !== 'interrupted' && !item.reconciliation && redactDispatchText(session.statusDetail || session.recoveryError || '')}</p> : null}
           <button type="button" onClick={() => approval.onSelectTask?.(task.id)}
             className="inline-flex items-center gap-1 rounded-btn border border-divider px-2 py-1 hover:bg-surface-subtle">
             打开原任务 {task.code} · {redactDispatchText(task.title)}<ArrowUpRight className="w-3.5 h-3.5" />

@@ -24,3 +24,15 @@ test('a delayed request response or replay cannot reopen a finished dispatch', (
   assert.equal(done.dispatches?.length, 1);
   assert.equal(done.dispatches?.[0].taskId, 'task');
 });
+
+test('manual decisions survive late interrupted responses at the same timestamp', () => {
+  const interrupted = { ...pending, status: 'interrupted' as const, taskId: 'task' };
+  const uncertain = upsertDispatch(state, interrupted);
+  for (const reconciliation of ['confirm_delivered', 'cancel'] as const) {
+    const resolved = upsertDispatch(uncertain, {
+      ...interrupted, reconciliation, status: reconciliation === 'cancel' ? 'failed' : 'dispatched',
+    });
+    assert.equal(resolved.dispatches?.[0].reconciliation, reconciliation);
+    assert.equal(upsertDispatch(resolved, interrupted), resolved);
+  }
+});

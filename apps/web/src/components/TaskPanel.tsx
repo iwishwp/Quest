@@ -1,3 +1,4 @@
+import { reconciliationLabels } from '../utils/assistantDispatch';
 import type {
   AddTaskMemberInput,
   AgentAvailability,
@@ -6,6 +7,7 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
+  AssistantDispatch,
   ChannelDeliveryMode,
   ChannelMessage,
   ChannelMessageDelivery,
@@ -99,7 +101,7 @@ interface TaskPanelProps {
   onAddTaskMember: (member: AddTaskMemberInput) => Promise<void>;
   onReopenSession: (roleId: string, expectedExternalSessionId: string) => Promise<void>;
   onRetrySessionResume: (roleId: string) => Promise<void>;
-  dispatchDeliveryId?: string;
+  assistantDispatch?: AssistantDispatch;
   messages: ChannelMessage[];
   streamingByRole: Record<string, MemberStreamingEntry>;
   onCollapse: () => void;
@@ -259,7 +261,7 @@ function pickInitialRoleId(
 
 export function TaskPanel({
   task,
-  dispatchDeliveryId,
+  assistantDispatch,
   projects,
   onAssignTaskProject,
   allTasks,
@@ -1134,24 +1136,27 @@ export function TaskPanel({
 
                             {deliveries.map((d) => {
                               const meta = deliveryStatusMeta(d);
+                              const isDispatch = d.id === assistantDispatch?.id;
+                              const decision = d.reconciliation ?? (isDispatch ? assistantDispatch?.reconciliation : undefined);
+                              const label = decision ? reconciliationLabels[decision] : meta.label;
                               const roleName = memberName(d.roleId, d.roleName);
                               const busyReconcile = reconcilingId === d.id;
                               return (
                                 <div
                                   key={d.id}
                                   className="inline-flex items-center gap-1 flex-wrap"
-                                  title={d.statusDetail || `${roleName} · ${meta.label}`}
+                                  title={decision ? label : d.statusDetail || `${roleName} · ${label}`}
                                 >
                                   <span
                                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] ${meta.badgeCls}`}
                                   >
                                     <span>@{roleName}</span>
                                     <span>·</span>
-                                    <span>{meta.label}</span>
+                                    <span>{label}</span>
                                   </span>
                                   {d.status === 'pending_reconcile' ? (
                                     <>
-                                      {d.id === dispatchDeliveryId ? (
+                                      {isDispatch ? (
                                         <span className="text-[11px] text-content-secondary">委派结果待核实，请先检查原任务</span>
                                       ) : (
                                         <button
@@ -1169,7 +1174,7 @@ export function TaskPanel({
                                         onClick={() => void handleReconcile(d.id, 'confirm_delivered')}
                                         className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-content-primary disabled:opacity-40"
                                       >
-                                        确认已完成
+                                        {isDispatch ? '确认已投递' : '确认已完成'}
                                       </button>
                                       <button
                                         type="button"
@@ -1177,10 +1182,10 @@ export function TaskPanel({
                                         onClick={() => void handleReconcile(d.id, 'cancel')}
                                         className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-danger disabled:opacity-40"
                                       >
-                                        取消
+                                        {isDispatch ? '取消投递' : '取消'}
                                       </button>
                                     </>
-                                  ) : d.status === 'failed' && d.id !== dispatchDeliveryId ? (
+                                  ) : d.status === 'failed' && !isDispatch ? (
                                     <button
                                       type="button"
                                       disabled={busyReconcile}

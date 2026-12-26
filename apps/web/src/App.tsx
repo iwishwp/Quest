@@ -2071,7 +2071,7 @@ export function App() {
               <TaskPanel
                 key={activeTask.id}
                 task={activeTask}
-                dispatchDeliveryId={assistantState.dispatches?.find((d) => d.taskId === activeTask.id)?.id}
+                assistantDispatch={assistantState.dispatches?.find((d) => d.taskId === activeTask.id)}
                 projects={projects}
                 onAssignTaskProject={async (projectId) => {
                   if (!clientRef.current) return;

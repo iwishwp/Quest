@@ -55,7 +55,7 @@ async function run(browser, theme) {
         async sendTurn(prompt) {
           turns.push({ id: task.id, roleId: role.id, prompt });
           if (task.title === '并发派发') await hold;
-          if (task.title === '结果未知') throw new Error('synthetic lost response');
+          if (task.title.startsWith('结果未知')) throw new Error('synthetic lost response');
           callbacks.onStatus('idle');
           return '已收到委派';
         },
@@ -253,27 +253,47 @@ async function run(browser, theme) {
     assert.deepEqual(await client.listAgentGrants(), grants);
     console.log(theme, 'PASS rejection, revocation, expiry and no extra grants');
 
-    const uncertain = await request('结果未知');
-    await approve(uncertain);
-    await button(uncertain, '继续派发').click();
-    await uncertain.getByText(/派发中断/).waitFor();
-    await uncertain.getByText(/无法确认收件人是否已执行/).waitFor();
-    await button(uncertain, /打开原任务/).click();
-    await page.getByText(/委派结果待核实/).waitFor();
-    assert.equal(await button(page, '重新投递').count(), 0);
-    await page.getByTitle('收起面板 (Esc)').click();
-    await shot('uncertain');
-    await page.reload();
-    if (theme === 'dark') await page.getByTitle('切换明暗主题').click();
-    await page.getByTitle('已连接本地服务').waitFor();
-    await history(page);
-    await uncertain.getByText(/派发中断/).waitFor();
-    assert.equal(await button(uncertain, '继续派发').count(), 0);
-    assert.equal((await getDispatch('结果未知')).errorCode, 'delivery_uncertain');
-    assert.equal(turns.length, 3);
-    assert.equal(starts.length, 3);
-    assert.equal(turns.filter((turn) => turn.id === active.taskId).length, 1);
-    console.log(theme, 'PASS uncertain delivery and no replay on reload');
+    async function refreshHistory() {
+      await page.reload();
+      if (theme === 'dark') await page.getByTitle('切换明暗主题').click();
+      await page.getByTitle('已连接本地服务').waitFor();
+      await history(page);
+    }
+    for (const [action, decision] of [['confirm_delivered', '确认已投递'], ['cancel', '取消投递']]) {
+      const name = '结果未知 · ' + decision;
+      const uncertain = await request(name);
+      const mirror = record(peer, name);
+      await approve(uncertain);
+      await button(uncertain, '继续派发').click();
+      await uncertain.getByText(/无法确认收件人是否已执行/).waitFor();
+      await mirror.getByText(/派发中断/).waitFor();
+      await shot('uncertain');
+      await refreshHistory();
+      await uncertain.getByText(/派发中断/).waitFor();
+      assert.equal(await button(uncertain, '继续派发').count(), 0);
+      const before = await getDispatch(name);
+      assert.equal(before.errorCode, 'delivery_uncertain');
+      await button(uncertain, /打开原任务/).click();
+      await page.getByText(/委派结果待核实/).waitFor();
+      assert.equal(await button(page, '重新投递').count(), 0);
+      await button(page, decision).click();
+      const label = '人工' + decision;
+      await mirror.getByText(label, { exact: true }).waitFor();
+      await page.getByText(label, { exact: true }).first().waitFor();
+      assert.equal(await button(page, '重试').count(), 0);
+      await page.getByTitle('收起面板 (Esc)').click();
+      await uncertain.getByText(label, { exact: true }).waitFor();
+      await refreshHistory();
+      await uncertain.getByText(label, { exact: true }).waitFor();
+      assert.doesNotMatch(await uncertain.innerText(), /派发中断|无法确认收件人|继续派发/);
+      assert.equal((await getDispatch(name)).reconciliation, action);
+      assert.equal(turns.filter((turn) => turn.id === before.taskId).length, 1);
+      assert.equal(starts.filter(([id]) => id === before.taskId).length, 1);
+      await shot(action);
+      console.log(theme, 'PASS', action, 'two windows, reload and no replay');
+    }
+    assert.equal(turns.length, 4);
+    assert.equal(starts.length, 4);
 
     const grant = await client.createAgentGrant({
       label: 'ordinary-test', scopeKind: 'quest', allowedOperations: ['task.create'],

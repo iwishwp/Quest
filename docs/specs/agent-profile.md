@@ -15,7 +15,8 @@
   - `profile.update`：`targetId = id`，`params = { name, runtimeKind, expectedRevision }`，必须携带 `idempotencyKey`，版本不匹配返回 `409`（`profile_revision_conflict`），成功返回递增 `revision` 后的 `AgentProfile`。**仅人类可执行**，禁止授予 Agent。
   - 服务端始终使用受信 BaseAgent 配置（`codex` / `agy` / `pi` 的受控启动参数），拒绝客户端传入自定义 `command`、`args`、环境变量或权限字段。
 - **新旧任务隔离与固定配置**：
-  - 新建任务、派生任务和向既有任务新增成员时，读取当前全局 `AgentProfile`；同一 Task 内每种 BaseAgent 仍最多加入一位成员。若某协作组预设因成员换基座出现重复 BaseAgent，创建任务或更新协作组时明确拒绝（`400 duplicate_base_agent`）。
+  - 新建任务、派生任务和向既有任务新增成员时，读取当前全局 `AgentProfile`；同一 Task 内每种 BaseAgent 仍最多加入一位成员。若某协作组预设因成员换基座出现重复 BaseAgent，创建任务或更新协作组时明确拒绝（`400 duplicate_base_agent`），不静默删除冲突成员。
+  - 当 `profile.update` 切换默认 `runtimeKind` 时，服务端在同一事务内清理关联协作组预设（`AgentGroup`）中该成员的旧 `model` 与 `reasoningEffort` 并广播 `agent_group.upserted`，避免旧基座模型与档位泄漏到新建或派生任务；保留该成员的 `roleId`、分工（`responsibility`）、其他成员与既有任务会话配置。纯改名（`runtimeKind` 未变）保留原有 `model` 与 `reasoningEffort`。
   - `Task` 新增可选 `memberProfiles?: AgentProfile[]`，记录成员加入该任务时的配置快照。打开或运行既有任务时优先读取 `Task.memberProfiles`，确保运行、恢复、模型发现与缓存、成员增补、频道工具、步骤分工、执行记录和历史作者不随全局改名或换基座漂移。
   - 恢复原生会话前核对 `session.runtimeKind` 与任务固定基座一致；遇到不兼容运行时拒绝复用原生线程，不静默降级或覆盖历史。
 - **旧库与旧接口兼容**：

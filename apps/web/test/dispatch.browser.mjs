@@ -38,6 +38,63 @@ try {
       });
     };
     try {
+      await page.goto(server.resolvedUrls.local[0]);
+      if (theme === 'dark') await page.getByTitle('切换明暗主题').click();
+      await click(/委派记录/);
+      const reconnect = (mode) => page.evaluate((value) => window.fixture.reconnect(value), mode);
+      const approve = button('批准此申请');
+      await reconnect('missing');
+      await approve.waitFor();
+      assert.ok(await approve.isDisabled());
+      assert.ok(await button('拒绝').isEnabled());
+      assert.match(await page.locator('[data-approval-card="long-ticket"]').innerText(), /委派记录/);
+      await click(/T-1 历史任务/);
+      await page.getByTitle('收起面板 (Esc)').waitFor();
+      assert.equal(await approve.count(), 3);
+      for (const control of await approve.all()) assert.ok(await control.isDisabled());
+      await page.getByTitle('收起面板 (Esc)').click();
+      await shot('unlinked');
+      await reconnect('complete');
+      await panel.getByText(/必须可见的末行/).waitFor();
+      assert.ok(await approve.isEnabled());
+      const visible = await panel.innerText();
+      for (const text of ['长正文'.repeat(110), 'demo path', '开发', 'model-a', 'high', '复核',
+        '唯一初始收件人 · 实现者', '继续派发', '启动该 Agent']) assert.ok(visible.includes(text));
+      await shot('complete');
+      await reconnect('no-ticket');
+      await approve.waitFor({ state: 'detached' });
+      await reconnect('unlinked');
+      await approve.waitFor();
+      assert.ok(await approve.isDisabled());
+      await page.evaluate(() => window.fixture.event('pending_approval'));
+      await panel.getByText(/必须可见的末行/).waitFor();
+      assert.ok(await approve.isEnabled());
+      for (const mode of ['masked', 'secret-tail', 'member-secret', 'clipped']) {
+        await reconnect(mode);
+        await panel.getByText(/暂不能批准/).waitFor();
+        assert.ok(await approve.isDisabled());
+        assert.doesNotMatch(await panel.innerHTML(), /不可泄露的正文|fakeTailValue|fakeMemberValue/);
+        assert.ok(await button('拒绝').isEnabled());
+      }
+      await shot('blocked');
+      assert.deepEqual(await page.evaluate(() => window.calls), []);
+      await click('拒绝');
+      await panel.getByText(/已拒绝/).first().waitFor();
+      assert.deepEqual(await page.evaluate(() => window.calls), [['resolve', 'long-ticket', false]]);
+      await reconnect('ordinary');
+      await approve.waitFor();
+      assert.ok(await approve.isEnabled());
+      await page.reload();
+      if (theme === 'dark') await page.getByTitle('切换明暗主题').click();
+      await click(/委派记录/);
+      await reconnect('complete');
+      await click('批准此申请');
+      await button('继续派发').waitFor();
+      await reconnect('secret-tail');
+      await button('继续派发').waitFor({ state: 'detached' });
+      assert.deepEqual(await page.evaluate(() => window.calls), [['resolve', 'long-ticket', true]]);
+      assert.deepEqual(errors, []);
+      console.log(theme, 'long, missing, masked, reconnect, ordinary PASS');
       for (const outcome of ['success', 'reject', 'revoke', 'expire', 'failed', 'interrupted', 'archive', 'default']) {
         await page.goto(server.resolvedUrls.local[0]);
         if (theme === 'dark') await page.getByTitle('切换明暗主题').click();

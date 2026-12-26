@@ -47,8 +47,48 @@ function event(status, patch = {}) {
   emit({ type: 'assistant.dispatch_upserted', dispatch: item });
   return item;
 }
+function makeTicket(id, conversationId, input) {
+  const { title, description, members, targetRoleId, projectId } = input;
+  return {
+    id, operationId: 'task.create', requesterKind: 'agent_session',
+    requesterId: 'assistant:profile-personal-assistant:' + conversationId,
+    requesterName: '助理', paramsFingerprint: 'fixture', status: 'pending',
+    scopeKind: 'quest', targetId: projectId, createdAt: Date.now(),
+    paramsSummary: {
+      title, conversationId, projectId, projectName: '示例项目', cwd: 'demo path',
+      description: description.length > 240 ? description.slice(0, 240) + '…' : description,
+      members, targetRoleId, recipient: '实现者',
+    },
+  };
+}
 window.fixture = {
   update, event,
+  reconnect(mode) {
+    const input = {
+      sourceMessageId: 'source', clientMsgId: 'long', title: '完整核对',
+      description: '长正文'.repeat(110) + '必须可见的末行', projectId: 'p',
+      members: [{ roleId: 'dev', responsibility: '开发', model: 'model-a', reasoningEffort: 'high' },
+        { roleId: 'review', responsibility: '复核' }], targetRoleId: 'dev',
+    };
+    item = { ...old, id: 'long', approvalId: 'long-ticket', conversationId: 'topic', input,
+      status: 'pending_approval', taskId: undefined };
+    ticket = makeTicket(item.approvalId, item.conversationId, input);
+    if (mode === 'masked') {
+      ticket.paramsSummary.description = '[REDACTED]';
+      item.input.description = '不可泄露的正文';
+    }
+    if (mode === 'secret-tail') item.input.description += ' Bearer fakeTailValue';
+    if (mode === 'member-secret') item.input.members[0].responsibility = 'password=fakeMemberValue';
+    if (mode === 'clipped') item.input.description = ticket.paramsSummary.description;
+    if (mode === 'missing') item.approvalId = 'another-ticket';
+    if (mode === 'ordinary') {
+      ticket = { ...ticket, id: 'ordinary', requesterId: 'other', paramsSummary: { title: '普通任务' } };
+    }
+    emit({ type: 'snapshot', snapshot: {
+      ...snapshot, operationApprovals: mode === 'no-ticket' ? [] : [ticket],
+      assistant: { ...snapshot.assistant, dispatches: mode === 'unlinked' ? [] : [item] },
+    } });
+  },
   archive() {
     emit({ type: 'assistant.conversation_upserted', conversation: { ...conversations[1], status: 'archived' } });
   },
@@ -77,11 +117,7 @@ Object.assign(QuestClient.prototype, {
   async requestAssistantDispatch(conversationId, input) {
     calls.push(['request', conversationId, input]);
     item = { id: 'new', approvalId: 'ticket', conversationId, input, createdAt: Date.now() };
-    ticket = {
-      id: 'ticket', operationId: 'task.create', requesterKind: 'human', requesterId: 'fixture',
-      requesterName: '用户', paramsSummary: { title: input.title }, paramsFingerprint: 'fixture',
-      scopeKind: 'project', targetId: 'p', createdAt: Date.now(),
-    };
+    ticket = makeTicket(item.approvalId, conversationId, input);
     event('pending_approval');
     update('pending');
     return item;

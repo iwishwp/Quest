@@ -34,7 +34,12 @@ import type {
   TaskParticipant,
   TaskStatus,
 } from '@quest/protocol';
-import { hashSecret, verifySecretHash } from './operations/registry.js';
+import {
+  hashSecret,
+  sanitizeApprovalNote,
+  sanitizeOperationApprovalTicket,
+  verifySecretHash,
+} from './operations/registry.js';
 
 export const DEFAULT_MAX_AUTO_HANDOFFS = 5;
 
@@ -1199,7 +1204,7 @@ export class QuestStore {
         : row.status === 'approved'
           ? (row.resolved_at ?? row.created_at) + OPERATION_APPROVAL_TTL_MS
           : null;
-    return {
+    const ticket: OperationApprovalTicket = {
       id: row.id,
       operationId: row.operation_id,
       requesterKind: row.requester_kind,
@@ -1221,6 +1226,7 @@ export class QuestStore {
       ...(row.expired_at !== null ? { expiredAt: row.expired_at } : {}),
       ...(row.note ? { note: row.note } : {}),
     };
+    return sanitizeOperationApprovalTicket(ticket);
   }
 
   getOperationApproval(approvalId: string): OperationApprovalTicket | undefined {
@@ -1294,13 +1300,14 @@ export class QuestStore {
     const nextStatus: OperationApprovalStatus = approved ? 'approved' : 'rejected';
     const resolvedAt = this.now();
     const expiresAt = approved ? resolvedAt + OPERATION_APPROVAL_TTL_MS : null;
+    const safeNote = sanitizeApprovalNote(note) ?? null;
     const res = this.db
       .prepare(
         `UPDATE operation_approvals
          SET status = ?, resolved_at = ?, resolved_by = ?, expires_at = ?, note = ?
          WHERE id = ? AND status = 'pending'`,
       )
-      .run(nextStatus, resolvedAt, resolvedBy, expiresAt, note ?? null, approvalId);
+      .run(nextStatus, resolvedAt, resolvedBy, expiresAt, safeNote, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
   }
@@ -1350,6 +1357,7 @@ export class QuestStore {
     nowMs?: number,
   ): OperationApprovalRevokeResult {
     const currentNow = nowMs ?? this.now();
+    const safeNote = sanitizeApprovalNote(note) ?? null;
     const res = this.db
       .prepare(
         `UPDATE operation_approvals
@@ -1364,7 +1372,7 @@ export class QuestStore {
       .run(
         currentNow,
         revokedBy,
-        note ?? null,
+        safeNote,
         approvalId,
         OPERATION_APPROVAL_TTL_MS,
         currentNow,
@@ -1493,11 +1501,12 @@ export class QuestStore {
   }
 
   markOperationApprovalFailed(approvalId: string, note?: string): OperationApprovalTicket | null {
+    const safeNote = sanitizeApprovalNote(note) ?? null;
     const res = this.db
       .prepare(
         "UPDATE operation_approvals SET status = 'failed', note = COALESCE(?, note) WHERE id = ? AND status IN ('executing', 'consumed')",
       )
-      .run(note ?? null, approvalId);
+      .run(safeNote, approvalId);
     if (!Number(res.changes ?? 0)) return null;
     return this.getOperationApproval(approvalId) ?? null;
   }
@@ -2085,15 +2094,58 @@ export class QuestStore {
       .prepare('SELECT json FROM events WHERE seq > ? ORDER BY seq ASC')
       .all(afterSeq) as { json: string }[];
     return {
-      events: rows.map((r) => JSON.parse(r.json) as QuestEvent),
+      events: rows.map((r) => this.sanitizePersistedEvent(JSON.parse(r.json) as QuestEvent)),
       needsSnapshot: false,
     };
+  }
+
+  private sanitizeEventPayload<T extends QuestEventPayload>(payload: T): T {
+    if (payload.type === 'operation_approval.updated') {
+      return {
+        ...payload,
+        approval: sanitizeOperationApprovalTicket(payload.approval),
+      };
+    }
+    if (payload.type === 'snapshot' && payload.snapshot.operationApprovals) {
+      return {
+        ...payload,
+        snapshot: {
+          ...payload.snapshot,
+          operationApprovals: payload.snapshot.operationApprovals.map((t) =>
+            sanitizeOperationApprovalTicket(t),
+          ),
+        },
+      };
+    }
+    return payload;
+  }
+
+  private sanitizePersistedEvent(ev: QuestEvent): QuestEvent {
+    if (ev.type === 'operation_approval.updated') {
+      return {
+        ...ev,
+        approval: sanitizeOperationApprovalTicket(ev.approval),
+      };
+    }
+    if (ev.type === 'snapshot' && ev.snapshot.operationApprovals) {
+      return {
+        ...ev,
+        snapshot: {
+          ...ev.snapshot,
+          operationApprovals: ev.snapshot.operationApprovals.map((t) =>
+            sanitizeOperationApprovalTicket(t),
+          ),
+        },
+      };
+    }
+    return ev;
   }
 
   recordEvent(payload: QuestEventPayload): QuestEvent {
     const nextSeq = this.getCurrentSeq() + 1;
     const ts = this.now();
-    const event: QuestEvent = { ...payload, seq: nextSeq, ts };
+    const safePayload = this.sanitizeEventPayload(payload);
+    const event: QuestEvent = { ...safePayload, seq: nextSeq, ts };
     this.db.prepare("UPDATE meta SET value = ? WHERE key = 'seq'").run(String(nextSeq));
     this.db.prepare('INSERT INTO events (seq, ts, json) VALUES (?, ?, ?)').run(nextSeq, ts, JSON.stringify(event));
     if (nextSeq > MAX_RETAINED_EVENTS) {

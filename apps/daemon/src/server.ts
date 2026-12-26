@@ -76,6 +76,7 @@ import {
   canonicalizeForHash,
   DEFAULT_AGENT_SESSION_OPERATIONS,
   listOperationDefinitions,
+  sanitizeApprovalNote,
   validateGrantableOperations,
   verifySecretHash,
   hashSecret,
@@ -3342,11 +3343,12 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'approved (boolean) is required' });
           return;
         }
+        const safeNote = sanitizeApprovalNote(body.note, [token, initialBootstrapCode]);
         const resolved = store.resolveOperationApproval(
           approvalId,
           body.approved,
           humanCaller!.principalId,
-          body.note?.trim() || undefined,
+          safeNote,
         );
         if (!resolved) {
           sendJson(res, 404, { error: 'approval_not_found_or_already_resolved' });
@@ -3360,7 +3362,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           decision: 'allow',
           outcome: 'succeeded',
           approvalId: resolved.id,
-          params: { approved: body.approved, note: body.note },
+          params: { approved: body.approved, ...(safeNote ? { note: safeNote } : {}) },
           secretsToRedact: [token, initialBootstrapCode],
         });
         sendJson(res, 200, resolved);
@@ -3371,7 +3373,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       if (req.method === 'POST' && opApprovalRevokeMatch) {
         const approvalId = decodeURIComponent(opApprovalRevokeMatch[1]);
         const body = await readJsonBody<RevokeOperationApprovalInput>(req);
-        const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim() : undefined;
+        const note = sanitizeApprovalNote(body?.note, [token, initialBootstrapCode]);
         const revoked = store.revokeOperationApproval(
           approvalId,
           humanCaller!.principalId,

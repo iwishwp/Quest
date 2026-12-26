@@ -15,6 +15,7 @@ import {
   evaluateOperationPolicy,
   getOperationDefinition,
   redactParamsForAudit,
+  sanitizeOperationApprovalTicket,
 } from './registry.js';
 
 export class OperationError extends Error {
@@ -536,7 +537,7 @@ export class QuestOperationEngine {
               operationId: def.id,
               decision: 'require_approval',
               outcome: 'pending_approval',
-              approval: sharedTicket,
+              approval: sanitizeOperationApprovalTicket(sharedTicket, req.secretsToRedact),
               deduplicated: true,
               auditId: audit.id,
             };
@@ -566,7 +567,7 @@ export class QuestOperationEngine {
               operationId: def.id,
               decision: 'require_approval',
               outcome: 'pending_approval',
-              approval: boundTicket,
+              approval: sanitizeOperationApprovalTicket(boundTicket, req.secretsToRedact),
               deduplicated: true,
               auditId: audit.id,
             };
@@ -718,7 +719,7 @@ export class QuestOperationEngine {
           operationId: def.id,
           decision: 'require_approval',
           outcome: 'pending_approval',
-          approval: ticket,
+          approval: sanitizeOperationApprovalTicket(ticket, req.secretsToRedact),
           ...(deduplicated ? { deduplicated: true } : {}),
           auditId: audit.id,
         };
@@ -835,7 +836,7 @@ export class QuestOperationEngine {
           operationId: def.id,
           decision: 'require_approval',
           outcome: 'pending_approval',
-          approval: ticket,
+          approval: sanitizeOperationApprovalTicket(ticket, req.secretsToRedact),
           auditId: audit.id,
         };
       }
@@ -1102,7 +1103,9 @@ export class QuestOperationEngine {
         decision: approvedTicket ? 'allow' : policy.decision,
         outcome: 'succeeded',
         result,
-        ...(approvedTicket ? { approval: approvedTicket } : {}),
+        ...(approvedTicket
+          ? { approval: sanitizeOperationApprovalTicket(approvedTicket, req.secretsToRedact) }
+          : {}),
         auditId: audit.id,
       };
     } catch (err) {

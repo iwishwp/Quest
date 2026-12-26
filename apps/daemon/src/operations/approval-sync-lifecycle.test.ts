@@ -734,3 +734,142 @@ test('M3.5.5-B2 concurrency & executing immunity: revoke vs execute mutual exclu
     store.close();
   }
 });
+
+test('M3.5.5-B2 review B1: redacts secrets in approve/reject/revoke notes across DB, events, snapshot, replay, audit, and Agent responses while preserving normal text', async () => {
+  const tmpDir = makeTempDir('quest-m355-b1-');
+  const dbPath = path.join(tmpDir, 'quest.sqlite');
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+
+  const store = new QuestStore({ dbPath, seedDemo: false, now });
+  const daemon = await startDaemonServer({ host: '127.0.0.1', port: 0, store, now });
+
+  const SYNTH_APPROVE_MARKER = ['qag', 'SYNTHETICPLACEHOLDER'].join('_');
+  const SYNTH_REVOKE_MARKER = ['qhs', 'SYNTHETICREVOKED01'].join('_');
+  const SYNTH_LEGACY_ROW_MARKER = ['qag', 'SYNTHETICLEGACYROW'].join('_');
+  const SYNTH_LEGACY_EVENT_MARKER = ['glpat', 'SYNTHETICLEGACYEVT'].join('-');
+
+  try {
+    const humanClient = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const grant = await humanClient.createAgentGrant({
+      label: 'b1-test-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['task.create'],
+    });
+    const agentClient = new QuestClient({ baseUrl: daemon.baseUrl, token: grant.token });
+
+    // 1. Agent submits task.create -> human approves with synthetic secret + normal text in note.
+    const req1 = await agentClient.executeOperation({
+      operationId: 'task.create',
+      params: { title: 'B1 Redaction Task', description: 'Verify note redaction' },
+      idempotencyKey: 'b1-idem-1',
+    });
+    const apr1 = req1.approval!.id;
+
+    const approved = await humanClient.resolveOperationApproval(apr1, {
+      approved: true,
+      note: `允许执行 ${SYNTH_APPROVE_MARKER} 正常说明保留`,
+    });
+    assert.equal(approved.note?.includes(SYNTH_APPROVE_MARKER), false);
+    assert.equal(approved.note?.includes('允许执行'), true);
+    assert.equal(approved.note?.includes('正常说明保留'), true);
+    assert.equal(approved.note?.includes('[REDACTED]'), true);
+
+    // 2. Agent retries with same key & params -> MUST NOT receive raw secret in approval.note.
+    const agentRetry = await agentClient.executeOperation({
+      operationId: 'task.create',
+      params: { title: 'B1 Redaction Task', description: 'Verify note redaction' },
+      idempotencyKey: 'b1-idem-1',
+    });
+    assert.equal(agentRetry.outcome, 'pending_approval');
+    assert.equal(JSON.stringify(agentRetry).includes(SYNTH_APPROVE_MARKER), false);
+    assert.equal(agentRetry.approval?.note?.includes('正常说明保留'), true);
+
+    // 3. Human revokes with synthetic secret + normal text in note.
+    const revoked = await humanClient.revokeOperationApproval(apr1, {
+      note: `人工撤销 ${SYNTH_REVOKE_MARKER} 保留原因`,
+    });
+    assert.equal(revoked.note?.includes(SYNTH_REVOKE_MARKER), false);
+    assert.equal(revoked.note?.includes('人工撤销'), true);
+    assert.equal(revoked.note?.includes('保留原因'), true);
+
+    // 4. Verify SQLite raw tables, persisted events, snapshot, and audit contain ZERO raw synthetic secrets.
+    const rawInspect = new DatabaseSync(dbPath, { readOnly: true });
+    const rawApprovalRows = JSON.stringify(
+      rawInspect.prepare('SELECT * FROM operation_approvals').all(),
+    );
+    const rawEventRows = JSON.stringify(rawInspect.prepare('SELECT * FROM events').all());
+    const rawAuditRows = JSON.stringify(
+      rawInspect.prepare('SELECT * FROM operation_audit_log').all(),
+    );
+    rawInspect.close();
+
+    for (const marker of [SYNTH_APPROVE_MARKER, SYNTH_REVOKE_MARKER]) {
+      assert.equal(rawApprovalRows.includes(marker), false, `SQLite operation_approvals leaked ${marker}`);
+      assert.equal(rawEventRows.includes(marker), false, `SQLite events leaked ${marker}`);
+      assert.equal(rawAuditRows.includes(marker), false, `SQLite audit leaked ${marker}`);
+    }
+
+    const replayed = store.getEventsAfter(0);
+    const snapshot = await humanClient.getSnapshot();
+    const audits = await humanClient.listOperationAudit({ operationId: 'task.resolve_approval' });
+    for (const marker of [SYNTH_APPROVE_MARKER, SYNTH_REVOKE_MARKER]) {
+      assert.equal(JSON.stringify(replayed.events).includes(marker), false);
+      assert.equal(JSON.stringify(snapshot).includes(marker), false);
+      assert.equal(JSON.stringify(audits).includes(marker), false);
+    }
+
+    // 5. Legacy DB row & legacy persisted event with raw secret MUST be scrubbed on read/replay/snapshot.
+    const rawSeed = new DatabaseSync(dbPath);
+    rawSeed
+      .prepare(
+        `INSERT INTO operation_approvals
+         (id, operation_id, requester_kind, requester_id, requester_name, scope_kind, params_fingerprint, status, created_at, resolved_at, resolved_by, note)
+         VALUES ('apr-legacy-note', 'task.create', 'external_agent', 'ag-1', 'Legacy', 'quest', 'fp-leg', 'rejected', ?, ?, 'human-1', ?)`,
+      )
+      .run(nowMs, nowMs, `旧拒绝备注 ${SYNTH_LEGACY_ROW_MARKER} 保留文字`);
+    const nextSeq = store.getCurrentSeq() + 1;
+    rawSeed
+      .prepare("UPDATE meta SET value = ? WHERE key = 'seq'")
+      .run(String(nextSeq));
+    rawSeed
+      .prepare('INSERT INTO events (seq, ts, json) VALUES (?, ?, ?)')
+      .run(
+        nextSeq,
+        nowMs,
+        JSON.stringify({
+          seq: nextSeq,
+          ts: nowMs,
+          type: 'operation_approval.updated',
+          approval: {
+            id: 'apr-legacy-evt',
+            operationId: 'task.create',
+            requesterKind: 'external_agent',
+            requesterId: 'ag-1',
+            requesterName: 'Legacy',
+            scopeKind: 'quest',
+            paramsFingerprint: 'fp-evt',
+            status: 'rejected',
+            createdAt: nowMs,
+            note: `历史事件 ${SYNTH_LEGACY_EVENT_MARKER} 正常内容`,
+          },
+        }),
+      );
+    rawSeed.close();
+
+    const legacyTicket = store.getOperationApproval('apr-legacy-note');
+    assert.equal(legacyTicket?.note?.includes(SYNTH_LEGACY_ROW_MARKER), false);
+    assert.equal(legacyTicket?.note?.includes('保留文字'), true);
+
+    const legacySnap = await humanClient.getSnapshot();
+    assert.equal(JSON.stringify(legacySnap).includes(SYNTH_LEGACY_ROW_MARKER), false);
+
+    const legacyReplay = store.getEventsAfter(0);
+    assert.equal(JSON.stringify(legacyReplay.events).includes(SYNTH_LEGACY_EVENT_MARKER), false);
+    assert.equal(JSON.stringify(legacyReplay.events).includes('正常内容'), true);
+  } finally {
+    await daemon.close();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

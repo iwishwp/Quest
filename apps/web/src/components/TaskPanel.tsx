@@ -99,6 +99,7 @@ interface TaskPanelProps {
   onAddTaskMember: (member: AddTaskMemberInput) => Promise<void>;
   onReopenSession: (roleId: string, expectedExternalSessionId: string) => Promise<void>;
   onRetrySessionResume: (roleId: string) => Promise<void>;
+  dispatchDeliveryId?: string;
   messages: ChannelMessage[];
   streamingByRole: Record<string, MemberStreamingEntry>;
   onCollapse: () => void;
@@ -258,6 +259,7 @@ function pickInitialRoleId(
 
 export function TaskPanel({
   task,
+  dispatchDeliveryId,
   projects,
   onAssignTaskProject,
   allTasks,
@@ -1149,14 +1151,18 @@ export function TaskPanel({
                                   </span>
                                   {d.status === 'pending_reconcile' ? (
                                     <>
-                                      <button
-                                        type="button"
-                                        disabled={busyReconcile}
-                                        onClick={() => void handleReconcile(d.id, 'retry')}
-                                        className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
-                                      >
-                                        重新投递
-                                      </button>
+                                      {d.id === dispatchDeliveryId ? (
+                                        <span className="text-[11px] text-content-secondary">委派结果待核实，请先检查原任务</span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={busyReconcile}
+                                          onClick={() => void handleReconcile(d.id, 'retry')}
+                                          className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                                        >
+                                          重新投递
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         disabled={busyReconcile}
@@ -1174,7 +1180,7 @@ export function TaskPanel({
                                         取消
                                       </button>
                                     </>
-                                  ) : d.status === 'failed' ? (
+                                  ) : d.status === 'failed' && d.id !== dispatchDeliveryId ? (
                                     <button
                                       type="button"
                                       disabled={busyReconcile}

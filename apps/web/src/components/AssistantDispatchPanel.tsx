@@ -48,6 +48,20 @@ const dispatchLabels = {
 const taskLabels = { todo: '待开始', in_progress: '进行中', waiting_human: '等待人工处理', done: '已完成' };
 const sessionLabels = { idle: '空闲', working: '工作中', blocked: '受阻', done: '已完成', error: '出错' };
 
+function dispatchError(code: string) {
+  switch (code) {
+    case 'project_directory_busy': return '项目目录忙，审批未被使用。请在当前任务结束后手动继续派发。';
+    case 'delivery_uncertain': return '无法确认收件人是否已执行。请打开原任务核实，不会自动重发。';
+    case 'dispatch_binding_changed': return '审批绑定的项目、成员或方案已变化，请核对后重新申请。';
+    case 'dispatch_approval_required': return '未取得有效批准，请核对最新审批状态。';
+    case 'conversation_archived': return '来源专题已归档，无法继续派发。';
+    case 'delivery_failed': return '投递失败，请打开原任务查看收件人状态。';
+    case 'approval_failed': return '审批执行失败，请核对原任务。';
+    case 'approval_interrupted': return '审批执行中断，请先核实原任务。';
+    default: return redactDispatchText(code);
+  }
+}
+
 function requestId() {
   return crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 }
@@ -172,7 +186,8 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
     try {
       await controls.resume(item);
     } catch (err) {
-      setError(redactDispatchText(String(err)));
+      const code = String(err).match(/\b(project_directory_busy|dispatch_approval_required)\b/)?.[1];
+      setError(code ? dispatchError(code) : '无法确认派发结果，请先核对最新委派记录。');
     } finally {
       setBusy(false);
     }
@@ -217,11 +232,11 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
             <button type="button" className={action} disabled={busy || resolving.has(approvalId)}
               onClick={() => void resume()}>{busy ? '派发中…' : '继续派发'}</button>
           ) : null}
-          {error ? <p role="alert" className="text-danger">{error} 请核对最新状态。</p> : null}
+          {error ? <p role="alert" className="text-danger">{error}</p> : null}
         </>
       ) : null}
-      {item.errorCode || item.status === 'failed' || item.status === 'interrupted' ? (
-        <p role="alert" className="text-danger">{redactDispatchText(item.errorCode || ticket?.note || '未返回具体原因，请核对执行记录。')}</p>
+      {item.status === 'failed' || item.status === 'interrupted' ? (
+        <p role="alert" className="text-danger">{dispatchError(item.errorCode || ticket?.note || '未返回具体原因，请核对执行记录。')}</p>
       ) : null}
       {task ? (
         <div className="border-t border-divider pt-2 space-y-1">
@@ -231,7 +246,7 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
           {task.steps.filter((step) => step.status === 'blocked' || step.status === 'in_progress').map((step) => (
             <p key={step.id}>{step.status === 'blocked' ? '受阻' : '进行中'} · {redactDispatchText(step.title)}</p>
           ))}
-          {session ? <p>收件人 · {sessionLabels[session.status]} {redactDispatchText(session.statusDetail || session.recoveryError || '')}</p> : null}
+          {session ? <p>收件人 · {sessionLabels[session.status]} {item.status !== 'interrupted' && redactDispatchText(session.statusDetail || session.recoveryError || '')}</p> : null}
           <button type="button" onClick={() => approval.onSelectTask?.(task.id)}
             className="inline-flex items-center gap-1 rounded-btn border border-divider px-2 py-1 hover:bg-surface-subtle">
             打开原任务 {task.code} · {redactDispatchText(task.title)}<ArrowUpRight className="w-3.5 h-3.5" />

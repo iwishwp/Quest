@@ -4,6 +4,26 @@ export type TaskLinkRelation = 'spawns' | 'blocks' | 'relates';
 
 export type AgentRuntimeKind = 'codex' | 'acp' | 'pi-rpc' | 'mock';
 
+export type AgentProfileRuntimeKind = 'codex' | 'acp' | 'pi-rpc';
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  runtimeKind: AgentProfileRuntimeKind;
+  revision: number;
+}
+
+export interface CreateAgentProfileInput {
+  name: string;
+  runtimeKind: AgentProfileRuntimeKind;
+}
+
+export interface UpdateAgentProfileInput {
+  name: string;
+  runtimeKind: AgentProfileRuntimeKind;
+  expectedRevision: number;
+}
+
 export type AgentSessionStatus = 'idle' | 'working' | 'blocked' | 'done' | 'error';
 
 export type TrustTier = 'read' | 'write' | 'external';
@@ -209,6 +229,7 @@ export interface Task {
   status: TaskStatus;
   cwd?: string;
   participants: TaskParticipant[];
+  memberProfiles?: AgentProfile[];
   workItem?: WorkItemRef;
   worktree?: WorktreeRef;
   worktreeRequired?: boolean;
@@ -365,6 +386,7 @@ export interface Snapshot {
   tasks: Task[];
   links: TaskLink[];
   roles: AgentRole[];
+  profiles?: AgentProfile[];
   agentAvailability: AgentAvailability[];
   legacyDemoData?: LegacyDemoDataSummary;
   agentGroups: AgentGroup[];
@@ -381,6 +403,7 @@ export type QuestEventPayload =
   | { type: 'link.created'; link: TaskLink }
   | { type: 'agent_group.upserted'; group: AgentGroup }
   | { type: 'agent_group.deleted'; groupId: string }
+  | { type: 'profile.upserted'; profile: AgentProfile; role: AgentRole }
   | { type: 'agent_availability.updated'; availability: AgentAvailability[] }
   | { type: 'session.upserted'; session: AgentSession }
   | { type: 'message.appended'; message: ChannelMessage }
@@ -714,6 +737,9 @@ export type OperationId =
   | 'worktree.archive'
   | 'agent.list_availability'
   | 'agent.recheck_availability'
+  | 'profile.list'
+  | 'profile.create'
+  | 'profile.update'
   | 'maintenance.cleanup_legacy_demo'
   | 'provider.gitlab.save_config'
   | 'auth.manage_grants';

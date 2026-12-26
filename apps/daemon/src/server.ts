@@ -9,6 +9,8 @@ import type {
   AgentGroup,
   AgentGroupMember,
   AgentModelOption,
+  AgentProfile,
+  AgentProfileRuntimeKind,
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
@@ -97,7 +99,12 @@ import {
   type AgentRuntime,
   type LiveAgentHandle,
 } from './runtime/types.js';
-import { normalizeTaskCollaboration, QuestStore } from './store.js';
+import {
+  buildTrustedRoleFromProfile,
+  isAgentProfileRuntimeKind,
+  normalizeTaskCollaboration,
+  QuestStore,
+} from './store.js';
 import {
   archiveTaskWorktree,
   assertSafeAgentWorktreeArchive,
@@ -421,8 +428,22 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   let serverClosed = false;
 
   const invalidateRoleModelsCache = (roleId: string): void => {
-    roleModelsCache.delete(roleId);
-    roleModelsInFlight.delete(roleId);
+    const prefix = `${roleId}:`;
+    for (const cacheKey of [...roleModelsCache.keys()]) {
+      if (cacheKey === roleId || cacheKey.startsWith(prefix)) {
+        roleModelsCache.delete(cacheKey);
+      }
+    }
+    for (const cacheKey of [...roleModelsInFlight.keys()]) {
+      if (cacheKey === roleId || cacheKey.startsWith(prefix)) {
+        roleModelsInFlight.delete(cacheKey);
+      }
+    }
+    for (const cacheKey of [...roleModelsReqSeq.keys()]) {
+      if (cacheKey === roleId || cacheKey.startsWith(prefix)) {
+        roleModelsReqSeq.set(cacheKey, (roleModelsReqSeq.get(cacheKey) ?? 0) + 1);
+      }
+    }
     roleModelsReqSeq.set(roleId, (roleModelsReqSeq.get(roleId) ?? 0) + 1);
   };
 
@@ -687,33 +708,34 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     if (!runtime?.listModels) {
       return { roleId: role.id, runtimeKind: role.runtimeKind, supported: false, models: [] };
     }
-    const cached = roleModelsCache.get(role.id);
+    const cacheKey = `${role.id}:${role.runtimeKind}`;
+    const cached = roleModelsCache.get(cacheKey);
     let models: AgentModelOption[];
     if (!refresh && cached && Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS) {
       models = cached.models;
     } else {
-      let pending = refresh ? undefined : roleModelsInFlight.get(role.id);
+      let pending = refresh ? undefined : roleModelsInFlight.get(cacheKey);
       if (!pending) {
-        const reqSeq = (roleModelsReqSeq.get(role.id) ?? 0) + 1;
-        roleModelsReqSeq.set(role.id, reqSeq);
+        const reqSeq = (roleModelsReqSeq.get(cacheKey) ?? 0) + 1;
+        roleModelsReqSeq.set(cacheKey, reqSeq);
         const request = runtime
           .listModels(role, process.cwd())
           .then((list) => {
-            if (roleModelsReqSeq.get(role.id) === reqSeq) {
+            if (roleModelsReqSeq.get(cacheKey) === reqSeq) {
               if (list.length > 0) {
-                roleModelsCache.set(role.id, { models: list, fetchedAt: Date.now() });
+                roleModelsCache.set(cacheKey, { models: list, fetchedAt: Date.now() });
               } else {
-                roleModelsCache.delete(role.id);
+                roleModelsCache.delete(cacheKey);
               }
             }
             return list;
           })
           .finally(() => {
-            if (roleModelsInFlight.get(role.id) === request) {
-              roleModelsInFlight.delete(role.id);
+            if (roleModelsInFlight.get(cacheKey) === request) {
+              roleModelsInFlight.delete(cacheKey);
             }
           });
-        roleModelsInFlight.set(role.id, request);
+        roleModelsInFlight.set(cacheKey, request);
         pending = request;
       }
       models = await pending;
@@ -951,45 +973,152 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return evicted;
   };
 
+  const resolveTaskMemberRole = (task: Task, roleId: string): AgentRole | undefined => {
+    const globalRole = store.getRole(roleId);
+    const pinned = task.memberProfiles?.find((p) => p.id === roleId);
+    if (pinned && isAgentProfileRuntimeKind(pinned.runtimeKind)) {
+      if (globalRole && globalRole.runtimeKind === pinned.runtimeKind) {
+        return {
+          ...globalRole,
+          id: pinned.id,
+          name: pinned.name,
+          runtimeKind: pinned.runtimeKind,
+        };
+      }
+      return buildTrustedRoleFromProfile(pinned, globalRole);
+    }
+
+    const session = store.getTaskSessions(task.id).find((s) => s.roleId === roleId);
+    const participant = task.participants.find((p) => p.type === 'agent_role' && p.id === roleId);
+    if (session) {
+      const pinnedName = session.roleName?.trim() || participant?.name?.trim() || globalRole?.name || roleId;
+      if (globalRole && globalRole.runtimeKind === session.runtimeKind) {
+        return {
+          ...globalRole,
+          id: roleId,
+          name: pinnedName,
+          runtimeKind: session.runtimeKind,
+        };
+      }
+      if (isAgentProfileRuntimeKind(session.runtimeKind)) {
+        return buildTrustedRoleFromProfile(
+          { id: roleId, name: pinnedName, runtimeKind: session.runtimeKind, revision: 1 },
+          globalRole,
+        );
+      }
+      return {
+        id: roleId,
+        name: pinnedName,
+        runtimeKind: session.runtimeKind,
+        command: session.runtimeKind === 'mock' ? 'mock' : '',
+        args: [],
+        modelVendor: session.runtimeKind === 'mock' ? 'Local Mock' : undefined,
+      };
+    }
+
+    if (participant) {
+      // Legacy fallback when no memberProfiles/session exist yet: only use existing global role, never guess.
+      return globalRole;
+    }
+
+    return undefined;
+  };
+
   const getTaskMemberRoles = (taskId: string): AgentRole[] => {
     const task = store.getTask(taskId);
+    if (!task) return [];
     const seen = new Set<string>();
     const roles: AgentRole[] = [];
-    for (const s of store.getTaskSessions(taskId)) {
-      if (seen.has(s.roleId)) continue;
-      const r = store.getRole(s.roleId);
-      if (r) {
-        seen.add(r.id);
-        roles.push(r);
+    const pushMember = (id: string) => {
+      if (seen.has(id)) return;
+      const resolved = resolveTaskMemberRole(task, id);
+      if (resolved) {
+        seen.add(id);
+        roles.push(resolved);
       }
+    };
+    for (const p of task.memberProfiles ?? []) {
+      pushMember(p.id);
     }
-    if (task) {
-      for (const p of task.participants) {
-        if (p.type !== 'agent_role' || seen.has(p.id)) continue;
-        const r = store.getRole(p.id);
-        if (r) {
-          seen.add(r.id);
-          roles.push(r);
-        }
-      }
+    for (const s of store.getTaskSessions(taskId)) {
+      pushMember(s.roleId);
+    }
+    for (const p of task.participants) {
+      if (p.type === 'agent_role') pushMember(p.id);
     }
     return roles;
   };
 
   const assertTaskMember = (taskId: string, roleId: string): AgentRole => {
+    const task = store.getTask(taskId);
+    if (!task) {
+      throw new HttpError(404, 'task_not_found');
+    }
+    const existingRoles = getTaskMemberRoles(taskId);
+    const matched = existingRoles.find((r) => r.id === roleId);
+    if (matched) {
+      return matched;
+    }
+    const isOrphanedParticipant = task.participants.some(
+      (p) => p.type === 'agent_role' && p.id === roleId,
+    );
+    if (isOrphanedParticipant) {
+      throw new HttpError(
+        409,
+        `member_profile_missing: 成员 ${roleId} 缺少有效基座关联，已拒绝猜测执行`,
+      );
+    }
     const role = store.getRole(roleId);
     if (!role) {
       throw new HttpError(404, 'role_not_found');
     }
-    const existingRoles = getTaskMemberRoles(taskId);
-    if (existingRoles.length === 0) {
+    const hasAnyBoundAgent =
+      existingRoles.length > 0 || task.participants.some((p) => p.type === 'agent_role');
+    if (!hasAnyBoundAgent) {
       // Legacy task with zero bound members: allow first valid role
       return role;
     }
-    if (!existingRoles.some((r) => r.id === role.id)) {
-      throw new HttpError(400, `role_not_in_task: ${role.name} 不是当前任务成员，请先添加到任务中`);
+    throw new HttpError(400, `role_not_in_task: ${role.name} 不是当前任务成员，请先添加到任务中`);
+  };
+
+  const snapshotProfilesForRoles = (rolesList: AgentRole[]): AgentProfile[] => {
+    const out: AgentProfile[] = [];
+    for (const role of rolesList) {
+      if (!isAgentProfileRuntimeKind(role.runtimeKind)) continue;
+      const current = store.getProfile(role.id);
+      if (current && current.runtimeKind === role.runtimeKind) {
+        out.push({ ...current });
+      } else {
+        out.push({
+          id: role.id,
+          name: role.name,
+          runtimeKind: role.runtimeKind,
+          revision: 1,
+        });
+      }
     }
-    return role;
+    return out;
+  };
+
+  const snapshotPinnedExistingMembers = (task: Task, existingRoles: AgentRole[]): AgentProfile[] => {
+    const existingById = new Map((task.memberProfiles ?? []).map((p) => [p.id, { ...p }]));
+    const out: AgentProfile[] = [];
+    for (const role of existingRoles) {
+      const pinned = existingById.get(role.id);
+      if (pinned) {
+        out.push(pinned);
+        continue;
+      }
+      if (!isAgentProfileRuntimeKind(role.runtimeKind)) continue;
+      // Preserve historical pinned identity without overwriting name/revision from current global profile
+      out.push({
+        id: role.id,
+        name: role.name,
+        runtimeKind: role.runtimeKind,
+        revision: 1,
+      });
+    }
+    return out;
   };
 
   const issueAgentToolContext = (
@@ -1156,6 +1285,16 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       existingHandle.stop();
       liveHandles.delete(key);
       liveHandleCwds.delete(key);
+    }
+
+    if (session.runtimeKind !== role.runtimeKind && session.externalSessionId) {
+      const safeReason = `INCOMPATIBLE_SESSION_RUNTIME: 原生会话所属基座（${session.runtimeKind}）与当前目标基座（${role.runtimeKind}）不兼容，已拒绝复用原生线程`;
+      session.activeTurnId = undefined;
+      session.status = 'error';
+      session.recoveryError = safeReason;
+      session.statusDetail = safeReason;
+      broadcast(store.upsertSession(session));
+      throw new SessionResumeError(safeReason);
     }
 
     const runtime = runtimes[role.runtimeKind];
@@ -1362,7 +1501,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           const task = store.getTask(taskId);
           if (task && isWorktreeIsolationBlocked(task)) break;
           const sourceMsg = store.getMessage(delivery.messageId);
-          const targetRole = store.getRole(delivery.roleId);
+          const targetRole = task ? resolveTaskMemberRole(task, delivery.roleId) : undefined;
           if (!task || !sourceMsg || !targetRole) {
             const failed = store.updateDelivery(delivery.id, (d) => {
               d.status = 'failed';
@@ -1418,7 +1557,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
           try {
             const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
-            const role = store.getRole(session.roleId) ?? targetRole;
+            const role = resolveTaskMemberRole(task, session.roleId) ?? targetRole;
             const run = activeTaskRun.get(taskId);
             const cancelled = Boolean(run && run.startupId === startupId && run.cancelled);
             if (cancelled) {
@@ -1457,7 +1596,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               recipientRole: role,
               session: latestSession,
               sessions: currentSessions,
-              roles: store.getRoles(),
+              roles: getTaskMemberRoles(taskId),
               messageContent: sourceMsg.content,
               quotes: sourceMsg.quotes,
               isSteer: false,
@@ -1819,6 +1958,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       input,
       pickDefaultFallbackRoleId(),
     );
+    const memberProfiles = snapshotProfilesForRoles(resolvedMembers.map((m) => m.role));
     const { task, event } = store.createTask({
       ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
       tags: input.tags ?? [],
@@ -1826,6 +1966,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       description: input.description?.trim() ?? '',
       cwd: resolvedCwd,
       participants,
+      ...(memberProfiles.length > 0 ? { memberProfiles } : {}),
     });
     broadcast(event);
 
@@ -2033,7 +2174,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     let callerRole: AgentRole | undefined;
     if (caller.kind === 'agent_session') {
       const parts = caller.principalId.split(':');
-      callerRole = parts[2] ? store.getRole(parts[2]) : undefined;
+      callerRole = parts[2] ? resolveTaskMemberRole(task, parts[2]) : undefined;
     }
     return buildTaskContextPayload(task, callerRole);
   });
@@ -2579,6 +2720,124 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   operationEngine.registerHandler('agent.recheck_availability', async ({ params }) => {
     const roleId = typeof params.roleId === 'string' ? params.roleId : undefined;
     return probeAndCacheAvailability({ refresh: true, roleId, broadcastUpdate: true });
+  });
+
+  const validateProfileName = (raw: unknown): string => {
+    if (typeof raw !== 'string') {
+      throw new OperationError(400, 'invalid_profile_name', 'invalid_profile_name: name 必须为非空字符串');
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new OperationError(400, 'invalid_profile_name', 'invalid_profile_name: name 不能为空');
+    }
+    if (trimmed.length > 64) {
+      throw new OperationError(400, 'invalid_profile_name', 'invalid_profile_name: name 长度不能超过 64 个字符');
+    }
+    if (/[\r\n\0]/.test(trimmed)) {
+      throw new OperationError(400, 'invalid_profile_name', 'invalid_profile_name: name 包含非法控制字符');
+    }
+    return trimmed;
+  };
+
+  const validateProfileRuntimeKind = (raw: unknown): AgentProfileRuntimeKind => {
+    if (!isAgentProfileRuntimeKind(raw)) {
+      throw new OperationError(
+        400,
+        'invalid_runtime_kind',
+        'invalid_runtime_kind: runtimeKind 仅允许 codex、acp 或 pi-rpc',
+      );
+    }
+    return raw;
+  };
+
+  const assertAllowedProfileParamKeys = (
+    params: Record<string, unknown>,
+    allowedKeys: ReadonlySet<string>,
+  ): void => {
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined) continue;
+      if (!allowedKeys.has(key)) {
+        throw new OperationError(
+          400,
+          'untrusted_profile_params',
+          `untrusted_profile_params: 不允许传入字段 ${key}；服务端仅使用受信 BaseAgent 配置，拒绝自定义命令或权限透传`,
+        );
+      }
+    }
+  };
+
+  const PROFILE_CREATE_ALLOWED_KEYS = new Set(['name', 'runtimeKind']);
+  const PROFILE_UPDATE_ALLOWED_KEYS = new Set(['name', 'runtimeKind', 'expectedRevision']);
+
+  operationEngine.registerHandler('profile.list', (): AgentProfile[] => {
+    return store.getProfiles();
+  });
+
+  operationEngine.registerHandler('profile.create', ({ params }): AgentProfile => {
+    assertAllowedProfileParamKeys(params, PROFILE_CREATE_ALLOWED_KEYS);
+    const name = validateProfileName(params.name);
+    const runtimeKind = validateProfileRuntimeKind(params.runtimeKind);
+    const { profile, event } = store.createProfile({ name, runtimeKind });
+    broadcast(event);
+    return profile;
+  });
+
+  operationEngine.registerHandler('profile.update', ({ targetId, params }): AgentProfile => {
+    const profileId = targetId?.trim();
+    if (!profileId) {
+      throw new OperationError(400, 'target_profile_required', 'target_profile_required: 必须指定 targetId');
+    }
+    assertAllowedProfileParamKeys(params, PROFILE_UPDATE_ALLOWED_KEYS);
+    if (
+      typeof params.expectedRevision !== 'number' ||
+      !Number.isInteger(params.expectedRevision) ||
+      params.expectedRevision < 1
+    ) {
+      throw new OperationError(
+        400,
+        'invalid_expected_revision',
+        'invalid_expected_revision: expectedRevision 必须为正整数',
+      );
+    }
+    const name = validateProfileName(params.name);
+    const runtimeKind = validateProfileRuntimeKind(params.runtimeKind);
+    const updated = store.updateProfile({
+      id: profileId,
+      name,
+      runtimeKind,
+      expectedRevision: params.expectedRevision,
+    });
+    if (updated.status === 'not_found') {
+      throw new OperationError(404, 'profile_not_found', `profile_not_found: ${profileId}`);
+    }
+    if (updated.status === 'conflict') {
+      throw new OperationError(
+        409,
+        'profile_revision_conflict',
+        `profile_revision_conflict: 版本已过期（期望 ${params.expectedRevision}，当前 ${updated.currentRevision}）`,
+      );
+    }
+    invalidateRoleModelsCache(updated.profile.id);
+    if (updated.previousRuntimeKind !== updated.profile.runtimeKind) {
+      availabilityCache.delete(updated.profile.id);
+      availabilityRoleSeq.set(
+        updated.profile.id,
+        (availabilityRoleSeq.get(updated.profile.id) ?? 0) + 1,
+      );
+    } else {
+      const cachedAvail = availabilityCache.get(updated.profile.id);
+      if (cachedAvail) {
+        availabilityCache.set(updated.profile.id, {
+          ...cachedAvail,
+          roleName: updated.profile.name,
+        });
+      }
+    }
+    broadcast(updated.event);
+    for (const groupEvent of updated.groupEvents) {
+      broadcast(groupEvent);
+    }
+    return updated.profile;
   });
 
   operationEngine.registerHandler('maintenance.cleanup_legacy_demo', ({ params }) => {
@@ -3529,7 +3788,18 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       const roleModelsMatch = pathname.match(/^\/api\/roles\/([^/]+)\/models$/);
       if (req.method === 'GET' && roleModelsMatch) {
         const roleId = decodeURIComponent(roleModelsMatch[1]);
-        const role = store.getRole(roleId);
+        const taskIdParam = url.searchParams.get('taskId')?.trim() || undefined;
+        let role: AgentRole | undefined;
+        if (taskIdParam) {
+          const task = store.getTask(taskIdParam);
+          if (!task) {
+            sendJson(res, 404, { error: 'task_not_found' });
+            return;
+          }
+          role = resolveTaskMemberRole(task, roleId);
+        } else {
+          role = store.getRole(roleId);
+        }
         if (!role) {
           sendJson(res, 404, { error: 'role_not_found' });
           return;
@@ -3951,6 +4221,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             }
 
+            const spawnedMemberProfiles = snapshotProfilesForRoles(
+              resolvedMembers.map((m) => m.role),
+            );
             const createdTask = store.createTask({
               ...(spawnedProjectId ? { projectId: spawnedProjectId } : {}),
               ...(body.createWorktree ? { worktreeRequired: true } : {}),
@@ -3961,6 +4234,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 `由上游任务 ${parentTask.code}（${parentTask.title}）派生。\n\n上游说明：${parentTask.description}`,
               cwd: spawnedCwd,
               participants,
+              ...(spawnedMemberProfiles.length > 0 ? { memberProfiles: spawnedMemberProfiles } : {}),
               inheritedArtifacts: parentTask.artifacts,
             });
             const createdLink = store.createLink(fromTaskId, createdTask.task.id, body.relation ?? 'spawns');
@@ -4109,6 +4383,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const existingRoles = getTaskMemberRoles(taskId);
         const [{ role, member }] = validateMembers([body], existingRoles);
 
+        const nextMemberProfiles = snapshotPinnedExistingMembers(task, existingRoles);
+        const [addedProfile] = snapshotProfilesForRoles([role]);
+        if (addedProfile && !nextMemberProfiles.some((p) => p.id === addedProfile.id)) {
+          nextMemberProfiles.push(addedProfile);
+        }
+        if (nextMemberProfiles.length > 0) {
+          task.memberProfiles = nextMemberProfiles;
+        }
+
         const hasParticipant = task.participants.some((p) => p.type === 'agent_role' && p.id === role.id);
         if (!hasParticipant) {
           task.participants.push({
@@ -4117,8 +4400,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             name: role.name,
             ...(member.responsibility ? { responsibility: member.responsibility, badge: member.responsibility } : {}),
           });
-          broadcast(store.upsertTask(task));
         }
+        broadcast(store.upsertTask(task));
 
         const session: AgentSession = {
           id: `sess-${randomUUID().slice(0, 8)}`,
@@ -4819,7 +5102,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                   updatedAt: now,
                 },
                 sessions: store.getTaskSessions(taskId),
-                roles: store.getRoles(),
+                roles: getTaskMemberRoles(taskId),
                 messageContent: trimmedContent,
                 quotes,
                 isSteer: true,
@@ -5179,7 +5462,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
 
         const pickedRoles = (body.roleIds ?? [])
-          .map((id) => store.getRole(id))
+          .map((id) => resolveTaskMemberRole(task, id) ?? store.getRole(id))
           .filter((r): r is AgentRole => Boolean(r));
         const roles = pickedRoles.length >= 2 ? pickedRoles : store.getRoles().slice(0, 2);
 
@@ -5239,7 +5522,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           task.workItem = workItem;
           broadcast(store.upsertTask(task));
 
-          const role = store.getRole(body.roleId);
+          const role = resolveTaskMemberRole(task, body.roleId) ?? store.getRole(body.roleId);
           const procMsg: ChannelMessage = {
             id: `msg-${randomUUID().slice(0, 8)}`,
             taskId,
@@ -5288,7 +5571,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             mrIid: body.mrIid,
             body: body.body,
           });
-          const role = store.getRole(body.roleId);
+          const role = resolveTaskMemberRole(task, body.roleId) ?? store.getRole(body.roleId);
           const procMsg: ChannelMessage = {
             id: `msg-${randomUUID().slice(0, 8)}`,
             taskId,

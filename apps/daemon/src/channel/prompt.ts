@@ -24,27 +24,30 @@ function collectTaskMembers(
   sessions: AgentSession[],
   roles: AgentRole[],
 ): MemberSummary[] {
+  const pinnedMap = new Map((task.memberProfiles ?? []).map((p) => [p.id, p]));
   const roleMap = new Map(roles.map((r) => [r.id, r]));
   const memberMap = new Map<string, MemberSummary>();
 
   for (const s of sessions) {
     if (s.taskId !== task.id) continue;
+    const pinned = pinnedMap.get(s.roleId);
     const role = roleMap.get(s.roleId);
     memberMap.set(s.roleId, {
       roleId: s.roleId,
-      name: role?.name ?? s.roleName,
+      name: pinned?.name ?? role?.name ?? s.roleName,
       responsibility: s.responsibility?.trim() ?? '',
     });
   }
 
   for (const p of task.participants) {
     if (p.type !== 'agent_role') continue;
+    const pinned = pinnedMap.get(p.id);
     const role = roleMap.get(p.id);
     const existing = memberMap.get(p.id);
     const resp = existing?.responsibility || p.responsibility?.trim() || '';
     memberMap.set(p.id, {
       roleId: p.id,
-      name: role?.name ?? existing?.name ?? p.name,
+      name: pinned?.name ?? role?.name ?? existing?.name ?? p.name,
       responsibility: resp,
     });
   }

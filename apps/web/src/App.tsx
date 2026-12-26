@@ -23,6 +23,7 @@ import type {
 } from '@quest/protocol';
 import {
   Blocks,
+  Bot,
   Folder,
   FolderGit2,
   FolderPlus,
@@ -41,6 +42,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentGroupsModal } from './components/AgentGroupsModal';
+import { AgentProfilesModal } from './components/AgentProfilesModal';
 import { ApprovalSidePanel } from './components/ApprovalSidePanel';
 import { CompactSelect } from './components/CompactSelect';
 import { MemberListEditor } from './components/MemberListEditor';
@@ -50,6 +52,21 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
+import {
+  classifyProfileError,
+  createAgentProfile,
+  findDuplicateBaseAgents,
+  getBaseAgentLabel,
+  getRoleModelCacheKey,
+  listAgentProfiles,
+  mergeProfileIntoRoles,
+  updateAgentProfile,
+  upsertProfileInList,
+  upsertRoleInList,
+  type AgentProfile,
+  type AgentProfileRuntimeKind,
+  type ProfileApiError,
+} from './utils/agentProfiles';
 import {
   getDesktopSystemAuthStatus,
   type DesktopSystemAuthStatus,
@@ -180,6 +197,10 @@ export function App() {
   });
   const [showSettings, setShowSettings] = useState(false);
   const [showGroupsModal, setShowGroupsModal] = useState(false);
+  const [showProfilesModal, setShowProfilesModal] = useState(false);
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfile[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [profilesError, setProfilesError] = useState<ProfileApiError | null>(null);
   const [messagesByTask, setMessagesByTask] = useState<Record<string, ChannelMessage[]>>({});
   const [streamingByTask, setStreamingByTask] = useState<
     Record<string, Record<string, MemberStreamingEntry>>
@@ -192,6 +213,7 @@ export function App() {
   const [newDesc, setNewDesc] = useState('');
   const [newMembers, setNewMembers] = useState<AgentGroupMember[]>([]);
   const [newTaskError, setNewTaskError] = useState('');
+  const [newTaskSyncNotice, setNewTaskSyncNotice] = useState<string | null>(null);
   const [modelsByRole, setModelsByRole] = useState<Record<string, AgentRoleModelsResponse>>({});
   const [loadingModelsByRole, setLoadingModelsByRole] = useState<Record<string, boolean>>({});
   const [modelErrorByRole, setModelErrorByRole] = useState<Record<string, string>>({});
@@ -213,6 +235,9 @@ export function App() {
   const [refreshingApprovals, setRefreshingApprovals] = useState(false);
 
   const clientRef = useRef<QuestClient | null>(null);
+  const rolesRef = useRef<AgentRole[]>([]);
+  const showNewModalRef = useRef(false);
+  const availabilityReqSeqRef = useRef(0);
   const modelsLoadedRef = useRef<Set<string>>(new Set());
   const modelsInFlightRef = useRef<Set<string>>(new Set());
   const modelsReqSeqRef = useRef<Record<string, number>>({});
@@ -220,43 +245,96 @@ export function App() {
   const approvalsFetchInFlightRef = useRef(false);
   const approvalSyncBusRef = useRef<ReturnType<typeof createApprovalSyncBus> | null>(null);
 
-  const loadRoleModels = useCallback(async (roleId: string, refresh = false) => {
+  useEffect(() => {
+    rolesRef.current = roles;
+  }, [roles]);
+
+  useEffect(() => {
+    showNewModalRef.current = showNewModal;
+  }, [showNewModal]);
+
+  const invalidateGlobalRoleModels = useCallback((roleId: string) => {
+    if (!roleId) return;
+    const key = getRoleModelCacheKey(roleId);
+    modelsReqSeqRef.current[key] = (modelsReqSeqRef.current[key] ?? 0) + 1;
+    modelsLoadedRef.current.delete(key);
+    modelsInFlightRef.current.delete(key);
+    setModelsByRole((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setLoadingModelsByRole((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setModelErrorByRole((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const loadRoleModels = useCallback(async (roleId: string, refresh = false, taskId?: string) => {
     if (!roleId || !clientRef.current) return;
-    if (!refresh && (modelsLoadedRef.current.has(roleId) || modelsInFlightRef.current.has(roleId))) {
+    const cacheKey = getRoleModelCacheKey(roleId, taskId);
+    if (
+      !refresh &&
+      (modelsLoadedRef.current.has(cacheKey) || modelsInFlightRef.current.has(cacheKey))
+    ) {
       return;
     }
-    const seq = (modelsReqSeqRef.current[roleId] ?? 0) + 1;
-    modelsReqSeqRef.current[roleId] = seq;
-    modelsInFlightRef.current.add(roleId);
-    setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: true }));
+    const seq = (modelsReqSeqRef.current[cacheKey] ?? 0) + 1;
+    modelsReqSeqRef.current[cacheKey] = seq;
+    modelsInFlightRef.current.add(cacheKey);
+    setLoadingModelsByRole((prev) => ({ ...prev, [cacheKey]: true }));
     setModelErrorByRole((prev) => {
-      if (!(roleId in prev)) return prev;
+      if (!(cacheKey in prev)) return prev;
       const next = { ...prev };
-      delete next[roleId];
+      delete next[cacheKey];
       return next;
     });
     try {
-      const catalog = await clientRef.current.getRoleModels(roleId, refresh);
-      if (modelsReqSeqRef.current[roleId] !== seq) return;
-      setModelsByRole((prev) => ({ ...prev, [roleId]: catalog }));
+      const catalog = await clientRef.current.getRoleModels(roleId, refresh, taskId);
+      if (modelsReqSeqRef.current[cacheKey] !== seq) return;
+      setModelsByRole((prev) => ({ ...prev, [cacheKey]: catalog }));
       if (!catalog.supported || catalog.models.length > 0) {
-        modelsLoadedRef.current.add(roleId);
+        modelsLoadedRef.current.add(cacheKey);
       } else {
-        modelsLoadedRef.current.delete(roleId);
+        modelsLoadedRef.current.delete(cacheKey);
       }
     } catch (err) {
-      if (modelsReqSeqRef.current[roleId] !== seq) return;
-      modelsLoadedRef.current.delete(roleId);
+      if (modelsReqSeqRef.current[cacheKey] !== seq) return;
+      modelsLoadedRef.current.delete(cacheKey);
       setModelErrorByRole((prev) => ({
         ...prev,
-        [roleId]: err instanceof Error ? err.message : String(err),
+        [cacheKey]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      if (modelsReqSeqRef.current[roleId] === seq) {
-        modelsInFlightRef.current.delete(roleId);
-        setLoadingModelsByRole((prev) => ({ ...prev, [roleId]: false }));
+      if (modelsReqSeqRef.current[cacheKey] === seq) {
+        modelsInFlightRef.current.delete(cacheKey);
+        setLoadingModelsByRole((prev) => ({ ...prev, [cacheKey]: false }));
       }
     }
+  }, []);
+
+  const refreshAvailabilitySilent = useCallback(() => {
+    const client = clientRef.current;
+    if (!client) return;
+    const seq = ++availabilityReqSeqRef.current;
+    void client
+      .getAgentAvailability()
+      .then((availability) => {
+        if (availabilityReqSeqRef.current !== seq || clientRef.current !== client) return;
+        setAgentAvailability(availability);
+      })
+      .catch(() => {
+        // Non-fatal background availability sync
+      });
   }, []);
 
   useEffect(() => {
@@ -402,6 +480,9 @@ export function App() {
       setTasks(ev.snapshot.tasks);
       setLinks(ev.snapshot.links);
       setRoles(ev.snapshot.roles);
+      if (Array.isArray(ev.snapshot.profiles)) {
+        setAgentProfiles(ev.snapshot.profiles);
+      }
       setAgentAvailability(ev.snapshot.agentAvailability ?? []);
       setLegacyDemoData(ev.snapshot.legacyDemoData ?? null);
       setAgentGroups(ev.snapshot.agentGroups ?? []);
@@ -411,6 +492,41 @@ export function App() {
       setMessagesByTask(ev.snapshot.messagesByTask);
       setStreamingByTask({});
       void refreshOperationApprovals({ silent: true });
+      return;
+    }
+    if (ev.type === 'profile.upserted') {
+      const prevRole = rolesRef.current.find((r) => r.id === ev.profile.id);
+      const runtimeChanged = Boolean(prevRole && prevRole.runtimeKind !== ev.profile.runtimeKind);
+      const nameChanged = Boolean(prevRole && prevRole.name !== ev.profile.name);
+
+      setAgentProfiles((prev) => upsertProfileInList(prev, ev.profile));
+      setRoles((prev) => upsertRoleInList(prev, ev.role));
+      invalidateGlobalRoleModels(ev.profile.id);
+      refreshAvailabilitySilent();
+
+      if (showNewModalRef.current) {
+        setNewMembers((prev) => {
+          const hasMember = prev.some((m) => m.roleId === ev.profile.id);
+          if (!hasMember) return prev;
+          if (runtimeChanged) {
+            setNewTaskSyncNotice(
+              `智能体「${ev.profile.name}」默认基座已在外部切换为 ${getBaseAgentLabel(ev.profile.runtimeKind)}，已清除原模型配置并重新加载可选模型，请确认后再创建。`,
+            );
+            void loadRoleModels(ev.profile.id, true);
+            return prev.map((m) => {
+              if (m.roleId !== ev.profile.id) return m;
+              const next = { ...m };
+              delete next.model;
+              delete next.reasoningEffort;
+              return next;
+            });
+          }
+          if (nameChanged) {
+            setNewTaskSyncNotice(`智能体名称已在外部更新为「${ev.profile.name}」。`);
+          }
+          return prev;
+        });
+      }
       return;
     }
     if (ev.type === 'project.upserted') {
@@ -433,7 +549,7 @@ export function App() {
     if (ev.type === 'agent_availability.updated') {
       setAgentAvailability(ev.availability);
       for (const item of ev.availability) {
-        modelsLoadedRef.current.delete(item.roleId);
+        modelsLoadedRef.current.delete(getRoleModelCacheKey(item.roleId));
       }
       return;
     }
@@ -552,7 +668,7 @@ export function App() {
         };
       });
     }
-  }, [refreshOperationApprovals]);
+  }, [invalidateGlobalRoleModels, loadRoleModels, refreshAvailabilitySilent, refreshOperationApprovals]);
 
   const resetSessionAndShowPairing = useCallback((message: string) => {
     initialBootstrapPromise = null;
@@ -584,7 +700,18 @@ export function App() {
     setActiveTaskId(null);
     setShowSettings(false);
     setShowGroupsModal(false);
+    setShowProfilesModal(false);
+    setAgentProfiles([]);
+    setProfilesLoading(false);
+    setProfilesError(null);
     setShowNewModal(false);
+    setNewTaskSyncNotice(null);
+    modelsLoadedRef.current.clear();
+    modelsInFlightRef.current.clear();
+    modelsReqSeqRef.current = {};
+    setModelsByRole({});
+    setLoadingModelsByRole({});
+    setModelErrorByRole({});
     setOperationApprovals([]);
     setOperationDefinitions([]);
     setShowApprovalPanel(false);
@@ -625,6 +752,9 @@ export function App() {
       setTasks(snap.tasks);
       setLinks(snap.links);
       setRoles(snap.roles);
+      if (Array.isArray(snap.profiles)) {
+        setAgentProfiles(snap.profiles);
+      }
       setAgentAvailability(snap.agentAvailability ?? []);
       setLegacyDemoData(snap.legacyDemoData ?? null);
       setAgentGroups(snap.agentGroups ?? []);
@@ -652,6 +782,16 @@ export function App() {
           setShowApprovalPanel(true);
         }
       });
+      void listAgentProfiles(client)
+        .then((profiles) => {
+          if (isCancelled() || clientRef.current !== client) return;
+          setAgentProfiles(profiles);
+          setProfilesError(null);
+        })
+        .catch((err) => {
+          if (isCancelled() || clientRef.current !== client) return;
+          setProfilesError(classifyProfileError(err));
+        });
     },
     [applyEvent, resetSessionAndShowPairing],
   );
@@ -720,6 +860,97 @@ export function App() {
     }
   };
 
+  const reloadAgentProfiles = useCallback(async (): Promise<AgentProfile[]> => {
+    const client = clientRef.current;
+    if (!client) {
+      const err = classifyProfileError(new Error('Not connected'));
+      setProfilesError(err);
+      throw err;
+    }
+    setProfilesLoading(true);
+    setProfilesError(null);
+    try {
+      const list = await listAgentProfiles(client);
+      setAgentProfiles(list);
+      return list;
+    } catch (err) {
+      const classified = classifyProfileError(err);
+      setProfilesError(classified);
+      throw classified;
+    } finally {
+      setProfilesLoading(false);
+    }
+  }, []);
+
+  const syncAfterProfileMutation = useCallback(async (saved: AgentProfile) => {
+    invalidateGlobalRoleModels(saved.id);
+    setAgentProfiles((prev) => upsertProfileInList(prev, saved));
+    const client = clientRef.current;
+    if (!client) {
+      setRoles((prev) => mergeProfileIntoRoles(prev, saved));
+      return;
+    }
+    try {
+      const snap = await client.getSnapshot();
+      setProjects(snap.projects ?? []);
+      setTasks(snap.tasks);
+      setLinks(snap.links);
+      setRoles(snap.roles);
+      if (Array.isArray(snap.profiles)) {
+        setAgentProfiles(snap.profiles);
+      }
+      setAgentAvailability(snap.agentAvailability ?? []);
+      setLegacyDemoData(snap.legacyDemoData ?? null);
+      setAgentGroups(snap.agentGroups ?? []);
+      setSessions(snap.sessions);
+      setBridges(snap.bridges);
+      setGitlabConfig(snap.gitlabConfig);
+      setMessagesByTask(snap.messagesByTask);
+    } catch {
+      setRoles((prev) => mergeProfileIntoRoles(prev, saved));
+    }
+  }, [invalidateGlobalRoleModels]);
+
+  const handleCreateProfile = useCallback(
+    async (input: { name: string; runtimeKind: AgentProfileRuntimeKind }) => {
+      const client = clientRef.current;
+      if (!client) throw classifyProfileError(new Error('Not connected'));
+      const created = await createAgentProfile(client, input);
+      await syncAfterProfileMutation(created);
+      return created;
+    },
+    [syncAfterProfileMutation],
+  );
+
+  const handleUpdateProfile = useCallback(
+    async (input: {
+      id: string;
+      name: string;
+      runtimeKind: AgentProfileRuntimeKind;
+      expectedRevision: number;
+    }) => {
+      const client = clientRef.current;
+      if (!client) throw classifyProfileError(new Error('Not connected'));
+      const updated = await updateAgentProfile(client, input.id, {
+        name: input.name,
+        runtimeKind: input.runtimeKind,
+        expectedRevision: input.expectedRevision,
+      });
+      await syncAfterProfileMutation(updated);
+      return updated;
+    },
+    [syncAfterProfileMutation],
+  );
+
+  const openProfilesModal = useCallback(() => {
+    setShowProfilesModal(true);
+    if (clientRef.current) {
+      void reloadAgentProfiles().catch(() => {
+        // Error surfaced via profilesError in modal
+      });
+    }
+  }, [reloadAgentProfiles]);
+
   const handleRecheckAvailability = useCallback(async () => {
     if (!clientRef.current) return;
     setRecheckingAvailability(true);
@@ -727,7 +958,7 @@ export function App() {
       const updated = await clientRef.current.recheckAgentAvailability();
       setAgentAvailability(updated);
       for (const item of updated) {
-        modelsLoadedRef.current.delete(item.roleId);
+        modelsLoadedRef.current.delete(getRoleModelCacheKey(item.roleId));
       }
     } finally {
       setRecheckingAvailability(false);
@@ -776,6 +1007,7 @@ export function App() {
 
   const openNewTaskModal = useCallback(() => {
     setNewTaskError('');
+    setNewTaskSyncNotice(null);
     setNewTaskProjectId(activeProject?.id ?? '');
     setNewMembers(pickDefaultNewMembers(roles, agentAvailability));
     setShowNewModal(true);
@@ -785,6 +1017,7 @@ export function App() {
   const allAgentsUnavailable =
     agentAvailability.length > 0 &&
     agentAvailability.every((a) => a.status === 'not_found' || a.status === 'unavailable');
+  const newTaskHasDuplicateBaseAgents = findDuplicateBaseAgents(newMembers, roles).length > 0;
 
   useEffect(() => {
     if (clientReady && showNewModal) {
@@ -795,8 +1028,16 @@ export function App() {
   }, [clientReady, showNewModal, newMembers, roles, loadRoleModels]);
 
   const handleCreateTask = async () => {
-    if (!clientRef.current || !newTitle.trim() || (!allAgentsUnavailable && newMembers.length === 0)) return;
+    if (
+      !clientRef.current ||
+      !newTitle.trim() ||
+      (!allAgentsUnavailable && newMembers.length === 0) ||
+      newTaskHasDuplicateBaseAgents
+    ) {
+      return;
+    }
     setNewTaskError('');
+    setNewTaskSyncNotice(null);
     try {
       const created = await clientRef.current.createTask({
         ...(newTaskProjectId ? { projectId: newTaskProjectId } : {}),
@@ -934,6 +1175,15 @@ export function App() {
                 <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-accent" />
               ) : null}
             </button>
+            <button
+              type="button"
+              onClick={openProfilesModal}
+              className="w-9 h-9 rounded-btn text-content-secondary hover:text-content-primary hover:bg-surface-subtle flex items-center justify-center"
+              title="智能体管理"
+              aria-label="智能体管理"
+            >
+              <Bot className="w-[18px] h-[18px]" />
+            </button>
             <div className="flex-1" />
             <button
               type="button"
@@ -1016,6 +1266,17 @@ export function App() {
                 <span>GitLab 工作台</span>
                 <span className="ml-auto text-[10px] font-mono">M3</span>
               </div>
+              <button
+                type="button"
+                onClick={openProfilesModal}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm text-content-secondary hover:text-content-primary"
+              >
+                <Bot className="w-4 h-4" />
+                <span>智能体管理</span>
+                <span className="ml-auto text-[10px] font-mono text-content-tertiary">
+                  {agentProfiles.length || roles.length}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowGroupsModal(true)}
@@ -1400,6 +1661,20 @@ export function App() {
         />
       ) : null}
 
+      {/* AgentProfile Management Modal */}
+      {showProfilesModal ? (
+        <AgentProfilesModal
+          profiles={agentProfiles}
+          loading={profilesLoading}
+          loadError={profilesError}
+          agentAvailability={agentAvailability}
+          onReload={reloadAgentProfiles}
+          onCreateProfile={handleCreateProfile}
+          onUpdateProfile={handleUpdateProfile}
+          onClose={() => setShowProfilesModal(false)}
+        />
+      ) : null}
+
       {/* AgentGroup Presets Modal */}
       {showGroupsModal ? (
         <AgentGroupsModal
@@ -1463,6 +1738,14 @@ export function App() {
                 className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-danger"
               >
                 {newTaskError}
+              </div>
+            ) : null}
+            {newTaskSyncNotice ? (
+              <div
+                role="status"
+                className="rounded-md border border-divider bg-surface-subtle px-3 py-2 text-xs text-content-secondary"
+              >
+                {newTaskSyncNotice}
               </div>
             ) : null}
             <div className="flex flex-col gap-1">
@@ -1530,6 +1813,7 @@ export function App() {
                 onRecheckAvailability={handleRecheckAvailability}
                 agentGroups={agentGroups}
                 onOpenManageGroups={() => setShowGroupsModal(true)}
+                onOpenManageProfiles={openProfilesModal}
                 minMembers={allAgentsUnavailable ? 0 : 1}
               />
             </div>
@@ -1543,7 +1827,11 @@ export function App() {
               </button>
               <button
                 type="button"
-                disabled={!newTitle.trim() || (!allAgentsUnavailable && newMembers.length === 0)}
+                disabled={
+                  !newTitle.trim() ||
+                  (!allAgentsUnavailable && newMembers.length === 0) ||
+                  newTaskHasDuplicateBaseAgents
+                }
                 onClick={() => void handleCreateTask()}
                 className="bg-content-primary text-surface-bg rounded-btn px-4 py-1.5 text-sm font-medium hover:opacity-90 disabled:opacity-40"
               >

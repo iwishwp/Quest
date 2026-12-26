@@ -3,6 +3,7 @@ import type {
   AgentAvailability,
   AgentGroup,
   AgentOperationGrantView,
+  AgentProfile,
   AgentRoleModelsResponse,
   AgentSession,
   ApproveMergeMrInput,
@@ -13,6 +14,7 @@ import type {
   CreateAgentGrantInput,
   CreateAgentGrantResponse,
   CreateAgentGroupInput,
+  CreateAgentProfileInput,
   CreateDraftMrInput,
   CreateTaskInput,
   CreateWorktreeInput,
@@ -47,6 +49,7 @@ import type {
   TaskListFilterInput,
   TaskWorktreeInfo,
   UpdateAgentGroupInput,
+  UpdateAgentProfileInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
@@ -143,12 +146,54 @@ export class QuestClient {
     return snap;
   }
 
-  async getRoleModels(roleId: string, refresh = false): Promise<AgentRoleModelsResponse> {
-    const suffix = refresh ? '?refresh=1' : '';
+  async getRoleModels(
+    roleId: string,
+    refresh = false,
+    taskId?: string,
+  ): Promise<AgentRoleModelsResponse> {
+    const params = new URLSearchParams();
+    if (refresh) params.set('refresh', '1');
+    if (taskId?.trim()) params.set('taskId', taskId.trim());
+    const qs = params.toString();
     return this.request<AgentRoleModelsResponse>(
       'GET',
-      `/api/roles/${encodeURIComponent(roleId)}/models${suffix}`,
+      `/api/roles/${encodeURIComponent(roleId)}/models${qs ? `?${qs}` : ''}`,
     );
+  }
+
+  async listProfiles(): Promise<AgentProfile[]> {
+    const res = await this.executeOperation<AgentProfile[]>({
+      operationId: 'profile.list',
+    });
+    return res.result ?? [];
+  }
+
+  async createProfile(
+    input: CreateAgentProfileInput & { idempotencyKey?: string },
+  ): Promise<AgentProfile> {
+    const res = await this.executeOperation<AgentProfile>({
+      operationId: 'profile.create',
+      params: { name: input.name, runtimeKind: input.runtimeKind },
+      idempotencyKey: input.idempotencyKey ?? makeClientMsgId(),
+    });
+    return res.result!;
+  }
+
+  async updateProfile(
+    profileId: string,
+    input: UpdateAgentProfileInput & { idempotencyKey?: string },
+  ): Promise<AgentProfile> {
+    const res = await this.executeOperation<AgentProfile>({
+      operationId: 'profile.update',
+      targetId: profileId,
+      params: {
+        name: input.name,
+        runtimeKind: input.runtimeKind,
+        expectedRevision: input.expectedRevision,
+      },
+      idempotencyKey: input.idempotencyKey ?? makeClientMsgId(),
+    });
+    return res.result!;
   }
 
   async getAgentAvailability(refresh = false): Promise<AgentAvailability[]> {

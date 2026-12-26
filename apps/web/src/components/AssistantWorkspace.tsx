@@ -80,6 +80,7 @@ const RESTRICTION_LABELS: Record<string, string> = {
   disabled_unified_exec: '禁用命令执行',
   read_only_sandbox: '只读沙箱',
   never_approval_policy: '禁止提权',
+  disabled_inherited_mcp_and_plugins: '禁用外部 MCP/插件',
   isolated_cwd: '独立隔离目录',
 };
 

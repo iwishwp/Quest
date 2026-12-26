@@ -128,6 +128,15 @@ function writeStoredAssistantConvId(convId: string): void {
   }
 }
 
+function clearStoredAssistantNavigation(): void {
+  try {
+    window.sessionStorage.removeItem(ACTIVE_VIEW_STORAGE_KEY);
+    window.sessionStorage.removeItem(ACTIVE_ASSISTANT_CONV_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function readStoredActiveTaskId(): string | null {
   try {
     return window.sessionStorage.getItem(ACTIVE_TASK_STORAGE_KEY);
@@ -267,6 +276,9 @@ export function App() {
   const [assistantModelsError, setAssistantModelsError] = useState<string | undefined>(undefined);
   const assistantModelsLoadedRef = useRef(false);
   const assistantModelsInFlightRef = useRef(false);
+  const assistantModelsReqSeqRef = useRef(0);
+  const sessionEpochRef = useRef(0);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   const [showNewModal, setShowNewModal] = useState(false);
   const [newTaskProjectId, setNewTaskProjectId] = useState('');
   const [newTags, setNewTags] = useState<string[]>(['需求']);
@@ -422,19 +434,37 @@ export function App() {
     const client = clientRef.current;
     if (!client) return;
     if (!refresh && (assistantModelsLoadedRef.current || assistantModelsInFlightRef.current)) return;
+    const reqSeq = ++assistantModelsReqSeqRef.current;
+    const epoch = sessionEpochRef.current;
     assistantModelsInFlightRef.current = true;
     setAssistantModelsLoading(true);
     setAssistantModelsError(undefined);
     try {
       const catalog = await client.getAssistantModels(refresh);
+      if (
+        assistantModelsReqSeqRef.current !== reqSeq ||
+        sessionEpochRef.current !== epoch ||
+        clientRef.current !== client
+      ) {
+        return;
+      }
       setAssistantModels(catalog);
       assistantModelsLoadedRef.current = true;
     } catch (err) {
+      if (
+        assistantModelsReqSeqRef.current !== reqSeq ||
+        sessionEpochRef.current !== epoch ||
+        clientRef.current !== client
+      ) {
+        return;
+      }
       assistantModelsLoadedRef.current = false;
       setAssistantModelsError(err instanceof Error ? err.message : String(err));
     } finally {
-      assistantModelsInFlightRef.current = false;
-      setAssistantModelsLoading(false);
+      if (assistantModelsReqSeqRef.current === reqSeq && sessionEpochRef.current === epoch) {
+        assistantModelsInFlightRef.current = false;
+        setAssistantModelsLoading(false);
+      }
     }
   }, []);
 
@@ -946,11 +976,26 @@ export function App() {
   const resetSessionAndShowPairing = useCallback((message: string) => {
     sessionGenRef.current += 1;
     approvalsFetchInFlightRef.current = false;
+    sessionEpochRef.current += 1;
+    setSessionEpoch(sessionEpochRef.current);
+    assistantModelsReqSeqRef.current += 1;
     initialBootstrapPromise = null;
     clientRef.current?.disconnect();
     clientRef.current = null;
     writeStoredHumanToken(null);
     writeStoredActiveTaskId(null);
+    clearStoredAssistantNavigation();
+    setActiveView('tasks');
+    setActiveAssistantConvId('assistant-default');
+    setAssistantState(EMPTY_ASSISTANT_STATE);
+    setAssistantDrafts({});
+    setAssistantQuotes({});
+    setAssistantStreaming({});
+    setAssistantModels(undefined);
+    setAssistantModelsLoading(false);
+    setAssistantModelsError(undefined);
+    assistantModelsLoadedRef.current = false;
+    assistantModelsInFlightRef.current = false;
     setConnectionState('disconnected');
     setProjects([]);
     setActiveProjectFilter('all');
@@ -1794,6 +1839,7 @@ export function App() {
         <div className="flex-1 min-h-0 flex overflow-hidden">
           {activeView === 'assistant' ? (
             <AssistantWorkspace
+              key={sessionEpoch}
               assistant={assistantState}
               projects={projects}
               activeConversationId={activeAssistantConvId}
@@ -1812,8 +1858,11 @@ export function App() {
               modelsError={assistantModelsError}
               onLoadModels={loadAssistantModels}
               onSetupAssistant={async (input) => {
-                if (!clientRef.current) return;
-                const res = await clientRef.current.setupAssistant(input);
+                const client = clientRef.current;
+                if (!client) return;
+                const epoch = sessionEpochRef.current;
+                const res = await client.setupAssistant(input);
+                if (sessionEpochRef.current !== epoch || clientRef.current !== client) return;
                 setActiveAssistantConvId(res.conversation.id);
               }}
               onUpdateProfile={async (input) => {

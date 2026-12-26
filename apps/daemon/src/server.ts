@@ -5509,13 +5509,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       return;
     }
 
-    sockets.add(ws);
-    wsSessionMap.set(ws, wsHuman.grantId);
-    ws.on('close', () => {
-      sockets.delete(ws);
-      wsSessionMap.delete(ws);
-    });
-
+    // M2: Run expiration sweep and initial replay/snapshot BEFORE registering ws in `sockets`
+    // so a reconnecting client never receives a live broadcast of a newly-expired event ahead of
+    // (and duplicated by) its afterSeq replay stream.
     const afterSeqParam = url.searchParams.get('afterSeq');
     if (afterSeqParam !== null) {
       operationEngine.expireStaleApprovals();
@@ -5528,6 +5524,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         for (const ev of events) ws.send(JSON.stringify(ev));
       }
     }
+
+    if (ws.readyState !== ws.OPEN) {
+      return;
+    }
+
+    sockets.add(ws);
+    wsSessionMap.set(ws, wsHuman.grantId);
+    ws.on('close', () => {
+      sockets.delete(ws);
+      wsSessionMap.delete(ws);
+    });
   });
 
   try {

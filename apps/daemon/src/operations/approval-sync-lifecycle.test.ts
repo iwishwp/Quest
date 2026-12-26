@@ -873,3 +873,91 @@ test('M3.5.5-B2 review B1: redacts secrets in approve/reject/revoke notes across
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('M3.5.5-B2 review M2: WS reconnect across 24h expiry boundary delivers strictly increasing seq with zero duplicates', async () => {
+  let nowMs = 1_750_000_000_000;
+  const now = () => nowMs;
+  const store = new QuestStore({ dbPath: ':memory:', seedDemo: false, now });
+  const daemon = await startDaemonServer({
+    host: '127.0.0.1',
+    port: 0,
+    store,
+    now,
+    approvalSweepIntervalMs: 60 * 60 * 1000,
+  });
+
+  try {
+    const humanClient = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    const grant = await humanClient.createAgentGrant({
+      label: 'm2-reconnect-agent',
+      scopeKind: 'quest',
+      allowedOperations: ['task.create'],
+    });
+    const agentClient = new QuestClient({ baseUrl: daemon.baseUrl, token: grant.token });
+
+    const seqBefore = (await humanClient.getSnapshot()).seq;
+
+    const req1 = await agentClient.executeOperation({
+      operationId: 'task.create',
+      params: { title: 'M2 Reconnect Task', description: 'Cross 24h boundary while disconnected' },
+      idempotencyKey: 'm2-idem-1',
+    });
+    const aprId = req1.approval!.id;
+    await humanClient.resolveOperationApproval(aprId, { approved: true });
+
+    // Advance clock past 24h boundary before reconnect triggers expireStaleApprovals.
+    nowMs += OPERATION_APPROVAL_TTL_MS + 1000;
+
+    // Live observer WS must still receive the expired broadcast once.
+    const liveEvents: QuestEvent[] = [];
+    const liveWs = new WebSocket(`${daemon.wsUrl}?token=${encodeURIComponent(daemon.token)}`);
+    await new Promise<void>((resolve, reject) => {
+      liveWs.once('open', () => resolve());
+      liveWs.once('error', reject);
+    });
+    liveWs.on('message', (data) => {
+      liveEvents.push(JSON.parse(String(data)) as QuestEvent);
+    });
+
+    const reconnectEvents: QuestEvent[] = [];
+    const reconnectWs = new WebSocket(
+      `${daemon.wsUrl}?token=${encodeURIComponent(daemon.token)}&afterSeq=${seqBefore}`,
+    );
+    reconnectWs.on('message', (data) => {
+      reconnectEvents.push(JSON.parse(String(data)) as QuestEvent);
+    });
+
+    await waitForEvent(
+      reconnectEvents,
+      (ev) => ev.type === 'operation_approval.updated' && ev.approval.id === aprId && ev.approval.status === 'expired',
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const approvalEvents = reconnectEvents.filter(
+      (ev): ev is Extract<QuestEvent, { type: 'operation_approval.updated' }> =>
+        ev.type === 'operation_approval.updated' && ev.approval.id === aprId,
+    );
+    assert.deepEqual(
+      approvalEvents.map((ev) => ev.approval.status),
+      ['pending', 'approved', 'expired'],
+    );
+
+    for (let i = 1; i < reconnectEvents.length; i += 1) {
+      assert.ok(
+        reconnectEvents[i].seq > reconnectEvents[i - 1].seq,
+        `WS replay seq must be strictly increasing: ${reconnectEvents[i - 1].seq} -> ${reconnectEvents[i].seq}`,
+      );
+    }
+
+    const liveExpired = liveEvents.filter(
+      (ev) => ev.type === 'operation_approval.updated' && ev.approval.id === aprId && ev.approval.status === 'expired',
+    );
+    assert.equal(liveExpired.length, 1);
+
+    reconnectWs.close();
+    liveWs.close();
+  } finally {
+    await daemon.close();
+    store.close();
+  }
+});

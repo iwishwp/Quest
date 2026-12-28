@@ -13,6 +13,9 @@ import type {
   AssistantDispatchInput,
   AssistantConversation,
   AssistantState,
+  ApproveChangeInput,
+  ChangeApproval,
+  TrackChangeInput,
   AssistantReport,
   ResolveAssistantReportInput,
   BindProjectInput,
@@ -688,6 +691,18 @@ export class QuestClient {
 
   async resumeAssistantDispatch(dispatchId: string): Promise<AssistantDispatch> {
     return this.request<AssistantDispatch>('POST', `/api/assistant/dispatches/${encodeURIComponent(dispatchId)}/resume`, {});
+  }
+
+  async trackChange(input: TrackChangeInput): Promise<ChangeApproval> {
+    return this.request<ChangeApproval>('POST', '/api/assistant/changes', input);
+  }
+
+  async approveChange(id: string, input: ApproveChangeInput): Promise<ChangeApproval> {
+    return this.request<ChangeApproval>('POST', `/api/assistant/changes/${encodeURIComponent(id)}/approve`, input);
+  }
+
+  async refreshChange(id: string): Promise<ChangeApproval> {
+    return this.request<ChangeApproval>('POST', `/api/assistant/changes/${encodeURIComponent(id)}/refresh`, {});
   }
 
   async resolveAssistantReport(reportId: string, input: ResolveAssistantReportInput): Promise<AssistantReport> {

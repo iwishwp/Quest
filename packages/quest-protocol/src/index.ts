@@ -416,6 +416,7 @@ export type QuestEventPayload =
   | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
   | { type: 'operation_approval.updated'; approval: OperationApprovalTicket }
+  | { type: 'assistant.change_approval_upserted'; change: ChangeApproval }
   | { type: 'assistant.report_upserted'; report: AssistantReport }
   | { type: 'assistant.dispatch_upserted'; dispatch: AssistantDispatch }
   | { type: 'assistant.config_updated'; config: AssistantConfig }
@@ -1000,7 +1001,52 @@ export interface ResolveAssistantReportInput {
   note?: string;
 }
 
+export interface ChangeRef {
+  provider: 'github' | 'gitlab';
+  repository: string;
+  number: number;
+}
+
+export interface ChangeFacts extends ChangeRef {
+  url: string;
+  title: string;
+  baseRef: string;
+  baseSha: string;
+  headSha: string;
+  review: string;
+  impact: string;
+  checks: 'pending' | 'passed' | 'failed' | 'unknown';
+  independentReview: 'passed' | 'failed' | 'unknown';
+  approvedBy?: string;
+  mergeable: boolean;
+  merged?: { by: string; at: number; sha: string; url: string };
+}
+
+export interface ChangeApproval extends ChangeFacts {
+  id: string;
+  taskId: string;
+  executorProfileId: string;
+  executorName: string;
+  status: 'pending' | 'confirming' | 'waiting_checks' | 'blocked' | 'merging' | 'merged' | 'stale';
+  revision: number;
+  reason?: string;
+}
+
+export interface TrackChangeInput {
+  taskId: string;
+  url: string;
+  executorProfileId: string;
+  clientMsgId: string;
+}
+
+export interface ApproveChangeInput {
+  expectedRevision: number;
+  expectedHeadSha: string;
+  clientMsgId: string;
+}
+
 export interface AssistantState {
+  changeApprovals?: ChangeApproval[];
   reports?: AssistantReport[];
   dispatches?: AssistantDispatch[];
   config: AssistantConfig | null;

@@ -4,7 +4,6 @@ import type {
   AgentSession,
   AssistantConfig,
   AssistantConversation,
-  AssistantState,
   ChannelMessage,
   ChannelMessageQuote,
   Project,
@@ -33,12 +32,15 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getBaseAgentLabel } from '../utils/agentProfiles';
 import { AssistantDispatchPanel, type DispatchControls } from './AssistantDispatchPanel';
+import { visibleReports, type ReportState } from '../utils/assistantReports';
+import { ReportSidebar, ReportDetail, type ReportControls, type ReportDraft } from './AssistantReports';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 import type { MemberStreamingEntry } from './TaskPanel';
 
 export interface AssistantWorkspaceProps {
-  assistant: AssistantState;
+  assistant: ReportState;
+  reportControls: ReportControls;
   dispatchControls: DispatchControls;
   projects: Project[];
   activeConversationId: string;
@@ -68,7 +70,7 @@ export interface AssistantWorkspaceProps {
   onArchiveConversation: (conversationId: string) => Promise<void>;
   onSendMessage: (
     conversationId: string,
-    input: { content: string; quoteMessageIds?: string[]; model?: string; reasoningEffort?: string },
+    input: { content: string; reportId?: string; clientMsgId?: string; quoteMessageIds?: string[]; model?: string; reasoningEffort?: string },
   ) => Promise<void>;
   onUpdateSessionConfig: (
     conversationId: string,
@@ -98,6 +100,7 @@ function formatTime(ts: number): string {
 
 export function AssistantWorkspace({
   assistant,
+  reportControls,
   dispatchControls,
   projects,
   activeConversationId,
@@ -161,7 +164,13 @@ export function AssistantWorkspace({
   const [confirmReopenId, setConfirmReopenId] = useState<string | null>(null);
   const [recoveringAction, setRecoveringAction] = useState<'retry' | 'reopen' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
+  const [sending, setSending] = useState(() => new Set<string>());
+  const [sendErrors, setSendErrors] = useState<Record<string, string>>({});
+  const [sidebar, setSidebar] = useState(() => window.matchMedia('(min-width: 1280px)').matches);
+  const [selection, setSelection] = useState<{ conversation: string; id: string }>();
+  const [reportDrafts, setReportDrafts] = useState<Record<string, ReportDraft>>({});
+  const edits = useRef(new Map<string, number>());
+  const follow = useRef(true);
 
   const [dispatchView, setDispatchView] = useState<{ conversationId: string; sourceId?: string } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -200,12 +209,15 @@ export function AssistantWorkspace({
         } else if (showProjectPicker) {
           e.preventDefault();
           setShowProjectPicker(false);
+        } else if (sidebar && window.matchMedia('(max-width: 1279px)').matches) {
+          e.preventDefault();
+          setSidebar(false);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showNewTopic, showProfileEdit, showProjectPicker]);
+  }, [showNewTopic, showProfileEdit, showProjectPicker, sidebar]);
 
   const defaultConv = useMemo(
     () => conversations.find((c) => c.kind === 'default') ?? null,
@@ -251,9 +263,22 @@ export function AssistantWorkspace({
     setShowProjectPicker(false);
   }, [activeConv?.id]);
 
+  const reports = visibleReports(assistant, activeConv);
+  const selected = selection && selection.conversation === activeConv?.id
+    ? reports.find((r) => r.id === selection.id) : undefined;
+  const draftKey = JSON.stringify([activeConv?.id, selected?.id, selected?.revision]);
+  const lastMessage = activeMessages.at(-1);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeMessages.length, activeStreaming?.text]);
+    follow.current = true;
+    const list = messagesEndRef.current?.parentElement;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [activeConv?.id]);
+  useEffect(() => {
+    const list = messagesEndRef.current?.parentElement;
+    if (list && follow.current && !activeDraft && !selected && (activeStreaming || lastMessage?.kind !== 'system')) {
+      list.scrollTop = list.scrollHeight;
+    }
+  }, [lastMessage?.id, activeStreaming?.text]);
 
   const projectById = useMemo(() => {
     const map = new Map<string, Project>();
@@ -394,17 +419,20 @@ export function AssistantWorkspace({
     .filter((d) => activeConv?.kind === 'default' || d.conversationId === activeConv?.id)
     .sort((a, b) => b.createdAt - a.createdAt);
   const showingDispatch = Boolean(dispatchView && dispatchView.conversationId === activeConv?.id);
-  const isBusy = activeSession?.status === 'working' || sending;
+  const isBusy = activeSession?.status === 'working' || sending.has(activeConv?.id ?? '');
   const isArchived = activeConv?.status === 'archived';
   const hasRecoveryError = Boolean(activeSession?.recoveryError);
 
+  const markEdit = (id: string) => edits.current.set(id, (edits.current.get(id) ?? 0) + 1);
   const handleSend = async () => {
     if (!activeConv || isArchived || isBusy || hasRecoveryError) return;
     const sentConvId = activeConv.id;
     const sentDraft = activeDraft;
     const text = sentDraft.trim();
     if (!text) return;
-    setSending(true);
+    const version = edits.current.get(sentConvId);
+    setSending((prev) => new Set(prev).add(sentConvId));
+    setSendErrors((prev) => ({ ...prev, [sentConvId]: '' }));
     setActionError(null);
     const quoteIds = activeQuotes.map((q) => q.messageId);
     try {
@@ -414,15 +442,19 @@ export function AssistantWorkspace({
         ...(activeSession?.model ? { model: activeSession.model } : {}),
         ...(activeSession?.reasoningEffort ? { reasoningEffort: activeSession.reasoningEffort } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || edits.current.get(sentConvId) !== version) return;
       onClearDraftIfUnchanged(sentConvId, sentDraft);
       onClearQuotesIfUnchanged(sentConvId, quoteIds);
     } catch (err) {
       if (!mountedRef.current) return;
-      setActionError(err instanceof Error ? err.message : String(err));
+      setSendErrors((prev) => ({ ...prev, [sentConvId]: err instanceof Error ? err.message : String(err) }));
     } finally {
       if (mountedRef.current) {
-        setSending(false);
+        setSending((prev) => {
+          const next = new Set(prev);
+          next.delete(sentConvId);
+          return next;
+        });
       }
     }
   };
@@ -436,6 +468,7 @@ export function AssistantWorkspace({
 
   const toggleQuote = (msg: ChannelMessage) => {
     if (!activeConv || isArchived) return;
+    markEdit(activeConv.id);
     const exists = activeQuotes.some((q) => q.messageId === msg.id);
     if (exists) {
       onChangeQuotes(
@@ -458,7 +491,7 @@ export function AssistantWorkspace({
   };
 
   return (
-    <div className="flex-1 min-w-0 h-full flex overflow-hidden bg-surface-bg">
+    <div className="relative flex-1 min-w-0 h-full flex overflow-hidden bg-surface-bg">
       {/* Assistant Conversation List Pane */}
       <section
         aria-label="个人助理对话列表"
@@ -631,6 +664,12 @@ export function AssistantWorkspace({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                {assistant.reports ? (
+                  <button type="button" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}
+                    className="rounded-btn border border-divider px-2.5 py-1 text-xs text-content-primary hover:bg-surface-subtle">
+                    回报 ({reports.filter((r) => r.status === 'open').length})
+                  </button>
+                ) : <span className="text-xs text-content-secondary">服务未提供回报</span>}
                 <button type="button" onClick={() => setDispatchView({ conversationId: activeConv.id })}
                   className="rounded-btn border border-divider bg-surface-card px-2.5 py-1 text-xs text-content-primary hover:bg-surface-subtle">
                   委派记录 ({dispatches.length})
@@ -862,6 +901,7 @@ export function AssistantWorkspace({
             ) : null}
 
             {/* Action Error Banner */}
+            {sendErrors[activeConv.id] && <p className="text-xs text-danger px-5" role="alert">{sendErrors[activeConv.id]}</p>}
             {actionError ? (
               <div
                 role="alert"
@@ -898,7 +938,10 @@ export function AssistantWorkspace({
               />
             ) : null}
             {/* Message History */}
-            <div className={showingDispatch ? 'hidden' : 'flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3'}>
+            <div onScroll={(e) => {
+              const list = e.currentTarget;
+              follow.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+            }} className={showingDispatch ? 'hidden' : 'flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3'}>
               {activeMessages.length === 0 && !activeStreaming ? (
                 <div className="m-auto max-w-md text-center py-10 flex flex-col items-center gap-2">
                   <div className="w-10 h-10 rounded-card bg-surface-card border border-divider flex items-center justify-center text-content-secondary">
@@ -1008,6 +1051,17 @@ export function AssistantWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
+            {selected && !showingDispatch && (
+              <ReportDetail key={draftKey} report={selected} state={assistant} controls={reportControls}
+                conversation={activeConv} dispatch={dispatchControls} projects={projects}
+                draft={reportDrafts[draftKey] ?? {}}
+                change={(patch) => setReportDrafts((prev) => ({
+                  ...prev, [draftKey]: { ...prev[draftKey], ...patch },
+                }))}
+                canAsk={!isBusy && !hasRecoveryError}
+                ask={(content, clientMsgId) => onSendMessage(activeConv.id, { content, clientMsgId, reportId: selected.id })}
+                onClose={() => setSelection(undefined)} />
+            )}
             {/* Composer */}
             <div className={showingDispatch ? 'hidden' : 'border-t border-divider bg-surface-panel p-3'}>
               {isArchived ? (
@@ -1032,12 +1086,13 @@ export function AssistantWorkspace({
                           </span>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              markEdit(activeConv.id);
                               onChangeQuotes(
                                 activeConv.id,
                                 activeQuotes.filter((item) => item.messageId !== q.messageId),
-                              )
-                            }
+                              );
+                            }}
                             aria-label="移除引用"
                             className="text-content-tertiary hover:text-content-primary shrink-0"
                           >
@@ -1054,7 +1109,7 @@ export function AssistantWorkspace({
                       rows={3}
                       value={activeDraft}
                       disabled={hasRecoveryError}
-                      onChange={(e) => onChangeDraft(activeConv.id, e.target.value)}
+                      onChange={(e) => { markEdit(activeConv.id); onChangeDraft(activeConv.id, e.target.value); }}
                       onKeyDown={(e) => {
                         if (e.nativeEvent.isComposing) return;
                         if (e.key === 'Enter' && !e.shiftKey) {
@@ -1133,6 +1188,14 @@ export function AssistantWorkspace({
         ) : null}
       </section>
 
+      {activeConv && assistant.reports && sidebar && (
+        <ReportSidebar reports={reports} selected={selected?.id} onClose={() => setSidebar(false)}
+          onSelect={(report) => {
+            setDispatchView(null);
+            setSelection({ conversation: activeConv.id, id: report.id });
+            if (window.matchMedia('(max-width: 1279px)').matches) setSidebar(false);
+          }} />
+      )}
       {/* Create Topic Modal */}
       {showNewTopic ? (
         <div

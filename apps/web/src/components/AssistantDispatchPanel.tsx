@@ -138,7 +138,7 @@ function DispatchEditor({ source, controls, conversation, projects }: Props & { 
   );
 }
 
-function DispatchRecord({ item, controls, projects, conversations, conversation }: Props & { item: AssistantDispatch }) {
+export function DispatchRecord({ item, controls, projects, conversations, conversation }: Props & { item: AssistantDispatch }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const { input, approvalId, taskId } = item;

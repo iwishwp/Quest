@@ -53,6 +53,7 @@ try {
       const reconnect = (mode) => page.evaluate((value) => window.fixture.reconnect(value), mode);
       const approve = button('批准此申请');
       await reconnect('missing');
+      await click(/待处理审批/);
       await approve.waitFor();
       assert.ok(await approve.isDisabled());
       assert.ok(await button('拒绝').isEnabled());

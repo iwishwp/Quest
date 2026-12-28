@@ -304,6 +304,7 @@ async function run(browser, theme) {
       params: { title: '普通建任务', description: '独立审批', roleId: 'role-codex' },
     };
     const { approval } = await agent.executeOperation(operation);
+    await button(peer, /待处理审批/).click();
     const ordinary = peer.locator('[data-approval-card="' + approval.id + '"]');
     await button(ordinary, '批准此申请').click();
     await button(peer, /全部记录/).click();

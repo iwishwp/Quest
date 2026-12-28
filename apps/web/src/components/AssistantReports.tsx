@@ -1,7 +1,9 @@
-import type { AssistantConversation, ChannelMessage, OperationApprovalTicket, Project, Task } from '@quest/protocol';
+import type {
+  AssistantConversation, AssistantReport, AssistantState, ChannelMessage, OperationApprovalTicket,
+  Project, ResolveAssistantReportInput, Task,
+} from '@quest/protocol';
 import { PanelRightClose, X } from 'lucide-react';
 import { useState } from 'react';
-import type { AssistantReport, ReportInput, ReportState } from '../utils/assistantReports';
 import { isAssistantDispatchTicket, redactDispatchText as redact } from '../utils/operationApprovals';
 import { DispatchRecord, type DispatchControls } from './AssistantDispatchPanel';
 import { TaskApprovalCard } from './TaskApprovalCard';
@@ -12,7 +14,7 @@ export interface ReportControls {
   tickets: OperationApprovalTicket[];
   connected: boolean;
   resolveTaskApproval: (taskId: string, messageId: string, approved: boolean) => Promise<void>;
-  resolve?: (id: string, input: ReportInput) => Promise<void>;
+  resolve?: (id: string, input: ResolveAssistantReportInput) => Promise<void>;
 }
 
 const labels = { approval: '待审批', decision: '待决策', acceptance: '待验收', progress: '进行中' };
@@ -72,7 +74,7 @@ export function ReportSidebar({ tasks, reports, selected, onSelect, onClose }: S
 interface DetailProps {
   report: AssistantReport;
   conversation: AssistantConversation;
-  state: ReportState;
+  state: AssistantState;
   controls: ReportControls;
   dispatch: DispatchControls;
   projects: Project[];
@@ -148,7 +150,7 @@ export function ReportDetail(props: DetailProps & {
   const dispatchHistory = report.status === 'resolved' && report.kind === 'approval' &&
     !report.taskId && Boolean(report.sourceMessageId && report.conversationId && report.approvalId);
   const [showSource, setShowSource] = useState(false);
-  async function submit(action: ReportInput['action'] | 'ask') {
+  async function submit(action: ResolveAssistantReportInput['action'] | 'ask') {
     if (!writable || pending) return;
     const text = (action === 'ask' ? question : note).trim();
     if (!text && action !== 'accept') return;

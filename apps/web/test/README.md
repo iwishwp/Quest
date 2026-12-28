@@ -30,7 +30,7 @@
 
 用户在当前对话中查看任务回报，追问和提交结论各自独立。聊天草稿和引用应在回报更新、切换专题和进入原任务后保留。审批仍需核对原票据或任务审批消息。
 
-使用 Chrome 和可由 Node 加载的 Playwright，从仓库根目录执行。可用 `QUEST_SCREENSHOTS` 指定仓库外的夹具截图目录。
+使用 Chrome 和可由 Node 加载的 Playwright，从仓库根目录执行。可用 `QUEST_SCREENSHOTS` 指定仓库外的截图目录。
 
 - `node apps/web/test/reports.browser.mjs` 使用隔离的客户端夹具，在明暗主题下检查双窗口同步、重复事件、旧快照、迟到回调、任务隔离、关联不符时禁批和重新配对。
-- 接入 M3.6.4 共享包和 Daemon 后，先运行 `npm run build`，再运行 `node --import tsx apps/web/test/reports.integration.mjs`。使用临时 SQLite、回环服务和模拟 Runtime，验证专题委派、忙时排队与空闲批量通知、追问、决定只投递到原任务、原处打回审批、归档并重启后验收、撤销会话再配对。旧版服务没有回报入口，无法运行这项联调。
+- 先运行 `npm run build`，再运行 `node --import tsx apps/web/test/reports.integration.mjs`。使用临时 SQLite、回环服务和模拟 Runtime，在默认对话批准专题委派，验证批准本身不建任务。两个窗口同时点击「继续派发」，确认只创建一个任务并投递一次，从详情打开原任务再返回。另验忙时排队与空闲通知、追问、决定只投递到原任务、原处打回审批、先报验收后完成任务、归档重启后验收和撤销重配。旧版服务没有回报入口，无法运行这项联调。

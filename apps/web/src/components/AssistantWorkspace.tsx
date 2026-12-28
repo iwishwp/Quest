@@ -4,9 +4,11 @@ import type {
   AgentSession,
   AssistantConfig,
   AssistantConversation,
+  AssistantState,
   ChannelMessage,
   ChannelMessageQuote,
   Project,
+  SendAssistantMessageInput,
 } from '@quest/protocol';
 import {
   AlertTriangle,
@@ -32,14 +34,14 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getBaseAgentLabel } from '../utils/agentProfiles';
 import { AssistantDispatchPanel, type DispatchControls } from './AssistantDispatchPanel';
-import { visibleReports, type ReportState } from '../utils/assistantReports';
+import { visibleReports } from '../utils/assistantReports';
 import { ReportSidebar, ReportDetail, type ReportControls, type ReportDraft } from './AssistantReports';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 import type { MemberStreamingEntry } from './TaskPanel';
 
 export interface AssistantWorkspaceProps {
-  assistant: ReportState;
+  assistant: AssistantState;
   reportControls: ReportControls;
   dispatchControls: DispatchControls;
   projects: Project[];
@@ -70,7 +72,7 @@ export interface AssistantWorkspaceProps {
   onArchiveConversation: (conversationId: string) => Promise<void>;
   onSendMessage: (
     conversationId: string,
-    input: { content: string; reportId?: string; clientMsgId?: string; quoteMessageIds?: string[]; model?: string; reasoningEffort?: string },
+    input: Omit<SendAssistantMessageInput, 'clientMsgId'> & { clientMsgId?: string },
   ) => Promise<void>;
   onUpdateSessionConfig: (
     conversationId: string,

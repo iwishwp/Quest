@@ -33,6 +33,13 @@ async function run(browser) {
   const turns = [];
   const prompts = [];
   const errors = [];
+  const shot = async (page, name) => {
+    if (process.env.QUEST_SCREENSHOTS) await page.screenshot({
+      path: join(process.env.QUEST_SCREENSHOTS, name + '.png'),
+    });
+  };
+  let releaseAcceptance;
+  const acceptanceGate = new Promise((resolve) => { releaseAcceptance = resolve; });
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const runtime = {
@@ -43,6 +50,7 @@ async function run(browser) {
         return { async sendTurn(prompt) {
           prompts.push(prompt);
           if (prompt.includes('等待回报')) await gate;
+          if (prompt.includes('等待验收')) await acceptanceGate;
           return '助理回复';
         }, stop() {} };
       }
@@ -108,6 +116,15 @@ async function run(browser) {
       await detail(tab).getByText('已批准，尚未派发', { exact: true }).waitFor();
       await button(detail(tab), '继续派发').waitFor();
     }
+    // 默认窗口保留原处续办，专题窗口从历史重新进入同一委派。
+    await button(peer, '关闭回报详情').click();
+    const sidebar = peer.getByRole('complementary', { name: '任务回报' });
+    await sidebar.getByText(/处理历史/).click();
+    await button(sidebar, /委派任务/).click();
+    await button(detail(peer), '继续派发').waitFor();
+    await button(detail(page), '继续派发').scrollIntoViewIfNeeded();
+    await shot(page, 'resume-light');
+    await shot(peer, 'approved-dark');
     assert.equal(store.getTasks().length, 0);
     assert.equal(turns.length, 0);
     // 两个窗口都点击后再放行，确保服务收到两个真实请求。
@@ -126,6 +143,8 @@ async function run(browser) {
       await button(detail(tab), /打开原任务.*任务甲/).waitFor();
       assert.equal(await button(detail(tab), '继续派发').count(), 0);
     }
+    await button(detail(peer), /打开原任务.*任务甲/).scrollIntoViewIfNeeded();
+    await shot(peer, 'dispatched-dark');
     assert.equal(arrived, 2);
     assert.equal(store.getTasks().length, 1);
     assert.deepEqual(turns.map(([id]) => id), [taskId]);
@@ -133,6 +152,7 @@ async function run(browser) {
     assert.deepEqual(deliveries.map((d) => [d.roleId, d.status]), [['role-codex', 'delivered']]);
     await button(detail(page), /打开原任务.*任务甲/).click();
     await page.getByTitle('收起面板 (Esc)').click();
+    await button(detail(page), /打开原任务.*任务甲/).waitFor();
     const second = await client.createTask({ title: '任务乙', description: '任务乙', members, cwd: dir });
     const { adapter } = server.issueAgentToolContext(taskId, 'role-codex');
     await chat(page).fill('等待回报');
@@ -170,7 +190,16 @@ async function run(browser) {
     await button(group(page, '待审批'), /请核对乙/).click();
     await button(detail(page), '打回修改').click();
     await detail(page).getByText(/已处理/).waitFor();
+    await chat(page).fill('等待验收');
+    await chat(page).press('Enter');
+    await until(() => prompts.some((p) => p.includes('等待验收')));
+    const acceptanceNotices = () => notices().filter((m) => m.content.includes('交付验收'));
     await adapter.sendMessage({ content: '交付验收', reportKind: 'acceptance', idempotencyKey: 'accept' });
+    await client.updateTaskStatus(taskId, { status: 'done' });
+    assert.equal(store.getTask(taskId).status, 'done');
+    assert.equal(acceptanceNotices().length, 0);
+    releaseAcceptance();
+    await until(() => acceptanceNotices().length === 1);
     await client.archiveAssistantConversation(topic.id);
     const port = server.port;
     await server.close();
@@ -179,9 +208,11 @@ async function run(browser) {
     server = await boot(port);
     await page.reload();
     await button(group(page, '待验收'), /交付验收/).click();
+    await shot(page, 'accept-after-restart');
     await button(page, '通过验收').click();
     await detail(page).getByText(/处理结果.*验收通过/).waitFor();
     assert.equal(store.getTaskMessages(taskId).at(-1).content, '验收通过');
+    assert.equal(acceptanceNotices().length, 1);
     await chat(page).fill('旧会话草稿');
     await client.revokeCurrentSession();
     await page.locator('#quest-pairing-code').fill(server.bootstrapCode);
@@ -190,9 +221,10 @@ async function run(browser) {
     assert.equal(await chat(page).inputValue(), '');
     assert.equal(await button(group(page, '待验收'), /交付验收/).count(), 0);
     assert.deepEqual(errors, []);
-    console.log('PASS P1/P2 双窗口并发续办仅一次投递、打开原任务、批量回报、专题隔离、重连、追问、决策、审批、归档重启后验收、撤销重配');
+    console.log('PASS P1/P2 双窗口并发续办仅一次投递、打开原任务、批量回报、专题隔离、重连、追问、决策、审批、先报验收后完成并归档重启后验收、撤销重配');
   } finally {
     release();
+    releaseAcceptance();
     await Promise.all(pages.map((page) => page.close()));
     web?.httpServer.closeAllConnections();
     await web?.close();

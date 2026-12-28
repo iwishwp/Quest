@@ -16,6 +16,7 @@ import type {
   OperationApprovalTicket,
   OperationDefinition,
   Project,
+  QuestEvent,
   ReconcileDeliveryAction,
   Task,
   TaskLink,
@@ -55,7 +56,7 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import type { DispatchDrafts } from './components/AssistantDispatchPanel';
-import { restoreReportState, upsertReport, type AssistantEvent, type ReportClient, type ReportState } from './utils/assistantReports';
+import { restoreReportState, upsertReport } from './utils/assistantReports';
 import { upsertDispatch } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
@@ -270,7 +271,7 @@ export function App() {
   const [activeAssistantConvId, setActiveAssistantConvId] = useState<string>(() =>
     readStoredAssistantConvId(),
   );
-  const [assistantState, setAssistantState] = useState<ReportState>(EMPTY_ASSISTANT_STATE);
+  const [assistantState, setAssistantState] = useState<AssistantState>(EMPTY_ASSISTANT_STATE);
   const [dispatchDrafts, setDispatchDrafts] = useState<DispatchDrafts>({});
   const [assistantDrafts, setAssistantDrafts] = useState<Record<string, string>>({});
   const [assistantQuotes, setAssistantQuotes] = useState<Record<string, ChannelMessageQuote[]>>({});
@@ -664,7 +665,7 @@ export function App() {
     [refreshOperationApprovals],
   );
 
-  const applyEvent = useCallback((ev: AssistantEvent) => {
+  const applyEvent = useCallback((ev: QuestEvent) => {
     if (ev.type === 'assistant.report_upserted') {
       setAssistantState((prev) => upsertReport(prev, ev.report));
       return;
@@ -1867,8 +1868,8 @@ export function App() {
                   if (!client || sessionEpochRef.current !== sessionEpoch) throw Error('连接已变化');
                   await client.resolveApproval(taskId, messageId, { approved });
                 },
-                resolve: (clientRef.current as ReportClient | null)?.resolveAssistantReport ? async (id, input) => {
-                  const client: ReportClient | null = clientRef.current;
+                resolve: typeof clientRef.current?.resolveAssistantReport === 'function' ? async (id, input) => {
+                  const client = clientRef.current;
                   if (!client?.resolveAssistantReport || sessionEpochRef.current !== sessionEpoch) throw Error('连接已变化');
                   const result = await client.resolveAssistantReport(id, input);
                   if (clientRef.current !== client || sessionEpochRef.current !== sessionEpoch) return;

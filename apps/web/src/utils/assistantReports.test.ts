@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AssistantConversation } from '@quest/protocol';
-import { type AssistantReport, type ReportState, restoreReportState, upsertReport, visibleReports } from './assistantReports';
+import type { AssistantConversation, AssistantReport, AssistantState } from '@quest/protocol';
+import { restoreReportState, upsertReport, visibleReports } from './assistantReports';
 
-const empty: ReportState = {
+const empty: AssistantState = {
   config: null, conversations: [], capabilities: [], sessions: [], messagesByConversation: {},
 };
 const report: AssistantReport = {

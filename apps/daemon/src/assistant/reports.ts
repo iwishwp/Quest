@@ -102,9 +102,10 @@ export class AssistantReports {
     const reportId = `ticket-${id}`;
     if (!ticket || (ticket.status !== 'pending' && !this.store.getAssistantReport(reportId))) return;
     const dispatch = this.store.getDispatchForApproval(id);
+    const task = ticket.scopeKind === 'task' && ticket.targetId ? this.store.getTask(ticket.targetId) : undefined;
     this.upsert({
       id: reportId, kind: 'approval', approvalId: id,
-      ...(ticket.scopeKind === 'task' ? { taskId: ticket.targetId } : {}),
+      ...(task ? { taskId: task.id, conversationId: this.conversation(task) } : {}),
       ...(dispatch ? { conversationId: dispatch.conversationId, sourceMessageId: dispatch.input.sourceMessageId } : {}),
       summary: dispatch ? '委派任务 · 请核对完整方案和收件人' : `操作审批 · ${ticket.operationId}`,
       status: ticket.status === 'pending' ? 'open' : 'resolved',
@@ -120,9 +121,9 @@ export class AssistantReports {
   private binding(task: Task, message: ChannelMessage, kind: AssistantReport['kind']): string {
     const session = this.store.getTaskSessions(task.id).find(s => s.roleId === message.authorId);
     return hashSecret(JSON.stringify([
-      task.id, task.projectId, task.cwd, task.worktree?.path, task.title, task.description, task.steps,
+      task.id, task.projectId, task.cwd, task.worktree?.path, task.worktree?.instanceId, task.title, task.description, task.steps,
       task.status === 'done', session?.id, message.id, message.authorId, message.clientMsgId,
-      message.createdAt, message.content, kind,
+      message.createdAt, message.content, message.quotes, kind,
     ]));
   }
 
@@ -264,7 +265,9 @@ export class AssistantReports {
       }
     }
     const id = `progress-${taskId}`;
-    const failed = latest?.deliveries?.some(d => d.status === 'failed');
+    const failed = latest?.deliveries?.some(d => d.status === 'failed' && d.reconciliation !== 'cancel');
+    const waiting = task.status === 'waiting_human' && !approvals.some(m => m.approval?.status === 'pending') &&
+      !this.store.getAssistantReports({ taskId }).some(r => r.status === 'open' && r.kind !== 'progress');
     const blocked = Boolean(unknown || (failed && task.status !== 'done'));
     const status = task.status === 'done' && !unknown ? 'resolved' : 'open';
     if (!latest && task.status === 'todo' && !this.store.getAssistantReport(id)) return;
@@ -274,7 +277,7 @@ export class AssistantReports {
     this.upsert({
       id, taskId, conversationId, sourceMessageId: unknown ?? latest?.id, kind: 'progress',
       summary: detail ? `${label} · ${detail}` : label, status,
-    }, emit, blocked);
+    }, emit, blocked || waiting);
   }
 
   scheduleNotice(): void {
@@ -283,6 +286,11 @@ export class AssistantReports {
       this.timer = undefined;
       if (this.busy()) return;
       this.expire();
+      // A source may have changed while the assistant was busy or before a crash.
+      for (const report of this.store.getAssistantReports({ pending: true })) {
+        if (report.taskId) this.dirtyTasks.add(report.taskId);
+        if (report.id.startsWith('ticket-') && report.approvalId) this.dirtyTickets.add(report.approvalId);
+      }
       this.refresh();
       this.notify();
     }, 40);

@@ -260,3 +260,38 @@ test('resolution rolls back message, revision and delivery together and checks f
   await assert.rejects(client.resolveAssistantReport(report.id, input), /source_changed|stale/);
   assert.equal(turns.length, 0);
 });
+
+test('runtime approval loses its callback on restart and cannot mark an interrupted task done', async t => {
+  const { client, create, store, restart } = await fixture(t);
+  const { task } = await create('approval');
+  await client.sendMessage(task.id, { content: 'ask permission', targetRoleIds: ['role-codex'] });
+  await waitFor(() => store.getAssistantReports().some(r => r.kind === 'approval'));
+  const report = store.getAssistantReports().find(r => r.kind === 'approval')!;
+  const original = store.getMessage(report.sourceMessageId!)!;
+  store.appendMessage({ ...original, id: 'msg-1234abcd' });
+  const next = await restart();
+  assert.equal(next.store.getMessage('msg-1234abcd')?.approval?.status, 'rejected');
+  assert.equal(next.store.getAssistantReport(report.id)?.resolution, 'rejected');
+  await assert.rejects(next.client.resolveApproval(task.id, report.sourceMessageId!, { approved: true }), /resolved/);
+  assert.notEqual(next.store.getTask(task.id)?.status, 'done');
+  assert.equal(next.store.getTaskMessages(task.id)[0].deliveries?.[0].status, 'pending_reconcile');
+});
+
+test('pending queue orders a new blocker after an earlier decision and drops recovered failures', async t => {
+  const { client, create, store, conv, release } = await fixture(t);
+  const a = await create('older');
+  const b = await create('newer');
+  await client.sendAssistantMessage(conv, { content: 'busy' });
+  await client.updateTaskStatus(a.task.id, { status: 'in_progress' });
+  await b.adapter.sendMessage({ content: 'which way', reportKind: 'decision', idempotencyKey: 'choose' });
+  await client.updateTaskStatus(a.task.id, { status: 'waiting_human' });
+  const c = await create('recovered');
+  await client.sendMessage(c.task.id, { content: 'lose response', targetRoleIds: ['role-codex'] });
+  await waitFor(() => store.getAssistantReports().some(r => r.taskId === c.task.id && r.summary.includes('失败')));
+  await client.updateTaskStatus(c.task.id, { status: 'done' });
+  release();
+  const notice = () => store.getAssistantMessages(conv).find(m => m.id.startsWith('notice-'));
+  await waitFor(() => !!notice());
+  assert.match(notice()!.content, /which way[\s\S]*等待处理/);
+  assert.doesNotMatch(notice()!.content, /失败/);
+});

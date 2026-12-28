@@ -1364,6 +1364,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
     let activeStreamingMsgId: string | null = null;
     const approvals = new Set<string>();
+    let exited = false;
+    const rejectPending = () => {
+      for (const id of approvals) {
+        const update = store.updateApproval(taskId, id, false, '回合已结束');
+        if (update) broadcast(update.event);
+        pendingApprovals.get(id)?.(false);
+        pendingApprovals.delete(id);
+      }
+    };
     const updateSession = (mutate: (current: AgentSession) => void): AgentSession => {
       const current = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session!;
       mutate(current);
@@ -1380,7 +1389,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     try {
       handle = await runtime.start(taskForRuntime, role, {
         onExit: () => {
+          exited = true;
           revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+          if (!serverClosed) rejectPending();
         },
         onStatus: (status, detail, turnId) => {
           const run = activeTaskRun.get(taskId);
@@ -1396,14 +1407,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             });
           }
-          if (!turnId && role.runtimeKind === 'codex') {
-            for (const id of approvals) {
-              const update = store.updateApproval(taskId, id, false, '回合已结束');
-              if (update) broadcast(update.event);
-              pendingApprovals.get(id)?.(false);
-              pendingApprovals.delete(id);
-            }
-          }
+          if (!turnId && role.runtimeKind === 'codex') rejectPending();
           const safeDetail =
             status === 'error'
               ? !handleStarted && attemptingResume
@@ -1452,7 +1456,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
         },
         onApprovalRequest: (req) => {
-          const msgId = `msg-${randomUUID().slice(0, 8)}`;
+          if (serverClosed || exited) return Promise.resolve(false);
+          const msgId = `msg-runtime-${randomUUID()}`;
           const approvalMsg: ChannelMessage = {
             id: msgId,
             taskId,
@@ -1488,6 +1493,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }, channelTools);
       handleStarted = true;
     } catch (err) {
+      exited = true;
+      if (!serverClosed) rejectPending();
       revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
       if (attemptingResume) {
         const safeReason = formatSessionRecoveryError(err);
@@ -1532,6 +1539,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return handle.sendTurn(prompt);
       },
       stop: () => {
+        exited = true;
+        if (!serverClosed) rejectPending();
         revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
         handle.stop();
       },
@@ -3672,8 +3681,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             // Revoked/expired token: still reject with 401
           }
           if (attemptedAgent) {
-            const auditedOp: OperationId =
-              pathname === '/api/providers/gitlab/config'
+            const auditedOp: OperationId = pathname.startsWith('/api/assistant/reports/')
+              ? 'task.send_message'
+              : pathname === '/api/providers/gitlab/config'
                 ? 'provider.gitlab.save_config'
                 : pathname.startsWith('/api/auth/grants') || pathname.startsWith('/api/auth/sessions')
                   ? 'auth.manage_grants'
@@ -5907,6 +5917,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const taskId = decodeURIComponent(approvalMatch[1]);
         const messageId = decodeURIComponent(approvalMatch[2]);
         const body = await readJsonBody<ResolveApprovalInput>(req);
+        if (!authenticateHumanBearer(extractBearer(req))) throw new HttpError(401, 'unauthorized');
         if (!body.clientMsgId || typeof body.approved !== 'boolean') {
           sendJson(res, 400, { error: 'clientMsgId and approved are required' });
           return;
@@ -5915,6 +5926,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           body.clientMsgId,
           'task.resolve_approval',
           `${taskId}:${messageId}`,
+          { actor: humanCaller!.principalId, approved: body.approved, note: body.note },
         );
         if (idem.hit) {
           sendJson(res, 200, idem.response);
@@ -6033,6 +6045,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   // Only recover orphaned 'executing' approvals AFTER binding the port, and only for dead executors.
   operationEngine.recoverInterruptedApprovals();
   dispatchService.recover();
+  store.expireRuntimeApprovals().forEach(broadcast);
   // Expire any approved tickets that crossed their 24h TTL while Daemon was offline.
   operationEngine.expireStaleApprovals();
 

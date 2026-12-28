@@ -2916,6 +2916,21 @@ export class QuestStore {
     return events;
   }
 
+  // A runtime approval requires the live callback. Never fall through to legacy task completion after restart.
+  expireRuntimeApprovals(): QuestEvent[] {
+    const rows = this.db.prepare(`SELECT id, task_id FROM messages
+      WHERE json_extract(json, '$.kind') = 'approval' AND json_extract(json, '$.approval.status') = 'pending'`)
+      .all() as { id: string; task_id: string }[];
+    return this.commitAssistantChanges(emit => {
+      for (const row of rows) {
+        // Pre-M3.6.4 runtime IDs used eight hex digits. Preserve unrelated legacy fixtures.
+        if (!row.id.startsWith('msg-runtime-') && !/^msg-[0-9a-f]{8}$/.test(row.id)) continue;
+        const update = this.updateApproval(row.task_id, row.id, false, '服务已重启，原审批回合已结束');
+        if (update) emit(update.event);
+      }
+    });
+  }
+
   updateApproval(
     taskId: string,
     messageId: string,
@@ -3131,8 +3146,9 @@ export class QuestStore {
   }
 
   getAssistantReports(filter?: { taskId: string } | { pending: true }): AssistantReport[] {
-    const where = !filter ? '' : 'taskId' in filter ? 'WHERE task_id = ?' : 'WHERE pending = 1';
-    const rows = this.db.prepare(`SELECT json FROM assistant_reports ${where} ORDER BY rowid`)
+    const query = !filter ? 'ORDER BY rowid' : 'taskId' in filter
+      ? 'WHERE task_id = ? ORDER BY rowid' : 'WHERE pending > 0 ORDER BY pending, rowid';
+    const rows = this.db.prepare(`SELECT json FROM assistant_reports ${query}`)
       .all(...(filter && 'taskId' in filter ? [filter.taskId] : [])) as { json: string }[];
     return rows.map(row => JSON.parse(row.json) as AssistantReport);
   }
@@ -3148,9 +3164,11 @@ export class QuestStore {
   }
 
   saveAssistantReport(report: AssistantReport, notify: boolean, binding?: string): QuestEvent {
+    // Use the upsert event sequence, including when an older progress row becomes blocked.
+    const pending = notify ? this.getCurrentSeq() + 1 : 0;
     this.db.prepare(`INSERT INTO assistant_reports (id, task_id, pending, binding, json) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET pending = excluded.pending, binding = COALESCE(excluded.binding, binding),
-      json = excluded.json`).run(report.id, report.taskId ?? null, Number(notify), binding ?? null, JSON.stringify(report));
+      json = excluded.json`).run(report.id, report.taskId ?? null, pending, binding ?? null, JSON.stringify(report));
     return this.recordEvent({ type: 'assistant.report_upserted', report });
   }
 

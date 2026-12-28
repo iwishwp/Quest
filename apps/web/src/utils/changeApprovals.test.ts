@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { AssistantState, Task } from '@quest/protocol';
+import {
+  canApprove, changeLink, changesOf, receipt, restoreChanges, upsertChange, type ChangeApproval,
+} from './changeApprovals';
+
+const empty: AssistantState = {
+  config: null, conversations: [], capabilities: [], sessions: [], messagesByConversation: {},
+};
+const task = {
+  id: 'one', participants: [{ id: 'agent', type: 'agent_role', name: '执行者' }],
+  memberProfiles: [{ id: 'agent', runtimeKind: 'codex', revision: 1, name: '执行者' }],
+} as Task;
+const change: ChangeApproval = {
+  id: 'a', taskId: task.id, provider: 'github', repository: 'owner/demo', number: 12,
+  url: 'https://github.com/owner/demo/pull/12', title: '更新文档', baseRef: 'main',
+  baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), review: '已核对', impact: '文档',
+  independentReview: 'passed', checks: 'pending', mergeable: true, status: 'pending',
+  executorProfileId: 'agent', executorName: '执行者', revision: 1,
+};
+
+test('只允许核对完整且关联当前任务执行者的 PR 或 MR', () => {
+  assert.ok(canApprove(change, task));
+  assert.ok(canApprove({ ...change, provider: 'gitlab', repository: 'a/b/c',
+    url: 'https://gitlab.example/a/b/c/-/merge_requests/12' }, task));
+  for (const patch of [
+    { review: '[已脱敏]' }, { impact: '[TRUNCATED]' }, { review: '…' },
+    { headSha: '' }, { impact: '' }, { review: '' }, { baseSha: 'abc' }, { revision: -1 },
+    { executorProfileId: 'other' }, { executorName: 'other' }, { taskId: 'other' },
+    { repository: 'x' }, { number: 13 }, { provider: 'gitlab' }, { approvedBy: 'me' },
+    { independentReview: 'unknown' }, { checks: 'failed' }, { mergeable: false },
+    { status: 'stale' }, { status: 'confirming' }, { status: 'blocked' },
+  ] satisfies Partial<ChangeApproval>[]) assert.equal(canApprove({ ...change, ...patch }, task), false);
+  assert.equal(canApprove(change, { ...task, memberProfiles: [] }), false);
+  for (const url of ['javascript:void(0)', change.url + '?query', 'https://name@host/a/b/pull/1']) {
+    assert.equal(changeLink(url), undefined);
+  }
+});
+
+test('重连、旧响应、重复事件不回退版本或恢复被收回的卡片', () => {
+  const first = upsertChange(empty, change);
+  const next = upsertChange(first, { ...change, revision: 2, status: 'stale' });
+  assert.equal(upsertChange(next, change, true), next);
+  assert.deepEqual(restoreChanges(next, first), next);
+  assert.equal(changesOf(restoreChanges(next, empty)), undefined);
+  assert.equal(upsertChange(empty, change, true), empty);
+  assert.equal(changesOf(upsertChange(next, { ...change, taskId: 'two', revision: 3 }))?.[0].status, 'blocked');
+});
+
+test('同版本冲突和重连时相同 ID 换仓库都不能恢复批准入口', () => {
+  const stale = upsertChange(empty, { ...change, status: 'stale', revision: 2 });
+  const other = { ...change, repository: 'owner/else', url: 'https://github.com/owner/else/pull/12' };
+  const restored = restoreChanges(stale, { ...empty, changeApprovals: [other] });
+  assert.equal(changesOf(restored)?.[0].status, 'blocked');
+  const conflict = { ...change, headSha: 'c'.repeat(40) };
+  const duplicate = restoreChanges(empty, { ...empty, changeApprovals: [change, conflict] });
+  assert.equal(changesOf(duplicate)?.length, 1);
+  assert.equal(changesOf(duplicate)?.[0].status, 'blocked');
+});
+
+test('回执需要已合入状态与同仓库匹配链接', () => {
+  const merged = { by: '执行者', at: 1000, sha: 'c'.repeat(40), url: change.url };
+  assert.equal(receipt({ ...change, merged }), undefined);
+  const done = { ...change, status: 'merged' as const };
+  assert.equal(receipt(done), undefined);
+  assert.equal(receipt({ ...done, merged }), merged);
+  assert.equal(receipt({ ...done, merged: { ...merged, url: 'https://other.example' } }), undefined);
+});

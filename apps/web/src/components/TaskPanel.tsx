@@ -1,3 +1,4 @@
+import { ChangeApprovals, type ChangeControls } from './ChangeApprovals';
 import { reconciliationLabels } from '../utils/assistantDispatch';
 import type {
   AddTaskMemberInput,
@@ -101,6 +102,7 @@ interface TaskPanelProps {
   onAddTaskMember: (member: AddTaskMemberInput) => Promise<void>;
   onReopenSession: (roleId: string, expectedExternalSessionId: string) => Promise<void>;
   onRetrySessionResume: (roleId: string) => Promise<void>;
+  changeControls: ChangeControls;
   assistantDispatch?: AssistantDispatch;
   messages: ChannelMessage[];
   streamingByRole: Record<string, MemberStreamingEntry>;
@@ -261,6 +263,7 @@ function pickInitialRoleId(
 
 export function TaskPanel({
   task,
+  changeControls,
   assistantDispatch,
   projects,
   onAssignTaskProject,
@@ -1913,6 +1916,7 @@ export function TaskPanel({
               mobileTab === 'desc' ? 'flex flex-1' : 'hidden lg:flex'
             }`}
           >
+            <ChangeApprovals key={task.id} task={task} controls={changeControls} />
             {operationApprovals.length > 0 ? (
               <div className="pb-3 border-b border-divider">
                 <ApprovalSidePanel

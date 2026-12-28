@@ -27,7 +27,6 @@ import {
   AlertCircle,
   Archive,
   ArrowUp,
-  Check,
   CheckCircle2,
   ChevronRight,
   Circle,
@@ -49,6 +48,7 @@ import { ConsensusCard } from './ConsensusCard';
 import { FilePreviewPane } from './FilePreviewPane';
 import { MemberListEditor } from './MemberListEditor';
 import { ModelConfigControls } from './ModelConfigControls';
+import { TaskApprovalCard } from './TaskApprovalCard';
 import { OperationApprovalCard } from './OperationApprovalCard';
 import { TagPicker } from './TagPicker';
 import type { DesktopSystemAuthStatus } from '../utils/desktopBridge';
@@ -1137,6 +1137,7 @@ export function TaskPanel({
                             {deliveries.map((d) => {
                               const meta = deliveryStatusMeta(d);
                               const isDispatch = d.id === assistantDispatch?.id;
+                              const noRetry = isDispatch || d.id.startsWith('answer-');
                               const decision = d.reconciliation ?? (isDispatch ? assistantDispatch?.reconciliation : undefined);
                               const label = decision ? reconciliationLabels[decision] : meta.label;
                               const roleName = memberName(d.roleId, d.roleName);
@@ -1156,8 +1157,10 @@ export function TaskPanel({
                                   </span>
                                   {d.status === 'pending_reconcile' ? (
                                     <>
-                                      {isDispatch ? (
-                                        <span className="text-[11px] text-content-secondary">委派结果待核实，请先检查原任务</span>
+                                      {noRetry ? (
+                                        <span className="text-[11px] text-content-secondary">
+                                          {isDispatch ? '委派' : '投递'}结果待核实，请先检查原任务
+                                        </span>
                                       ) : (
                                         <button
                                           type="button"
@@ -1174,7 +1177,7 @@ export function TaskPanel({
                                         onClick={() => void handleReconcile(d.id, 'confirm_delivered')}
                                         className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-content-primary disabled:opacity-40"
                                       >
-                                        {isDispatch ? '确认已投递' : '确认已完成'}
+                                        {noRetry ? '确认已投递' : '确认已完成'}
                                       </button>
                                       <button
                                         type="button"
@@ -1182,10 +1185,10 @@ export function TaskPanel({
                                         onClick={() => void handleReconcile(d.id, 'cancel')}
                                         className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-danger disabled:opacity-40"
                                       >
-                                        {isDispatch ? '取消投递' : '取消'}
+                                        {noRetry ? '取消投递' : '取消'}
                                       </button>
                                     </>
-                                  ) : d.status === 'failed' && !isDispatch ? (
+                                  ) : d.status === 'failed' && !noRetry ? (
                                     <button
                                       type="button"
                                       disabled={busyReconcile}
@@ -1275,67 +1278,8 @@ export function TaskPanel({
                     }
 
                     if (m.kind === 'approval' && m.approval) {
-                      const pending = m.approval.status === 'pending';
-                      return (
-                        <div
-                          key={m.id}
-                          className="bg-surface-card border border-divider rounded-card p-3.5 flex flex-col gap-2.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`w-2 h-2 rounded-full ${
-                                  pending
-                                    ? m.approval.trustTier === 'external'
-                                      ? 'bg-danger'
-                                      : 'bg-accent'
-                                    : 'bg-success'
-                                }`}
-                              />
-                              <span className="text-sm font-medium text-content-primary">
-                                {m.approval.title}
-                              </span>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                                pending
-                                  ? 'bg-danger-light text-danger'
-                                  : 'bg-surface-subtle text-content-secondary'
-                              }`}
-                            >
-                              {pending
-                                ? m.approval.trustTier === 'external'
-                                  ? '对外操作'
-                                  : '需确认'
-                                : m.approval.status === 'approved'
-                                  ? '已同意'
-                                  : '已打回'}
-                            </span>
-                          </div>
-                          <p className="text-xs text-content-secondary leading-relaxed">
-                            {m.approval.description}
-                          </p>
-                          {pending ? (
-                            <div className="flex items-center gap-2 pt-0.5">
-                              <button
-                                type="button"
-                                onClick={() => void onResolveApproval(m.id, true)}
-                                className="flex items-center gap-1.5 bg-content-primary text-surface-bg rounded-btn px-3 py-1.5 text-xs font-medium hover:opacity-90"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                                <span>同意并继续</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void onResolveApproval(m.id, false)}
-                                className="border border-divider rounded-btn px-3 py-1.5 text-xs text-content-secondary hover:text-content-primary bg-surface-bg"
-                              >
-                                打回修改
-                              </button>
-                            </div>
-                          ) : null}
-                        </div>
-                      );
+                      return <TaskApprovalCard key={m.id} approval={m.approval}
+                        onResolve={(approved) => onResolveApproval(m.id, approved)} />;
                     }
 
                     const agentDeliveries = m.deliveries ?? [];

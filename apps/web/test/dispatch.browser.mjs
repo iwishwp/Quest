@@ -49,10 +49,13 @@ try {
     try {
       await page.goto(server.resolvedUrls.local[0]);
       if (theme === 'dark') await page.getByTitle('切换明暗主题').click();
+      await page.getByText('服务未提供回报').waitFor();
+      assert.equal(await page.getByRole('complementary', { name: '任务回报' }).count(), 0);
       await click(/委派记录/);
       const reconnect = (mode) => page.evaluate((value) => window.fixture.reconnect(value), mode);
       const approve = button('批准此申请');
       await reconnect('missing');
+      await click(/待处理审批/);
       await approve.waitFor();
       assert.ok(await approve.isDisabled());
       assert.ok(await button('拒绝').isEnabled());

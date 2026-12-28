@@ -49,6 +49,7 @@ import type {
   RenameProjectInput,
   ReopenSessionInput,
   ResolveApprovalInput,
+  ResolveAssistantReportInput,
   ResolveOperationApprovalInput,
   RevokeOperationApprovalInput,
   SaveGitLabConfigInput,
@@ -96,6 +97,7 @@ import {
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { AssistantDispatchService } from './assistant/dispatch.js';
+import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
@@ -596,6 +598,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const buildSnapshot = () => {
     operationEngine.expireStaleApprovals();
+    reports.refresh();
     const enabledRoles = getEnabledRoles();
     return store.getSnapshot({
       roles: enabledRoles,
@@ -945,6 +948,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   };
 
   const broadcast = (event: QuestEvent): void => {
+    reports.observe(event);
     const raw = JSON.stringify(event);
     for (const ws of sockets) {
       if (ws.readyState === ws.OPEN) ws.send(raw);
@@ -958,7 +962,14 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return ev;
   };
 
+  const reports: AssistantReports = new AssistantReports(store, broadcast, now,
+    () => assistantService.busy, () => operationEngine.expireStaleApprovals());
   const assistantService = new PersonalAssistantService({
+    onIdle: () => reports.scheduleNotice(),
+    reportContext: (req, conversation, id) => {
+      if (!authenticateHumanBearer(extractBearer(req))) throw new HttpError(401, 'unauthorized');
+      return reports.context(conversation, id);
+    },
     store,
     runtimes,
     broadcast,
@@ -1353,6 +1364,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
     let activeStreamingMsgId: string | null = null;
     const approvals = new Set<string>();
+    let exited = false;
+    const rejectPending = () => {
+      for (const id of approvals) {
+        const update = store.updateApproval(taskId, id, false, '回合已结束');
+        if (update) broadcast(update.event);
+        pendingApprovals.get(id)?.(false);
+        pendingApprovals.delete(id);
+      }
+    };
     const updateSession = (mutate: (current: AgentSession) => void): AgentSession => {
       const current = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session!;
       mutate(current);
@@ -1369,7 +1389,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     try {
       handle = await runtime.start(taskForRuntime, role, {
         onExit: () => {
+          exited = true;
           revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
+          if (!serverClosed) rejectPending();
         },
         onStatus: (status, detail, turnId) => {
           const run = activeTaskRun.get(taskId);
@@ -1385,14 +1407,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             });
           }
-          if (!turnId && role.runtimeKind === 'codex') {
-            for (const id of approvals) {
-              const update = store.updateApproval(taskId, id, false, '回合已结束');
-              if (update) broadcast(update.event);
-              pendingApprovals.get(id)?.(false);
-              pendingApprovals.delete(id);
-            }
-          }
+          if (!turnId && role.runtimeKind === 'codex') rejectPending();
           const safeDetail =
             status === 'error'
               ? !handleStarted && attemptingResume
@@ -1441,7 +1456,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
         },
         onApprovalRequest: (req) => {
-          const msgId = `msg-${randomUUID().slice(0, 8)}`;
+          if (serverClosed || exited) return Promise.resolve(false);
+          const msgId = `msg-runtime-${randomUUID()}`;
           const approvalMsg: ChannelMessage = {
             id: msgId,
             taskId,
@@ -1477,6 +1493,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }, channelTools);
       handleStarted = true;
     } catch (err) {
+      exited = true;
+      if (!serverClosed) rejectPending();
       revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
       if (attemptingResume) {
         const safeReason = formatSessionRecoveryError(err);
@@ -1521,6 +1539,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return handle.sendTurn(prompt);
       },
       stop: () => {
+        exited = true;
+        if (!serverClosed) rejectPending();
         revokeSpecificToolToken(channelTools.toolToken, taskId, role.id);
         handle.stop();
       },
@@ -1684,6 +1704,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             }
 
             dispatchService.beforeTurn(delivery);
+            reports.beforeTurn(delivery);
             const context = dispatchContext ?? {
               task: store.getTask(taskId) ?? task,
               sessions: store.getTaskSessions(taskId),
@@ -1745,7 +1766,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             }
             const failedDelivery = store.updateDelivery(delivery.id, (d) => {
-              const uncertain = turnAttempted && delivery.id.startsWith('delegate-');
+              const uncertain = turnAttempted && (delivery.id.startsWith('delegate-') || delivery.id.startsWith('answer-'));
               d.status = uncertain ? 'pending_reconcile' : 'failed';
               d.statusDetail = uncertain ? '派发结果待核实，请先检查原任务，未自动重放' : safeReason;
             });
@@ -3277,6 +3298,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               return;
             }
 
+            const { reportKind } = body;
+            if (reportKind !== undefined) {
+              if (!['progress', 'decision', 'acceptance'].includes(reportKind) ||
+                  Object.keys(body).some(key => !['content', 'idempotencyKey', 'reportKind', 'targetRoleIds', 'quoteMessageIds'].includes(key)) ||
+                  body.targetRoleIds?.length) {
+                sendJson(res, 400, { error: 'invalid_report_parameters' });
+                return;
+              }
+              if (toolTokens.get(presented) !== grant || grant.handleRef?.isAlive?.() === false ||
+                  !store.getTaskSessions(task.id).some(s => s.id === grant.sessionId && s.roleId === callerRole.id) ||
+                  !getTaskMemberRoles(task.id).some(r => r.id === callerRole.id)) {
+                sendJson(res, 403, { error: 'report_session_changed' });
+                return;
+              }
+            }
             let rawTargetIds: string[] = [];
             if (body.targetRoleIds !== undefined) {
               if (!Array.isArray(body.targetRoleIds)) {
@@ -3334,6 +3370,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const scopedIdemKey = `agent_tool:${task.id}:${callerRole.id}:${idempotencyKey}`;
             const requestFingerprint = computeIdempotencyFingerprint({
               op: 'agent_tool.send_message',
+              ...(reportKind ? { reportKind } : {}),
               taskId: task.id,
               senderRoleId: callerRole.id,
               content: trimmedContent,
@@ -3520,7 +3557,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 createdAt: now,
               };
 
-              broadcast(store.appendMessageWithDeliveries(agentMsg));
+              if (!reportKind) broadcast(store.appendMessageWithDeliveries(agentMsg));
 
               if (hitQuotaLimitNow) {
                 const quotaSysMsg: ChannelMessage = {
@@ -3550,7 +3587,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 ...(notice ? { notice } : {}),
               };
 
-              store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+              if (reportKind) {
+                store.commitAssistantChanges(emit => {
+                  emit(store.appendMessageWithDeliveries(agentMsg));
+                  reports.record(latestTask, agentMsg, reportKind, emit);
+                  store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+                }).forEach(broadcast);
+              } else {
+                store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+              }
               if (autoWakeTriggered) {
                 drainTaskQueue(task.id);
               }
@@ -3578,7 +3623,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 decision: 'allow',
                 outcome: result.deduplicated ? 'deduplicated' : 'succeeded',
                 idempotencyKey,
-                params: { targetRoleIds: recipientRoles.map((r) => r.id) },
+                params: { reportKind, targetRoleIds: recipientRoles.map((r) => r.id) },
                 secretsToRedact: [presented, token, initialBootstrapCode],
               });
               sendJson(res, 201, result);
@@ -3636,8 +3681,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             // Revoked/expired token: still reject with 401
           }
           if (attemptedAgent) {
-            const auditedOp: OperationId =
-              pathname === '/api/providers/gitlab/config'
+            const auditedOp: OperationId = pathname.startsWith('/api/assistant/reports/')
+              ? 'task.send_message'
+              : pathname === '/api/providers/gitlab/config'
                 ? 'provider.gitlab.save_config'
                 : pathname.startsWith('/api/auth/grants') || pathname.startsWith('/api/auth/sessions')
                   ? 'auth.manage_grants'
@@ -3912,6 +3958,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           await probeAndCacheAvailability({ refresh: false, broadcastUpdate: false });
         }
         sendJson(res, 200, buildSnapshot());
+        return;
+      }
+
+      const resolveReport = pathname.match(/^\/api\/assistant\/reports\/([^/]+)\/resolve$/);
+      if (req.method === 'POST' && resolveReport) {
+        const input = await readJsonBody<ResolveAssistantReportInput>(req);
+        const caller = authenticateHumanBearer(extractBearer(req));
+        if (!caller) throw new HttpError(401, 'unauthorized');
+        const id = decodeURIComponent(resolveReport[1]);
+        const { result, wake } = reports.resolve(id, input, caller.principalId, taskId => {
+          operationEngine.auditExternalExecution({
+            caller, operationId: 'task.send_message', targetId: taskId, decision: 'allow', outcome: 'succeeded',
+            idempotencyKey: input.clientMsgId, params: { reportId: id, action: input.action },
+          });
+        });
+        if (wake) drainTaskQueue(wake);
+        sendJson(res, 200, result);
         return;
       }
 
@@ -5595,7 +5658,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
         const isDispatch = !!store.getAssistantDispatch(deliveryId);
         if (body.action === 'retry') {
-          if (isDispatch) {
+          if (isDispatch || deliveryId.startsWith('answer-')) {
             sendJson(res, 409, { error: 'dispatch_retry_denied: 请先核实原任务，必要时另发消息。' });
             return;
           }
@@ -5652,7 +5715,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         const updated = store.updateDelivery(deliveryId, (d) => {
           d.status = 'failed';
-          if (isDispatch) d.reconciliation = 'cancel';
+          if (isDispatch || deliveryId.startsWith('answer-')) d.reconciliation = 'cancel';
           d.statusDetail = body.note?.trim() || '已取消投递';
         });
         if (!updated) {
@@ -5854,6 +5917,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         const taskId = decodeURIComponent(approvalMatch[1]);
         const messageId = decodeURIComponent(approvalMatch[2]);
         const body = await readJsonBody<ResolveApprovalInput>(req);
+        if (!authenticateHumanBearer(extractBearer(req))) throw new HttpError(401, 'unauthorized');
         if (!body.clientMsgId || typeof body.approved !== 'boolean') {
           sendJson(res, 400, { error: 'clientMsgId and approved are required' });
           return;
@@ -5862,9 +5926,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           body.clientMsgId,
           'task.resolve_approval',
           `${taskId}:${messageId}`,
+          { actor: humanCaller!.principalId, approved: body.approved, note: body.note },
         );
         if (idem.hit) {
           sendJson(res, 200, idem.response);
+          return;
+        }
+        const source = store.getMessage(messageId);
+        if (source?.taskId === taskId && source.approval && source.approval.status !== 'pending') {
+          sendJson(res, 409, { error: 'approval_already_resolved' });
           return;
         }
         const updated = store.updateApproval(taskId, messageId, body.approved, body.note);
@@ -5975,8 +6045,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   // Only recover orphaned 'executing' approvals AFTER binding the port, and only for dead executors.
   operationEngine.recoverInterruptedApprovals();
   dispatchService.recover();
+  store.expireRuntimeApprovals().forEach(broadcast);
   // Expire any approved tickets that crossed their 24h TTL while Daemon was offline.
   operationEngine.expireStaleApprovals();
+
+  reports.recover();
 
   const heartbeatTimer = setInterval(() => {
     const hb: QuestEvent = { type: 'heartbeat', seq: store.getCurrentSeq(), ts: now() };
@@ -6010,6 +6083,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     revokeAgentToolToken,
     async close() {
       serverClosed = true;
+      reports.close();
       clearInterval(heartbeatTimer);
       clearInterval(approvalSweepTimer);
       toolTokens.clear();

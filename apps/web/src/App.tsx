@@ -56,6 +56,7 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import type { DispatchDrafts } from './components/AssistantDispatchPanel';
+import { restoreReportState, upsertReport } from './utils/assistantReports';
 import { upsertDispatch } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
@@ -665,6 +666,10 @@ export function App() {
   );
 
   const applyEvent = useCallback((ev: QuestEvent) => {
+    if (ev.type === 'assistant.report_upserted') {
+      setAssistantState((prev) => upsertReport(prev, ev.report));
+      return;
+    }
     if (ev.type === 'assistant.dispatch_upserted') {
       setAssistantState((prev) => upsertDispatch(prev, ev.dispatch));
       return;
@@ -693,7 +698,7 @@ export function App() {
         incoming,
       ));
       if (ev.snapshot.operationApprovals) setApprovalSyncNotice(null);
-      setAssistantState(ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE);
+      setAssistantState((prev) => restoreReportState(prev, ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE));
       setAssistantStreaming({});
       return;
     }
@@ -1057,8 +1062,12 @@ export function App() {
         token,
       });
       clientRef.current = client;
-      client.onConnectionState(setConnectionState);
-      client.onEvent(applyEvent);
+      client.onConnectionState((state) => {
+        if (clientRef.current === client && sessionGenRef.current === gen) setConnectionState(state);
+      });
+      client.onEvent((event) => {
+        if (clientRef.current === client && sessionGenRef.current === gen) applyEvent(event);
+      });
       client.onUnauthorized(() => {
         if (clientRef.current !== client || sessionGenRef.current !== gen) return;
         resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
@@ -1394,10 +1403,10 @@ export function App() {
   const pendingOperationApprovalsCount = generalApprovals.filter((t) => t.status === 'pending').length;
 
   useEffect(() => {
-    if (pendingOperationApprovalsCount && !approvalPanelDismissedRef.current) {
+    if (activeView !== 'assistant' && pendingOperationApprovalsCount && !approvalPanelDismissedRef.current) {
       setShowApprovalPanel(true);
     }
-  }, [pendingOperationApprovalsCount]);
+  }, [pendingOperationApprovalsCount, activeView]);
 
   const toggleApprovalPanel = () => {
     setShowApprovalPanel((prev) => {
@@ -1852,6 +1861,22 @@ export function App() {
             <AssistantWorkspace
               key={sessionEpoch}
               assistant={assistantState}
+              reportControls={{
+                messages: messagesByTask, tickets: operationApprovals, connected: connectionState === 'connected',
+                resolveTaskApproval: async (taskId, messageId, approved) => {
+                  const client = clientRef.current;
+                  if (!client || sessionEpochRef.current !== sessionEpoch) throw Error('连接已变化');
+                  await client.resolveApproval(taskId, messageId, { approved });
+                },
+                resolve: typeof clientRef.current?.resolveAssistantReport === 'function' ? async (id, input) => {
+                  const client = clientRef.current;
+                  if (!client?.resolveAssistantReport || sessionEpochRef.current !== sessionEpoch) throw Error('连接已变化');
+                  const result = await client.resolveAssistantReport(id, input);
+                  if (clientRef.current !== client || sessionEpochRef.current !== sessionEpoch) return;
+                  if (result.id !== id || result.status === 'open') throw Error('请核对最新回报');
+                  setAssistantState((prev) => upsertReport(prev, result, true));
+                } : undefined,
+              }}
               dispatchControls={{
                 editor: {
                   roles, agentGroups, modelsByRole, loadingModelsByRole, modelErrorByRole,
@@ -1977,7 +2002,7 @@ export function App() {
               }}
               onSendMessage={async (convId, input) => {
                 const client = clientRef.current;
-                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                if (!client || sessionEpochRef.current !== sessionEpoch) throw Error('连接已变化');
                 await client.sendAssistantMessage(convId, input);
               }}
               onUpdateSessionConfig={async (convId, input) => {

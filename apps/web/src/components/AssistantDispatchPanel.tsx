@@ -138,7 +138,7 @@ function DispatchEditor({ source, controls, conversation, projects }: Props & { 
   );
 }
 
-function DispatchRecord({ item, controls, projects, conversations, conversation }: Props & { item: AssistantDispatch }) {
+export function DispatchRecord({ item, controls, projects, conversations, conversation }: Props & { item: AssistantDispatch }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const { input, approvalId, taskId } = item;
@@ -173,7 +173,8 @@ function DispatchRecord({ item, controls, projects, conversations, conversation 
   const expired = ticket?.status === 'approved' && ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now();
   const canResume = verified && writable && pending && ticket?.status === 'approved' && !expired;
   const label = pending && ticket
-    ? expired ? '已过期' : '审批 · ' + getApprovalStatusMeta(ticket.status).label
+    ? expired ? '已过期' : ticket.status === 'approved'
+      ? '已批准，尚未派发' : '审批 · ' + getApprovalStatusMeta(ticket.status).label
     : item.reconciliation ? reconciliationLabels[item.reconciliation] : dispatchLabels[item.status];
   const roleName = (id: string) => task?.memberProfiles?.find((profile) => profile.id === id)?.name ?? resolveRoleDisplayName(id, id, editor.roles);
   async function resume() {

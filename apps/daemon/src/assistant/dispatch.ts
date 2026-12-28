@@ -99,7 +99,7 @@ export class AssistantDispatchService {
       ...operation,
       persistApproval: insert => {
         let ticket!: OperationApprovalTicket;
-        store.commitAssistantDispatch(emit => {
+        store.commitAssistantChanges(emit => {
           if (store.getIdempotentEntry(key)) reject('idempotency_conflict');
           ticket = insert();
           const ts = now();
@@ -118,7 +118,7 @@ export class AssistantDispatchService {
   private save(dispatch: AssistantDispatch): AssistantDispatch {
     const { store, broadcast, now } = this.deps;
     const next = { ...dispatch, updatedAt: now() };
-    store.commitAssistantDispatch(emit => emit(store.saveAssistantDispatch(next))).forEach(broadcast);
+    store.commitAssistantChanges(emit => emit(store.saveAssistantDispatch(next))).forEach(broadcast);
     return next;
   }
 
@@ -169,7 +169,7 @@ export class AssistantDispatchService {
     this.verify(dispatch);
     const { input } = dispatch;
     let task!: Task;
-    store.commitAssistantDispatch(emit => {
+    store.commitAssistantChanges(emit => {
       task = createTask(input, emit);
       const ts = now();
       const messageId = `msg-${id}`;

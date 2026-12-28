@@ -31,8 +31,8 @@
 | M3.5.5 审批与凭据请求（第一批） | 已合入，部分验证 | [PR #9](https://github.com/iwishwp/Quest/pull/9)（`b0b3796`）已合入 `main`，落地 Web/桌面端统一审批卡片、防盲批、执行态（`executing` / `succeeded` / `interrupted` / `failed`）与崩溃恢复及桌面端只读系统安全存储状态窄接口；Windows、macOS 实机仍待验证。 |
 | M3.5.5 审批与凭据请求（第二批） | 已合入，部分验证 | 人类会话审批实时同步（持久事件、WS、快照与重连）、卡片内显式撤销已批未执行票、批准后 24 小时过期与原子校验已通过 [PR #11](https://github.com/iwishwp/Quest/pull/11) 合入 `main` `9ec0e82`；显式关联任务字段、受保护系统凭据交互及 Windows、macOS 实机验证仍待后续补齐。 |
 | M3.6.1 智能体身份管理 | 已合入，部分验证 | [PR #10](https://github.com/iwishwp/Quest/pull/10)（`e583f2b`）已合入 `main`，按 [ADR 0006](../adr/0006-agent-profile.md) 与 [agent-profile.md](../specs/agent-profile.md) 支持管理智能体身份并保留既有任务的执行配置；Windows、macOS 实机仍待验证。 |
-| M3.6.2 个人助理对话 | 待批准 | [PR #12](https://github.com/iwishwp/Quest/pull/12) 尚未合入。 |
-| M3.6.3 消息委派 | 进行中 | 复用统一审批、任务创建与定向投递，验证重试和中断恢复。 |
+| M3.6.2 个人助理对话 | 已合入 | [PR #12](https://github.com/iwishwp/Quest/pull/12) 已合入 `main`（`cc9648f`）。 |
+| M3.6.3 消息委派 | 独立复审中 | 复用统一审批、任务创建与定向投递，验证重试和中断恢复。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

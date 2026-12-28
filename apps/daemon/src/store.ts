@@ -15,6 +15,7 @@ import type {
   AssistantConversation,
   AssistantDispatch,
   AssistantRuntimeCapability,
+  AssistantReport,
   AssistantState,
   CallerKind,
   ChannelBridgeInfo,
@@ -722,6 +723,15 @@ export class QuestStore {
         idempotency_key TEXT,
         params_summary_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS assistant_reports (
+        id TEXT PRIMARY KEY,
+        task_id TEXT,
+        binding TEXT,
+        pending INTEGER NOT NULL,
+        json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS reports_task ON assistant_reports(task_id);
+      CREATE INDEX IF NOT EXISTS reports_pending ON assistant_reports(pending);
       CREATE TABLE IF NOT EXISTS assistant_dispatches (
         id TEXT PRIMARY KEY,
         approval_id TEXT NOT NULL UNIQUE,
@@ -2431,6 +2441,7 @@ export class QuestStore {
         const messages = this.getTaskMessages(taskId);
         for (const m of messages) removedMessageIds.push(m.id);
 
+        this.db.prepare('DELETE FROM assistant_reports WHERE task_id = ?').run(taskId);
         this.db.prepare('DELETE FROM message_deliveries WHERE task_id = ?').run(taskId);
         this.db.prepare('DELETE FROM messages WHERE task_id = ?').run(taskId);
         this.db.prepare('DELETE FROM sessions WHERE task_id = ?').run(taskId);
@@ -3095,6 +3106,58 @@ export class QuestStore {
     return this.recordEvent({ type: 'assistant.message_updated', message });
   }
 
+  getTaskReportSources(taskId: string) {
+    const approvals = this.db.prepare(`SELECT json FROM messages
+      WHERE task_id = ? AND json_extract(json, '$.kind') = 'approval' ORDER BY rowid`)
+      .all(taskId) as { json: string }[];
+    // Insertion order survives clock skew and late delivery updates.
+    const latest = this.db.prepare(`SELECT json FROM messages WHERE task_id = ? AND
+      (json_extract(json, '$.kind') = 'agent' OR json_array_length(json, '$.deliveries') > 0)
+      ORDER BY rowid DESC LIMIT 1`).get(taskId) as { json: string } | undefined;
+    const unknown = this.db.prepare(`SELECT message_id FROM message_deliveries
+      WHERE task_id = ? AND status = 'pending_reconcile' ORDER BY seq_order LIMIT 1`)
+      .get(taskId) as { message_id: string } | undefined;
+    return {
+      approvals: approvals.map(row => JSON.parse(row.json) as ChannelMessage),
+      latest: latest && JSON.parse(latest.json) as ChannelMessage,
+      unknown: unknown?.message_id,
+    };
+  }
+
+  getTaskDispatch(taskId: string): AssistantDispatch | undefined {
+    const row = this.db.prepare("SELECT json FROM assistant_dispatches WHERE json_extract(json, '$.taskId') = ?")
+      .get(taskId) as { json: string } | undefined;
+    return row && JSON.parse(row.json) as AssistantDispatch;
+  }
+
+  getAssistantReports(filter?: { taskId: string } | { pending: true }): AssistantReport[] {
+    const where = !filter ? '' : 'taskId' in filter ? 'WHERE task_id = ?' : 'WHERE pending = 1';
+    const rows = this.db.prepare(`SELECT json FROM assistant_reports ${where} ORDER BY rowid`)
+      .all(...(filter && 'taskId' in filter ? [filter.taskId] : [])) as { json: string }[];
+    return rows.map(row => JSON.parse(row.json) as AssistantReport);
+  }
+
+  getAssistantReport(id: string): AssistantReport | undefined {
+    const row = this.db.prepare('SELECT json FROM assistant_reports WHERE id = ?').get(id) as
+      { json: string } | undefined;
+    return row && JSON.parse(row.json) as AssistantReport;
+  }
+
+  matchesReportBinding(id: string, binding: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM assistant_reports WHERE id = ? AND binding = ?').get(id, binding));
+  }
+
+  saveAssistantReport(report: AssistantReport, notify: boolean, binding?: string): QuestEvent {
+    this.db.prepare(`INSERT INTO assistant_reports (id, task_id, pending, binding, json) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET pending = excluded.pending, binding = COALESCE(excluded.binding, binding),
+      json = excluded.json`).run(report.id, report.taskId ?? null, Number(notify), binding ?? null, JSON.stringify(report));
+    return this.recordEvent({ type: 'assistant.report_upserted', report });
+  }
+
+  markReportNotified(id: string): void {
+    this.db.prepare('UPDATE assistant_reports SET pending = 0 WHERE id = ?').run(id);
+  }
+
   getAssistantDispatches(): AssistantDispatch[] {
     const rows = this.db.prepare('SELECT json FROM assistant_dispatches ORDER BY rowid').all() as { json: string }[];
     return rows.map(row => JSON.parse(row.json) as AssistantDispatch);
@@ -3114,8 +3177,8 @@ export class QuestStore {
     return row && JSON.parse(row.json) as AssistantDispatch;
   }
 
-  // Buffer events until task, sessions, first delivery and dispatch link are all durable.
-  commitAssistantDispatch(write: (emit: (event: QuestEvent) => void) => void): QuestEvent[] {
+  // Only publish events after all related writes are durable.
+  commitAssistantChanges(write: (emit: (event: QuestEvent) => void) => void): QuestEvent[] {
     const events: QuestEvent[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -3144,6 +3207,7 @@ export class QuestStore {
     }
     return {
       config: this.getAssistantConfig(),
+      reports: this.getAssistantReports(),
       dispatches: this.getAssistantDispatches(),
       capabilities,
       conversations,

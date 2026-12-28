@@ -96,6 +96,7 @@ import {
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { AssistantDispatchService } from './assistant/dispatch.js';
+import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
@@ -596,6 +597,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const buildSnapshot = () => {
     operationEngine.expireStaleApprovals();
+    reports.refresh();
     const enabledRoles = getEnabledRoles();
     return store.getSnapshot({
       roles: enabledRoles,
@@ -944,7 +946,9 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     ];
   };
 
+  let reportQueue: AssistantReports | undefined;
   const broadcast = (event: QuestEvent): void => {
+    reportQueue?.observe(event);
     const raw = JSON.stringify(event);
     for (const ws of sockets) {
       if (ws.readyState === ws.OPEN) ws.send(raw);
@@ -959,12 +963,17 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   };
 
   const assistantService = new PersonalAssistantService({
+    onIdle: () => reportQueue?.scheduleNotice(),
     store,
     runtimes,
     broadcast,
     sendJson,
     readJsonBody,
   });
+
+  const reports = new AssistantReports(store, broadcast, now,
+    () => assistantService.busy, () => operationEngine.expireStaleApprovals());
+  reportQueue = reports;
 
   const resolveTaskBaseCwd = (task: Task): string => {
     if (task.cwd) return task.cwd;
@@ -3277,6 +3286,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               return;
             }
 
+            const { reportKind } = body;
+            if (reportKind !== undefined) {
+              if (!['progress', 'decision', 'acceptance'].includes(reportKind) ||
+                  Object.keys(body).some(key => !['content', 'idempotencyKey', 'reportKind', 'targetRoleIds', 'quoteMessageIds'].includes(key)) ||
+                  body.targetRoleIds?.length) {
+                sendJson(res, 400, { error: 'invalid_report_parameters' });
+                return;
+              }
+              if (toolTokens.get(presented) !== grant || grant.handleRef?.isAlive?.() === false ||
+                  !store.getTaskSessions(task.id).some(s => s.id === grant.sessionId && s.roleId === callerRole.id) ||
+                  !getTaskMemberRoles(task.id).some(r => r.id === callerRole.id)) {
+                sendJson(res, 403, { error: 'report_session_changed' });
+                return;
+              }
+            }
             let rawTargetIds: string[] = [];
             if (body.targetRoleIds !== undefined) {
               if (!Array.isArray(body.targetRoleIds)) {
@@ -3334,6 +3358,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             const scopedIdemKey = `agent_tool:${task.id}:${callerRole.id}:${idempotencyKey}`;
             const requestFingerprint = computeIdempotencyFingerprint({
               op: 'agent_tool.send_message',
+              ...(reportKind ? { reportKind } : {}),
               taskId: task.id,
               senderRoleId: callerRole.id,
               content: trimmedContent,
@@ -3520,7 +3545,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 createdAt: now,
               };
 
-              broadcast(store.appendMessageWithDeliveries(agentMsg));
+              if (!reportKind) broadcast(store.appendMessageWithDeliveries(agentMsg));
 
               if (hitQuotaLimitNow) {
                 const quotaSysMsg: ChannelMessage = {
@@ -3550,7 +3575,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 ...(notice ? { notice } : {}),
               };
 
-              store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+              if (reportKind) {
+                store.commitAssistantChanges(emit => {
+                  emit(store.appendMessageWithDeliveries(agentMsg));
+                  reports.record(latestTask, agentMsg, reportKind, emit);
+                  store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+                }).forEach(broadcast);
+              } else {
+                store.saveIdempotent(scopedIdemKey, response, requestFingerprint);
+              }
               if (autoWakeTriggered) {
                 drainTaskQueue(task.id);
               }
@@ -3578,7 +3611,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 decision: 'allow',
                 outcome: result.deduplicated ? 'deduplicated' : 'succeeded',
                 idempotencyKey,
-                params: { targetRoleIds: recipientRoles.map((r) => r.id) },
+                params: { reportKind, targetRoleIds: recipientRoles.map((r) => r.id) },
                 secretsToRedact: [presented, token, initialBootstrapCode],
               });
               sendJson(res, 201, result);
@@ -5867,6 +5900,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 200, idem.response);
           return;
         }
+        const source = store.getMessage(messageId);
+        if (source?.taskId === taskId && source.approval && source.approval.status !== 'pending') {
+          sendJson(res, 409, { error: 'approval_already_resolved' });
+          return;
+        }
         const updated = store.updateApproval(taskId, messageId, body.approved, body.note);
         if (!updated) {
           sendJson(res, 404, { error: 'approval_not_found' });
@@ -5978,6 +6016,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   // Expire any approved tickets that crossed their 24h TTL while Daemon was offline.
   operationEngine.expireStaleApprovals();
 
+  reports.recover();
+
   const heartbeatTimer = setInterval(() => {
     const hb: QuestEvent = { type: 'heartbeat', seq: store.getCurrentSeq(), ts: now() };
     broadcast(hb);
@@ -6010,6 +6050,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     revokeAgentToolToken,
     async close() {
       serverClosed = true;
+      reports.close();
       clearInterval(heartbeatTimer);
       clearInterval(approvalSweepTimer);
       toolTokens.clear();

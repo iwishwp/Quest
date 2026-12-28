@@ -33,6 +33,7 @@ import {
 
 export interface PersonalAssistantServiceDeps {
   store: QuestStore;
+  onIdle: () => void;
   runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>>;
   broadcast: (event: QuestEvent) => void;
   sendJson: (res: http.ServerResponse, status: number, payload: unknown) => void;
@@ -93,7 +94,7 @@ export class PersonalAssistantService {
   private modelCache: { key: string; response: AgentRoleModelsResponse; cachedAt: number } | null = null;
   private closed = false;
 
-  constructor(deps: PersonalAssistantServiceDeps) {
+  constructor(private readonly deps: PersonalAssistantServiceDeps) {
     this.store = deps.store;
     this.runtimes = deps.runtimes;
     this.broadcast = deps.broadcast;
@@ -115,6 +116,10 @@ export class PersonalAssistantService {
     this.liveHandles.clear();
     this.activeRuns.clear();
     this.lifecycleLocks.clear();
+  }
+
+  get busy(): boolean {
+    return this.lifecycleLocks.size > 0 || this.activeRuns.size > 0;
   }
 
   private isConversationBusy(conversationId: string): boolean {
@@ -461,6 +466,7 @@ export class PersonalAssistantService {
       }
       if (this.lifecycleLocks.get(conv.id) === 'turn') {
         this.lifecycleLocks.delete(conv.id);
+        this.deps.onIdle();
       }
     }
   }
@@ -907,6 +913,7 @@ export class PersonalAssistantService {
       } finally {
         if (this.lifecycleLocks.get(conversationId) === 'retry_resume') {
           this.lifecycleLocks.delete(conversationId);
+          this.deps.onIdle();
         }
       }
       return true;

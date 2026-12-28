@@ -9,6 +9,8 @@ import type {
   ApproveMergeMrInput,
   AssignTaskProjectInput,
   AssistantConfig,
+  AssistantDispatch,
+  AssistantDispatchInput,
   AssistantConversation,
   AssistantState,
   BindProjectInput,
@@ -672,6 +674,18 @@ export class QuestClient {
       `/api/assistant/conversations/${encodeURIComponent(conversationId)}/archive`,
       {},
     );
+  }
+
+  async requestAssistantDispatch(conversationId: string, input: AssistantDispatchInput): Promise<AssistantDispatch> {
+    return this.request<AssistantDispatch>(
+      'POST',
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}/dispatches`,
+      input,
+    );
+  }
+
+  async resumeAssistantDispatch(dispatchId: string): Promise<AssistantDispatch> {
+    return this.request<AssistantDispatch>('POST', `/api/assistant/dispatches/${encodeURIComponent(dispatchId)}/resume`, {});
   }
 
   async sendAssistantMessage(

@@ -32,12 +32,14 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getBaseAgentLabel } from '../utils/agentProfiles';
+import { AssistantDispatchPanel, type DispatchControls } from './AssistantDispatchPanel';
 import { AgentIcon } from './AgentIcon';
 import { ModelConfigControls } from './ModelConfigControls';
 import type { MemberStreamingEntry } from './TaskPanel';
 
 export interface AssistantWorkspaceProps {
   assistant: AssistantState;
+  dispatchControls: DispatchControls;
   projects: Project[];
   activeConversationId: string;
   onSelectConversation: (conversationId: string) => void;
@@ -96,6 +98,7 @@ function formatTime(ts: number): string {
 
 export function AssistantWorkspace({
   assistant,
+  dispatchControls,
   projects,
   activeConversationId,
   onSelectConversation,
@@ -160,6 +163,7 @@ export function AssistantWorkspace({
   const [actionError, setActionError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
 
+  const [dispatchView, setDispatchView] = useState<{ conversationId: string; sourceId?: string } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
 
@@ -243,6 +247,7 @@ export function AssistantWorkspace({
     setActionError(null);
     setConfirmArchiveId(null);
     setConfirmReopenId(null);
+    setDispatchView(null);
     setShowProjectPicker(false);
   }, [activeConv?.id]);
 
@@ -385,6 +390,10 @@ export function AssistantWorkspace({
     );
   }
 
+  const dispatches = (assistant.dispatches ?? [])
+    .filter((d) => activeConv?.kind === 'default' || d.conversationId === activeConv?.id)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const showingDispatch = Boolean(dispatchView && dispatchView.conversationId === activeConv?.id);
   const isBusy = activeSession?.status === 'working' || sending;
   const isArchived = activeConv?.status === 'archived';
   const hasRecoveryError = Boolean(activeSession?.recoveryError);
@@ -622,6 +631,10 @@ export function AssistantWorkspace({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                <button type="button" onClick={() => setDispatchView({ conversationId: activeConv.id })}
+                  className="rounded-btn border border-divider bg-surface-card px-2.5 py-1 text-xs text-content-primary hover:bg-surface-subtle">
+                  委派记录 ({dispatches.length})
+                </button>
                 {activeConv.kind === 'topic' && activeConv.status === 'active' ? (
                   <div className="relative">
                     <button
@@ -866,8 +879,26 @@ export function AssistantWorkspace({
               </div>
             ) : null}
 
+            {dispatchView?.conversationId === activeConv.id ? (
+              <AssistantDispatchPanel
+                key={JSON.stringify([activeConv.id, dispatchView.sourceId])}
+                controls={{
+                  ...dispatchControls,
+                  request: async (id, input) => {
+                    await dispatchControls.request(id, input);
+                    setDispatchView((view) => view === dispatchView ? { conversationId: id } : view);
+                  },
+                }}
+                conversation={activeConv}
+                conversations={conversations}
+                projects={projects}
+                items={dispatches}
+                source={activeMessages.find((msg) => msg.id === dispatchView.sourceId)}
+                onBack={() => setDispatchView(null)}
+              />
+            ) : null}
             {/* Message History */}
-            <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3">
+            <div className={showingDispatch ? 'hidden' : 'flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3'}>
               {activeMessages.length === 0 && !activeStreaming ? (
                 <div className="m-auto max-w-md text-center py-10 flex flex-col items-center gap-2">
                   <div className="w-10 h-10 rounded-card bg-surface-card border border-divider flex items-center justify-center text-content-secondary">
@@ -916,6 +947,13 @@ export function AssistantWorkspace({
                       <div className="flex items-center gap-2 text-[11px] text-content-tertiary px-1">
                         <span className="font-medium text-content-secondary">{msg.authorName}</span>
                         <span>{formatTime(msg.createdAt)}</span>
+                        {!isArchived && (msg.kind === 'agent' || msg.kind === 'user') && msg.content.trim() ? (
+                          <button type="button"
+                            onClick={() => setDispatchView({ conversationId: activeConv.id, sourceId: msg.id })}
+                            className="rounded-md px-1.5 py-0.5 text-content-secondary hover:bg-surface-subtle hover:text-content-primary">
+                            发起委派
+                          </button>
+                        ) : null}
                         {!isArchived ? (
                           <button
                             type="button"
@@ -971,7 +1009,7 @@ export function AssistantWorkspace({
             </div>
 
             {/* Composer */}
-            <div className="border-t border-divider bg-surface-panel p-3">
+            <div className={showingDispatch ? 'hidden' : 'border-t border-divider bg-surface-panel p-3'}>
               {isArchived ? (
                 <div className="rounded-md bg-surface-subtle border border-divider px-3 py-2.5 text-xs text-content-secondary flex items-center gap-2">
                   <Archive className="w-4 h-4 shrink-0 text-content-tertiary" />

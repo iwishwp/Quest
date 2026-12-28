@@ -20,7 +20,10 @@ import { useState } from 'react';
 import type { DesktopSystemAuthStatus } from '../utils/desktopBridge';
 import {
   formatApprovalParamsSummary,
+  type DispatchReview,
   getApprovalBlockers,
+  isAssistantDispatchTicket,
+  redactDispatchText,
   getApprovalStatusMeta,
   getCredentialGuidance,
   getOperationDisplayMeta,
@@ -32,6 +35,7 @@ import {
 
 export interface OperationApprovalCardProps {
   ticket: OperationApprovalTicket;
+  dispatchReview?: DispatchReview;
   definitions?: OperationDefinition[];
   tasks: Task[];
   projects: Project[];
@@ -69,6 +73,7 @@ function formatDateTime(ts?: number): string {
 
 export function OperationApprovalCard({
   ticket,
+  dispatchReview,
   definitions,
   tasks,
   projects,
@@ -86,18 +91,24 @@ export function OperationApprovalCard({
   const [showRevokeNoteInput, setShowRevokeNoteInput] = useState(false);
   const [showCredentialHelp, setShowCredentialHelp] = useState(false);
 
-  const opMeta = getOperationDisplayMeta(ticket.operationId, definitions);
+  const isDispatch = Boolean(dispatchReview) || isAssistantDispatchTicket(ticket);
+  const opMeta = isDispatch ? {
+    title: '个人助理委派任务',
+    impact: '批准后仍需在个人助理的「委派记录」点击「继续派发」。届时将在项目原目录创建任务，仅向收件人投递并启动该 Agent。任务成员可见任务内容，Agent 可能写入共享目录。',
+    mayRequireCredentials: false,
+  } : getOperationDisplayMeta(ticket.operationId, definitions);
   const statusMeta = getApprovalStatusMeta(ticket.status);
-  const target = resolveApprovalTargetSummary(ticket, tasks, projects);
-  const params = formatApprovalParamsSummary(ticket.paramsSummary);
-  const approvalBlockers = statusMeta.isActionable ? getApprovalBlockers(ticket) : [];
+  const target = isDispatch ? undefined : resolveApprovalTargetSummary(ticket, tasks, projects);
+  const params = isDispatch ? [] : formatApprovalParamsSummary(ticket.paramsSummary);
+  const approvalBlockers = statusMeta.isActionable ? getApprovalBlockers(ticket, dispatchReview) : [];
   const approveBlocked = approvalBlockers.length > 0;
   const credentialFailure = ticket.status === 'failed' && isCredentialRelatedFailure(ticket.note);
   const needsCredentialNotice = opMeta.mayRequireCredentials || credentialFailure;
   const credentialGuidance = needsCredentialNotice ? getCredentialGuidance(desktopAuthStatus) : null;
-  const sanitizedNote = ticket.note ? redactSensitiveText(ticket.note) : undefined;
-  const safeRequesterName = redactSensitiveText(ticket.requesterName);
-  const safeRequesterId = redactSensitiveText(ticket.requesterId);
+  const redact = isDispatch ? redactDispatchText : redactSensitiveText;
+  const sanitizedNote = ticket.note ? redact(ticket.note) : undefined;
+  const safeRequesterName = redact(ticket.requesterName);
+  const safeRequesterId = redact(ticket.requesterId);
   const fingerprintPreview = ticket.paramsFingerprint.slice(0, 12);
 
   const statusUpdatedAt = ticket.revokedAt ?? ticket.expiredAt ?? ticket.resolvedAt;
@@ -165,7 +176,7 @@ export function OperationApprovalCard({
             </span>
           </div>
         </div>
-        <div className="flex items-center justify-between gap-2 min-w-0">
+        {target ? <div className="flex items-center justify-between gap-2 min-w-0">
           <span className="text-content-tertiary shrink-0">目标对象</span>
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="px-1.5 py-0.5 rounded-md bg-surface-card border border-divider text-[10px] text-content-secondary shrink-0">
@@ -191,8 +202,8 @@ export function OperationApprovalCard({
               </span>
             )}
           </div>
-        </div>
-        {target.targetSubLabel ? (
+        </div> : null}
+        {target?.targetSubLabel ? (
           <div className="text-[11px] font-mono text-content-tertiary truncate" title={target.targetSubLabel}>
             {target.targetSubLabel}
           </div>
@@ -225,7 +236,7 @@ export function OperationApprovalCard({
         </div>
       ) : (
         <div className="flex items-center justify-between gap-2 text-[11px] text-content-tertiary">
-          <span>参数摘要：无额外参数</span>
+          <span>{dispatchReview ? '委派审批票据' : isDispatch ? '完整方案见个人助理的「委派记录」' : '参数摘要：无额外参数'}</span>
           <span className="font-mono" title={`参数指纹：${ticket.paramsFingerprint}`}>
             #{fingerprintPreview}
           </span>
@@ -311,7 +322,7 @@ export function OperationApprovalCard({
           }`}
         >
           <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-          <span className="break-words">{feedback.message}</span>
+          <span className="break-words">{redact(feedback.message)}</span>
         </div>
       ) : null}
 
@@ -349,7 +360,7 @@ export function OperationApprovalCard({
             />
           ) : null}
 
-          {approveBlocked ? (
+          {approveBlocked && !(dispatchReview && dispatchReview.verification === undefined) ? (
             <div
               role="alert"
               data-approval-blind-blocked="true"
@@ -357,7 +368,9 @@ export function OperationApprovalCard({
             >
               <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
               <span className="break-words">
-                关键目标信息不足（{approvalBlockers.join('、')}），禁止盲批；请拒绝并核实参数后重新申请。
+                {isDispatch
+                  ? approvalBlockers.join('、') + '。无法核对时可拒绝并重新申请。'
+                  : <>关键目标信息不足（{approvalBlockers.join('、')}），禁止盲批；请拒绝并核实参数后重新申请。</>}
               </span>
             </div>
           ) : null}
@@ -436,7 +449,7 @@ export function OperationApprovalCard({
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
             <span>
               {ticket.status === 'approved'
-                ? '已放行，等待申请方执行'
+                ? (isDispatch ? '已批准，等待用户继续派发' : '已放行，等待申请方执行')
                 : ticket.status === 'revoked'
                   ? '已撤销，可用新请求重新申请'
                   : ticket.status === 'expired'

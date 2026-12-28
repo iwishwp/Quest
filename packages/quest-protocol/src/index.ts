@@ -294,7 +294,10 @@ export interface ChannelMessageQuote {
   createdAt: number;
 }
 
+export type DispatchReconciliation = 'confirm_delivered' | 'cancel';
+
 export interface ChannelMessageDelivery {
+  reconciliation?: DispatchReconciliation;
   id: string;
   messageId: string;
   taskId: string;
@@ -413,6 +416,7 @@ export type QuestEventPayload =
   | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
   | { type: 'operation_approval.updated'; approval: OperationApprovalTicket }
+  | { type: 'assistant.dispatch_upserted'; dispatch: AssistantDispatch }
   | { type: 'assistant.config_updated'; config: AssistantConfig }
   | { type: 'assistant.conversation_upserted'; conversation: AssistantConversation }
   | { type: 'assistant.session_upserted'; session: AgentSession }
@@ -948,7 +952,32 @@ export interface AssistantConversation {
   updatedAt: number;
 }
 
+export interface AssistantDispatchInput {
+  clientMsgId: string;
+  sourceMessageId: string;
+  title: string;
+  description: string;
+  projectId: string;
+  members: AgentGroupMember[];
+  targetRoleId: string;
+}
+
+export interface AssistantDispatch {
+  /** Human decision on the initial delivery only, independent of task progress. */
+  reconciliation?: DispatchReconciliation;
+  id: string;
+  conversationId: string;
+  input: AssistantDispatchInput;
+  status: 'pending_approval' | 'dispatching' | 'dispatched' | 'failed' | 'rejected' | 'expired' | 'revoked' | 'interrupted';
+  approvalId: string;
+  taskId?: string;
+  errorCode?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AssistantState {
+  dispatches?: AssistantDispatch[];
   config: AssistantConfig | null;
   capabilities: AssistantRuntimeCapability[];
   conversations: AssistantConversation[];

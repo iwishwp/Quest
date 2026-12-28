@@ -538,6 +538,10 @@ export interface PolicyEvaluationResult {
   reasonCode?: string;
 }
 
+export function isAssistantDispatchCaller(caller: CallerIdentity): boolean {
+  return caller.kind === 'agent_session' && caller.entry === 'system' && caller.principalId.startsWith('assistant:');
+}
+
 export function evaluateOperationPolicy(opts: {
   caller: CallerIdentity;
   definition: OperationDefinition;
@@ -557,7 +561,12 @@ export function evaluateOperationPolicy(opts: {
   }
 
   // 2. Scope & target checks
-  if (definition.id === 'task.list') {
+  if (isAssistantDispatchCaller(caller)) {
+    if (definition.id !== 'task.create' || caller.scope.kind !== 'project' || !targetId ||
+        targetId !== caller.scope.projectId || requestedProjectId !== targetId) {
+      return { decision: 'deny', reasonCode: 'assistant_dispatch_scope_denied' };
+    }
+  } else if (definition.id === 'task.list') {
     if (caller.kind !== 'human') {
       if (caller.scope.kind === 'task') {
         if (targetId && targetId !== caller.scope.taskId) {

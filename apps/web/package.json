@@ -23,6 +23,6 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test --import tsx 'src/**/*.test.ts'"
+    "test": "node --test --import tsx \"src/**/*.test.ts\" test/dispatchTicket.test.mjs"
   }
 }

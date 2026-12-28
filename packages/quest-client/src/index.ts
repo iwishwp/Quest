@@ -13,6 +13,8 @@ import type {
   AssistantDispatchInput,
   AssistantConversation,
   AssistantState,
+  AssistantReport,
+  ResolveAssistantReportInput,
   BindProjectInput,
   ChannelMessage,
   CloneProjectInput,
@@ -686,6 +688,12 @@ export class QuestClient {
 
   async resumeAssistantDispatch(dispatchId: string): Promise<AssistantDispatch> {
     return this.request<AssistantDispatch>('POST', `/api/assistant/dispatches/${encodeURIComponent(dispatchId)}/resume`, {});
+  }
+
+  async resolveAssistantReport(reportId: string, input: ResolveAssistantReportInput): Promise<AssistantReport> {
+    return this.request<AssistantReport>(
+      'POST', `/api/assistant/reports/${encodeURIComponent(reportId)}/resolve`, input,
+    );
   }
 
   async sendAssistantMessage(

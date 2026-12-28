@@ -75,6 +75,10 @@ export const QUEST_CHANNEL_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         content: { type: 'string', description: '消息正文' },
+        reportKind: {
+          type: 'string', enum: ['progress', 'decision', 'acceptance'],
+          description: '向个人助理回报进度、请求用户决策或验收。不得同时指定接收人，不能请求或执行审批。',
+        },
         targetRoleIds: {
           type: 'array',
           items: { type: 'string' },
@@ -267,7 +271,13 @@ export class QuestChannelMcpServer {
         if (!content.trim() || !idempotencyKey.trim()) {
           throw new Error('invalid_arguments: content 和 idempotencyKey 为必填项');
         }
+        const reportKind = args.reportKind;
+        if (reportKind !== undefined && reportKind !== 'progress' &&
+            reportKind !== 'decision' && reportKind !== 'acceptance') {
+          throw new Error('invalid_report_kind');
+        }
         return this.client.sendMessage({
+          ...(reportKind ? { reportKind } : {}),
           content,
           idempotencyKey,
           targetRoleIds: Array.isArray(args.targetRoleIds)

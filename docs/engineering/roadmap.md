@@ -33,7 +33,7 @@
 | M3.6.1 智能体身份管理 | 已合入，部分验证 | [PR #10](https://github.com/iwishwp/Quest/pull/10)（`e583f2b`）已合入 `main`，按 [ADR 0006](../adr/0006-agent-profile.md) 与 [agent-profile.md](../specs/agent-profile.md) 支持管理智能体身份并保留既有任务的执行配置；Windows、macOS 实机仍待验证。 |
 | M3.6.2 个人助理对话 | 已合入 | [PR #12](https://github.com/iwishwp/Quest/pull/12) 已合入 `main`（`cc9648f`）。 |
 | M3.6.3 消息委派 | 已合入 | [PR #13](https://github.com/iwishwp/Quest/pull/13) 已合入 main（`60e6a0b`）。 |
-| M3.6.4 后台回报与侧栏队列 | 第一批进行中 | [回报与待办](../specs/personal-assistant.md)跨对话去重，空闲时批处理。 |
+| M3.6.4 后台回报与侧栏队列 | 第一批已整合，待独立审查和 PR | [回报与待办](../specs/personal-assistant.md)已接入共享协议。Linux Chrome 双窗口使用真实 Daemon 与模拟 Runtime 验证原处续办、重连和任务完成后的验收。Windows、macOS 待实测。 |
 | M3.6.5 PR/MR 站内批准与合入 | 待实现 | [本人批准，Agent 合入](../specs/change-approval.md)，复核版本与平台门禁。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。

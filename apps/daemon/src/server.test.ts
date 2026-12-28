@@ -277,7 +277,7 @@ test('M2: Cross-model consensus card, ChannelBridge snapshot, and per-role GitLa
       /403/,
     );
 
-    // 7. Configure personal PAT and verify Approve & Merge succeeds using personal PAT
+    // 7. A personal PAT cannot bypass the version-bound approval flow
     const cfg2 = await client.saveGitLabConfig({
       baseUrl: glBaseUrl,
       projectId: 'team/quest',
@@ -285,11 +285,9 @@ test('M2: Cross-model consensus card, ChannelBridge snapshot, and per-role GitLa
     });
     assert.equal(cfg2.hasPersonalPat, true);
 
-    const merged = await client.approveAndMergeMr(task.id, { mrIid: '77' });
-    assert.equal(merged.merged, true);
-    const mergeCall = recordedCalls.find((c) => c.method === 'PUT' && c.url.endsWith('/merge'));
-    assert.equal(mergeCall?.token, 'glpat-human-personal');
-    assert.equal(store.getTask(task.id)?.status, 'done');
+    await assert.rejects(() => client.approveAndMergeMr(task.id, { mrIid: '77' }), /403/);
+    assert.equal(recordedCalls.length, 2);
+    assert.notEqual(store.getTask(task.id)?.status, 'done');
   } finally {
     await daemon.close();
     store.close();

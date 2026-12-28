@@ -92,34 +92,4 @@ export class GitLabService {
     );
     return { noteId: note.id };
   }
-
-  /**
-   * Final Approve & Merge strictly requires the human's personal PAT.
-   * Bot tokens are never accepted on this path.
-   */
-  async approveAndMergeMergeRequest(opts: { mrIid: string }): Promise<{ merged: boolean; mrIid: string }> {
-    const personalPat = this.creds.getPersonalPat();
-    if (!personalPat) {
-      throw new GitLabPermissionError('最终 Approve & Merge 强制要求配置你的个人 GitLab PAT（禁止使用 Bot Token）');
-    }
-    const base = this.getProjectApiBase();
-
-    // Best-effort approve (GitLab Free/CE may return 404/405 for approvals endpoint)
-    try {
-      await this.fetchImpl(`${base}/merge_requests/${encodeURIComponent(opts.mrIid)}/approve`, {
-        method: 'POST',
-        headers: { 'PRIVATE-TOKEN': personalPat },
-      });
-    } catch {
-      // Proceed to merge
-    }
-
-    await this.requestJson(
-      `${base}/merge_requests/${encodeURIComponent(opts.mrIid)}/merge`,
-      'PUT',
-      personalPat,
-      { should_remove_source_branch: false },
-    );
-    return { merged: true, mrIid: opts.mrIid };
-  }
 }

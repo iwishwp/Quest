@@ -14,7 +14,8 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
-  ApproveMergeMrInput,
+  ApproveChangeInput,
+  TrackChangeInput,
   AssignTaskProjectInput,
   AssistantDispatchInput,
   BindProjectInput,
@@ -97,6 +98,7 @@ import {
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { AssistantDispatchService } from './assistant/dispatch.js';
+import { ChangeError, ChangeFlow, type ChangeAccess } from './change-flow/index.js';
 import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
@@ -129,6 +131,7 @@ import {
 } from './worktree.js';
 
 export interface DaemonServerOptions {
+  changeAccess?: ChangeAccess;
   host?: string;
   port?: number;
   store: QuestStore;
@@ -964,6 +967,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const reports: AssistantReports = new AssistantReports(store, broadcast, now,
     () => assistantService.busy, () => operationEngine.expireStaleApprovals());
+  const changes = opts.changeAccess && new ChangeFlow(store, opts.changeAccess, broadcast);
   const assistantService = new PersonalAssistantService({
     onIdle: () => reports.scheduleNotice(),
     reportContext: (req, conversation, id) => {
@@ -3687,7 +3691,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 ? 'provider.gitlab.save_config'
                 : pathname.startsWith('/api/auth/grants') || pathname.startsWith('/api/auth/sessions')
                   ? 'auth.manage_grants'
-                  : pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
+                  : pathname.startsWith('/api/assistant/changes') || pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
                     ? 'task.resolve_approval'
                     : req.method === 'GET' && pathname === '/api/tasks'
                       ? 'task.list'
@@ -3958,6 +3962,31 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           await probeAndCacheAvailability({ refresh: false, broadcastUpdate: false });
         }
         sendJson(res, 200, buildSnapshot());
+        return;
+      }
+
+      const changeRoute = pathname.match(/^\/api\/assistant\/changes(?:\/([^/]+)\/(approve|refresh))?$/);
+      if (req.method === 'POST' && changeRoute) {
+        if (!changes) throw new HttpError(503, '未启用隔离审批，请先配置受信身份与执行授权');
+        const body = await readJsonBody<TrackChangeInput | ApproveChangeInput>(req);
+        const caller = authenticateHumanBearer(extractBearer(req));
+        if (!caller?.grantId) throw new HttpError(401, 'unauthorized');
+        const [, id, action] = changeRoute;
+        try {
+          const result = action === 'approve'
+            ? await changes.approve(caller.grantId, id, body as ApproveChangeInput)
+            : action === 'refresh'
+              ? await changes.refresh(id, caller.grantId)
+              : await changes.track(caller.grantId, body as TrackChangeInput);
+          sendJson(res, 200, result);
+        } catch (error) {
+          operationEngine.auditExternalExecution({
+            caller, operationId: 'task.resolve_approval', decision: 'deny', outcome: 'denied',
+            reasonCode: 'change_request_rejected', params: { action: action ?? 'track' },
+          });
+          if (error instanceof ChangeError) throw new HttpError(error.status, error.message);
+          throw new HttpError(502, '无法核实变更，请检查平台连接与授权');
+        }
         return;
       }
 
@@ -5880,36 +5909,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
-      // GitLab Human Gate: Approve & Merge strictly using personal PAT
+      // Retire the legacy personal-token shortcut, including for already paired clients.
       const mergeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/gitlab\/approve-merge$/);
       if (req.method === 'POST' && mergeMatch) {
-        const taskId = decodeURIComponent(mergeMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task) {
-          sendJson(res, 404, { error: 'task_not_found' });
-          return;
-        }
-        const body = await readJsonBody<ApproveMergeMrInput>(req);
-        if (!body.clientMsgId || !body.mrIid) {
-          sendJson(res, 400, { error: 'clientMsgId and mrIid are required' });
-          return;
-        }
-        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'gitlab.approve_merge', taskId);
-        if (idem.hit) {
-          sendJson(res, 200, idem.response);
-          return;
-        }
-        try {
-          const merged = await gitlabService.approveAndMergeMergeRequest({ mrIid: body.mrIid });
-          task.status = 'done';
-          broadcast(store.upsertTask(task));
-          store.saveIdempotent(body.clientMsgId, merged, idem.fingerprint);
-          sendJson(res, 200, merged);
-        } catch (err) {
-          const status = err instanceof GitLabPermissionError ? 403 : 500;
-          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
-        }
-        return;
+        throw new HttpError(403, '已停用个人令牌直接合入，请在个人助理追踪并明确批准变更');
       }
 
       const approvalMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/approvals\/([^/]+)$/);
@@ -6066,6 +6069,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   }, approvalSweepIntervalMs);
   approvalSweepTimer.unref?.();
+  changes?.start();
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : requestedPort;
@@ -6083,6 +6087,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     revokeAgentToolToken,
     async close() {
       serverClosed = true;
+      changes?.close();
       reports.close();
       clearInterval(heartbeatTimer);
       clearInterval(approvalSweepTimer);

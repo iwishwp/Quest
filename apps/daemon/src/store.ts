@@ -1,3 +1,4 @@
+import type { ChangeRequest, StoredChange } from './change-flow/contracts.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -722,6 +723,12 @@ export class QuestStore {
         approval_id TEXT,
         idempotency_key TEXT,
         params_summary_json TEXT
+      );
+      CREATE TABLE IF NOT EXISTS change_approvals (
+        id TEXT PRIMARY KEY, url TEXT COLLATE NOCASE UNIQUE NOT NULL, revision INTEGER NOT NULL, json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS change_requests (
+        key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, change_id TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS assistant_reports (
         id TEXT PRIMARY KEY,
@@ -3145,6 +3152,41 @@ export class QuestStore {
     return row && JSON.parse(row.json) as AssistantDispatch;
   }
 
+  hasActiveHumanSession(id: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM human_sessions WHERE id = ? AND revoked_at IS NULL').get(id);
+  }
+
+  listChanges(): StoredChange[] {
+    const rows = this.db.prepare('SELECT json FROM change_approvals ORDER BY rowid').all() as { json: string }[];
+    return rows.map(row => JSON.parse(row.json) as StoredChange);
+  }
+
+  getChange(id: string): StoredChange | undefined {
+    const row = this.db.prepare('SELECT json FROM change_approvals WHERE id = ?').get(id) as { json: string } | undefined;
+    return row && JSON.parse(row.json) as StoredChange;
+  }
+
+  findChangeRequest(key: string) {
+    return this.db.prepare('SELECT fingerprint, change_id AS id FROM change_requests WHERE key = ?')
+      .get(key) as { fingerprint: string; id: string } | undefined;
+  }
+
+  bindChangeRequest(request: ChangeRequest, id: string): void {
+    this.db.prepare('INSERT INTO change_requests (key, fingerprint, change_id) VALUES (?, ?, ?)')
+      .run(request.key, request.fingerprint, id);
+  }
+
+  // Called inside commitAssistantChanges. A racing worker must never dispatch a second write.
+  saveChange(row: StoredChange): QuestEvent {
+    const { change } = row;
+    const result = this.db.prepare(`INSERT INTO change_approvals (id, url, revision, json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, json = excluded.json
+      WHERE change_approvals.revision = excluded.revision - 1`)
+      .run(change.id, change.url, change.revision, JSON.stringify(row));
+    if (!result.changes) throw new Error('change_revision_conflict');
+    return this.recordEvent({ type: 'assistant.change_approval_upserted', change });
+  }
+
   getAssistantReports(filter?: { taskId: string } | { pending: true }): AssistantReport[] {
     const query = !filter ? 'ORDER BY rowid' : 'taskId' in filter
       ? 'WHERE task_id = ? ORDER BY rowid' : 'WHERE pending > 0 ORDER BY pending, rowid';
@@ -3226,6 +3268,7 @@ export class QuestStore {
     return {
       config: this.getAssistantConfig(),
       reports: this.getAssistantReports(),
+      changeApprovals: this.listChanges().map(row => row.change),
       dispatches: this.getAssistantDispatches(),
       capabilities,
       conversations,

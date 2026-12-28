@@ -416,6 +416,7 @@ export type QuestEventPayload =
   | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
   | { type: 'operation_approval.updated'; approval: OperationApprovalTicket }
+  | { type: 'assistant.report_upserted'; report: AssistantReport }
   | { type: 'assistant.dispatch_upserted'; dispatch: AssistantDispatch }
   | { type: 'assistant.config_updated'; config: AssistantConfig }
   | { type: 'assistant.conversation_upserted'; conversation: AssistantConversation }
@@ -692,6 +693,7 @@ export interface ChannelToolReadMessagesResponse {
 }
 
 export interface ChannelToolSendMessageInput {
+  reportKind?: 'progress' | 'decision' | 'acceptance';
   content: string;
   targetRoleIds?: string[];
   quoteMessageIds?: string[];
@@ -976,7 +978,30 @@ export interface AssistantDispatch {
   updatedAt: number;
 }
 
+export interface AssistantReport {
+  id: string;
+  kind: 'progress' | 'approval' | 'decision' | 'acceptance';
+  status: 'open' | 'resolved' | 'superseded';
+  taskId?: string;
+  conversationId?: string;
+  sourceMessageId?: string;
+  approvalId?: string;
+  summary: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  resolution?: string;
+}
+
+export interface ResolveAssistantReportInput {
+  clientMsgId: string;
+  expectedRevision: number;
+  action: 'decide' | 'accept' | 'request_changes';
+  note?: string;
+}
+
 export interface AssistantState {
+  reports?: AssistantReport[];
   dispatches?: AssistantDispatch[];
   config: AssistantConfig | null;
   capabilities: AssistantRuntimeCapability[];
@@ -1009,6 +1034,7 @@ export interface UpdateAssistantConversationInput {
 }
 
 export interface SendAssistantMessageInput {
+  reportId?: string;
   clientMsgId: string;
   content: string;
   quoteMessageIds?: string[];

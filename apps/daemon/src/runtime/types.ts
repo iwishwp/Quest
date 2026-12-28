@@ -9,6 +9,12 @@ export interface AgentModelConfig {
 
 export type ChannelToolsMode = 'mcp' | 'controlled_adapter' | 'none';
 
+export type AgentExecutionPolicy = 'standard' | 'assistant_restricted';
+
+export interface AgentRuntimeStartOptions {
+  executionPolicy?: AgentExecutionPolicy;
+}
+
 export interface AgentChannelToolContext {
   daemonBaseUrl: string;
   toolToken: string;
@@ -57,6 +63,7 @@ export interface AgentRuntime {
     threadId?: string,
     modelConfig?: AgentModelConfig,
     channelTools?: AgentChannelToolContext,
+    options?: AgentRuntimeStartOptions,
   ): Promise<LiveAgentHandle>;
   listModels?(role: AgentRole, cwd?: string): Promise<AgentModelOption[]>;
 }

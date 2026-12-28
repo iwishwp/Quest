@@ -4,7 +4,14 @@ import readline from 'node:readline';
 import type { AgentModelOption, AgentReasoningEffortOption, AgentRole, Task } from '@quest/protocol';
 import { spawnCli } from './availability.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
-import type { AgentCallbacks, AgentChannelToolContext, AgentModelConfig, AgentRuntime, LiveAgentHandle } from './types.js';
+import type {
+  AgentCallbacks,
+  AgentChannelToolContext,
+  AgentModelConfig,
+  AgentRuntime,
+  AgentRuntimeStartOptions,
+  LiveAgentHandle,
+} from './types.js';
 
 interface AcpConfigOptionValue {
   value: string;
@@ -134,7 +141,13 @@ export class AcpAgentRuntime implements AgentRuntime {
     threadId?: string,
     modelConfig?: AgentModelConfig,
     channelTools?: AgentChannelToolContext,
+    options?: AgentRuntimeStartOptions,
   ): Promise<LiveAgentHandle> {
+    if (options?.executionPolicy === 'assistant_restricted') {
+      throw new Error(
+        'ASSISTANT_RESTRICTION_UNSUPPORTED: Antigravity (ACP) 当前无法在运行时层强制限制 Shell 与业务代码写入，已安全禁用，不得降级为无限制 Agent',
+      );
+    }
     const cwd =
       task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')
         ? task.worktree.path

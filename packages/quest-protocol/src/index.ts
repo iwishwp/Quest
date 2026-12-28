@@ -395,6 +395,7 @@ export interface Snapshot {
   gitlabConfig: GitLabProviderConfigView;
   messagesByTask: Record<string, ChannelMessage[]>;
   operationApprovals?: OperationApprovalTicket[];
+  assistant?: AssistantState;
 }
 
 export type QuestEventPayload =
@@ -412,6 +413,19 @@ export type QuestEventPayload =
   | { type: 'message.delta'; taskId: string; messageId: string; delta: string; roleId?: string; authorName?: string }
   | { type: 'approval.updated'; taskId: string; messageId: string; approval: ApprovalRequest }
   | { type: 'operation_approval.updated'; approval: OperationApprovalTicket }
+  | { type: 'assistant.config_updated'; config: AssistantConfig }
+  | { type: 'assistant.conversation_upserted'; conversation: AssistantConversation }
+  | { type: 'assistant.session_upserted'; session: AgentSession }
+  | { type: 'assistant.message_appended'; message: ChannelMessage }
+  | { type: 'assistant.message_updated'; message: ChannelMessage }
+  | {
+      type: 'assistant.message_delta';
+      conversationId: string;
+      messageId: string;
+      delta: string;
+      roleId?: string;
+      authorName?: string;
+    }
   | { type: 'snapshot'; snapshot: Snapshot }
   | { type: 'heartbeat' };
 
@@ -899,4 +913,85 @@ export interface LocalBootstrapExchangeInput {
 export interface LocalBootstrapExchangeResponse {
   sessionId: string;
   token: string;
+}
+
+// ============================================================================
+// M3.6.2 Personal Assistant & Topic Conversations
+// ============================================================================
+
+export type AssistantConversationKind = 'default' | 'topic';
+
+export type AssistantConversationStatus = 'active' | 'archived';
+
+export interface AssistantRuntimeCapability {
+  runtimeKind: AgentProfileRuntimeKind;
+  supported: boolean;
+  enforcedRestrictions: string[];
+  disabledReason?: string;
+}
+
+export interface AssistantConfig {
+  profileId: string;
+  profile: AgentProfile;
+  configuredAt: number;
+  updatedAt: number;
+}
+
+export interface AssistantConversation {
+  id: string;
+  kind: AssistantConversationKind;
+  title: string;
+  projectIds: string[];
+  status: AssistantConversationStatus;
+  archivedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AssistantState {
+  config: AssistantConfig | null;
+  capabilities: AssistantRuntimeCapability[];
+  conversations: AssistantConversation[];
+  sessions: AgentSession[];
+  messagesByConversation: Record<string, ChannelMessage[]>;
+}
+
+export interface SetupAssistantInput {
+  clientMsgId?: string;
+  name?: string;
+  runtimeKind: AgentProfileRuntimeKind;
+}
+
+export interface UpdateAssistantProfileInput {
+  name: string;
+  runtimeKind: AgentProfileRuntimeKind;
+  expectedRevision: number;
+}
+
+export interface CreateAssistantTopicInput {
+  clientMsgId: string;
+  title: string;
+  projectIds?: string[];
+}
+
+export interface UpdateAssistantConversationInput {
+  title?: string;
+  projectIds?: string[];
+}
+
+export interface SendAssistantMessageInput {
+  clientMsgId: string;
+  content: string;
+  quoteMessageIds?: string[];
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export interface UpdateAssistantSessionConfigInput {
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export interface ReopenAssistantSessionInput {
+  expectedExternalSessionId: string;
 }

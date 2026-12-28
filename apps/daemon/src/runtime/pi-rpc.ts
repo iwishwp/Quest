@@ -4,7 +4,13 @@ import type { AgentRole, Task } from '@quest/protocol';
 import { redactChannelToolError } from '../channel/tool-adapter.js';
 import { spawnCli } from './availability.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
-import type { AgentCallbacks, AgentChannelToolContext, AgentRuntime, LiveAgentHandle } from './types.js';
+import type {
+  AgentCallbacks,
+  AgentChannelToolContext,
+  AgentRuntime,
+  AgentRuntimeStartOptions,
+  LiveAgentHandle,
+} from './types.js';
 
 interface PiRpcEvent {
   type?: string;
@@ -42,7 +48,13 @@ export class PiRpcAgentRuntime implements AgentRuntime {
     _threadId?: string,
     _modelConfig?: unknown,
     channelTools?: AgentChannelToolContext,
+    options?: AgentRuntimeStartOptions,
   ): Promise<LiveAgentHandle> {
+    if (options?.executionPolicy === 'assistant_restricted') {
+      throw new Error(
+        'ASSISTANT_RESTRICTION_UNSUPPORTED: Pi (RPC) 当前无法在运行时层强制限制 Shell 与业务代码写入，已安全禁用，不得降级为无限制 Agent',
+      );
+    }
     const cwd =
       task.worktree && !task.worktree.archived && !task.worktree.path.startsWith('~')
         ? task.worktree.path

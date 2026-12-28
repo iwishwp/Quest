@@ -1,10 +1,30 @@
 import type { AgentRole, Task } from '@quest/protocol';
-import type { AgentCallbacks, AgentRuntime, LiveAgentHandle } from './types.js';
+import type {
+  AgentCallbacks,
+  AgentChannelToolContext,
+  AgentModelConfig,
+  AgentRuntime,
+  AgentRuntimeStartOptions,
+  LiveAgentHandle,
+} from './types.js';
 
 export class MockAgentRuntime implements AgentRuntime {
   readonly kind = 'mock' as const;
 
-  async start(_task: Task, role: AgentRole, callbacks: AgentCallbacks): Promise<LiveAgentHandle> {
+  async start(
+    _task: Task,
+    role: AgentRole,
+    callbacks: AgentCallbacks,
+    _threadId?: string,
+    _modelConfig?: AgentModelConfig,
+    _channelTools?: AgentChannelToolContext,
+    options?: AgentRuntimeStartOptions,
+  ): Promise<LiveAgentHandle> {
+    if (options?.executionPolicy === 'assistant_restricted') {
+      throw new Error(
+        'ASSISTANT_RESTRICTION_UNSUPPORTED: Mock 运行时不支持个人助理受限执行策略',
+      );
+    }
     callbacks.onStatus('idle', `${role.name} 就绪`);
     return {
       channelToolsMode: 'none',

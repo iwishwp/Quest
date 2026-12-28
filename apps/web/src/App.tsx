@@ -6,9 +6,11 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
+  AssistantState,
   ChannelBridgeInfo,
   ChannelDeliveryMode,
   ChannelMessage,
+  ChannelMessageQuote,
   GitLabProviderConfigView,
   LegacyDemoDataSummary,
   OperationApprovalTicket,
@@ -36,6 +38,7 @@ import {
   Plus,
   Settings,
   ShieldAlert,
+  Sparkles,
   Sun,
   User,
   Users,
@@ -44,6 +47,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentGroupsModal } from './components/AgentGroupsModal';
 import { AgentProfilesModal } from './components/AgentProfilesModal';
 import { ApprovalSidePanel } from './components/ApprovalSidePanel';
+import { AssistantWorkspace } from './components/AssistantWorkspace';
 import { CompactSelect } from './components/CompactSelect';
 import { MemberListEditor } from './components/MemberListEditor';
 import { ProjectModal } from './components/ProjectModal';
@@ -80,7 +84,58 @@ import {
 } from './utils/operationApprovals';
 
 const ACTIVE_TASK_STORAGE_KEY = 'quest.activeTaskId';
+const ACTIVE_VIEW_STORAGE_KEY = 'quest.activeView';
+const ACTIVE_ASSISTANT_CONV_STORAGE_KEY = 'quest.activeAssistantConvId';
 const HUMAN_TOKEN_STORAGE_KEY = 'quest.humanToken';
+
+const EMPTY_ASSISTANT_STATE: AssistantState = {
+  config: null,
+  capabilities: [],
+  conversations: [],
+  sessions: [],
+  messagesByConversation: {},
+};
+
+function readStoredActiveView(): 'tasks' | 'assistant' {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_VIEW_STORAGE_KEY) === 'assistant' ? 'assistant' : 'tasks';
+  } catch {
+    return 'tasks';
+  }
+}
+
+function writeStoredActiveView(view: 'tasks' | 'assistant'): void {
+  try {
+    window.sessionStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, view);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readStoredAssistantConvId(): string {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_ASSISTANT_CONV_STORAGE_KEY) || 'assistant-default';
+  } catch {
+    return 'assistant-default';
+  }
+}
+
+function writeStoredAssistantConvId(convId: string): void {
+  try {
+    window.sessionStorage.setItem(ACTIVE_ASSISTANT_CONV_STORAGE_KEY, convId);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearStoredAssistantNavigation(): void {
+  try {
+    window.sessionStorage.removeItem(ACTIVE_VIEW_STORAGE_KEY);
+    window.sessionStorage.removeItem(ACTIVE_ASSISTANT_CONV_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function readStoredActiveTaskId(): string | null {
   try {
@@ -208,6 +263,22 @@ export function App() {
     Record<string, Record<string, MemberStreamingEntry>>
   >({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<'tasks' | 'assistant'>(() => readStoredActiveView());
+  const [activeAssistantConvId, setActiveAssistantConvId] = useState<string>(() =>
+    readStoredAssistantConvId(),
+  );
+  const [assistantState, setAssistantState] = useState<AssistantState>(EMPTY_ASSISTANT_STATE);
+  const [assistantDrafts, setAssistantDrafts] = useState<Record<string, string>>({});
+  const [assistantQuotes, setAssistantQuotes] = useState<Record<string, ChannelMessageQuote[]>>({});
+  const [assistantStreaming, setAssistantStreaming] = useState<Record<string, MemberStreamingEntry>>({});
+  const [assistantModels, setAssistantModels] = useState<AgentRoleModelsResponse | undefined>(undefined);
+  const [assistantModelsLoading, setAssistantModelsLoading] = useState(false);
+  const [assistantModelsError, setAssistantModelsError] = useState<string | undefined>(undefined);
+  const assistantModelsLoadedRef = useRef(false);
+  const assistantModelsInFlightRef = useRef(false);
+  const assistantModelsReqSeqRef = useRef(0);
+  const sessionEpochRef = useRef(0);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   const [showNewModal, setShowNewModal] = useState(false);
   const [newTaskProjectId, setNewTaskProjectId] = useState('');
   const [newTags, setNewTags] = useState<string[]>(['需求']);
@@ -348,6 +419,54 @@ export function App() {
     if (!clientReady) return;
     writeStoredActiveTaskId(activeTaskId);
   }, [activeTaskId, clientReady]);
+
+  useEffect(() => {
+    if (!clientReady) return;
+    writeStoredActiveView(activeView);
+  }, [activeView, clientReady]);
+
+  useEffect(() => {
+    if (!clientReady) return;
+    writeStoredAssistantConvId(activeAssistantConvId);
+  }, [activeAssistantConvId, clientReady]);
+
+  const loadAssistantModels = useCallback(async (refresh = false) => {
+    const client = clientRef.current;
+    if (!client) return;
+    if (!refresh && (assistantModelsLoadedRef.current || assistantModelsInFlightRef.current)) return;
+    const reqSeq = ++assistantModelsReqSeqRef.current;
+    const epoch = sessionEpochRef.current;
+    assistantModelsInFlightRef.current = true;
+    setAssistantModelsLoading(true);
+    setAssistantModelsError(undefined);
+    try {
+      const catalog = await client.getAssistantModels(refresh);
+      if (
+        assistantModelsReqSeqRef.current !== reqSeq ||
+        sessionEpochRef.current !== epoch ||
+        clientRef.current !== client
+      ) {
+        return;
+      }
+      setAssistantModels(catalog);
+      assistantModelsLoadedRef.current = true;
+    } catch (err) {
+      if (
+        assistantModelsReqSeqRef.current !== reqSeq ||
+        sessionEpochRef.current !== epoch ||
+        clientRef.current !== client
+      ) {
+        return;
+      }
+      assistantModelsLoadedRef.current = false;
+      setAssistantModelsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (assistantModelsReqSeqRef.current === reqSeq && sessionEpochRef.current === epoch) {
+        assistantModelsInFlightRef.current = false;
+        setAssistantModelsLoading(false);
+      }
+    }
+  }, []);
 
   const refreshOperationApprovals = useCallback(async (opts?: { silent?: boolean }) => {
     const client = clientRef.current;
@@ -571,6 +690,10 @@ export function App() {
           setShowApprovalPanel(true);
         }
       }
+      if (ev.snapshot.assistant) {
+        setAssistantState(ev.snapshot.assistant);
+        setAssistantStreaming({});
+      }
       return;
     }
     if (ev.type === 'operation_approval.updated') {
@@ -751,17 +874,128 @@ export function App() {
           [ev.taskId]: list.map((m) => (m.id === ev.messageId ? { ...m, approval: ev.approval } : m)),
         };
       });
+      return;
+    }
+    if (ev.type === 'assistant.config_updated') {
+      setAssistantState((prev) => ({ ...prev, config: ev.config }));
+      assistantModelsLoadedRef.current = false;
+      setAssistantModels(undefined);
+      return;
+    }
+    if (ev.type === 'assistant.conversation_upserted') {
+      setAssistantState((prev) => {
+        const idx = prev.conversations.findIndex((c) => c.id === ev.conversation.id);
+        const nextList =
+          idx === -1
+            ? [...prev.conversations, ev.conversation]
+            : prev.conversations.map((c, i) => (i === idx ? ev.conversation : c));
+        nextList.sort((a, b) => {
+          if (a.kind === 'default' && b.kind !== 'default') return -1;
+          if (b.kind === 'default' && a.kind !== 'default') return 1;
+          return b.updatedAt - a.updatedAt;
+        });
+        return { ...prev, conversations: nextList };
+      });
+      return;
+    }
+    if (ev.type === 'assistant.session_upserted') {
+      setAssistantState((prev) => {
+        const idx = prev.sessions.findIndex((s) => s.id === ev.session.id);
+        const nextSessions =
+          idx === -1
+            ? [...prev.sessions, ev.session]
+            : prev.sessions.map((s, i) => (i === idx ? ev.session : s));
+        return { ...prev, sessions: nextSessions };
+      });
+      if (ev.session.status !== 'working') {
+        setAssistantStreaming((prev) => {
+          if (!(ev.session.taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[ev.session.taskId];
+          return next;
+        });
+      }
+      return;
+    }
+    if (ev.type === 'assistant.message_delta') {
+      setAssistantStreaming((prev) => {
+        const existing = prev[ev.conversationId];
+        const text =
+          existing && existing.messageId === ev.messageId ? existing.text + ev.delta : ev.delta;
+        return {
+          ...prev,
+          [ev.conversationId]: {
+            messageId: ev.messageId,
+            roleId: ev.roleId ?? '',
+            authorName: ev.authorName ?? '个人助理',
+            text,
+          },
+        };
+      });
+      return;
+    }
+    if (ev.type === 'assistant.message_appended') {
+      if (ev.message.kind === 'agent' || ev.message.kind === 'system') {
+        setAssistantStreaming((prev) => {
+          if (!(ev.message.taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[ev.message.taskId];
+          return next;
+        });
+      }
+      setAssistantState((prev) => {
+        const list = prev.messagesByConversation[ev.message.taskId] ?? [];
+        if (list.some((m) => m.id === ev.message.id)) return prev;
+        return {
+          ...prev,
+          messagesByConversation: {
+            ...prev.messagesByConversation,
+            [ev.message.taskId]: [...list, ev.message],
+          },
+        };
+      });
+      return;
+    }
+    if (ev.type === 'assistant.message_updated') {
+      setAssistantState((prev) => {
+        const list = prev.messagesByConversation[ev.message.taskId] ?? [];
+        const idx = list.findIndex((m) => m.id === ev.message.id);
+        const nextList =
+          idx === -1 ? [...list, ev.message] : list.map((m, i) => (i === idx ? ev.message : m));
+        return {
+          ...prev,
+          messagesByConversation: {
+            ...prev.messagesByConversation,
+            [ev.message.taskId]: nextList,
+          },
+        };
+      });
     }
   }, [invalidateGlobalRoleModels, loadRoleModels, refreshAvailabilitySilent, refreshOperationApprovals]);
 
   const resetSessionAndShowPairing = useCallback((message: string) => {
     sessionGenRef.current += 1;
     approvalsFetchInFlightRef.current = false;
+    sessionEpochRef.current += 1;
+    setSessionEpoch(sessionEpochRef.current);
+    assistantModelsReqSeqRef.current += 1;
     initialBootstrapPromise = null;
     clientRef.current?.disconnect();
     clientRef.current = null;
     writeStoredHumanToken(null);
     writeStoredActiveTaskId(null);
+    clearStoredAssistantNavigation();
+    setActiveView('tasks');
+    setActiveAssistantConvId('assistant-default');
+    setAssistantState(EMPTY_ASSISTANT_STATE);
+    setAssistantDrafts({});
+    setAssistantQuotes({});
+    setAssistantStreaming({});
+    setAssistantModels(undefined);
+    setAssistantModelsLoading(false);
+    setAssistantModelsError(undefined);
+    assistantModelsLoadedRef.current = false;
+    assistantModelsInFlightRef.current = false;
     setConnectionState('disconnected');
     setProjects([]);
     setActiveProjectFilter('all');
@@ -855,6 +1089,10 @@ export function App() {
       setOperationApprovals(initialApprovals);
       if (initialApprovals.some((t) => t.status === 'pending') && !approvalPanelDismissedRef.current) {
         setShowApprovalPanel(true);
+      }
+      if (snap.assistant) {
+        setAssistantState(snap.assistant);
+        setAssistantStreaming({});
       }
       const restoredTaskId = readStoredActiveTaskId();
       if (restoredTaskId && snap.tasks.some((t) => t.id === restoredTaskId)) {
@@ -1242,8 +1480,31 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTaskId(null)}
-              className="w-9 h-9 rounded-btn bg-brand-subtle text-content-primary flex items-center justify-center"
+              onClick={() => {
+                setActiveView('assistant');
+                setActiveTaskId(null);
+              }}
+              className={`w-9 h-9 rounded-btn flex items-center justify-center ${
+                activeView === 'assistant'
+                  ? 'bg-brand-subtle text-content-primary'
+                  : 'text-content-secondary hover:text-content-primary hover:bg-surface-subtle'
+              }`}
+              title="个人助理"
+              aria-label="个人助理"
+            >
+              <Sparkles className="w-[18px] h-[18px]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView('tasks');
+                setActiveTaskId(null);
+              }}
+              className={`w-9 h-9 rounded-btn flex items-center justify-center ${
+                activeView === 'tasks'
+                  ? 'bg-brand-subtle text-content-primary'
+                  : 'text-content-secondary hover:text-content-primary hover:bg-surface-subtle'
+              }`}
               title="任务总览"
               aria-label="任务总览"
             >
@@ -1314,11 +1575,32 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setActiveView('assistant');
+                  setActiveTaskId(null);
+                }}
+                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm ${
+                  activeView === 'assistant' && !activeTaskId
+                    ? 'bg-brand-subtle text-content-primary font-medium'
+                    : 'text-content-secondary hover:text-content-primary'
+                }`}
+              >
+                <Sparkles className="w-4 h-4" />
+                <span className="truncate">
+                  {assistantState.config?.profile.name ?? '个人助理'}
+                </span>
+                <span className="ml-auto text-xs font-mono text-content-tertiary">
+                  {assistantState.conversations.filter((c) => c.status === 'active').length}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveView('tasks');
                   setActiveProjectFilter('all');
                   setActiveTaskId(null);
                 }}
                 className={`flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm ${
-                  !activeTaskId && activeProjectFilter === 'all'
+                  activeView === 'tasks' && !activeTaskId && activeProjectFilter === 'all'
                     ? 'bg-brand-subtle text-content-primary font-medium'
                     : 'text-content-secondary hover:text-content-primary'
                 }`}
@@ -1426,6 +1708,7 @@ export function App() {
                         key={p.id}
                         type="button"
                         onClick={() => {
+                          setActiveView('tasks');
                           setActiveProjectFilter(p.id);
                           setActiveTaskId(null);
                         }}
@@ -1452,6 +1735,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        setActiveView('tasks');
                         setActiveProjectFilter('unassigned');
                         setActiveTaskId(null);
                       }}
@@ -1553,36 +1837,140 @@ export function App() {
         ) : null}
 
         <div className="flex-1 min-h-0 flex overflow-hidden">
-          <TaskBoard
-            projects={projects}
-            activeProject={activeProject}
-            unassignedOnly={activeProjectFilter === 'unassigned'}
-            tasks={visibleTasks}
-            allTasksCount={tasks.length}
-            links={links}
-            roles={roles}
-            agentAvailability={agentAvailability}
-            recheckingAvailability={recheckingAvailability}
-            onRecheckAvailability={handleRecheckAvailability}
-            legacyDemoData={legacyDemoData}
-            cleaningLegacyDemo={cleaningLegacyDemo}
-            onCleanupLegacyDemo={async () => {
-              await handleCleanupLegacyDemo();
-            }}
-            legacyDemoNotice={legacyDemoNotice}
-            sessions={sessions}
-            onSelectTask={(id) => setActiveTaskId(id)}
-            onOpenNewTask={openNewTaskModal}
-            onOpenAddProject={() => setShowProjectModal(true)}
-            onRenameProject={async (projectId, name) => {
-              if (!clientRef.current) return;
-              await clientRef.current.renameProject(projectId, { name });
-            }}
-            onRemoveProject={async (projectId) => {
-              if (!clientRef.current) return;
-              await clientRef.current.removeProject(projectId);
-            }}
-          />
+          {activeView === 'assistant' ? (
+            <AssistantWorkspace
+              key={sessionEpoch}
+              assistant={assistantState}
+              projects={projects}
+              activeConversationId={activeAssistantConvId}
+              onSelectConversation={(convId) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setActiveAssistantConvId(convId);
+              }}
+              draftsByConversation={assistantDrafts}
+              onChangeDraft={(convId, value) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantDrafts((prev) => ({ ...prev, [convId]: value }));
+              }}
+              onClearDraftIfUnchanged={(convId, expectedDraft) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantDrafts((prev) =>
+                  prev[convId] === expectedDraft ? { ...prev, [convId]: '' } : prev,
+                );
+              }}
+              quotesByConversation={assistantQuotes}
+              onChangeQuotes={(convId, quotes) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantQuotes((prev) => ({ ...prev, [convId]: quotes }));
+              }}
+              onClearQuotesIfUnchanged={(convId, expectedQuoteIds) => {
+                if (sessionEpochRef.current !== sessionEpoch) return;
+                setAssistantQuotes((prev) => {
+                  const current = prev[convId] ?? [];
+                  const unchanged =
+                    current.length === expectedQuoteIds.length &&
+                    current.every((q, idx) => q.messageId === expectedQuoteIds[idx]);
+                  return unchanged ? { ...prev, [convId]: [] } : prev;
+                });
+              }}
+              streamingByConversation={assistantStreaming}
+              modelsCatalog={assistantModels}
+              loadingModels={assistantModelsLoading}
+              modelsError={assistantModelsError}
+              onLoadModels={loadAssistantModels}
+              onSetupAssistant={async (input) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                const res = await client.setupAssistant(input);
+                if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) return;
+                setActiveAssistantConvId(res.conversation.id);
+              }}
+              onUpdateProfile={async (input) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.updateAssistantProfile(input);
+              }}
+              onCreateTopic={async (input) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) {
+                  throw new Error('客户端未连接');
+                }
+                const created = await client.createAssistantTopic(input);
+                if (sessionEpochRef.current !== sessionEpoch || clientRef.current !== client) {
+                  throw new Error('会话已重置');
+                }
+                return created;
+              }}
+              onUpdateConversation={async (convId, input) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.updateAssistantConversation(convId, input);
+              }}
+              onArchiveConversation={async (convId) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.archiveAssistantConversation(convId);
+              }}
+              onSendMessage={async (convId, input) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.sendAssistantMessage(convId, input);
+              }}
+              onUpdateSessionConfig={async (convId, input) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.updateAssistantSessionConfig(convId, input);
+              }}
+              onInterrupt={async (convId, turnId) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.interruptAssistant(convId, turnId);
+              }}
+              onRetryResume={async (convId) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.retryAssistantResume(convId);
+              }}
+              onReopenSession={async (convId, expectedExternalSessionId) => {
+                const client = clientRef.current;
+                if (!client || sessionEpochRef.current !== sessionEpoch) return;
+                await client.reopenAssistantSession(convId, {
+                  expectedExternalSessionId,
+                });
+              }}
+            />
+          ) : (
+            <TaskBoard
+              projects={projects}
+              activeProject={activeProject}
+              unassignedOnly={activeProjectFilter === 'unassigned'}
+              tasks={visibleTasks}
+              allTasksCount={tasks.length}
+              links={links}
+              roles={roles}
+              agentAvailability={agentAvailability}
+              recheckingAvailability={recheckingAvailability}
+              onRecheckAvailability={handleRecheckAvailability}
+              legacyDemoData={legacyDemoData}
+              cleaningLegacyDemo={cleaningLegacyDemo}
+              onCleanupLegacyDemo={async () => {
+                await handleCleanupLegacyDemo();
+              }}
+              legacyDemoNotice={legacyDemoNotice}
+              sessions={sessions}
+              onSelectTask={(id) => setActiveTaskId(id)}
+              onOpenNewTask={openNewTaskModal}
+              onOpenAddProject={() => setShowProjectModal(true)}
+              onRenameProject={async (projectId, name) => {
+                if (!clientRef.current) return;
+                await clientRef.current.renameProject(projectId, { name });
+              }}
+              onRemoveProject={async (projectId) => {
+                if (!clientRef.current) return;
+                await clientRef.current.removeProject(projectId);
+              }}
+            />
+          )}
 
           {showApprovalPanel ? (
             <ApprovalSidePanel

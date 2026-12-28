@@ -83,9 +83,10 @@ interface DetailProps {
 
 function ReportApproval({ report, controls, dispatch, projects, state, conversation, onClose }: DetailProps) {
   const { approval, resolving, feedback } = dispatch;
-  const ticket = controls.tickets.find((t) => t.id === report.approvalId);
+  const tickets = controls.tickets.filter((t) => t.id === report.approvalId);
+  const ticket = tickets[0];
   const blocked = <p role="alert">无法核对审批关联，请检查最新票据和来源。</p>;
-  if (!report.approvalId) return blocked;
+  if (!report.approvalId || tickets.length > 1) return blocked;
   if (report.taskId && report.sourceMessageId) {
     const { taskId, sourceMessageId } = report;
     const message = controls.messages[taskId]?.find((m) => m.taskId === taskId && m.id === sourceMessageId);
@@ -100,9 +101,12 @@ function ReportApproval({ report, controls, dispatch, projects, state, conversat
   const items = state.dispatches?.filter((d) => d.approvalId === ticket.id) ?? [];
   if (isAssistantDispatchTicket(ticket) || items.length) {
     const item = items[0];
-    if (items.length !== 1 || !dispatch.tickets.includes(ticket) ||
+    // 委派审批先于任务创建。派发后的任务入口来自唯一绑定的委派记录。
+    if (items.length !== 1 || !dispatch.tickets.includes(ticket) || !report.sourceMessageId ||
       item.conversationId !== report.conversationId || item.input.sourceMessageId !== report.sourceMessageId ||
-      item.taskId !== report.taskId) return blocked;
+      (report.taskId && item.taskId !== report.taskId) ||
+      (report.status === 'resolved' && (ticket.status === 'pending' ||
+        (ticket.status === 'approved' && report.resolution !== 'approved')))) return blocked;
     return <DispatchRecord item={item} items={items} controls={dispatch} projects={projects}
       conversation={conversation} conversations={state.conversations} onBack={onClose} />;
   }
@@ -140,6 +144,9 @@ export function ReportDetail(props: DetailProps & {
     (m) => m.taskId === sourceId && m.id === report.sourceMessageId);
   const open = report.status === 'open';
   const writable = open && conversation.status === 'active' && controls.connected;
+  // 仅委派需要在审批结束后继续核对和手动派发。其他历史回报保持只读。
+  const dispatchHistory = report.status === 'resolved' && report.kind === 'approval' &&
+    !report.taskId && Boolean(report.sourceMessageId && report.conversationId && report.approvalId);
   const [showSource, setShowSource] = useState(false);
   async function submit(action: ReportInput['action'] | 'ask') {
     if (!writable || pending) return;
@@ -164,12 +171,12 @@ export function ReportDetail(props: DetailProps & {
   return (
     <section aria-label="回报详情" className="max-h-[42%] overflow-y-auto shrink-0 border-t border-divider bg-surface-card px-5 pb-3 text-xs leading-relaxed text-content-primary space-y-2 [overflow-wrap:anywhere]">
       <div className="sticky top-0 z-10 bg-surface-card flex items-center justify-between gap-2 pt-3 pb-1">
-        <h3 className="font-medium truncate">{open ? labels[report.kind] : report.status === 'resolved' ? '已处理' : '已被新回报替代'}
+        <h3 className="font-medium truncate">{dispatchHistory ? '委派记录' : open ? labels[report.kind] : report.status === 'resolved' ? '已处理' : '已被新回报替代'}
           {origin && ' · ' + redact(origin.title)}</h3>
         <button type="button" aria-label="关闭回报详情" onClick={onClose}><X className="w-4 h-4" /></button>
       </div>
       <p className="whitespace-pre-wrap text-sm">{redact(report.summary)}</p>
-      {report.resolution && <p className="whitespace-pre-wrap">处理结果 · {redact(report.resolution)}</p>}
+      {!dispatchHistory && report.resolution && <p className="whitespace-pre-wrap">处理结果 · {redact(report.resolution)}</p>}
       <div className="flex flex-wrap gap-2 items-center">
         {task ? <button type="button" className={button} onClick={() => dispatch.approval.onSelectTask?.(task.id)}>
           打开任务 · {task.code} {redact(task.title)}
@@ -181,7 +188,8 @@ export function ReportDetail(props: DetailProps & {
       {source && showSource && <blockquote className="whitespace-pre-wrap bg-surface-inset border-l-2 border-divider p-2">
         {redact(source.authorName)} · {new Date(source.createdAt).toLocaleString()}{'\n'}{redact(source.content)}
       </blockquote>}
-      {open && !controls.connected && <p>连接恢复后可处理回报。</p>}
+      {(open || dispatchHistory) && !controls.connected && <p>连接恢复后可处理回报。</p>}
+      {dispatchHistory && controls.connected && <ReportApproval {...props} />}
       {writable && <>
         <div className="flex flex-wrap gap-2">
           <input aria-label="追问回报" placeholder="仅向助理追问，不提交结论" className={field}

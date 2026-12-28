@@ -102,12 +102,37 @@ async function run(browser) {
     }
     const [page, peer] = pages;
     await button(peer, /专题甲/).click();
-    await button(group(page, '待审批'), /委派任务/).click();
+    for (const tab of pages) await button(group(tab, '待审批'), /委派任务/).click();
     await button(detail(page), '批准此申请').click();
-    await detail(page).getByText(/已处理/).waitFor();
+    for (const tab of pages) {
+      await detail(tab).getByText('已批准，尚未派发', { exact: true }).waitFor();
+      await button(detail(tab), '继续派发').waitFor();
+    }
     assert.equal(store.getTasks().length, 0);
-    const { taskId } = await client.resumeAssistantDispatch(dispatch.id);
-    await until(() => turns.length === 1);
+    assert.equal(turns.length, 0);
+    // 两个窗口都点击后再放行，确保服务收到两个真实请求。
+    let arrived = 0;
+    for (const tab of pages) {
+      await tab.route('**/dispatches/*/resume', async (route) => {
+        arrived++;
+        await until(() => arrived === 2);
+        await route.continue();
+      }, { times: 1 });
+    }
+    await Promise.all(pages.map((tab) => button(detail(tab), '继续派发').click()));
+    await until(() => store.getAssistantDispatch(dispatch.id)?.status === 'dispatched');
+    const { taskId } = store.getAssistantDispatch(dispatch.id);
+    for (const tab of pages) {
+      await button(detail(tab), /打开原任务.*任务甲/).waitFor();
+      assert.equal(await button(detail(tab), '继续派发').count(), 0);
+    }
+    assert.equal(arrived, 2);
+    assert.equal(store.getTasks().length, 1);
+    assert.deepEqual(turns.map(([id]) => id), [taskId]);
+    const deliveries = store.getTaskMessages(taskId).flatMap((m) => m.deliveries ?? []);
+    assert.deepEqual(deliveries.map((d) => [d.roleId, d.status]), [['role-codex', 'delivered']]);
+    await button(detail(page), /打开原任务.*任务甲/).click();
+    await page.getByTitle('收起面板 (Esc)').click();
     const second = await client.createTask({ title: '任务乙', description: '任务乙', members, cwd: dir });
     const { adapter } = server.issueAgentToolContext(taskId, 'role-codex');
     await chat(page).fill('等待回报');
@@ -165,7 +190,7 @@ async function run(browser) {
     assert.equal(await chat(page).inputValue(), '');
     assert.equal(await button(group(page, '待验收'), /交付验收/).count(), 0);
     assert.deepEqual(errors, []);
-    console.log('PASS P1/P2 双窗口、委派、批量回报、专题隔离、重连、追问、决策、审批、归档重启后验收、撤销重配');
+    console.log('PASS P1/P2 双窗口并发续办仅一次投递、打开原任务、批量回报、专题隔离、重连、追问、决策、审批、归档重启后验收、撤销重配');
   } finally {
     release();
     await Promise.all(pages.map((page) => page.close()));

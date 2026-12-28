@@ -16,7 +16,6 @@ import type {
   OperationApprovalTicket,
   OperationDefinition,
   Project,
-  QuestEvent,
   ReconcileDeliveryAction,
   Task,
   TaskLink,
@@ -56,6 +55,7 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import type { DispatchDrafts } from './components/AssistantDispatchPanel';
+import { upsertReport, type AssistantEvent, type ReportState } from './utils/assistantReports';
 import { upsertDispatch } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
@@ -270,7 +270,7 @@ export function App() {
   const [activeAssistantConvId, setActiveAssistantConvId] = useState<string>(() =>
     readStoredAssistantConvId(),
   );
-  const [assistantState, setAssistantState] = useState<AssistantState>(EMPTY_ASSISTANT_STATE);
+  const [assistantState, setAssistantState] = useState<ReportState>(EMPTY_ASSISTANT_STATE);
   const [dispatchDrafts, setDispatchDrafts] = useState<DispatchDrafts>({});
   const [assistantDrafts, setAssistantDrafts] = useState<Record<string, string>>({});
   const [assistantQuotes, setAssistantQuotes] = useState<Record<string, ChannelMessageQuote[]>>({});
@@ -664,7 +664,11 @@ export function App() {
     [refreshOperationApprovals],
   );
 
-  const applyEvent = useCallback((ev: QuestEvent) => {
+  const applyEvent = useCallback((ev: AssistantEvent) => {
+    if (ev.type === 'assistant.report_upserted') {
+      setAssistantState((prev) => upsertReport(prev, ev.report));
+      return;
+    }
     if (ev.type === 'assistant.dispatch_upserted') {
       setAssistantState((prev) => upsertDispatch(prev, ev.dispatch));
       return;
@@ -1057,8 +1061,12 @@ export function App() {
         token,
       });
       clientRef.current = client;
-      client.onConnectionState(setConnectionState);
-      client.onEvent(applyEvent);
+      client.onConnectionState((state) => {
+        if (clientRef.current === client && sessionGenRef.current === gen) setConnectionState(state);
+      });
+      client.onEvent((event) => {
+        if (clientRef.current === client && sessionGenRef.current === gen) applyEvent(event);
+      });
       client.onUnauthorized(() => {
         if (clientRef.current !== client || sessionGenRef.current !== gen) return;
         resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');

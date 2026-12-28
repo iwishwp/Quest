@@ -345,3 +345,34 @@ test('substantive edits after completion still invalidate an unprocessed accepta
     clientMsgId: 'stale', action: 'accept', expectedRevision: report.revision,
   }), /report_stale/);
 });
+
+for (const action of ['decide', 'request_changes'] as const) {
+  test(`${action} rejects missing and blank notes over HTTP without changing the task or consuming the key`, async t => {
+    const { client, create, server, store, turns } = await fixture(t);
+    const { task, adapter } = await create('needs instructions');
+    const reportKind = action === 'decide' ? 'decision' : 'acceptance';
+    await adapter.sendMessage({ content: 'question', reportKind, idempotencyKey: 'ask' });
+    const report = store.getAssistantReports().find(r => r.kind === reportKind)!;
+    const input = { clientMsgId: 'reply', expectedRevision: report.revision, action };
+    const messages = store.getTaskMessages(task.id);
+    const wrongAction = action === 'decide' ? 'request_changes' : 'decide';
+    await assert.rejects(client.resolveAssistantReport(report.id, { ...input, action: wrongAction }), /invalid_report_action/);
+    for (const note of [' \t\n　', undefined, '']) {
+      const response = await fetch(`${server.baseUrl}/api/assistant/reports/${report.id}/resolve`, {
+        method: 'POST', headers: { Authorization: `Bearer ${server.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...input, note }),
+      });
+      const body = await response.json() as { code?: string; status?: string };
+      assert.equal(response.status, 400, JSON.stringify({ status: body.status, turns: turns.length }));
+      assert.equal(body.code, 'report_note_required');
+      assert.deepEqual(store.getAssistantReport(report.id), report);
+      assert.deepEqual(store.getTaskMessages(task.id), messages);
+      assert.equal(store.getIdempotentEntry('assistant:reply'), null);
+      assert.equal(store.getNextQueuedDelivery(task.id), undefined);
+      assert.equal(turns.length, 0);
+    }
+    const result = await client.resolveAssistantReport(report.id, { ...input, note: '  concrete instructions  ' });
+    assert.match(result.resolution!, /：concrete instructions$/);
+    await waitFor(() => turns.length === 1);
+  });
+}

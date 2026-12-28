@@ -194,15 +194,16 @@ export class AssistantReports {
     this.store.commitAssistantChanges(emit => {
       if (this.store.getAssistantConfig()?.profileId !== PERSONAL_ASSISTANT_PROFILE_ID) reject('assistant_not_found', 404);
       const cached = this.store.getIdempotentEntry<AssistantReport>(key);
+      if (cached && cached.fingerprint !== fingerprint) reject('idempotency_conflict');
+      const report = cached?.response ?? this.store.getAssistantReport(id);
+      if (!report) reject('report_not_found', 404);
+      if (!cached && (report.status !== 'open' || report.revision !== expectedRevision)) reject('report_stale');
+      if (report.kind !== (action === 'decide' ? 'decision' : 'acceptance')) reject('invalid_report_action', 400);
+      if (action !== 'accept' && !note) reject('report_note_required', 400);
       if (cached) {
-        if (cached.fingerprint !== fingerprint) reject('idempotency_conflict');
-        result = cached.response;
+        result = report;
         return;
       }
-      const report = this.store.getAssistantReport(id);
-      if (!report) reject('report_not_found', 404);
-      if (report.status !== 'open' || report.revision !== expectedRevision) reject('report_stale');
-      if (report.kind !== (action === 'decide' ? 'decision' : 'acceptance')) reject('invalid_report_action', 400);
       const source = this.currentSource(report);
       if (!source) reject('report_source_changed');
       const { taskId, authorId, authorName } = source;

@@ -295,3 +295,53 @@ test('pending queue orders a new blocker after an earlier decision and drops rec
   assert.match(notice()!.content, /which way[\s\S]*等待处理/);
   assert.doesNotMatch(notice()!.content, /失败/);
 });
+
+for (const action of ['accept', 'request_changes'] as const) {
+  test(`completion while busy preserves acceptance through notification, restart and ${action}`, async t => {
+    const { client, create, store, conv, prompts, turns, release, restart } = await fixture(t);
+    const { task, adapter } = await create('ready for review');
+    await client.sendAssistantMessage(conv, { content: 'busy' });
+    await waitFor(() => prompts.length === 1);
+    await adapter.sendMessage({ content: 'old decision', reportKind: 'decision', idempotencyKey: 'choice' });
+    const source = await adapter.sendMessage({ content: 'review result', reportKind: 'acceptance', idempotencyKey: 'review' });
+    const report = store.getAssistantReports().find(r => r.kind === 'acceptance')!;
+    await client.updateTaskStatus(task.id, { status: 'done' });
+    const state = await client.getAssistantState();
+    assert.equal(state.reports?.find(r => r.kind === 'decision')?.status, 'superseded');
+    assert.deepEqual(state.reports?.find(r => r.id === report.id), report);
+    const notices = (db: QuestStore) => db.getAssistantMessages(conv).filter(m => m.id.startsWith('notice-'));
+    await delay(80);
+    assert.equal(notices(store).length, 0);
+    release();
+    await waitFor(() => notices(store).length === 1);
+    assert.ok(notices(store)[0].content.includes(report.id));
+    assert.doesNotMatch(notices(store)[0].content, /old decision/);
+    const next = await restart();
+    assert.deepEqual(next.store.getAssistantReport(report.id), report);
+    const input = { clientMsgId: 'resolution', expectedRevision: report.revision, action,
+      ...(action === 'request_changes' ? { note: 'fix formatting' } : {}) };
+    const result = await next.client.resolveAssistantReport(report.id, input);
+    assert.equal(result.status, 'resolved');
+    assert.deepEqual(await next.client.resolveAssistantReport(report.id, input), result);
+    if (action === 'request_changes') await waitFor(() => turns.length === 1);
+    const replies = next.store.getTaskMessages(task.id).filter(m => m.quotes?.[0]?.messageId === source.messageId);
+    assert.equal(replies.length, 1);
+    assert.deepEqual(replies[0].targetRoleIds, action === 'accept' ? undefined : [source.senderRoleId]);
+    assert.equal(turns.length, action === 'accept' ? 0 : 1);
+    if (action === 'request_changes') assert.match(turns[0], /fix formatting/);
+    assert.equal(notices(next.store).length, 1);
+  });
+}
+
+test('substantive edits after completion still invalidate an unprocessed acceptance', async t => {
+  const { client, create, store } = await fixture(t);
+  const { task, adapter } = await create('revised scope');
+  await adapter.sendMessage({ content: 'review', reportKind: 'acceptance', idempotencyKey: 'review' });
+  const report = store.getAssistantReports().find(r => r.kind === 'acceptance')!;
+  await client.updateTaskStatus(task.id, { status: 'done' });
+  await client.updateTaskSteps(task.id, { steps: [{ title: 'additional requirement' }] });
+  assert.equal(store.getAssistantReport(report.id)?.status, 'superseded');
+  await assert.rejects(client.resolveAssistantReport(report.id, {
+    clientMsgId: 'stale', action: 'accept', expectedRevision: report.revision,
+  }), /report_stale/);
+});

@@ -118,11 +118,11 @@ export class AssistantReports {
     return dispatch && dispatch.input.projectId === task.projectId ? dispatch.conversationId : undefined;
   }
 
-  private binding(task: Task, message: ChannelMessage, kind: AssistantReport['kind']): string {
+  private binding(task: Task, message: ChannelMessage, kind: AssistantReport['kind'], done = task.status === 'done'): string {
     const session = this.store.getTaskSessions(task.id).find(s => s.roleId === message.authorId);
     return hashSecret(JSON.stringify([
       task.id, task.projectId, task.cwd, task.worktree?.path, task.worktree?.instanceId, task.title, task.description, task.steps,
-      task.status === 'done', session?.id, message.id, message.authorId, message.clientMsgId,
+      done, session?.id, message.id, message.authorId, message.clientMsgId,
       message.createdAt, message.content, message.quotes, kind,
     ]));
   }
@@ -144,9 +144,13 @@ export class AssistantReports {
     const message = report.sourceMessageId && this.store.getMessage(report.sourceMessageId);
     if (!task || !message || message.taskId !== task.id || message.kind !== 'agent' ||
         report.id !== `request-${message.id}` || report.conversationId !== this.conversation(task) ||
-        !task.participants.some(p => p.type === 'agent_role' && p.id === message.authorId) ||
-        !this.store.matchesReportBinding(report.id, this.binding(task, message, report.kind))) return;
-    return message;
+        !task.participants.some(p => p.type === 'agent_role' && p.id === message.authorId)) return;
+    if (this.store.matchesReportBinding(report.id, this.binding(task, message, report.kind))) return message;
+    // Completion can follow an acceptance request. Check the original pre-completion
+    // binding without rewriting persisted hashes or relaxing any other source field.
+    if (report.kind === 'acceptance' && task.status === 'done' &&
+        this.store.matchesReportBinding(report.id, this.binding(task, message, report.kind, false))) return message;
+    return undefined;
   }
 
   context(conversation: AssistantConversation, reportId: string): string {

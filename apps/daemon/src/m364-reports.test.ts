@@ -144,3 +144,119 @@ test('only original approval is actionable and a second window cannot reverse it
   assert.equal(approval()?.resolution, 'rejected');
   assert.equal(approval()?.status, 'resolved');
 });
+
+test('two windows commit one human decision to its exact source and retry without waking twice', async t => {
+  const { client, second, create, store, turns, restart, server, conv, prompts } = await fixture(t);
+  const a = await create('decision');
+  const b = await create('unrelated');
+  const request = { content: 'choose a strategy', reportKind: 'decision' as const, idempotencyKey: 'decision' };
+  await assert.rejects(a.adapter.sendMessage({ ...request, targetRoleIds: ['role-codex'] }), /invalid_report/);
+  await assert.rejects(a.adapter.sendMessage({ ...request, reportKind: 'approval' as never }), /invalid_report/);
+  await assert.rejects(a.adapter.sendMessage({ ...request, ...{ taskId: b.task.id } }), /invalid_report/);
+  const { messageId } = await a.adapter.sendMessage(request);
+  const report = store.getAssistantReports().find(r => r.kind === 'decision')!;
+  const input = { clientMsgId: 'choice', expectedRevision: report.revision, action: 'decide' as const, note: 'use A' };
+  const agent = new QuestClient({ baseUrl: server.baseUrl, token: a.toolToken });
+  await assert.rejects(agent.resolveAssistantReport(report.id, input), /unauthorized|denied|forbidden/);
+  await assert.rejects(client.resolveAssistantReport(report.id, { ...input, action: 'accept' }), /invalid_report_action/);
+  await assert.rejects(client.resolveAssistantReport(report.id, { ...input, expectedRevision: 9 }), /stale/);
+  const other = await client.createAssistantTopic({ title: 'other' });
+  await assert.rejects(client.sendAssistantMessage(other.id, { content: 'why', reportId: report.id }), /not_found/);
+  await client.sendAssistantMessage(conv, { content: '批准', reportId: report.id, clientMsgId: 'why' });
+  await waitFor(() => prompts.length === 1);
+  assert.match(prompts[0], /choose a strategy/);
+  assert.doesNotMatch(prompts[0], /unrelated/);
+  assert.equal(store.getAssistantReport(report.id)?.status, 'open');
+  await assert.rejects(client.sendAssistantMessage(conv, { content: '批准', clientMsgId: 'why' }), /conflict/);
+  const results = await Promise.allSettled([
+    client.resolveAssistantReport(report.id, input),
+    second.resolveAssistantReport(report.id, { ...input, clientMsgId: 'other', note: 'use B' }),
+  ]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  const chosen = results[0].status === 'fulfilled' ? input : { ...input, clientMsgId: 'other', note: 'use B' };
+  const resolved = await client.resolveAssistantReport(report.id, chosen);
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.revision, report.revision + 1);
+  await assert.rejects(client.resolveAssistantReport(report.id, { ...chosen, note: 'change' }), /conflict/);
+  await waitFor(() => turns.length === 1);
+  assert.ok(turns[0].includes(chosen.note));
+  assert.equal(store.getTaskMessages(b.task.id).length, 0);
+  const replies = store.getTaskMessages(a.task.id).filter(m => m.quotes?.[0]?.messageId === messageId);
+  assert.equal(replies.length, 1);
+  assert.deepEqual(replies[0].targetRoleIds, ['role-codex']);
+  const next = await restart();
+  const resumed = new QuestClient({ baseUrl: next.server.baseUrl, token: server.token });
+  assert.deepEqual(await resumed.resolveAssistantReport(report.id, chosen), resolved);
+  assert.equal(turns.length, 1);
+});
+
+test('topic dispatch binds ticket and task, archive preserves global acceptance and never forwards private chat', async t => {
+  const { client, conv, members, dir, turns, prompts, store, server } = await fixture(t);
+  const project = await client.bindProject({ name: 'project', rootPath: dir });
+  const topic = await client.createAssistantTopic({ title: 'topic', projectIds: [project.id] });
+  const other = await client.createAssistantTopic({ title: 'other', projectIds: [project.id] });
+  const source = await client.sendAssistantMessage(topic.id, { content: 'PRIVATE' });
+  const dispatch = await client.requestAssistantDispatch(topic.id, {
+    clientMsgId: 'dispatch', sourceMessageId: source.id, projectId: project.id, title: 'task',
+    description: 'public work', members, targetRoleId: 'role-codex',
+  });
+  const ticket = store.getAssistantReports().find(r => r.approvalId === dispatch.approvalId)!;
+  assert.equal(ticket.conversationId, topic.id);
+  await assert.rejects(client.resolveAssistantReport(ticket.id, {
+    clientMsgId: 'approve', expectedRevision: ticket.revision, action: 'decide',
+  }), /invalid_report_action/);
+  await client.resolveOperationApproval(ticket.approvalId!, { approved: true });
+  const { taskId } = await client.resumeAssistantDispatch(dispatch.id);
+  assert.equal(store.getAssistantReport(ticket.id)?.status, 'resolved');
+  await waitFor(() => turns.length === 1);
+  const { adapter } = server.issueAgentToolContext(taskId!, 'role-codex');
+  await adapter.sendMessage({ content: 'review this', reportKind: 'acceptance', idempotencyKey: 'review' });
+  const report = store.getAssistantReports().find(r => r.kind === 'acceptance')!;
+  assert.equal(report.conversationId, topic.id);
+  await waitFor(() => store.getAssistantMessages(topic.id).some(m => m.content.includes(report.id)));
+  assert.ok(store.getAssistantMessages(conv).some(m => m.content.includes(report.id)));
+  assert.equal(store.getAssistantMessages(other.id).length, 0);
+  await assert.rejects(client.sendAssistantMessage(other.id, { reportId: report.id, content: 'why' }), /not_found/);
+  await client.archiveAssistantConversation(topic.id);
+  await client.sendAssistantMessage(conv, { reportId: report.id, content: 'why' });
+  await waitFor(() => prompts.length === 2);
+  assert.doesNotMatch(prompts[1], /PRIVATE/);
+  await client.resolveAssistantReport(report.id, { clientMsgId: 'accept', action: 'accept', expectedRevision: 1 });
+  assert.equal(store.getTaskMessages(taskId!).at(-1)?.content, '验收通过');
+  assert.equal(turns.length, 1);
+});
+
+test('change request keeps uncertain delivery across restart and forbids blind retry', async t => {
+  const { client, create, turns, store, restart } = await fixture(t);
+  const { task, adapter } = await create('uncertain');
+  await adapter.sendMessage({ content: 'check', reportKind: 'acceptance', idempotencyKey: 'acceptance' });
+  const report = store.getAssistantReports().find(r => r.kind === 'acceptance')!;
+  const input = { action: 'request_changes' as const, note: 'lose response', expectedRevision: 1, clientMsgId: 'changes' };
+  await client.resolveAssistantReport(report.id, input);
+  const delivery = store.getTaskMessages(task.id).flatMap(m => m.deliveries ?? [])[0];
+  await waitFor(() => store.getDelivery(delivery.id)?.status === 'pending_reconcile');
+  await client.resolveAssistantReport(report.id, input);
+  const next = await restart();
+  assert.equal(next.store.getDelivery(delivery.id)?.status, 'pending_reconcile');
+  await assert.rejects(next.client.reconcileDelivery(task.id, delivery.id, { action: 'retry' }), /retry_denied/);
+  await next.client.reconcileDelivery(task.id, delivery.id, { action: 'confirm_delivered' });
+  assert.equal(turns.length, 1);
+});
+
+test('resolution rolls back message, revision and delivery together and checks full original text on retry', async t => {
+  const { client, store, create, turns } = await fixture(t);
+  const { adapter, task } = await create('rollback');
+  const content = 'same excerpt '.repeat(30);
+  const { messageId } = await adapter.sendMessage({ content: content + 'A', reportKind: 'decision', idempotencyKey: 'source' });
+  const report = store.getAssistantReports().find(r => r.kind === 'decision')!;
+  const input = { action: 'decide' as const, note: 'do it', expectedRevision: 1, clientMsgId: 'resolve' };
+  const write = t.mock.method(store, 'saveIdempotent', () => { throw new Error('synthetic rollback'); });
+  await assert.rejects(client.resolveAssistantReport(report.id, input), /synthetic rollback/);
+  write.mock.restore();
+  assert.equal(store.getTaskMessages(task.id).length, 1);
+  assert.equal(store.getNextQueuedDelivery(task.id), undefined);
+  assert.deepEqual(store.getAssistantReport(report.id), report);
+  store.appendMessage({ ...store.getMessage(messageId)!, content: content + 'B' });
+  await assert.rejects(client.resolveAssistantReport(report.id, input), /source_changed|stale/);
+  assert.equal(turns.length, 0);
+});

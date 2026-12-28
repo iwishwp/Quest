@@ -49,6 +49,7 @@ import type {
   RenameProjectInput,
   ReopenSessionInput,
   ResolveApprovalInput,
+  ResolveAssistantReportInput,
   ResolveOperationApprovalInput,
   RevokeOperationApprovalInput,
   SaveGitLabConfigInput,
@@ -946,9 +947,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     ];
   };
 
-  let reportQueue: AssistantReports | undefined;
   const broadcast = (event: QuestEvent): void => {
-    reportQueue?.observe(event);
+    reports.observe(event);
     const raw = JSON.stringify(event);
     for (const ws of sockets) {
       if (ws.readyState === ws.OPEN) ws.send(raw);
@@ -962,18 +962,20 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return ev;
   };
 
+  const reports: AssistantReports = new AssistantReports(store, broadcast, now,
+    () => assistantService.busy, () => operationEngine.expireStaleApprovals());
   const assistantService = new PersonalAssistantService({
-    onIdle: () => reportQueue?.scheduleNotice(),
+    onIdle: () => reports.scheduleNotice(),
+    reportContext: (req, conversation, id) => {
+      if (!authenticateHumanBearer(extractBearer(req))) throw new HttpError(401, 'unauthorized');
+      return reports.context(conversation, id);
+    },
     store,
     runtimes,
     broadcast,
     sendJson,
     readJsonBody,
   });
-
-  const reports = new AssistantReports(store, broadcast, now,
-    () => assistantService.busy, () => operationEngine.expireStaleApprovals());
-  reportQueue = reports;
 
   const resolveTaskBaseCwd = (task: Task): string => {
     if (task.cwd) return task.cwd;
@@ -1693,6 +1695,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             }
 
             dispatchService.beforeTurn(delivery);
+            reports.beforeTurn(delivery);
             const context = dispatchContext ?? {
               task: store.getTask(taskId) ?? task,
               sessions: store.getTaskSessions(taskId),
@@ -1754,7 +1757,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               }
             }
             const failedDelivery = store.updateDelivery(delivery.id, (d) => {
-              const uncertain = turnAttempted && delivery.id.startsWith('delegate-');
+              const uncertain = turnAttempted && (delivery.id.startsWith('delegate-') || delivery.id.startsWith('answer-'));
               d.status = uncertain ? 'pending_reconcile' : 'failed';
               d.statusDetail = uncertain ? '派发结果待核实，请先检查原任务，未自动重放' : safeReason;
             });
@@ -3948,6 +3951,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      const resolveReport = pathname.match(/^\/api\/assistant\/reports\/([^/]+)\/resolve$/);
+      if (req.method === 'POST' && resolveReport) {
+        const input = await readJsonBody<ResolveAssistantReportInput>(req);
+        const caller = authenticateHumanBearer(extractBearer(req));
+        if (!caller) throw new HttpError(401, 'unauthorized');
+        const id = decodeURIComponent(resolveReport[1]);
+        const { result, wake } = reports.resolve(id, input, caller.principalId, taskId => {
+          operationEngine.auditExternalExecution({
+            caller, operationId: 'task.send_message', targetId: taskId, decision: 'allow', outcome: 'succeeded',
+            idempotencyKey: input.clientMsgId, params: { reportId: id, action: input.action },
+          });
+        });
+        if (wake) drainTaskQueue(wake);
+        sendJson(res, 200, result);
+        return;
+      }
+
       const requestDispatch = pathname.match(/^\/api\/assistant\/conversations\/([^/]+)\/dispatches$/);
       const resumeDispatch = pathname.match(/^\/api\/assistant\/dispatches\/([^/]+)\/resume$/);
       if (req.method === 'POST' && (requestDispatch || resumeDispatch)) {
@@ -5628,7 +5648,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
         const isDispatch = !!store.getAssistantDispatch(deliveryId);
         if (body.action === 'retry') {
-          if (isDispatch) {
+          if (isDispatch || deliveryId.startsWith('answer-')) {
             sendJson(res, 409, { error: 'dispatch_retry_denied: 请先核实原任务，必要时另发消息。' });
             return;
           }

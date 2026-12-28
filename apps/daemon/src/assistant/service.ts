@@ -34,6 +34,7 @@ import {
 export interface PersonalAssistantServiceDeps {
   store: QuestStore;
   onIdle: () => void;
+  reportContext: (req: http.IncomingMessage, conversation: AssistantConversation, id: string) => string;
   runtimes: Partial<Record<AgentRole['runtimeKind'], AgentRuntime>>;
   broadcast: (event: QuestEvent) => void;
   sendJson: (res: http.ServerResponse, status: number, payload: unknown) => void;
@@ -1028,6 +1029,7 @@ export class PersonalAssistantService {
         {
           content,
           quoteMessageIds: normalizedQuoteIds,
+          reportId: body.reportId,
           model: typeof body.model === 'string' ? body.model.trim() : undefined,
           reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : undefined,
         },
@@ -1053,6 +1055,8 @@ export class PersonalAssistantService {
         this.sendJson(res, 409, { error: 'session_busy: 个人助理正在回复或恢复当前对话，请稍候或中断后再发' });
         return true;
       }
+
+      const context = body.reportId === undefined ? undefined : this.deps.reportContext(req, conv, body.reportId);
 
       const session = this.getOrCreateSession(conv, config);
       if (session.recoveryError) {
@@ -1129,7 +1133,7 @@ export class PersonalAssistantService {
       this.lifecycleLocks.set(conversationId, 'turn');
       this.activeRuns.set(conversationId, run);
 
-      const prompt = buildConversationPrompt(content, quotes);
+      const prompt = (context ? `${context}\n\n` : '') + buildConversationPrompt(content, quotes);
       void this.runConversationTurn(conv, config, prompt, run);
 
       this.sendJson(res, 201, userMsg);

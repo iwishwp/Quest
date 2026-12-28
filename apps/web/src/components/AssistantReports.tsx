@@ -1,4 +1,4 @@
-import type { AssistantConversation, ChannelMessage, OperationApprovalTicket, Project } from '@quest/protocol';
+import type { AssistantConversation, ChannelMessage, OperationApprovalTicket, Project, Task } from '@quest/protocol';
 import { PanelRightClose, X } from 'lucide-react';
 import { useState } from 'react';
 import type { AssistantReport, ReportInput, ReportState } from '../utils/assistantReports';
@@ -21,13 +21,15 @@ const primary = 'rounded-btn bg-content-primary text-surface-bg px-3 py-1.5 disa
 const field = 'min-w-0 flex-1 rounded-md border border-divider bg-surface-well px-2 py-1.5';
 
 interface SidebarProps {
+  tasks: Task[];
   reports: AssistantReport[];
   selected?: string;
   onSelect: (report: AssistantReport) => void;
   onClose: () => void;
 }
 
-export function ReportSidebar({ reports, selected, onSelect, onClose }: SidebarProps) {
+export function ReportSidebar({ tasks, reports, selected, onSelect, onClose }: SidebarProps) {
+  const codes = new Map(tasks.map((task) => [task.id, task.code]));
   const history = reports.filter((r) => r.status !== 'open').sort((a, b) => b.updatedAt - a.updatedAt);
   const entry = (r: AssistantReport) => (
     <button type="button" key={r.id} aria-pressed={selected === r.id} onClick={() => onSelect(r)}
@@ -35,6 +37,7 @@ export function ReportSidebar({ reports, selected, onSelect, onClose }: SidebarP
       <span className="line-clamp-2 [overflow-wrap:anywhere]">{redact(r.summary)}</span>
       <span className="block mt-1 text-[11px] text-content-secondary">
         {r.status === 'resolved' ? '已处理 · ' : r.status === 'superseded' ? '已更新 · ' : ''}
+        {r.taskId && codes.has(r.taskId) && codes.get(r.taskId) + ' · '}
         {new Date(r.updatedAt).toLocaleString()}
       </span>
     </button>
@@ -103,7 +106,7 @@ function ReportApproval({ report, controls, dispatch, projects, state, conversat
     return <DispatchRecord item={item} items={items} controls={dispatch} projects={projects}
       conversation={conversation} conversations={state.conversations} onBack={onClose} />;
   }
-  if (report.sourceMessageId || report.conversationId) return blocked;
+  if (report.sourceMessageId || (report.conversationId && !report.taskId)) return blocked;
   const task = approval.tasks.find((t) => t.id === report.taskId);
   const target = ticket.scopeKind === 'task' || ['worktree.create', 'worktree.archive'].includes(ticket.operationId)
     ? ticket.targetId : undefined;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AssistantConversation } from '@quest/protocol';
-import { type AssistantReport, type ReportState, upsertReport, visibleReports } from './assistantReports';
+import { type AssistantReport, type ReportState, restoreReportState, upsertReport, visibleReports } from './assistantReports';
 
 const empty: ReportState = {
   config: null, conversations: [], capabilities: [], sessions: [], messagesByConversation: {},
@@ -28,4 +28,11 @@ test('先按版本去重再过滤专题，默认对话按时间汇总同一份�
   assert.deepEqual(visibleReports(state, home), [latest, other]);
   assert.deepEqual(visibleReports(state, topic), [other]);
   assert.deepEqual(visibleReports(state, null), []);
+});
+
+test('旧快照不回退已处理状态，未列出的事项和旧服务不保留先前回报', () => {
+  const done = { ...report, status: 'resolved' as const, revision: 2 };
+  const previous = { ...empty, reports: [done, { ...report, id: 'removed' }] };
+  assert.deepEqual(restoreReportState(previous, { ...empty, reports: [report] }).reports, [done]);
+  assert.equal(restoreReportState(previous, empty).reports, undefined);
 });

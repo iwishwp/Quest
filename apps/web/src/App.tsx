@@ -55,7 +55,7 @@ import { TagPicker } from './components/TagPicker';
 import { TaskBoard } from './components/TaskBoard';
 import { TaskPanel, type MemberStreamingEntry } from './components/TaskPanel';
 import type { DispatchDrafts } from './components/AssistantDispatchPanel';
-import { upsertReport, type AssistantEvent, type ReportClient, type ReportState } from './utils/assistantReports';
+import { restoreReportState, upsertReport, type AssistantEvent, type ReportClient, type ReportState } from './utils/assistantReports';
 import { upsertDispatch } from './utils/assistantDispatch';
 import { pickDefaultNewMembers } from './utils/agentDisplay';
 import {
@@ -697,7 +697,7 @@ export function App() {
         incoming,
       ));
       if (ev.snapshot.operationApprovals) setApprovalSyncNotice(null);
-      setAssistantState(ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE);
+      setAssistantState((prev) => restoreReportState(prev, ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE));
       setAssistantStreaming({});
       return;
     }

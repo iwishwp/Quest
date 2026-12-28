@@ -2,7 +2,9 @@ import type { AssistantConversation, AssistantState, QuestEvent } from '@quest/p
 import type { QuestClient } from '@quest/client';
 
 // 临时兼容尚未导出回报契约的共享包。缺少能力时不自行拼接 HTTP 请求。
-export interface AssistantReport {
+type SharedReport = Extract<QuestEvent, { type: 'assistant.report_upserted' }>['report'];
+export type AssistantReport = [SharedReport] extends [never] ? LegacyReport : SharedReport;
+interface LegacyReport {
   id: string;
   kind: 'progress' | 'approval' | 'decision' | 'acceptance';
   status: 'open' | 'resolved' | 'superseded';
@@ -16,12 +18,14 @@ export interface AssistantReport {
   revision: number;
   resolution?: string;
 }
-export interface ReportInput {
+export type ReportInput = QuestClient extends {
+  resolveAssistantReport(id: string, input: infer Input): Promise<AssistantReport>;
+} ? Input : {
   clientMsgId: string;
   expectedRevision: number;
   action: 'decide' | 'accept' | 'request_changes';
   note?: string;
-}
+};
 export type ReportState = AssistantState & { reports?: AssistantReport[] };
 export type ReportClient = QuestClient & {
   resolveAssistantReport?: (id: string, input: ReportInput) => Promise<AssistantReport>;
@@ -36,13 +40,28 @@ export function upsertReport(state: ReportState, report: AssistantReport, fromRe
   return { ...state, reports: [...reports.filter((item) => item.id !== report.id), report] };
 }
 
-export function visibleReports(state: ReportState, conversation: AssistantConversation | null) {
+function latestReports(state: ReportState) {
   const latest = new Map<string, AssistantReport>();
   for (const report of state.reports ?? []) {
     const old = latest.get(report.id);
     if (!old || report.revision > old.revision) latest.set(report.id, report);
   }
-  return [...latest.values()].filter((item) =>
+  return latest;
+}
+
+export function restoreReportState(previous: ReportState, snapshot: ReportState): ReportState {
+  // 快照决定可见范围，同一事项可能已有较新的 HTTP 处理结果。
+  if (!snapshot.reports) return snapshot;
+  const known = latestReports(previous);
+  const reports = [...latestReports(snapshot).values()].map((item) => {
+    const old = known.get(item.id);
+    return old && old.revision > item.revision ? old : item;
+  });
+  return { ...snapshot, reports };
+}
+
+export function visibleReports(state: ReportState, conversation: AssistantConversation | null) {
+  return [...latestReports(state).values()].filter((item) =>
     conversation && (conversation.kind === 'default' || item.conversationId === conversation.id))
     .sort((a, b) => a.createdAt - b.createdAt);
 }

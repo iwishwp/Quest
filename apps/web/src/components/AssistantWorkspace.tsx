@@ -263,10 +263,11 @@ export function AssistantWorkspace({
     setShowProjectPicker(false);
   }, [activeConv?.id]);
 
-  const reports = visibleReports(assistant, activeConv);
+  const reports = useMemo(() => visibleReports(assistant, activeConv), [assistant.reports, activeConv]);
   const selected = selection && selection.conversation === activeConv?.id
     ? reports.find((r) => r.id === selection.id) : undefined;
-  const draftKey = JSON.stringify([activeConv?.id, selected?.id, selected?.revision]);
+  const draftKey = JSON.stringify([activeConv?.id, selected?.id,
+    selected?.kind === 'progress' ? selected.taskId : selected?.revision]);
   const lastMessage = activeMessages.at(-1);
   useEffect(() => {
     follow.current = true;
@@ -973,7 +974,7 @@ export function AssistantWorkspace({
                     return (
                       <div
                         key={msg.id}
-                        className="self-center max-w-2xl rounded-md bg-surface-panel border border-divider px-3 py-2 text-xs text-content-secondary"
+                        className="self-center max-w-2xl whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md bg-surface-panel border border-divider px-3 py-2 text-xs text-content-secondary"
                       >
                         {msg.content}
                       </div>
@@ -1189,7 +1190,7 @@ export function AssistantWorkspace({
       </section>
 
       {activeConv && assistant.reports && sidebar && (
-        <ReportSidebar reports={reports} selected={selected?.id} onClose={() => setSidebar(false)}
+        <ReportSidebar tasks={dispatchControls.approval.tasks} reports={reports} selected={selected?.id} onClose={() => setSidebar(false)}
           onSelect={(report) => {
             setDispatchView(null);
             setSelection({ conversation: activeConv.id, id: report.id });

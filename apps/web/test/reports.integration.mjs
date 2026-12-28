@@ -42,6 +42,7 @@ async function run(browser) {
   const acceptanceGate = new Promise((resolve) => { releaseAcceptance = resolve; });
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
+  let failStartTaskId;
   const runtime = {
     kind: 'codex',
     async start(task, role, callbacks, _thread, _model, tools, options) {
@@ -54,6 +55,7 @@ async function run(browser) {
           return '助理回复';
         }, stop() {} };
       }
+      if (task.id === failStartTaskId) throw new Error('synthetic startup failure');
       return { async sendTurn(prompt) {
         turns.push([task.id, prompt]);
         if (prompt.includes('请求核对')) await callbacks.onApprovalRequest({
@@ -213,6 +215,27 @@ async function run(browser) {
     await detail(page).getByText(/处理结果.*验收通过/).waitFor();
     assert.equal(store.getTaskMessages(taskId).at(-1).content, '验收通过');
     assert.equal(acceptanceNotices().length, 1);
+    const returned = await client.createTask({ title: '任务丙', description: '启动失败', members, cwd: dir });
+    failStartTaskId = returned.id;
+    const member = server.issueAgentToolContext(returned.id, 'role-codex');
+    await member.adapter.sendMessage({ content: '验收丙', reportKind: 'acceptance', idempotencyKey: 'review-c' });
+    await client.updateTaskStatus(returned.id, { status: 'done' });
+    await button(group(page, '待验收'), /验收丙/).click();
+    await page.getByLabel('处理意见').fill('补充验证');
+    await button(detail(page), '要求修改').click();
+    await button(group(page, '进行中'), /退回修改未送达/).click();
+    await detail(page).getByText(/退回修改未送达.*核对原任务/).waitFor();
+    const notice = page.getByText(/后台回报[\s\S]*退回修改未送达/);
+    await notice.scrollIntoViewIfNeeded();
+    assert.equal(await notice.count(), 1);
+    await shot(page, 'return-undelivered');
+    await button(detail(page), /打开任务.*任务丙/).click();
+    await page.getByTitle('收起面板 (Esc)').waitFor();
+    await page.getByText('验收退回修改：补充验证', { exact: true }).waitFor();
+    assert.equal(await button(page, /^(重试|重新投递)$/).count(), 0);
+    assert.equal(store.getTask(returned.id).status, 'done');
+    assert.ok(!turns.some(([id]) => id === returned.id));
+    await page.getByTitle('收起面板 (Esc)').click();
     await chat(page).fill('旧会话草稿');
     await client.revokeCurrentSession();
     await page.locator('#quest-pairing-code').fill(server.bootstrapCode);
@@ -221,7 +244,7 @@ async function run(browser) {
     assert.equal(await chat(page).inputValue(), '');
     assert.equal(await button(group(page, '待验收'), /交付验收/).count(), 0);
     assert.deepEqual(errors, []);
-    console.log('PASS P1/P2 双窗口并发续办仅一次投递、打开原任务、批量回报、专题隔离、重连、追问、决策、审批、先报验收后完成并归档重启后验收、撤销重配');
+    console.log('PASS P1/P2 双窗口并发续办仅一次投递、打开原任务、批量回报、专题隔离、重连、追问、决策、审批、先报验收后完成并归档重启后验收、退回未送达、撤销重配');
   } finally {
     release();
     releaseAcceptance();

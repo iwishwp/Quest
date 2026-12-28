@@ -1137,6 +1137,7 @@ export function TaskPanel({
                             {deliveries.map((d) => {
                               const meta = deliveryStatusMeta(d);
                               const isDispatch = d.id === assistantDispatch?.id;
+                              const noRetry = isDispatch || d.id.startsWith('answer-');
                               const decision = d.reconciliation ?? (isDispatch ? assistantDispatch?.reconciliation : undefined);
                               const label = decision ? reconciliationLabels[decision] : meta.label;
                               const roleName = memberName(d.roleId, d.roleName);
@@ -1156,8 +1157,10 @@ export function TaskPanel({
                                   </span>
                                   {d.status === 'pending_reconcile' ? (
                                     <>
-                                      {isDispatch ? (
-                                        <span className="text-[11px] text-content-secondary">委派结果待核实，请先检查原任务</span>
+                                      {noRetry ? (
+                                        <span className="text-[11px] text-content-secondary">
+                                          {isDispatch ? '委派' : '投递'}结果待核实，请先检查原任务
+                                        </span>
                                       ) : (
                                         <button
                                           type="button"
@@ -1174,7 +1177,7 @@ export function TaskPanel({
                                         onClick={() => void handleReconcile(d.id, 'confirm_delivered')}
                                         className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-content-primary disabled:opacity-40"
                                       >
-                                        {isDispatch ? '确认已投递' : '确认已完成'}
+                                        {noRetry ? '确认已投递' : '确认已完成'}
                                       </button>
                                       <button
                                         type="button"
@@ -1182,10 +1185,10 @@ export function TaskPanel({
                                         onClick={() => void handleReconcile(d.id, 'cancel')}
                                         className="rounded-md border border-divider bg-surface-bg px-1.5 py-0.5 text-[10px] text-content-secondary hover:text-danger disabled:opacity-40"
                                       >
-                                        {isDispatch ? '取消投递' : '取消'}
+                                        {noRetry ? '取消投递' : '取消'}
                                       </button>
                                     </>
-                                  ) : d.status === 'failed' && !isDispatch ? (
+                                  ) : d.status === 'failed' && !noRetry ? (
                                     <button
                                       type="button"
                                       disabled={busyReconcile}

@@ -5715,7 +5715,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         const updated = store.updateDelivery(deliveryId, (d) => {
           d.status = 'failed';
-          if (isDispatch) d.reconciliation = 'cancel';
+          if (isDispatch || deliveryId.startsWith('answer-')) d.reconciliation = 'cancel';
           d.statusDetail = body.note?.trim() || '已取消投递';
         });
         if (!updated) {

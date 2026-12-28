@@ -18,7 +18,7 @@ async function waitFor(check: () => boolean) {
   assert.fail('report state timeout');
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, failMemberStart = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest 回报 '));
   const prompts: string[] = [];
   const turns: string[] = [];
@@ -35,6 +35,7 @@ async function fixture(t: TestContext) {
           return 'assistant answer';
         }, stop() {} };
       }
+      if (failMemberStart) throw new Error('synthetic startup failure');
       return { async sendTurn(prompt) {
         turns.push(prompt);
         if (prompt.includes('ask permission')) {
@@ -223,6 +224,60 @@ test('topic dispatch binds ticket and task, archive preserves global acceptance 
   assert.doesNotMatch(prompts[1], /PRIVATE/);
   await client.resolveAssistantReport(report.id, { clientMsgId: 'accept', action: 'accept', expectedRevision: 1 });
   assert.equal(store.getTaskMessages(taskId!).at(-1)?.content, '验收通过');
+  assert.equal(turns.length, 1);
+});
+
+test('failed startup after returning a completed task for changes stays visible and notifies once across restart', async t => {
+  const { client, create, store, server, conv, turns, prompts, release, restart } = await fixture(t, true);
+  const { task, adapter } = await create('completed');
+  await client.sendAssistantMessage(conv, { content: 'busy' });
+  await waitFor(() => prompts.length === 1);
+  await adapter.sendMessage({ content: 'review', reportKind: 'acceptance', idempotencyKey: 'review' });
+  await client.updateTaskStatus(task.id, { status: 'done' });
+  const report = store.getAssistantReports().find(r => r.kind === 'acceptance')!;
+  const input = { clientMsgId: 'return', expectedRevision: report.revision,
+    action: 'request_changes' as const, note: 'fix formatting' };
+  const result = await client.resolveAssistantReport(report.id, input);
+  const deliveryId = 'answer-' + report.id;
+  await waitFor(() => store.getDelivery(deliveryId)?.status === 'failed');
+  const progress = (await client.getAssistantState()).reports!.find(r => r.kind === 'progress')!;
+  assert.equal(store.getTask(task.id)?.status, 'done');
+  assert.equal(progress.status, 'open', JSON.stringify(progress));
+  assert.equal(progress.sourceMessageId, store.getDelivery(deliveryId)?.messageId);
+  assert.match(progress.summary, /退回修改未送达.*核对原任务/);
+  const notices = (db: QuestStore) => db.getAssistantMessages(conv).filter(m => m.id.startsWith('notice-'));
+  assert.equal(notices(store).length, 0);
+  release();
+  await waitFor(() => notices(store).length === 1);
+  assert.ok(notices(store)[0].content.includes(progress.summary));
+  const next = await restart();
+  const resumed = new QuestClient({ baseUrl: next.server.baseUrl, token: server.token });
+  assert.deepEqual(await resumed.resolveAssistantReport(report.id, input), result);
+  await assert.rejects(next.client.reconcileDelivery(task.id, deliveryId, { action: 'retry' }), /retry_denied/);
+  await delay(120);
+  assert.equal(notices(next.store).length, 1);
+  assert.deepEqual(next.store.getAssistantReport(progress.id), progress);
+  assert.equal(next.store.getDelivery(deliveryId)?.status, 'failed');
+  assert.equal(next.store.getNextQueuedDelivery(task.id), undefined);
+  assert.equal(turns.length, 0);
+});
+
+test('cancelling an uncertain change request on a completed task clears the blocker without reporting a failure', async t => {
+  const { client, create, store, turns, restart } = await fixture(t);
+  const { task, adapter } = await create('unknown outcome');
+  await adapter.sendMessage({ content: 'review', reportKind: 'acceptance', idempotencyKey: 'review' });
+  await client.updateTaskStatus(task.id, { status: 'done' });
+  const report = store.getAssistantReports().find(r => r.kind === 'acceptance')!;
+  await client.resolveAssistantReport(report.id, {
+    action: 'request_changes', note: 'lose response', expectedRevision: report.revision, clientMsgId: 'return',
+  });
+  const id = 'progress-' + task.id;
+  await waitFor(() => !!store.getAssistantReport(id)?.summary.includes('投递结果待核实'));
+  assert.equal(store.getAssistantReport(id)?.status, 'open');
+  await client.reconcileDelivery(task.id, 'answer-' + report.id, { action: 'cancel' });
+  await waitFor(() => store.getAssistantReport(id)?.status === 'resolved');
+  const next = await restart();
+  assert.equal(next.store.getAssistantReport(id)?.status, 'resolved');
   assert.equal(turns.length, 1);
 });
 

@@ -270,14 +270,19 @@ export class AssistantReports {
       }
     }
     const id = `progress-${taskId}`;
-    const failed = latest?.deliveries?.some(d => d.status === 'failed' && d.reconciliation !== 'cancel');
+    const failed = latest?.deliveries?.find(d => d.status === 'failed' && d.reconciliation !== 'cancel');
+    // 任务完成不能证明后续的验收退回已送达。只核对系统生成的结论投递，不解析消息正文。
+    const failedReturn = failed?.id.startsWith('answer-') &&
+      this.store.getAssistantReport(failed.id.slice('answer-'.length))?.kind === 'acceptance';
     const waiting = task.status === 'waiting_human' && !approvals.some(m => m.approval?.status === 'pending') &&
       !this.store.getAssistantReports({ taskId }).some(r => r.status === 'open' && r.kind !== 'progress');
-    const blocked = Boolean(unknown || (failed && task.status !== 'done'));
-    const status = task.status === 'done' && !unknown ? 'resolved' : 'open';
+    const blocked = Boolean(unknown || failedReturn || (failed && task.status !== 'done'));
+    const status = task.status === 'done' && !blocked ? 'resolved' : 'open';
     if (!latest && task.status === 'todo' && !this.store.getAssistantReport(id)) return;
     const label = { todo: '待开始', in_progress: '进行中', waiting_human: '等待处理', done: '已完成' }[task.status];
-    const detail = unknown ? '投递结果待核实，请检查原任务' : blocked ? '投递失败，请检查原任务'
+    const detail = unknown ? '投递结果待核实，请检查原任务'
+      : failedReturn ? '退回修改未送达，请核对原任务'
+      : blocked ? '投递失败，请检查原任务'
       : latest?.kind === 'agent' ? excerpt(latest.content) : '';
     this.upsert({
       id, taskId, conversationId, sourceMessageId: unknown ?? latest?.id, kind: 'progress',

@@ -1,6 +1,6 @@
 # AgentProfile 凭据托管
 
-M3.6.6 已完成 GitHub 隔离凭据服务三线核心组件（Broker Core、人类 Device Flow 用户凭据服务、公输/明鉴独立 GitHub App 服务）的本地联合整合与合成夹具验证，**生产环境默认关闭**；真实 OS 级隔离服务、主进程整合、桌面 UI、真实平台账号与三平台实机验收仍待后续实施。首期优先覆盖 **GitHub**，**GitLab** 隔离凭据托管将在 Quest 具备可用流程后于 Quest 内开发。身份模型见 [ADR 0006](../adr/0006-agent-profile.md)，统一操作边界见 [ADR 0007](../adr/0007-quest-operations.md)。
+M3.6.6 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`main` `799af4a`）合入 GitHub 隔离凭据服务三线核心组件（Broker Core、人类 Device Flow 用户凭据服务、公输/明鉴独立 GitHub App 服务）的本地整合与合成夹具验证，**生产环境默认关闭**。M3.6.6 第二批聚焦**真实 OS 隔离宿主与桌面本人授权交互**：隔离服务线提供独立 broker 宿主进程、最小受控本地 IPC（优先 Linux 独立进程 + Unix socket 双向内核 `SO_PEERCRED` 校验及专属服务身份/可信宿主核验，Windows 命名管道与 macOS XPC 先保留平台适配边界并保守禁用）与脱敏受限客户端；桌面主进程与前端经受限窄桥接（`window.questDesktop.getGitHubAuthStatus` / `requestGitHubAuthorization`）展示真实状态并触发本人授权引导（Bot 导入暂不做）。真实平台账号、系统服务部署与实机提权/账号配置、Windows/macOS 实机验证及系统级生物识别/锁屏核验仍为当前缺口，未验证隔离或缺少真人核验时一律保持禁用。首期优先覆盖 **GitHub**，**GitLab** 隔离凭据托管将在 Quest 具备可用流程后于 Quest 内开发。身份模型见 [ADR 0006](../adr/0006-agent-profile.md)，统一操作边界见 [ADR 0007](../adr/0007-quest-operations.md)，桌面端边界见 [ADR 0008](../adr/0008-desktop.md)。
 
 ## 身份分离与交互边界
 

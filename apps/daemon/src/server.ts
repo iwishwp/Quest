@@ -75,7 +75,13 @@ import { buildDeliveryPrompt, buildQuoteExcerpt } from './channel/prompt.js';
 import { ControlledChannelToolAdapter, redactChannelToolError } from './channel/tool-adapter.js';
 import { runCrossModelConsensus } from './consensus.js';
 import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
-import { GitLabCredentialStore } from './gitlab/credentials.js';
+import {
+  GITLAB_PERSONAL_PAT_RETIRED_CODE,
+  GITLAB_PERSONAL_PAT_RETIRED_MESSAGE,
+  GitLabCredentialStore,
+  GitLabPersonalPatRetiredError,
+  hasNonEmptyPersonalPat,
+} from './gitlab/credentials.js';
 import { OperationError, QuestOperationEngine } from './operations/engine.js';
 import {
   canonicalizeForHash,
@@ -130,6 +136,32 @@ import {
   validateGitRefInput,
   WorktreeError,
 } from './worktree.js';
+
+function collectStringLeaves(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (value.length > 0) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringLeaves(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      collectStringLeaves(item, out, depth + 1);
+    }
+  }
+}
+
+function collectGitLabConfigSecrets(input: unknown): string[] {
+  if (!input || typeof input !== 'object') return [];
+  const record = input as Record<string, unknown>;
+  const secrets: string[] = [];
+  collectStringLeaves(record.personalPat, secrets);
+  collectStringLeaves(record.roleBotTokens, secrets);
+  return secrets;
+}
 
 export interface DaemonServerOptions {
   changeBroker?: ChangeBroker;
@@ -3087,6 +3119,35 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'operationId is required' });
           return;
         }
+        const opSecrets = [
+          presented,
+          token,
+          initialBootstrapCode,
+          ...(body.operationId === 'provider.gitlab.save_config' ? collectGitLabConfigSecrets(body.params) : []),
+        ];
+        if (
+          caller.kind === 'human' &&
+          body.operationId === 'provider.gitlab.save_config' &&
+          hasNonEmptyPersonalPat(body.params?.personalPat)
+        ) {
+          const audit = operationEngine.auditExternalExecution({
+            caller,
+            operationId: 'provider.gitlab.save_config',
+            targetId: body.targetId?.trim() || undefined,
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+            idempotencyKey: body.idempotencyKey?.trim() || undefined,
+            params: body.params,
+            secretsToRedact: opSecrets,
+          });
+          sendJson(res, 403, {
+            error: GITLAB_PERSONAL_PAT_RETIRED_MESSAGE,
+            code: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+            auditId: audit.id,
+          });
+          return;
+        }
         try {
           const result = await operationEngine.execute({
             caller,
@@ -3095,21 +3156,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             params: body.params,
             idempotencyKey: body.idempotencyKey,
             approvalId: body.approvalId,
-            secretsToRedact: [presented, token, initialBootstrapCode],
+            secretsToRedact: opSecrets,
           });
           const status = result.outcome === 'pending_approval' ? 202 : 200;
           sendJson(res, status, result);
         } catch (err) {
           if (err instanceof OperationError) {
             sendJson(res, err.status, {
-              error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+              error: redactChannelToolError(err, opSecrets),
               code: err.code,
               ...(err.auditId ? { auditId: err.auditId } : {}),
             });
           } else {
             const status = err instanceof HttpError ? err.status : 500;
             sendJson(res, status, {
-              error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+              error: redactChannelToolError(err, opSecrets),
             });
           }
         }
@@ -4131,13 +4192,28 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
       if (req.method === 'PUT' && pathname === '/api/providers/gitlab/config') {
         const body = await readJsonBody<SaveGitLabConfigInput>(req);
-        gitlabCreds.update(body);
         const secretValues = [
           token,
           initialBootstrapCode,
-          ...(body.personalPat ? [body.personalPat] : []),
-          ...Object.values(body.roleBotTokens ?? {}),
+          ...collectGitLabConfigSecrets(body),
         ];
+        if (hasNonEmptyPersonalPat((body as { personalPat?: unknown }).personalPat)) {
+          operationEngine.auditExternalExecution({
+            caller: humanCaller!,
+            operationId: 'provider.gitlab.save_config',
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+            params: body as unknown as Record<string, unknown>,
+            secretsToRedact: secretValues,
+          });
+          sendJson(res, 403, {
+            error: GITLAB_PERSONAL_PAT_RETIRED_MESSAGE,
+            code: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+          });
+          return;
+        }
+        gitlabCreds.update(body);
         operationEngine.auditExternalExecution({
           caller: humanCaller!,
           operationId: 'provider.gitlab.save_config',
@@ -5992,6 +6068,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           code: err.code,
           ...(err.auditId ? { auditId: err.auditId } : {}),
         });
+      } else if (err instanceof GitLabPersonalPatRetiredError) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
       } else if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
       } else {

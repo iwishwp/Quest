@@ -12,7 +12,7 @@ export class GitLabPermissionError extends Error {
  * Self-hosted GitLab REST API v4 client enforcing strict role identity separation:
  * - Coder Bot token: push & open Draft MR
  * - Reviewer Bot token: post MR review comments
- * - Human personal PAT ONLY: final Approve & Merge (Bot tokens are strictly forbidden)
+ * - Final Approve & Merge via local personal PAT is retired; PR/MR approval uses isolated authorization.
  */
 export class GitLabService {
   constructor(

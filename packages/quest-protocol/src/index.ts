@@ -356,6 +356,7 @@ export interface GitLabRoleBotView {
 export interface GitLabProviderConfigView {
   baseUrl: string;
   projectId: string;
+  /** Read-only legacy compatibility indicator for pre-existing local personal PAT entries. */
   hasPersonalPat: boolean;
   roleBots: GitLabRoleBotView[];
 }
@@ -363,6 +364,7 @@ export interface GitLabProviderConfigView {
 export interface SaveGitLabConfigInput {
   baseUrl: string;
   projectId: string;
+  /** @deprecated Retired: daemon rejects non-empty personal PAT writes; kept optional for legacy client compatibility. */
   personalPat?: string;
   roleBotTokens?: Record<string, string>;
 }

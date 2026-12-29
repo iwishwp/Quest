@@ -16,8 +16,29 @@ const DEFAULT_CREDS: StoredGitLabCredentials = {
   roleBotTokens: {},
 };
 
+export const GITLAB_PERSONAL_PAT_RETIRED_CODE = 'personal_pat_retired';
+export const GITLAB_PERSONAL_PAT_RETIRED_MESSAGE =
+  '已停用本地保存 GitLab 个人 PAT；新 PR/MR 审批与合入需使用隔离授权';
+
+export class GitLabPersonalPatRetiredError extends Error {
+  readonly code = GITLAB_PERSONAL_PAT_RETIRED_CODE;
+  readonly status = 403;
+
+  constructor(message = GITLAB_PERSONAL_PAT_RETIRED_MESSAGE) {
+    super(message);
+    this.name = 'GitLabPersonalPatRetiredError';
+  }
+}
+
+export function hasNonEmptyPersonalPat(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'string') return true;
+  return value.trim() !== '';
+}
+
 /**
- * Local 0600 credential store for self-hosted GitLab personal PAT and per-role Bot tokens.
+ * Local 0600 credential store for self-hosted GitLab project settings and per-role Bot tokens.
+ * Legacy personal PAT entries are preserved read-only for compatibility; writing new personal PATs is retired.
  * Raw secrets are never returned over the HTTP/WS API.
  */
 export class GitLabCredentialStore {
@@ -55,18 +76,25 @@ export class GitLabCredentialStore {
   }
 
   update(input: SaveGitLabConfigInput): void {
-    this.data.baseUrl = input.baseUrl.trim().replace(/\/+$/, '');
-    this.data.projectId = input.projectId.trim();
-    if (input.personalPat !== undefined && input.personalPat.trim() !== '') {
-      this.data.personalPat = input.personalPat.trim();
+    if (hasNonEmptyPersonalPat((input as { personalPat?: unknown }).personalPat)) {
+      throw new GitLabPersonalPatRetiredError();
     }
-    if (input.roleBotTokens) {
+    const nextBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim().replace(/\/+$/, '') : '';
+    const nextProjectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
+    const nextRoleBotTokens = { ...this.data.roleBotTokens };
+    if (input.roleBotTokens && typeof input.roleBotTokens === 'object') {
       for (const [roleId, token] of Object.entries(input.roleBotTokens)) {
-        if (token.trim() !== '') {
-          this.data.roleBotTokens[roleId] = token.trim();
+        if (typeof token === 'string' && token.trim() !== '') {
+          nextRoleBotTokens[roleId] = token.trim();
         }
       }
     }
+    this.data = {
+      ...this.data,
+      baseUrl: nextBaseUrl,
+      projectId: nextProjectId,
+      roleBotTokens: nextRoleBotTokens,
+    };
     this.save();
   }
 

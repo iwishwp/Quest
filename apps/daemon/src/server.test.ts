@@ -271,19 +271,45 @@ test('M2: Cross-model consensus card, ChannelBridge snapshot, and per-role GitLa
     assert.equal(noteId, 901);
     assert.equal(recordedCalls[1].token, 'glpat-reviewer-bot');
 
-    // 6. Approve & Merge MUST fail with 403 when personal PAT is missing (cannot use bot tokens)
+    // 6. Approve & Merge MUST fail with 403 (retired personal PAT flow)
     await assert.rejects(
       () => client.approveAndMergeMr(task.id, { mrIid: '77' }),
       /403/,
     );
 
-    // 7. A personal PAT cannot bypass the version-bound approval flow
-    const cfg2 = await client.saveGitLabConfig({
-      baseUrl: glBaseUrl,
-      projectId: 'team/quest',
-      personalPat: 'glpat-human-personal',
+    // 7. Writing a non-empty personal PAT is rejected without echoing secret or partial writes
+    const rejectedPat = 'synth_human_personal_retired';
+    const rawBeforeReject = fs.readFileSync(credsPath, 'utf8');
+    const rejectRes = await fetch(`${daemon.baseUrl}/api/providers/gitlab/config`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        baseUrl: 'http://127.0.0.1:9',
+        projectId: 'should/not-write',
+        personalPat: rejectedPat,
+        roleBotTokens: { 'role-agy-coder': 'synth_partial_write_forbidden' },
+      }),
     });
-    assert.equal(cfg2.hasPersonalPat, true);
+    assert.equal(rejectRes.status, 403);
+    const rejectText = await rejectRes.text();
+    assert.ok(!rejectText.includes(rejectedPat), 'error response must never echo personalPat');
+    assert.equal(fs.readFileSync(credsPath, 'utf8'), rawBeforeReject, 'rejected write must not mutate disk');
+    const cfgAfterReject = await client.getGitLabConfig();
+    assert.equal(cfgAfterReject.baseUrl, glBaseUrl);
+    assert.equal(cfgAfterReject.projectId, 'team/quest');
+    assert.equal(cfgAfterReject.hasPersonalPat, false);
+
+    // 8. Legacy clients sending empty/whitespace personalPat still succeed without breaking normal config
+    const cfgBlankPat = await client.saveGitLabConfig({
+      baseUrl: glBaseUrl,
+      projectId: 'team/quest-updated',
+      personalPat: '   ',
+    });
+    assert.equal(cfgBlankPat.projectId, 'team/quest-updated');
+    assert.equal(cfgBlankPat.hasPersonalPat, false);
 
     await assert.rejects(() => client.approveAndMergeMr(task.id, { mrIid: '77' }), /403/);
     assert.equal(recordedCalls.length, 2);

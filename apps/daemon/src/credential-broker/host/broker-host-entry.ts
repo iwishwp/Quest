@@ -64,15 +64,16 @@ async function main(): Promise<void> {
   }
 
   const args = parseCliArgs(process.argv.slice(2));
-  if (!args.socketPath) {
-    process.stdout.write(`${JSON.stringify({ ready: false, reason: 'missing_socket_path' })}\n`);
+  if (!args.socketPath || !args.helperBinaryPath) {
+    process.stdout.write(`${JSON.stringify({ ready: false, reason: 'missing_required_config' })}\n`);
     process.exitCode = 2;
     return;
   }
 
   // Strictly fail-closed production host:
+  // - Uses pre-provisioned helperBinaryPath (never auto-compiles from PATH).
   // - Uses real kernel SO_PEERCRED isolation check (never honors env bypass flags).
-  // - Rejects same-UID clients, untrusted peers, and missing human verification.
+  // - Rejects same-UID clients, missing positive evidence, missing trustedHostAttested, and missing human verification.
   const host = await startIsolatedBrokerHost({
     socketPath: args.socketPath,
     secretStoreDir: args.secretStoreDir,
@@ -81,6 +82,7 @@ async function main(): Promise<void> {
     helperBinaryPath: args.helperBinaryPath,
     appClientId: 'quest-unconfigured-client',
     httpTransport: DISABLED_UPSTREAM_TRANSPORT,
+    isTrustedHostAttested: () => false,
     isHumanVerificationVerified: () => false,
   });
 

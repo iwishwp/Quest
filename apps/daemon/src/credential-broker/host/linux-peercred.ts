@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { constants as fsConstants, accessSync, existsSync, lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -15,10 +15,10 @@ import type {
 } from './types.js';
 
 export const LINUX_DEPLOYMENT_REQUIREMENTS: readonly string[] = Object.freeze([
-  '以独立非特权系统服务账号（如 quest-broker）运行隔离 broker 宿主，与桌面端和 Agent 所属 OS 用户分离（serverUid !== clientUid）。',
-  'broker 凭据目录归属独立服务账号且权限为 0700，确保同用户普通进程与 Agent Shell 无法读取或枚举。',
-  '通过 Unix domain socket 与双向内核 SO_PEERCRED 校验对端 UID/GID/PID，并核验桌面主进程为可信宿主入口。',
-  '高风险凭据操作需配合系统级真人核验（如 Polkit / PAM），缺少系统核验时保持锁定或禁用。',
+  '以独立非特权系统服务账号（如 quest-broker）运行隔离 broker 宿主，与桌面端和 Agent 所属 OS 用户分离（serverUid !== clientUid），并在客户端固定校验 expectedServerUid。',
+  'broker 凭据目录归属独立服务账号、非符号链接且权限为 0700，套接字父目录由同服务账号独占且不可被组或其他用户写入。',
+  '通过预置受信任的原生 SO_PEERCRED 二进制（禁止生产自动从 PATH 编译）完成双向内核对端校验，并由独立可信宿主证明确认请求来自桌面主进程（单靠客户端 helper 进程的 SO_PEERCRED 不构成 Electron 主进程证明）。',
+  '高风险凭据操作与真人核验需接入 Polkit / PAM，缺少隔离证明或真人核验时保持关闭或锁定。',
 ]);
 
 export interface LinuxPeerCredClientResult {
@@ -29,6 +29,7 @@ export interface LinuxPeerCredClientResult {
     | 'peercred_failed'
     | 'same_uid_not_isolated'
     | 'unexpected_server_uid'
+    | 'missing_expected_server_uid'
     | 'write_failed'
     | 'read_failed'
     | 'helper_unavailable'
@@ -47,6 +48,13 @@ export interface LinuxPeerCredServerHandle {
   close(): Promise<void>;
 }
 
+export interface SecretStoreDirStat {
+  readonly isDirectory: boolean;
+  readonly isSymbolicLink: boolean;
+  readonly mode: number;
+  readonly uid: number;
+}
+
 export interface LinuxPeerIsolationPolicyInput {
   readonly platform?: string;
   readonly selfCred: KernelPeerCredentials;
@@ -55,12 +63,23 @@ export interface LinuxPeerIsolationPolicyInput {
   readonly trustedClientUids?: readonly number[];
   readonly trustedClientExePaths?: readonly string[];
   readonly secretStoreDir?: string;
+  /**
+   * Positive attestation that the calling desktop host (e.g. Electron main process)
+   * itself is verified outside the spawned client helper process.
+   * Kernel SO_PEERCRED on a spawned client helper only attests the helper binary,
+   * never Electron main by itself; missing attestation MUST fail closed.
+   */
+  readonly trustedHostAttested?: boolean;
   readonly humanVerificationVerified: boolean;
   readonly highRiskOsAuthVerified?: boolean;
+  /**
+   * Test-only directory stat hook for unit testing distinct-UID ownership without root.
+   */
+  readonly statSecretStoreDir?: (dir: string) => SecretStoreDirStat | undefined;
 }
 
-let cachedBinaryPath: string | undefined;
-let cachedTempDir: string | undefined;
+let cachedTestBinaryPath: string | undefined;
+let cachedTestTempDir: string | undefined;
 
 export function resolveLinuxPeerCredHelperSourcePath(): string | undefined {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -77,11 +96,28 @@ export function resolveLinuxPeerCredHelperSourcePath(): string | undefined {
   return undefined;
 }
 
+export function isUsableHelperBinary(binaryPath: string | undefined): binaryPath is string {
+  if (!binaryPath || !path.isAbsolute(binaryPath)) {
+    return false;
+  }
+  try {
+    const st = lstatSync(binaryPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return false;
+    }
+    accessSync(binaryPath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Compiles the standalone C SO_PEERCRED helper into a temporary private directory
- * (never installs into system directories and never requires root).
+ * Test/harness-only compiler for the standalone C SO_PEERCRED helper.
+ * Production runtime MUST NEVER auto-compile trust roots from PATH into temp dirs;
+ * callers must inject a pre-provisioned trusted helperBinaryPath.
  */
-export function ensureLinuxPeerCredHelperBinary(options?: {
+export function compileLinuxPeerCredHelperForTest(options?: {
   readonly buildDir?: string;
   readonly forceRebuild?: boolean;
 }): { readonly ok: true; readonly binaryPath: string } | { readonly ok: false; readonly reason: string } {
@@ -89,8 +125,8 @@ export function ensureLinuxPeerCredHelperBinary(options?: {
     return { ok: false, reason: 'not_linux' };
   }
 
-  if (!options?.forceRebuild && !options?.buildDir && cachedBinaryPath && existsSync(cachedBinaryPath)) {
-    return { ok: true, binaryPath: cachedBinaryPath };
+  if (!options?.forceRebuild && !options?.buildDir && cachedTestBinaryPath && isUsableHelperBinary(cachedTestBinaryPath)) {
+    return { ok: true, binaryPath: cachedTestBinaryPath };
   }
 
   const sourcePath = resolveLinuxPeerCredHelperSourcePath();
@@ -98,9 +134,9 @@ export function ensureLinuxPeerCredHelperBinary(options?: {
     return { ok: false, reason: 'source_missing' };
   }
 
-  const targetDir = options?.buildDir ?? mkdtempSync(path.join(tmpdir(), 'quest-peercred-'));
+  const targetDir = options?.buildDir ?? mkdtempSync(path.join(tmpdir(), 'quest-peercred-test-'));
   if (!options?.buildDir) {
-    cachedTempDir = targetDir;
+    cachedTestTempDir = targetDir;
   }
   const binaryPath = path.join(targetDir, 'linux-peercred-helper');
 
@@ -120,26 +156,30 @@ export function ensureLinuxPeerCredHelperBinary(options?: {
     }
   }
 
-  if (!compiled || !existsSync(binaryPath)) {
+  if (!compiled || !isUsableHelperBinary(binaryPath)) {
     return { ok: false, reason: 'compile_failed' };
   }
 
   if (!options?.buildDir) {
-    cachedBinaryPath = binaryPath;
+    cachedTestBinaryPath = binaryPath;
   }
   return { ok: true, binaryPath };
 }
 
 export function cleanupCachedLinuxPeerCredHelper(): void {
-  if (cachedTempDir) {
+  if (cachedTestTempDir) {
     try {
-      rmSync(cachedTempDir, { recursive: true, force: true });
+      rmSync(cachedTestTempDir, { recursive: true, force: true });
     } catch {
       // Best-effort cleanup
     }
-    cachedTempDir = undefined;
-    cachedBinaryPath = undefined;
+    cachedTestTempDir = undefined;
+    cachedTestBinaryPath = undefined;
   }
+}
+
+function isValidUid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function isValidKernelCred(cred: unknown): cred is KernelPeerCredentials {
@@ -149,21 +189,30 @@ function isValidKernelCred(cred: unknown): cred is KernelPeerCredentials {
     typeof record.pid === 'number'
     && Number.isInteger(record.pid)
     && record.pid > 0
-    && typeof record.uid === 'number'
-    && Number.isInteger(record.uid)
-    && record.uid >= 0
-    && typeof record.gid === 'number'
-    && Number.isInteger(record.gid)
-    && record.gid >= 0
+    && isValidUid(record.uid)
+    && isValidUid(record.gid)
   );
 }
 
+function defaultStatSecretStoreDir(dir: string): SecretStoreDirStat | undefined {
+  try {
+    const st = lstatSync(dir);
+    return {
+      isDirectory: st.isDirectory(),
+      isSymbolicLink: st.isSymbolicLink(),
+      mode: st.mode,
+      uid: st.uid,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Evaluates real Linux OS isolation using kernel SO_PEERCRED credentials,
- * dedicated service principal separation, secret store ownership, and
- * delegates final verification to core/isolation.ts verifyIsolationBoundary().
- *
+ * Evaluates real Linux OS isolation using positive evidence only.
  * Strictly fail-closed:
+ * - Missing expectedBrokerUid, trustedClientUids, trustedClientExePaths, secretStoreDir,
+ *   or trustedHostAttested is ALWAYS rejected.
  * - Same-UID client (peerCred.uid === selfCred.uid) is ALWAYS rejected.
  * - Forged payload claims are never accepted as input here.
  * - No environment variable or frontend flag can bypass this check.
@@ -178,30 +227,51 @@ export function evaluateLinuxPeerIsolation(
   const platform = input.platform ?? process.platform;
   const credsValid = isValidKernelCred(input.selfCred) && isValidKernelCred(input.peerCred);
   const distinctPrincipal = credsValid && input.selfCred.uid !== input.peerCred.uid;
+
+  // Positive verification: expectedBrokerUid MUST be explicitly provided and match selfCred.uid.
   const brokerPrincipalMatches =
-    input.expectedBrokerUid === undefined || (credsValid && input.selfCred.uid === input.expectedBrokerUid);
+    credsValid
+    && isValidUid(input.expectedBrokerUid)
+    && input.selfCred.uid === input.expectedBrokerUid;
 
+  // Positive verification: trustedClientUids and trustedClientExePaths MUST be non-empty and match peerCred.
+  const hasTrustedClientUids =
+    Array.isArray(input.trustedClientUids)
+    && input.trustedClientUids.length > 0
+    && input.trustedClientUids.every(isValidUid);
   const clientUidTrusted =
-    !input.trustedClientUids
-    || (credsValid && input.trustedClientUids.includes(input.peerCred.uid));
-  const clientExeTrusted =
-    !input.trustedClientExePaths
-    || (credsValid && typeof input.peerCred.exe === 'string' && input.trustedClientExePaths.includes(input.peerCred.exe));
-  const peerTrusted = credsValid && clientUidTrusted && clientExeTrusted;
+    credsValid && hasTrustedClientUids && input.trustedClientUids!.includes(input.peerCred.uid);
 
+  const hasTrustedClientExePaths =
+    Array.isArray(input.trustedClientExePaths)
+    && input.trustedClientExePaths.length > 0
+    && input.trustedClientExePaths.every((p) => typeof p === 'string' && path.isAbsolute(p));
+  const clientExeTrusted =
+    credsValid
+    && hasTrustedClientExePaths
+    && typeof input.peerCred.exe === 'string'
+    && input.trustedClientExePaths!.includes(input.peerCred.exe);
+
+  // Positive verification: kernel SO_PEERCRED on a helper process is NOT sufficient by itself
+  // to attest Electron main process; explicit trustedHostAttested is required.
+  const trustedHostAttested = input.trustedHostAttested === true;
+  const peerTrusted = credsValid && clientUidTrusted && clientExeTrusted && trustedHostAttested;
+
+  // Positive verification: secretStoreDir MUST be provided, absolute, real directory (non-symlink),
+  // mode 0700 (no group/world bits), owned by broker UID and distinct from peer UID.
   let secretStorageIsolated = false;
-  if (distinctPrincipal && brokerPrincipalMatches) {
-    if (input.secretStoreDir) {
-      try {
-        const st = statSync(input.secretStoreDir);
-        const ownerOnly = (st.mode & 0o077) === 0;
-        const ownedByBroker = st.uid === input.selfCred.uid && st.uid !== input.peerCred.uid;
-        secretStorageIsolated = st.isDirectory() && ownerOnly && ownedByBroker;
-      } catch {
-        secretStorageIsolated = false;
-      }
-    } else {
-      secretStorageIsolated = true;
+  if (
+    distinctPrincipal
+    && brokerPrincipalMatches
+    && typeof input.secretStoreDir === 'string'
+    && path.isAbsolute(input.secretStoreDir)
+  ) {
+    const statFn = input.statSecretStoreDir ?? defaultStatSecretStoreDir;
+    const st = statFn(input.secretStoreDir);
+    if (st && st.isDirectory && !st.isSymbolicLink) {
+      const ownerOnly = (st.mode & 0o077) === 0;
+      const ownedByBroker = st.uid === input.selfCred.uid && st.uid !== input.peerCred.uid;
+      secretStorageIsolated = ownerOnly && ownedByBroker;
     }
   }
 
@@ -222,18 +292,18 @@ export function evaluateLinuxPeerIsolation(
     osVerificationStatus: isRealOsIsolation ? 'verified' : 'unverified',
     highRiskOsAuthVerified: input.highRiskOsAuthVerified === true,
     probeSummary: isRealOsIsolation
-      ? 'Linux Unix socket bidirectional SO_PEERCRED with dedicated service principal verified'
-      : 'Linux real OS principal isolation not verified (same-UID or untrusted peer)',
+      ? 'Linux Unix socket bidirectional SO_PEERCRED with dedicated service principal and trusted host attestation verified'
+      : 'Linux real OS principal isolation not verified (missing positive evidence, same-UID, or untrusted peer)',
   });
 
   const coreCheck = verifyIsolationBoundary(evidence);
 
   if (!coreCheck.allowed) {
     const reason: PeerIsolationDecision['reason'] =
-      !peerTrusted && distinctPrincipal
-        ? 'peer_untrusted'
-        : platform !== 'linux'
-          ? 'unsupported'
+      platform !== 'linux'
+        ? 'unsupported'
+        : distinctPrincipal && brokerPrincipalMatches && secretStorageIsolated && !peerTrusted
+          ? 'peer_untrusted'
           : 'isolation_unverified';
     return {
       decision: {
@@ -272,27 +342,23 @@ export function evaluateLinuxPeerIsolation(
 export async function startLinuxPeerCredServer(options: {
   readonly socketPath: string;
   readonly socketModeOctal?: string;
-  readonly helperBinaryPath?: string;
+  readonly helperBinaryPath: string;
   readonly onRequest: (input: {
     readonly payload: string;
     readonly peerCred: KernelPeerCredentials;
     readonly selfCred: KernelPeerCredentials;
   }) => Promise<string> | string;
 }): Promise<LinuxPeerCredServerHandle> {
-  const binaryPath = options.helperBinaryPath ?? (() => {
-    const compiled = ensureLinuxPeerCredHelperBinary();
-    if (!compiled.ok) {
-      throw new Error(`linux_peercred_helper_unavailable:${compiled.reason}`);
-    }
-    return compiled.binaryPath;
-  })();
+  if (!isUsableHelperBinary(options.helperBinaryPath)) {
+    throw new Error('linux_peercred_helper_unavailable');
+  }
 
   const args = ['server', options.socketPath];
   if (options.socketModeOctal) {
     args.push('--mode', options.socketModeOctal);
   }
 
-  const child: ChildProcessWithoutNullStreams = spawn(binaryPath, args, {
+  const child: ChildProcessWithoutNullStreams = spawn(options.helperBinaryPath, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -309,18 +375,18 @@ export async function startLinuxPeerCredServer(options: {
       clearTimeout(timer);
       reject(err);
     };
-    const onExit = (code: number | null) => {
+    const onClose = (code: number | null) => {
       clearTimeout(timer);
       reject(new Error(`linux_peercred_server_exited:${String(code)}`));
     };
 
     child.once('error', onError);
-    child.once('exit', onExit);
+    child.once('close', onClose);
 
     rl.once('line', (line) => {
       clearTimeout(timer);
       child.off('error', onError);
-      child.off('exit', onExit);
+      child.off('close', onClose);
       try {
         const parsed = JSON.parse(line) as { ready?: boolean; selfCred?: unknown; code?: string };
         if (parsed.ready === true && isValidKernelCred(parsed.selfCred)) {
@@ -409,27 +475,30 @@ export async function sendLinuxPeerCredRequest(options: {
   readonly helperBinaryPath?: string;
   readonly timeoutMs?: number;
 }): Promise<LinuxPeerCredClientResult> {
-  const binaryPath = options.helperBinaryPath ?? (() => {
-    const compiled = ensureLinuxPeerCredHelperBinary();
-    return compiled.ok ? compiled.binaryPath : undefined;
-  })();
-
-  if (!binaryPath) {
+  // Never auto-compile from PATH; require an explicit pre-provisioned binary.
+  if (!isUsableHelperBinary(options.helperBinaryPath)) {
     return { ok: false, code: 'helper_unavailable' };
   }
 
-  // Fail-closed default: forbid same-UID server unless explicitly overridden in isolated tests.
+  // Fail-closed default: forbid same-UID server AND require pinned expected server UID.
   const forbidSameUid = options.forbidSameUid ?? true;
+  if (forbidSameUid) {
+    const selfUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (!isValidUid(options.expectServerUid) || (selfUid !== undefined && options.expectServerUid === selfUid)) {
+      return { ok: false, code: 'missing_expected_server_uid' };
+    }
+  }
+
   const args = ['client', options.socketPath];
   if (forbidSameUid) {
     args.push('--forbid-same-uid');
   }
-  if (options.expectServerUid !== undefined) {
+  if (isValidUid(options.expectServerUid)) {
     args.push('--expect-server-uid', String(options.expectServerUid));
   }
 
   return new Promise<LinuxPeerCredClientResult>((resolve) => {
-    const child = spawn(binaryPath, args, {
+    const child = spawn(options.helperBinaryPath!, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 

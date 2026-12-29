@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -19,7 +20,11 @@
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_server_fd = -1;
-static char g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
+static int g_parent_dir_fd = -1;
+static bool g_socket_created = false;
+static dev_t g_socket_dev = 0;
+static ino_t g_socket_ino = 0;
+static char g_socket_base[NAME_MAX + 1] = {0};
 
 static void handle_signal(int sig) {
   (void)sig;
@@ -28,6 +33,22 @@ static void handle_signal(int sig) {
     close(g_server_fd);
     g_server_fd = -1;
   }
+}
+
+static void cleanup_owned_socket(void) {
+  if (!g_socket_created || g_parent_dir_fd < 0 || g_socket_base[0] == '\0') {
+    return;
+  }
+  struct stat cur_st;
+  if (fstatat(g_parent_dir_fd, g_socket_base, &cur_st, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (S_ISSOCK(cur_st.st_mode)
+        && cur_st.st_dev == g_socket_dev
+        && cur_st.st_ino == g_socket_ino
+        && cur_st.st_uid == geteuid()) {
+      (void)unlinkat(g_parent_dir_fd, g_socket_base, 0);
+    }
+  }
+  g_socket_created = false;
 }
 
 static void write_json_escaped(FILE *out, const char *s, size_t len) {
@@ -154,6 +175,77 @@ static bool fill_sockaddr_un(struct sockaddr_un *addr, const char *path) {
   return true;
 }
 
+static bool has_dotdot_component(const char *path) {
+  const char *p = path;
+  while (*p != '\0') {
+    while (*p == '/') p++;
+    const char *start = p;
+    while (*p != '\0' && *p != '/') p++;
+    size_t comp_len = (size_t)(p - start);
+    if (comp_len == 2 && start[0] == '.' && start[1] == '.') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
+ * Splits an absolute socket path into parent directory and basename, opens the
+ * parent directory safely without following a trailing symlink, and verifies it
+ * is owned by euid with no group/world write bits (0022).
+ */
+static int open_trusted_parent_dir(
+    const char *socket_path,
+    char *base_out,
+    size_t base_out_size,
+    const char **error_code) {
+  if (socket_path == NULL || socket_path[0] != '/' || has_dotdot_component(socket_path)) {
+    *error_code = "invalid_socket_path";
+    return -1;
+  }
+
+  const char *last_slash = strrchr(socket_path, '/');
+  if (last_slash == NULL || last_slash[1] == '\0') {
+    *error_code = "invalid_socket_path";
+    return -1;
+  }
+
+  size_t base_len = strlen(last_slash + 1);
+  if (base_len == 0 || base_len >= base_out_size
+      || strcmp(last_slash + 1, ".") == 0 || strcmp(last_slash + 1, "..") == 0) {
+    *error_code = "invalid_socket_path";
+    return -1;
+  }
+
+  char parent_buf[PATH_MAX];
+  size_t parent_len = (last_slash == socket_path) ? 1 : (size_t)(last_slash - socket_path);
+  if (parent_len >= sizeof(parent_buf)) {
+    *error_code = "invalid_socket_path";
+    return -1;
+  }
+  memcpy(parent_buf, socket_path, parent_len);
+  parent_buf[parent_len] = '\0';
+
+  int dir_fd = open(parent_buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) {
+    *error_code = "untrusted_parent_dir";
+    return -1;
+  }
+
+  struct stat dir_st;
+  if (fstat(dir_fd, &dir_st) != 0
+      || !S_ISDIR(dir_st.st_mode)
+      || dir_st.st_uid != geteuid()
+      || (dir_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    close(dir_fd);
+    *error_code = "untrusted_parent_dir";
+    return -1;
+  }
+
+  memcpy(base_out, last_slash + 1, base_len + 1);
+  return dir_fd;
+}
+
 static int run_server(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: linux-peercred-helper server <socket_path> [--mode <octal>]\n");
@@ -177,7 +269,23 @@ static int run_server(int argc, char **argv) {
     fflush(stdout);
     return 1;
   }
-  snprintf(g_socket_path, sizeof(g_socket_path), "%s", socket_path);
+
+  const char *parent_err = "untrusted_parent_dir";
+  int dir_fd = open_trusted_parent_dir(socket_path, g_socket_base, sizeof(g_socket_base), &parent_err);
+  if (dir_fd < 0) {
+    fprintf(stdout, "{\"ready\":false,\"code\":\"%s\"}\n", parent_err);
+    fflush(stdout);
+    return 1;
+  }
+
+  /* Reject any pre-existing path (regular file, symlink, existing socket, etc.) without unlinking it. */
+  struct stat existing_st;
+  if (fstatat(dir_fd, g_socket_base, &existing_st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
+    close(dir_fd);
+    fprintf(stdout, "{\"ready\":false,\"code\":\"socket_path_occupied\"}\n");
+    fflush(stdout);
+    return 1;
+  }
 
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
@@ -186,25 +294,45 @@ static int run_server(int argc, char **argv) {
   sigaction(SIGINT, &sa, NULL);
   signal(SIGPIPE, SIG_IGN);
 
-  unlink(socket_path);
-
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) {
+    close(dir_fd);
     fprintf(stdout, "{\"ready\":false,\"code\":\"socket_create_failed\"}\n");
     fflush(stdout);
     return 1;
   }
 
+  /* Bind without ever unlinking an existing path. */
   if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    const char *code = (errno == EADDRINUSE) ? "socket_path_occupied" : "socket_bind_failed";
     close(fd);
-    fprintf(stdout, "{\"ready\":false,\"code\":\"socket_bind_failed\"}\n");
+    close(dir_fd);
+    fprintf(stdout, "{\"ready\":false,\"code\":\"%s\"}\n", code);
     fflush(stdout);
     return 1;
   }
 
-  if (chmod(socket_path, sock_mode) != 0) {
+  struct stat created_st;
+  if (fstatat(dir_fd, g_socket_base, &created_st, AT_SYMLINK_NOFOLLOW) != 0
+      || !S_ISSOCK(created_st.st_mode)
+      || created_st.st_uid != geteuid()) {
     close(fd);
-    unlink(socket_path);
+    close(dir_fd);
+    fprintf(stdout, "{\"ready\":false,\"code\":\"socket_verify_failed\"}\n");
+    fflush(stdout);
+    return 1;
+  }
+
+  g_parent_dir_fd = dir_fd;
+  g_socket_dev = created_st.st_dev;
+  g_socket_ino = created_st.st_ino;
+  g_socket_created = true;
+
+  if (fchmodat(dir_fd, g_socket_base, sock_mode, 0) != 0) {
+    close(fd);
+    cleanup_owned_socket();
+    close(dir_fd);
+    g_parent_dir_fd = -1;
     fprintf(stdout, "{\"ready\":false,\"code\":\"socket_chmod_failed\"}\n");
     fflush(stdout);
     return 1;
@@ -212,7 +340,9 @@ static int run_server(int argc, char **argv) {
 
   if (listen(fd, 16) != 0) {
     close(fd);
-    unlink(socket_path);
+    cleanup_owned_socket();
+    close(dir_fd);
+    g_parent_dir_fd = -1;
     fprintf(stdout, "{\"ready\":false,\"code\":\"socket_listen_failed\"}\n");
     fflush(stdout);
     return 1;
@@ -277,8 +407,10 @@ static int run_server(int argc, char **argv) {
     close(g_server_fd);
     g_server_fd = -1;
   }
-  if (g_socket_path[0] != '\0') {
-    unlink(g_socket_path);
+  cleanup_owned_socket();
+  if (g_parent_dir_fd >= 0) {
+    close(g_parent_dir_fd);
+    g_parent_dir_fd = -1;
   }
   return 0;
 }

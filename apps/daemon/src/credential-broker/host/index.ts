@@ -27,8 +27,9 @@ export {
 
 export {
   cleanupCachedLinuxPeerCredHelper,
-  ensureLinuxPeerCredHelperBinary,
+  compileLinuxPeerCredHelperForTest,
   evaluateLinuxPeerIsolation,
+  isUsableHelperBinary,
   LINUX_DEPLOYMENT_REQUIREMENTS,
   resolveLinuxPeerCredHelperSourcePath,
   sendLinuxPeerCredRequest,
@@ -36,6 +37,7 @@ export {
   type LinuxPeerCredClientResult,
   type LinuxPeerCredServerHandle,
   type LinuxPeerIsolationPolicyInput,
+  type SecretStoreDirStat,
 } from './linux-peercred.js';
 
 export {

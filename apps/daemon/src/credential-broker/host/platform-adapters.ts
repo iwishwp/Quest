@@ -59,6 +59,8 @@ function mapLinuxClientFailureToStatus(code: LinuxPeerCredClientResult['code']):
       return { platform: 'linux', state: 'unavailable', reason: 'service_missing', repositories: [] };
     case 'same_uid_not_isolated':
     case 'unexpected_server_uid':
+    case 'missing_expected_server_uid':
+    case 'helper_unavailable':
     case 'peercred_failed':
       return { platform: 'linux', state: 'unavailable', reason: 'isolation_unverified', repositories: [] };
     default:

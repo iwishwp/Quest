@@ -65,6 +65,18 @@ test('Linux adapter maps missing socket, same-UID rejection, and human verificat
   });
   assert.deepEqual(await missing.requestGitHubAuthorization('connect'), { status: 'unavailable' });
 
+  const missingServerUid = createLinuxUnixSocketHostAdapter({
+    socketPath: '/tmp/synthetic-broker.sock',
+    transport: async () => ({ ok: false, code: 'missing_expected_server_uid' }),
+  });
+  assert.deepEqual(await missingServerUid.getGitHubAuthStatus(), {
+    platform: 'linux',
+    state: 'unavailable',
+    reason: 'isolation_unverified',
+    repositories: [],
+  });
+  assert.deepEqual(await missingServerUid.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+
   const sameUid = createLinuxUnixSocketHostAdapter({
     socketPath: '/tmp/synthetic-broker.sock',
     transport: async () => ({ ok: false, code: 'same_uid_not_isolated' }),

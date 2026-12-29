@@ -129,6 +129,16 @@ const WEAK_ISOLATION_MODES = new Set<string>([
 const SAFE_GITHUB_ACCOUNT_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/;
 // Standard owner/repo pattern, forbidding whitespace, URL schemes, and path traversal.
 const SAFE_GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,100}\/[a-zA-Z0-9._-]{1,100}$/;
+// GitHub Device Flow user_code shape (e.g. ABCD-EFGH); requires verified_binding provenance to allow.
+const DEVICE_USER_CODE_SHAPE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+// Explicit secret/token patterns that must NEVER appear in account or repository names.
+const EXPLICIT_SECRET_PATTERNS: readonly RegExp[] = [
+  /(?:^|[^a-zA-Z0-9])(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9_]+/i,
+  /(?:^|[^a-zA-Z0-9])github_pat_[a-zA-Z0-9_]+/i,
+  /(?:^|[^a-zA-Z0-9])(?:qboot|qhs|qag|qat)_[a-zA-Z0-9_-]+/i,
+  /-----BEGIN\b/i,
+  /\bBearer\s+/i,
+];
 const MAX_REPOSITORIES = 200;
 
 export function isSupportedDesktopPlatform(platform: string): platform is SupportedDesktopPlatform {
@@ -136,7 +146,20 @@ export function isSupportedDesktopPlatform(platform: string): platform is Suppor
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function containsExplicitSecretPattern(value: string): boolean {
+  for (const pattern of EXPLICIT_SECRET_PATTERNS) {
+    if (pattern.test(value)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasUnverifiedIsolationSignal(raw: Record<string, unknown>): boolean {
@@ -155,15 +178,39 @@ function hasUnverifiedIsolationSignal(raw: Record<string, unknown>): boolean {
   return false;
 }
 
-function sanitizeAccount(rawAccount: unknown): string | undefined {
-  if (typeof rawAccount !== 'string') {
-    return undefined;
+function sanitizeAccountWithProvenance(
+  raw: Record<string, unknown>,
+): { valid: boolean; account?: string } {
+  if (raw.identityVerified === false) {
+    return { valid: false };
   }
-  const trimmed = rawAccount.trim();
+  if (raw.accountSource === 'device_flow_prompt' || raw.accountSource === 'unverified') {
+    return { valid: false };
+  }
+  if (raw.account === undefined) {
+    return { valid: true, account: undefined };
+  }
+  if (typeof raw.account !== 'string') {
+    return { valid: false };
+  }
+  const trimmed = raw.account.trim();
   if (!SAFE_GITHUB_ACCOUNT_RE.test(trimmed)) {
-    return undefined;
+    return { valid: false };
   }
-  return trimmed;
+  if (containsExplicitSecretPattern(trimmed)) {
+    return { valid: false };
+  }
+  if (typeof raw.userCode === 'string' && raw.userCode.trim() === trimmed) {
+    return { valid: false };
+  }
+  // Short codes belong exclusively to the isolated protected prompt.
+  // Because a real GitHub login could theoretically resemble 4-4 uppercase chars,
+  // reject unverified user-code-shaped values unless provenance explicitly confirms
+  // a verified bound GitHub identity (`accountSource === 'verified_binding'`).
+  if (DEVICE_USER_CODE_SHAPE_RE.test(trimmed) && raw.accountSource !== 'verified_binding') {
+    return { valid: false };
+  }
+  return { valid: true, account: trimmed };
 }
 
 function sanitizeRepositories(rawRepos: unknown): string[] {
@@ -176,6 +223,7 @@ function sanitizeRepositories(rawRepos: unknown): string[] {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
     if (!SAFE_GITHUB_REPO_RE.test(trimmed)) continue;
+    if (containsExplicitSecretPattern(trimmed)) continue;
     const [owner, repo] = trimmed.split('/');
     if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') {
       continue;
@@ -205,6 +253,34 @@ export function sanitizeGitHubAuthStatus(
   }
 
   if (!isPlainRecord(raw)) {
+    return {
+      platform,
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    };
+  }
+
+  // Reject platform mismatch or malformed platform field.
+  if (raw.platform !== undefined && (typeof raw.platform !== 'string' || raw.platform !== platform)) {
+    return {
+      platform,
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    };
+  }
+
+  // Reject malformed structural fields.
+  if (raw.repositories !== undefined && !Array.isArray(raw.repositories)) {
+    return {
+      platform,
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    };
+  }
+  if (raw.account !== undefined && typeof raw.account !== 'string') {
     return {
       platform,
       state: 'unavailable',
@@ -283,7 +359,15 @@ export function sanitizeGitHubAuthStatus(
     };
   }
 
-  const account = sanitizeAccount(raw.account);
+  const accountCheck = sanitizeAccountWithProvenance(raw);
+  if (!accountCheck.valid) {
+    return {
+      platform,
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    };
+  }
   const repositories = sanitizeRepositories(raw.repositories);
 
   const sanitized: GitHubAuthStatus = {
@@ -292,8 +376,8 @@ export function sanitizeGitHubAuthStatus(
     reason: 'ok',
     repositories,
   };
-  if (account !== undefined) {
-    sanitized.account = account;
+  if (accountCheck.account !== undefined) {
+    sanitized.account = accountCheck.account;
   }
   return sanitized;
 }

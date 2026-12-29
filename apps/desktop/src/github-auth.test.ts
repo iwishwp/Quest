@@ -885,3 +885,134 @@ test('B2: old session invalidation and late cancel never affect a new session ac
     reason: 'user_cancelled',
   });
 });
+
+test('M1: sanitizeGitHubAuthStatus blocks explicit token patterns, platform mismatch, malformed structures, and unverified short-code accounts without false positives', () => {
+  // 1. Explicit token patterns in repositories are stripped (never passed through).
+  const repoSanitized = sanitizeGitHubAuthStatus(
+    'linux',
+    {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'synthetic-human',
+      repositories: [
+        'acme/ghu_SYNTHETIC_SAMPLE',
+        'acme/qhs_SYNTHETIC_SAMPLE',
+        'acme/ghp_SYNTHETIC_TOKEN',
+        'acme/github_pat_SYNTHETIC_TOKEN',
+        'acme/qboot_SYNTHETIC_CODE',
+        'acme/valid-repo',
+      ],
+    },
+    true,
+  );
+  assert.deepEqual(repoSanitized, {
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'synthetic-human',
+    repositories: ['acme/valid-repo'],
+  });
+
+  // 2. Unverified device user-code-shaped account (ABCD-EFGH) is rejected.
+  assert.deepEqual(
+    sanitizeGitHubAuthStatus(
+      'linux',
+      {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        account: 'ABCD-EFGH',
+        repositories: ['acme/quest'],
+      },
+      true,
+    ),
+    {
+      platform: 'linux',
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    },
+  );
+
+  // 3. Explicit device_flow_prompt source or matching userCode is always rejected.
+  assert.deepEqual(
+    sanitizeGitHubAuthStatus(
+      'linux',
+      {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        account: 'normal-user',
+        accountSource: 'device_flow_prompt',
+        repositories: ['acme/quest'],
+      },
+      true,
+    ),
+    {
+      platform: 'linux',
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    },
+  );
+
+  // 4. Verified binding provenance allows legitimate 4-4 uppercase account without false positive,
+  //    while still stripping provenance metadata.
+  const verifiedAccount = sanitizeGitHubAuthStatus(
+    'linux',
+    {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'ABCD-EFGH',
+      accountSource: 'verified_binding',
+      repositories: ['acme/quest'],
+    },
+    true,
+  );
+  assert.deepEqual(verifiedAccount, {
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'ABCD-EFGH',
+    repositories: ['acme/quest'],
+  });
+  assert.equal('accountSource' in verifiedAccount, false);
+
+  // 5. Platform mismatch fails closed.
+  assert.deepEqual(
+    sanitizeGitHubAuthStatus(
+      'linux',
+      {
+        platform: 'win32',
+        state: 'ready',
+        reason: 'ok',
+        account: 'synthetic-human',
+        repositories: ['acme/quest'],
+      },
+      true,
+    ),
+    {
+      platform: 'linux',
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    },
+  );
+
+  // 6. Malformed structures (non-array repositories, non-string account, Date/Map objects) fail closed.
+  for (const malformed of [
+    { platform: 'linux', state: 'ready', reason: 'ok', repositories: 'acme/quest' },
+    { platform: 'linux', state: 'ready', reason: 'ok', account: { login: 'x' }, repositories: [] },
+    new Date(),
+    new Map(),
+  ]) {
+    assert.deepEqual(sanitizeGitHubAuthStatus('linux', malformed, true), {
+      platform: 'linux',
+      state: 'unavailable',
+      reason: 'unreachable',
+      repositories: [],
+    });
+  }
+});

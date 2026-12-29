@@ -1,9 +1,9 @@
-import type { QuestClient } from '@quest/client';
-import type { AssistantState, Task } from '@quest/protocol';
+import { QuestApiError, type QuestClient } from '@quest/client';
+import type { AssistantState, ChangeApproval, Task, TrackChangeInput } from '@quest/protocol';
 import { useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import {
-  canApprove, changeClient, changeLink, changesOf, displayableChange, executors,
-  matchesResponse, receipt, reviewIssue, upsertChange, type ChangeApproval, type TrackInput,
+  canApprove, changeLink, changesOf, displayableChange, executors,
+  matchesResponse, receipt, reviewIssue, upsertChange,
 } from '../utils/changeApprovals';
 import { redactDispatchText as redact } from '../utils/operationApprovals';
 import { CompactSelect } from './CompactSelect';
@@ -38,10 +38,11 @@ export function useChangeApprovals(
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [requests, setRequests] = useState<Record<string, RequestState>>({});
   const changes = changesOf(state);
-  const api = changeClient(client.current);
-  const notice = !connected ? '连接中断，状态待核实。' : !api || !changes ? unavailable : '';
+  const api = client.current;
+  const notice = !connected ? '连接中断，状态待核实。' : !api || !changes ? unavailable :
+    !state.changeApprovalEnabled ? '变更审批未启用。请先接入隔离凭据服务并授权本人和执行者。' : '';
 
-  async function run(input: TrackInput | ChangeApproval, action?: 'approve' | 'authorize') {
+  async function run(input: TrackChangeInput | ChangeApproval, action?: 'approve' | 'authorize') {
     const approve = action !== undefined;
     const item = 'revision' in input ? input : undefined;
     const key = item ? 'change:' + item.id : 'track:' + input.taskId;
@@ -75,8 +76,12 @@ export function useChangeApprovals(
       if (!item) setDrafts((prev) => ({ ...prev, [input.taskId]: { url: '', executorProfileId: '', clientMsgId: '' } }));
       // 同版本刷新无法证明上次审批未生效，保留待核实状态。
       update(uncertain && reply.revision === item?.revision ? previous : {});
-    } catch {
+    } catch (error) {
       if (session !== client.current) return;
+      if (approve && error instanceof QuestApiError && [403, 409].includes(error.status)) {
+        update({ revision: item?.revision, error: '本次请求未获准，请刷新后核对授权和版本。' });
+        return;
+      }
       update({ uncertain, revision: item?.revision, error: (item ? '结果待核实，请刷新核对。' : '未能确认追踪，请核对地址和服务版本。') + auth });
     } finally {
       window.clearTimeout(timer);

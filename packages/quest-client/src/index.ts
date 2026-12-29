@@ -104,6 +104,12 @@ function makeClientMsgId(): string {
   return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export class QuestApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 /**
  * DOM-free Quest API & Event Stream client.
  * Shared across Web/PWA and future mobile or relay transports (ADR 0004).
@@ -874,7 +880,7 @@ export class QuestClient {
         this.disconnect();
         this.notifyUnauthorized('unauthorized');
       }
-      throw new Error(`Quest API ${method} ${path} failed (${res.status}): ${errText}`);
+      throw new QuestApiError(res.status, `Quest API ${method} ${path} failed (${res.status}): ${errText}`);
     }
     return (await res.json()) as T;
   }

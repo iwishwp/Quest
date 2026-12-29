@@ -34,6 +34,16 @@
 - [集成测试](../../apps/daemon/src/change-providers/integration.test.ts)使用临时 SQLite、随机端口和真实 QuestClient。GitHub、GitLab 适配器使用合成平台响应和受信授权夹具。覆盖检查等待、授权期间变更、明确拒绝、超时、重启和回执防重。
 - 未接入服务时，界面提示缺少隔离授权，服务端拒绝请求。禁止用个人令牌替代执行者身份。真实服务还须验证签名、身份隔离和授权的原子消费，不能仅依赖本地复核。
 
+## 浏览器复验
+
+Linux Chrome 双窗已验证任务追踪、助理侧栏批准、已有平台审批的单独授权、自动合入和原任务回执。等待检查时可以批准。版本失效、撤回批准、审批期间检查失败或独立审查撤回时禁止继续写入。明确拒绝后可刷新核对并重新点击，结果不明时保留待核实。断网重启后回执只出现一次，任务切换不串卡片，草稿保留。
+
+从仓库根目录运行 `npm run build`，准备临时用户目录、本地 Playwright 和 Chrome，再运行 [双窗验收脚本](../../scripts/m365-browser.mjs)。两个参数分别是 Playwright 包目录和 Chrome 可执行文件的绝对路径。脚本使用随机回环端口，输出临时截图目录。只在隔离环境执行，禁止接入真实凭据。
+
+```text
+node --import tsx scripts/m365-browser.mjs <Playwright目录> <Chrome路径>
+```
+
 ## 实现流程
 
 1. Daemon 通过用户授权调用 [GitHub Review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request) 或 [GitLab Approve](https://docs.gitlab.com/api/merge_request_approvals/#approve-merge-request)，绑定当前提交。回读有效批准者和当前版本后，持久化事件并唤醒合入执行器。仅点击按钮不能触发合入。

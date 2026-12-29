@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AssistantState, Task } from '@quest/protocol';
+import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import {
-  canApprove, changeLink, changesOf, displayableChange, matchesResponse, receipt, restoreChanges, reviewIssue, upsertChange, type ChangeApproval,
+  canApprove, changeLink, changesOf, displayableChange, matchesResponse, receipt, restoreChanges, reviewIssue, upsertChange,
 } from './changeApprovals';
 
 const empty: AssistantState = {

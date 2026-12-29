@@ -1,5 +1,5 @@
 import { useChangeApprovals } from './components/ChangeApprovals';
-import { restoreChanges, upsertChange, type ChangeApproval } from './utils/changeApprovals';
+import { restoreChanges, upsertChange } from './utils/changeApprovals';
 import { QuestClient, type ConnectionState } from '@quest/client';
 import type {
   AgentAvailability,
@@ -668,7 +668,7 @@ export function App() {
     [refreshOperationApprovals],
   );
 
-  const applyEvent = useCallback((ev: QuestEvent | { type: 'assistant.change_approval_upserted'; change: ChangeApproval }) => {
+  const applyEvent = useCallback((ev: QuestEvent) => {
     if (ev.type === 'assistant.change_approval_upserted') {
       setAssistantState((prev) => upsertChange(prev, ev.change));
       return;

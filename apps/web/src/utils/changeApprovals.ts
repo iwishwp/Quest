@@ -1,58 +1,8 @@
-import type { QuestClient } from '@quest/client';
-import type { AssistantState, Task } from '@quest/protocol';
+import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import { getTaskPinnedProfiles } from './agentProfiles';
 import { hasRedactionOrTruncation, redactDispatchText } from './operationApprovals';
 
-// M3.6.5 integration seam. Replace with @quest/protocol and QuestClient exports.
-export interface ChangeApproval {
-  provider: 'github' | 'gitlab';
-  repository: string;
-  number: number;
-  url: string;
-  title: string;
-  baseRef: string;
-  baseSha: string;
-  headSha: string;
-  review: string;
-  impact: string;
-  checks: 'pending' | 'passed' | 'failed' | 'unknown';
-  independentReview: 'passed' | 'failed' | 'unknown';
-  approvedBy?: string;
-  mergeable: boolean;
-  merged?: { by: string; at: number; sha: string; url: string };
-  id: string;
-  taskId: string;
-  executorProfileId: string;
-  executorName: string;
-  status: 'pending' | 'confirming' | 'waiting_checks' | 'blocked' | 'merging' | 'merged' | 'stale';
-  revision: number;
-  reason?: string;
-}
-
-export interface TrackInput {
-  taskId: string;
-  url: string;
-  executorProfileId: string;
-  clientMsgId: string;
-}
-
-interface ChangeClient {
-  trackChange(input: TrackInput): Promise<ChangeApproval>;
-  approveChange(id: string, input: {
-    expectedRevision: number; expectedHeadSha: string; clientMsgId: string;
-  }): Promise<ChangeApproval>;
-  refreshChange(id: string): Promise<ChangeApproval>;
-}
-
-export function changeClient(client: QuestClient | null) {
-  const api = client as (QuestClient & Partial<ChangeClient>) | null;
-  return typeof api?.trackChange === 'function' && typeof api.approveChange === 'function' &&
-    typeof api.refreshChange === 'function' ? api as ChangeClient : undefined;
-}
-
-type State = AssistantState & { changeApprovals?: ChangeApproval[] };
-
-export function changesOf(state: State) {
+export function changesOf(state: AssistantState) {
   return Array.isArray(state.changeApprovals) ? state.changeApprovals : undefined;
 }
 
@@ -76,7 +26,7 @@ function reconcile(old: ChangeApproval | undefined, next: ChangeApproval) {
   return old.revision === next.revision ? old : next;
 }
 
-export function upsertChange(state: State, change: ChangeApproval, existingOnly = false): State {
+export function upsertChange(state: AssistantState, change: ChangeApproval, existingOnly = false): AssistantState {
   const items = changesOf(state) ?? [];
   if (!change?.id || !Number.isSafeInteger(change.revision)) return state;
   const old = items.find((item) => item.id === change.id);
@@ -86,7 +36,7 @@ export function upsertChange(state: State, change: ChangeApproval, existingOnly 
   return { ...state, changeApprovals: [change, ...items.filter((item) => item.id !== change.id)] };
 }
 
-export function restoreChanges(previous: State, snapshot: State): State {
+export function restoreChanges(previous: AssistantState, snapshot: AssistantState): AssistantState {
   const changes = changesOf(snapshot);
   if (!changes) return snapshot;
   const known = new Map(changesOf(previous)?.map((item) => [item.id, item]));
@@ -114,9 +64,11 @@ export function changeLink(raw: string) {
 
 export function executors(task: Task) {
   const profiles = getTaskPinnedProfiles(task);
-  return profiles.filter((profile) =>
-    profiles.filter((p) => p.id === profile.id).length === 1 &&
-    task.participants.some((p) => p.type === 'agent_role' && p.id === profile.id));
+  return profiles.filter((profile) => {
+    const members = task.participants.filter((p) => p.type === 'agent_role' && p.id === profile.id);
+    return profiles.filter((p) => p.id === profile.id).length === 1 &&
+      members.length === 1 && members[0].name === profile.name;
+  });
 }
 
 const sha = (value: string) => typeof value === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value);

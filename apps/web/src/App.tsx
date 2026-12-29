@@ -2221,9 +2221,12 @@ export function App() {
         ) : null}
       </main>
 
-      {/* Settings Modal (BaseAgents, ChannelBridges & GitLab Bot Credentials) */}
+      {/* Settings Modal (BaseAgents, ChannelBridges, GitHub & GitLab Credentials) */}
       {showSettings ? (
         <SettingsModal
+          key={sessionEpoch}
+          sessionEpoch={sessionEpoch}
+          connectionState={connectionState}
           agentAvailability={agentAvailability}
           recheckingAvailability={recheckingAvailability}
           onRecheckAvailability={handleRecheckAvailability}

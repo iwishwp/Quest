@@ -124,3 +124,19 @@ for (const item of pending) {
     assert.equal(canApprove(unsafe, task), false);
   });
 }
+
+for (const item of pending) {
+  test(item.provider + ' 平台已批准时只允许本人显式授权合入', () => {
+    const approved = { ...item, approvedBy: 'owner' };
+    assert.equal(canApprove(approved, task), false);
+    assert.ok(canApprove(approved, task, 'authorize'));
+    assert.equal(canApprove(item, task, 'authorize'), false);
+    for (const patch of [
+      { approvedBy: '' }, { approvedBy: '[已脱敏]' }, { review: '' }, { impact: '' },
+      { status: 'stale' }, { status: 'waiting_checks' }, { independentReview: 'unknown' },
+      { checks: 'failed' }, { checks: 'unknown' }, { executorProfileId: 'other' },
+    ] satisfies Partial<ChangeApproval>[]) {
+      assert.equal(canApprove({ ...approved, ...patch }, task, 'authorize'), false);
+    }
+  });
+}

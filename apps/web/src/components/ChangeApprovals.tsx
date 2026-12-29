@@ -41,12 +41,13 @@ export function useChangeApprovals(
   const api = changeClient(client.current);
   const notice = !connected ? '连接中断，状态待核实。' : !api || !changes ? unavailable : '';
 
-  async function run(input: TrackInput | ChangeApproval, approve = false) {
+  async function run(input: TrackInput | ChangeApproval, action?: 'approve' | 'authorize') {
+    const approve = action !== undefined;
     const item = 'revision' in input ? input : undefined;
     const key = item ? 'change:' + item.id : 'track:' + input.taskId;
     const task = tasks.find((t) => t.id === input.taskId);
     if (!api || notice || requests[key]?.busy || !task) return;
-    if (approve && (!item || !canApprove(item, task) || requests[key]?.revision === item.revision)) return;
+    if (approve && (!item || !canApprove(item, task, action) || requests[key]?.revision === item.revision)) return;
     const previous = requests[key];
     const uncertain = approve || (previous?.uncertain && previous.revision === item?.revision);
     const session = client.current;
@@ -139,12 +140,15 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
   const valid = displayableChange(c) && Object.hasOwn(labels, c.status) &&
     (c.status !== 'merged' || !!merged) && (!c.merged || !!merged) &&
     (!['waiting_checks', 'merging'].includes(c.status) || !!c.approvedBy?.trim());
-  const eligible = valid && canApprove(c, task);
+  const authorize = c.status === 'pending' && !!c.approvedBy;
+  const action = authorize ? 'authorize' : 'approve';
+  const label = authorize ? '平台已批准，待本人授权合入' : labels[c.status];
+  const eligible = valid && canApprove(c, task, action);
   const disabled = !!controls.notice || request?.busy;
   return (
     <article className="grid min-w-0 gap-1.5 rounded-card border border-divider bg-surface-card p-2.5 [overflow-wrap:anywhere]">
       <p className="font-medium" aria-live="polite">
-        {task?.code} · {valid ? labels[c.status] : '资料不完整或错配，待核实'}
+        {task?.code} · {valid ? label : '资料不完整或错配，待核实'}
       </p>
       {valid && <>
         <a href={c.url} target="_blank" rel="noreferrer" className="underline">
@@ -167,14 +171,17 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
             <p>源提交 <code>{c.headSha}</code></p>
             <p>执行者 {c.executorName} · {c.executorProfileId}</p>
             {eligible && <>
-              <p>以本人身份批准后，平台确认且检查与合入条件均满足时，将由 {c.executorName} 自动合入 {c.baseRef}。</p>
+              <p>{authorize ? '仅授权本次合入，不重复提交平台审批。' : '以本人身份批准后，'}
+                平台确认且检查与合入条件均满足时，将由 {c.executorName} 自动合入 {c.baseRef}。</p>
               <button type="button" disabled={disabled || !!error}
                 className="rounded-btn bg-content-primary text-surface-bg px-3 py-1.5 disabled:opacity-50"
-                onClick={() => void controls.run(c, true)}>本人 Approve</button>
+                onClick={() => void controls.run(c, action)}>
+                {authorize ? '本人授权自动合入' : '本人 Approve'}
+              </button>
             </>}
           </div>
         </details>
-        {c.status === 'pending' && !issue && !eligible && <p role="alert">请核对执行者、独立审查和检查结果，当前无法批准。</p>}
+        {c.status === 'pending' && !issue && !eligible && <p role="alert">请核对执行者、独立审查和检查结果，当前无法{authorize ? '授权合入' : '批准'}。</p>}
       </>}
       {typeof c.reason === 'string' && c.reason && <p role="alert">{redact(c.reason)}</p>}
       {c.status === 'blocked' && <p>{auth}</p>}

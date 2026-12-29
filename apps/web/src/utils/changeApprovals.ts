@@ -142,11 +142,12 @@ export function displayableChange(c: ChangeApproval) {
     ['passed', 'failed', 'unknown'].includes(c.independentReview);
 }
 
-export function canApprove(c: ChangeApproval, task?: Task) {
+export function canApprove(c: ChangeApproval, task?: Task, action: 'approve' | 'authorize' = 'approve') {
   // 两个平台都可能要求先有本人审批，之后才会允许合入。
   return displayableChange(c) && !reviewIssue(c) && task?.id === c.taskId && executors(task).some((p) =>
     p.id === c.executorProfileId && p.name === c.executorName) &&
-    c.status === 'pending' && !c.reason && c.approvedBy === undefined && c.merged === undefined &&
+    c.status === 'pending' && !c.reason && c.merged === undefined &&
+    (action === 'authorize' ? c.approvedBy !== undefined : c.approvedBy === undefined) &&
     c.independentReview === 'passed' && (c.checks === 'passed' || c.checks === 'pending');
 }
 

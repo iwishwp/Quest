@@ -102,7 +102,9 @@ for (const kind of ['github', 'gitlab'] as const) {
   test(`${kind} confirms human approval and delegated merge from platform reads`, async () => {
     const { provider, ref, state, writes, path } = fixture(kind);
     state.checks = 'pending';
+    state.rules = false;
     const change = await provider.inspect(ref);
+    assert.equal(change.mergeable, false);
     assert.equal(change.approvedBy, undefined);
     await provider.approve(change);
     await provider.approve(change);
@@ -110,6 +112,7 @@ for (const kind of ['github', 'gitlab'] as const) {
     assert.equal(approved.approvedBy, 'person');
     await assert.rejects(provider.merge(approved, 'worker'));
     state.checks = 'passed';
+    state.rules = true;
     await provider.merge(approved, 'worker');
     const receipt = await provider.inspect(ref);
     assert.deepEqual(receipt.merged, { by: 'worker', at: Date.parse(later), sha: next, url: receipt.url });
@@ -120,6 +123,55 @@ for (const kind of ['github', 'gitlab'] as const) {
       { role: 'executor', url: path + '/merge', method: 'PUT',
         body: kind === 'github' ? { sha: head, merge_method: 'squash' } : { sha: head } },
     ]);
+  });
+
+  for (const checks of ['failed', 'unknown']) {
+    for (const stage of ['initial', 'authorization', 'identity']) {
+      test(`${kind} rejects ${checks} checks at ${stage} before approving`, async () => {
+        const { config, ref, state, writes } = fixture(kind);
+        let grants = 0;
+        const provider = createChangeProvider({ ...config, authorize: async grant => {
+          grants++;
+          if (stage === 'authorization') state.checks = checks;
+          const send = await config.authorize(grant);
+          if (!send) return undefined;
+          return async request => {
+            const response = await send(request);
+            if (stage === 'identity' && request.method === 'GET') state.checks = checks;
+            return response;
+          };
+        } });
+        const change = await provider.inspect(ref);
+        if (stage === 'initial') state.checks = checks;
+        const error = await provider.approve(change).catch(reason => reason);
+        assert.deepEqual(writes, []);
+        assert.ok(error instanceof ChangeWriteRejected);
+        assert.equal(grants, stage === 'initial' ? 0 : 1);
+      });
+    }
+  }
+
+  test(`${kind} keeps a disconnected approval uncertain even if checks fail after dispatch`, async () => {
+    const { config, ref, state, writes } = fixture(kind);
+    const provider = createChangeProvider({ ...config, authorize: async grant => {
+      const send = await config.authorize(grant);
+      if (!send) return undefined;
+      return async request => {
+        const response = await send(request);
+        if (request.method === 'POST') {
+          state.checks = 'failed';
+          throw new Error('synthetic-secret');
+        }
+        return response;
+      };
+    } });
+    await assert.rejects(provider.approve(await provider.inspect(ref)), error =>
+      error instanceof Error && !(error instanceof ChangeWriteRejected) && /平台结果未确认/.test(error.message));
+    const confirmed = await provider.inspect(ref);
+    assert.equal(confirmed.approvedBy, 'person');
+    assert.equal(confirmed.checks, 'failed');
+    await assert.rejects(provider.merge(confirmed, 'worker'), ChangeWriteRejected);
+    assert.equal(writes.length, 1);
   });
 
   test(`${kind} rechecks approval, rules, version, authorization and checks before merging`, async () => {

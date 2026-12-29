@@ -75,7 +75,12 @@ export function createChangeProvider(config: Binding): ChangeProvider {
     return current;
   }
 
-  function checkMerge(facts: ChangeFacts) {
+  function checkWrite(facts: ChangeFacts, operation: 'approve' | 'merge') {
+    if (operation === 'approve') {
+      requireFact(facts.checks === 'pending' || facts.checks === 'passed',
+        '检查失败或状态未知，请刷新核实后再审批');
+      return;
+    }
     requireFact(facts.approvedBy && facts.checks === 'passed' && facts.mergeable,
       '本人审批、检查或平台规则未通过');
   }
@@ -88,7 +93,7 @@ export function createChangeProvider(config: Binding): ChangeProvider {
         requireFact(profileId === executorProfileId && expected.approvedBy, '缺少执行器授权或本人审批');
       }
       const facts = await verify(expected);
-      if (operation === 'merge') checkMerge(facts);
+      checkWrite(facts, operation);
       const { baseRef, baseSha, headSha, title, review, impact, independentReview } = facts;
       const decision = { ...scope, baseRef, baseSha, headSha, title, review, impact, independentReview,
         githubMergeMethod: binding.githubMergeMethod };
@@ -103,7 +108,7 @@ export function createChangeProvider(config: Binding): ChangeProvider {
       requireFact(typeof send === 'function' && send !== binding.read, '缺少有效操作授权，请重新认证');
       await adapter.identify(send, operation);
       const latest = await verify(facts);
-      if (operation === 'merge') checkMerge(latest);
+      checkWrite(latest, operation);
       return { send, facts: latest };
     } catch (error) {
       throw new ChangeWriteRejected(error instanceof ProviderError ? error.message : '无法核实写入条件，请刷新');

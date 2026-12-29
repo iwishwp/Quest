@@ -162,15 +162,72 @@ test('fail closed on ready/ok with unknown platform, missing repositories, or se
   const text = [directView.badgeLabel, directView.reasonTitle ?? '', directView.reasonSummary, ...directView.nextSteps].join(' ');
   assert.doesNotMatch(text, /qhs_SYNTHETIC_SAMPLE|file\.pem/);
 
-  // 4. Device Flow short-code as account or invalid repo formats -> rejected
-  assert.equal(isValidGitHubAccount('WDJB-MJHT'), false);
-  assert.equal(isValidGitHubAccount('gho_fake123'), false);
+  // 4. Reject Quest / GitHub / GitLab / API token shapes in account & repo segments without false positives
+  for (const badRepo of [
+    'acme/qag_SYNTHETIC_SAMPLE',
+    'acme/qhs_SYNTHETIC_SAMPLE',
+    'acme/qboot_SYNTHETIC_SAMPLE',
+    'acme/gho_SYNTHETIC12345',
+    'acme/ghp_SYNTHETIC12345',
+    'acme/github_pat_11ABCDEF123456',
+    'acme/glpat-1234567890abcdef',
+    'acme/sk-proj-1234567890abcdef',
+    '/tmp/file.pem',
+    'acme/secret.pem',
+    'not-a-repo',
+    ' acme/quest ',
+  ]) {
+    assert.equal(isValidGitHubRepository(badRepo), false, `expected repo ${badRepo} to be rejected`);
+    const res = normalizeGitHubAuthStatus({
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'iwishwp',
+      repositories: [badRepo],
+    });
+    assert.equal(res.valid, false, `expected status with ${badRepo} to fail closed`);
+    assert.equal(res.status.state, 'unavailable');
+    assert.equal(res.status.account, undefined);
+    assert.deepEqual(res.status.repositories, []);
+  }
+
+  // Reject whitespace-padded and token-like account strings
+  assert.equal(isValidGitHubAccount(' synth-human '), false);
+  assert.equal(isValidGitHubAccount('qag_SYNTHETIC_SAMPLE'), false);
+  assert.equal(isValidGitHubAccount('gho_SYNTHETIC12345'), false);
   assert.equal(isValidGitHubAccount(''), false);
+  // Conservative client-side short-code guard (pending trusted service verification)
+  assert.equal(
+    normalizeGitHubAuthStatus({
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'WDJB-MJHT',
+      repositories: [],
+    }).valid,
+    false,
+  );
+
+  // Positive ordinary hyphenated accounts & repos must NOT be falsely rejected
+  assert.equal(isValidGitHubAccount('sk-user'), true);
+  assert.equal(isValidGitHubAccount('iwishwp'), true);
   assert.equal(isValidGitHubAccount('synth-human'), true);
-  assert.equal(isValidGitHubRepository('/tmp/file.pem'), false);
-  assert.equal(isValidGitHubRepository('acme/secret.pem'), false);
-  assert.equal(isValidGitHubRepository('not-a-repo'), false);
+  assert.equal(isValidGitHubRepository('acme/sk-user'), true);
+  assert.equal(isValidGitHubRepository('sk-team/sk-tools'), true);
+  assert.equal(isValidGitHubRepository('acme/glpat-docs'), true);
   assert.equal(isValidGitHubRepository('acme/quest.js'), true);
+
+  const normalHyphenStatus = normalizeGitHubAuthStatus({
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'sk-user',
+    repositories: ['acme/sk-user', 'sk-team/sk-tools'],
+  });
+  assert.equal(normalHyphenStatus.valid, true);
+  assert.equal(normalHyphenStatus.status.account, 'sk-user');
+  assert.deepEqual(normalHyphenStatus.status.repositories, ['acme/sk-user', 'sk-team/sk-tools']);
+  assert.equal(isGitHubAuthBound(normalHyphenStatus.status), true);
 
   // 5. Unbound ready/ok cannot claim non-empty repositories
   const unboundWithRepos = normalizeGitHubAuthStatus({

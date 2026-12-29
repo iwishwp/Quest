@@ -50,10 +50,24 @@ const SUPPORTED_PLATFORMS = new Set<SupportedPlatform>(['win32', 'darwin', 'linu
 const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 // GitHub repository name: 1-100 chars of alphanumeric, dot, underscore, hyphen (excluding '.' / '..').
 const GITHUB_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
-// GitHub Device Flow user code (4-4 uppercase alphanumeric), never valid as an account login.
-const DEVICE_SHORT_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
-const SENSITIVE_PREFIX_RE =
-  /^(?:qhs|qboot|gho|ghp|ghu|ghs|ghr|github[-_]?pat|glpat|sk|akia|aiza|xox[baprs])[-_]/i;
+// Conservative client-side guard for 4-4 uppercase Device Flow user-code shape.
+// Note: 4-4 shapes (e.g. DEMO-2026) can also be valid GitHub logins; untrusted client rendering
+// stays fail-closed until verified by the trusted isolated service in integration.
+const CONSERVATIVE_DEVICE_SHORT_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+
+// Known credential/token formats matched by prefix, separator, and realistic length
+// so ordinary hyphenated names like "sk-user" are not falsely rejected.
+const KNOWN_TOKEN_PATTERNS: readonly RegExp[] = [
+  /^(?:qhs|qboot|qag)_[A-Za-z0-9._-]{4,}$/i,
+  /^(?:gho|ghp|ghu|ghs|ghr)_[A-Za-z0-9]{8,}$/i,
+  /^github_pat_[A-Za-z0-9_]{12,}$/i,
+  /^glpat-[A-Za-z0-9_-]{12,}$/i,
+  /^sk-(?:proj|live|test|ant)-[A-Za-z0-9_-]{10,}$/i,
+  /^sk-[A-Za-z0-9]{20,}$/,
+  /^AKIA[0-9A-Z]{16}$/,
+  /^AIza[0-9A-Za-z_-]{35}$/,
+  /^xox[baprs]-[0-9A-Za-z-]{10,}$/,
+];
 const SENSITIVE_CONTENT_RE =
   /private[-_\s]*key|-----begin|bearer\s|token=|password=|secret=|:\/\/|[\\]|[\r\n\t\0]/i;
 const SENSITIVE_FILE_EXT_RE = /\.(?:pem|key|p12|pfx|crt|cer|der|jks|env|sqlite|db)$/i;
@@ -86,7 +100,7 @@ export function getPlatformDisplayLabel(platform?: unknown): string {
 
 export function hasSensitivePattern(value: string): boolean {
   return (
-    SENSITIVE_PREFIX_RE.test(value) ||
+    KNOWN_TOKEN_PATTERNS.some((pattern) => pattern.test(value)) ||
     SENSITIVE_CONTENT_RE.test(value) ||
     SENSITIVE_FILE_EXT_RE.test(value)
   );
@@ -95,16 +109,16 @@ export function hasSensitivePattern(value: string): boolean {
 export function isValidGitHubAccount(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed !== raw.trim()) return false;
+  if (!trimmed || trimmed !== raw) return false;
   if (hasSensitivePattern(trimmed)) return false;
-  if (DEVICE_SHORT_CODE_RE.test(trimmed)) return false;
+  if (CONSERVATIVE_DEVICE_SHORT_CODE_RE.test(trimmed)) return false;
   return GITHUB_LOGIN_RE.test(trimmed);
 }
 
 export function isValidGitHubRepository(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes(' ')) return false;
+  if (!trimmed || trimmed !== raw || trimmed.includes(' ')) return false;
   if (hasSensitivePattern(trimmed)) return false;
   const parts = trimmed.split('/');
   if (parts.length !== 2) return false;

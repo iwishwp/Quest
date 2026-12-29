@@ -437,6 +437,21 @@ try {
       assert.doesNotMatch(await githubText(), /qhs_SYNTHETIC_SAMPLE|file\.pem|已绑定/);
       assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
 
+      // Quest Agent grant prefix in repository field must also fail closed without echoing
+      await page.evaluate(() => {
+        window.authHarness.setStatus({
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          account: 'iwishwp',
+          repositories: ['acme/qag_SYNTHETIC_SAMPLE'],
+        });
+      });
+      await page.clickButton('刷新状态', githubSel);
+      await waitGithubText('无法确认受保护授权状态');
+      assert.doesNotMatch(await githubText(), /qag_SYNTHETIC_SAMPLE|iwishwp|已绑定/);
+      assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
+
       // Status read throws raw secret/short-code/path -> no raw text leaked
       await page.evaluate(() => {
         window.authHarness.setNextStatusError('gho_FAKE_SECRET /home/u/.ssh/id_rsa CODE-9999');
@@ -492,13 +507,13 @@ try {
           platform: 'linux',
           state: 'ready',
           reason: 'ok',
-          account: 'synth-human',
-          repositories: ['acme/quest', 'acme/docs'],
+          account: 'sk-user',
+          repositories: ['acme/sk-user', 'acme/docs'],
         });
       });
       await page.clickButton('已完成，刷新状态', githubSel);
-      await waitGithubText('synth-human');
-      assert.match(await githubText(), /acme\/quest/);
+      await waitGithubText('sk-user');
+      assert.match(await githubText(), /acme\/sk-user/);
       assert.match(await githubText(), /acme\/docs/);
       assert.match(await githubText(), /绑定不代表对特定仓库拥有批准权限/);
       await shot('03-bound-ready');
@@ -510,7 +525,7 @@ try {
       await page.clickButton('重新认证', githubSel);
       await waitGithubText('已启动受保护的 GitHub 重新认证窗口');
       await page.clickButton('已完成，刷新状态', githubSel);
-      await waitGithubText('synth-human');
+      await waitGithubText('sk-user');
 
       const recordedActions = await page.evaluate(() => window.authHarness.getActionCalls());
       assert.deepEqual(recordedActions, ['connect', 'cancel', 'connect', 'connect', 'reauthenticate']);
@@ -528,7 +543,7 @@ try {
       await page.pressEscape();
       await page.waitFor((sel) => !document.querySelector(sel), dialogSel, 'dialog closed');
       await openSettings();
-      await waitGithubText('synth-human');
+      await waitGithubText('sk-user');
       await page.evaluate(() => {
         window.authHarness.resolveDeferredStatus(0, {
           platform: 'linux',
@@ -538,7 +553,7 @@ try {
         });
       });
       await new Promise((r) => setTimeout(r, 120));
-      assert.match(await githubText(), /synth-human/);
+      assert.match(await githubText(), /sk-user/);
 
       // 6. Temporary disconnect preserves GitLab draft; reconnect keeps draft intact
       await page.setInputValue(`${gitlabSel} input`, 'https://draft-preserved.gitlab.local');

@@ -35,7 +35,7 @@
 | M3.6.3 消息委派 | 已合入 | [PR #13](https://github.com/iwishwp/Quest/pull/13) 已合入 main（`60e6a0b`）。 |
 | M3.6.4 后台回报与侧栏队列 | 已合入 | [PR #14](https://github.com/iwishwp/Quest/pull/14)（`d2fc2eb`）已合入 `main`。[回报与待办](../specs/personal-assistant.md)已接入共享协议。Linux Chrome 双窗口使用真实 Daemon 与模拟 Runtime 验证原处续办、重连和任务完成后的验收。Windows、macOS 待实测。 |
 | M3.6.5 PR/MR 站内批准与合入 | 已合入，默认关闭 | [PR #15](https://github.com/iwishwp/Quest/pull/15)（`136f97f`）已合入 `main`。[本人批准，Agent 合入](../specs/change-approval.md)已接通 Web、Client、Daemon、SQLite 和两种适配器。Linux Chrome 明暗双窗验证审批与合入、撤销和重启防重。平台传输与受信服务使用夹具。真实授权、平台与 Windows、macOS 未验证。 |
-| M3.6.6 凭据隔离与身份托管 | 第一批已合入，第二批进行中，默认关闭 | 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`799af4a`）合入 `main`，按[凭据托管 Spec](../specs/profile-credentials.md)落地 GitHub 三线核心组件（Broker Core、`github-user` 人类 Device Flow、`github-apps` 公输/明鉴独立 App）与 `ChangeBroker`/`ChangeProvider` 本地整合及合成夹具验证。第二批正在并行推进独立 broker 宿主与受控本地 IPC（Linux 真进程 + 双向 `SO_PEERCRED`、Windows/macOS 适配边界保守禁用）以及桌面主进程/UI 本人授权交互。生产保持默认禁用；系统服务部署、真实系统级核验、Bot 导入界面、真实 GitHub/GitLab 账号及 Windows/macOS 实机均待后续验证。 |
+| M3.6.6 凭据隔离与身份托管 | 第一批已合入，第二批隔离服务线已自测，默认关闭 | 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`799af4a`）合入 `main`，落地 GitHub 三线核心组件与合成整合验证。第二批隔离服务线已在开发分支落地 `apps/daemon/src/credential-broker/host/` 独立 broker 宿主、Linux 原生双向 `SO_PEERCRED` helper、三平台适配边界与受限客户端工厂，通过 Linux 真进程同 UID/伪造身份/环境变量绕过拦截与合成 Device Flow 状态重读验证（零秘密/短码/路径泄漏）；Windows 命名管道与 macOS XPC 保持保守禁用。生产保持默认禁用；系统服务部署、真实系统级核验、桌面主进程/UI 整合、Bot 导入界面、真实 GitHub/GitLab 账号及 Windows/macOS 实机均待后续验证。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

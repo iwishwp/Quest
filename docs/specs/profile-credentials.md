@@ -36,6 +36,20 @@ Quest 负责安全保存和使用私钥与令牌。AgentProfile 只保存绑定�
 - 每个 Profile 只能使用明确绑定给自己的凭据。首期公输、明鉴使用独立凭据。切换 BaseAgent 不扩大权限。Agent、子进程和普通工具不能通过 Shell、文件路径或继承环境绕过服务。Linux、macOS、Windows 均须验证这一点；无法提供隔离时禁用该托管能力并指导配置。
 - 私钥、令牌、授权码及其他秘密不得进入仓库、普通数据库字段、提示词、聊天、日志、错误信息或导出文件。工具自动记录脱敏身份、目标、动作与结果，供审计。会话结束或解绑时拒绝后续请求并清理相关授权缓存。
 
+## 独立隔离宿主与受限桌面桥接（M3.6.6 第二批）
+
+- **实现范围（A 隔离服务线）**：
+  - `apps/daemon/src/credential-broker/host/` 提供独立可运行 broker 宿主（`broker-host.ts` / `broker-host-entry.ts`）、Linux 原生双向内核 `SO_PEERCRED` helper（`native/linux-peercred-helper.c` + `linux-peercred.ts`）、三平台适配边界（`platform-adapters.ts`）以及供桌面主进程导入的受限客户端工厂（`createRestrictedGitHubAuthClient`）。
+  - 最小受控本地 IPC 仅暴露 `github_auth.get_status` 与 `github_auth.request_authorization`（`connect` / `reauthenticate` / `cancel`），严格禁止通用命令、私钥/令牌导出、短码或路径透传；状态一律以服务实时重读为准，`opened` 仅表示受保护引导已启动，失败不返回原始错误文本。
+  - 对应桌面端窄接口契约：`window.questDesktop.getGitHubAuthStatus()` 与 `window.questDesktop.requestGitHubAuthorization(action)`（仅处理本人授权，Bot 导入暂不做，缺桥接按不可用处理）。
+- **验证步骤（临时非特权进程，不安装系统组件、不触碰真实凭据）**：
+  1. 运行 `node --test --import tsx 'apps/daemon/src/credential-broker/**/*.test.ts'` 验证 Linux 原生 `SO_PEERCRED` 双向对端凭证读取、独立子进程宿主启动、同 UID 普通客户端拦截、伪造身份与环境变量绕过拦截、通用命令/密钥 IPC 拦截、合成 Device Flow 状态重读与零秘密/短码/路径泄漏，以及 Windows/macOS 适配边界保守禁用。
+  2. 运行 `npm -w @quest/daemon run typecheck && npm -w @quest/daemon run build` 验证类型检查与产物构建。
+- **部署条件与三系统缺口**：
+  - **Linux**：已通过临时非特权真进程与 Unix socket 双向内核 `SO_PEERCRED` 验证；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、将凭据目录设为该账号独占 `0700`、核验桌面可信宿主进程并接入 Polkit/PAM 系统级真人核验。当前未安装系统服务，默认同 UID 环境下保持 `unavailable` / `isolation_unverified`。
+  - **Windows**：已定义独立 Windows Service 命名管道 + 显式 DACL / `GetNamedPipeClientProcessId` / 客户端令牌 SID 与 Windows Hello 适配边界，未完成真实 Windows 实机与服务部署核验，保守禁用（`service_missing` / `isolation_unverified`）。
+  - **macOS**：已定义签名 XPC Service / LaunchAgent Mach Service + 内核 `audit_token_t` / Team ID / 独立 Keychain Access Group 与 LocalAuthentication 适配边界，未完成真实 macOS 签名与实机核验，保守禁用（`service_missing` / `isolation_unverified`）。
+
 ## 验收场景
 
 1. 新建、导入与人类 Device Flow 路径均能完成绑定。模拟取消、回调过期、密钥不匹配和隔离缺失，确认不会错绑、重复创建、降级启用或泄露秘密。

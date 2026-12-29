@@ -67,7 +67,7 @@ export function resolveLinuxPeerCredHelperSourcePath(): string | undefined {
   const candidates = [
     path.join(currentDir, 'native', 'linux-peercred-helper.c'),
     // Fallback when running compiled JS from apps/daemon/dist/credential-broker/host/
-    path.resolve(currentDir, '../../../../src/credential-broker/host/native/linux-peercred-helper.c'),
+    path.resolve(currentDir, '../../../src/credential-broker/host/native/linux-peercred-helper.c'),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {

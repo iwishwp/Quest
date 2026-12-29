@@ -7,6 +7,8 @@ import {
   getGitHubAuthActionFeedback,
   getGitHubBridgeKind,
   isGitHubAuthBound,
+  isValidGitHubAccount,
+  isValidGitHubRepository,
   normalizeGitHubAuthRequestResult,
   normalizeGitHubAuthStatus,
   readGitHubAuthStatus,
@@ -82,6 +84,105 @@ test('bridge errors never leak raw error messages, secrets, short codes, or path
   assert.doesNotMatch(feedback.message, /PRIVATE KEY|secret\.key|WXYZ-9876/);
 });
 
+test('fail closed on ready/ok with unknown platform, missing repositories, or sensitive/malformed account & repos', () => {
+  // 1. ready/ok + unknown platform -> must fail closed and disallow authorization
+  const unknownPlatform = normalizeGitHubAuthStatus({
+    platform: 'unknown',
+    state: 'ready',
+    reason: 'ok',
+    repositories: [],
+  });
+  assert.equal(unknownPlatform.valid, false);
+  assert.equal(unknownPlatform.status.state, 'unavailable');
+  assert.equal(unknownPlatform.status.reason, 'unsupported');
+  const unknownDirectView = describeGitHubAuthStatus({
+    bridgeKind: 'desktop',
+    readFailed: false,
+    status: {
+      platform: 'unknown',
+      state: 'ready',
+      reason: 'ok',
+      repositories: [],
+    },
+  });
+  assert.equal(unknownDirectView.canAuthorize, false);
+  assert.equal(unknownDirectView.bound, false);
+
+  // 2. ready/ok missing repositories array -> must fail closed
+  const missingRepos = normalizeGitHubAuthStatus({
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+  });
+  assert.equal(missingRepos.valid, false);
+  assert.equal(missingRepos.status.state, 'unavailable');
+  assert.equal(
+    canStartGitHubAuthorization({
+      bridgeKind: 'desktop',
+      readFailed: false,
+      status: { platform: 'linux', state: 'ready', reason: 'ok' } as unknown as {
+        platform: string;
+        state: 'ready';
+        reason: 'ok';
+        repositories: string[];
+      },
+    }),
+    false,
+  );
+
+  // 3. sensitive account token & local path repository -> fail closed, zero echo, not bound, cannot authorize
+  const sensitivePayload = normalizeGitHubAuthStatus({
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'qhs_SYNTHETIC_SAMPLE',
+    repositories: ['/tmp/file.pem'],
+  });
+  assert.equal(sensitivePayload.valid, false);
+  assert.equal(sensitivePayload.status.state, 'unavailable');
+  assert.equal(sensitivePayload.status.account, undefined);
+  assert.deepEqual(sensitivePayload.status.repositories, []);
+
+  // Even direct describeGitHubAuthStatus / isGitHubAuthBound calls fail closed without echoing raw text
+  const rawSensitiveStatus = {
+    platform: 'linux',
+    state: 'ready' as const,
+    reason: 'ok' as const,
+    account: 'qhs_SYNTHETIC_SAMPLE',
+    repositories: ['/tmp/file.pem'],
+  };
+  assert.equal(isGitHubAuthBound(rawSensitiveStatus), false);
+  const directView = describeGitHubAuthStatus({
+    bridgeKind: 'desktop',
+    readFailed: false,
+    status: rawSensitiveStatus,
+  });
+  assert.equal(directView.bound, false);
+  assert.equal(directView.canAuthorize, false);
+  const text = [directView.badgeLabel, directView.reasonTitle ?? '', directView.reasonSummary, ...directView.nextSteps].join(' ');
+  assert.doesNotMatch(text, /qhs_SYNTHETIC_SAMPLE|file\.pem/);
+
+  // 4. Device Flow short-code as account or invalid repo formats -> rejected
+  assert.equal(isValidGitHubAccount('WDJB-MJHT'), false);
+  assert.equal(isValidGitHubAccount('gho_fake123'), false);
+  assert.equal(isValidGitHubAccount(''), false);
+  assert.equal(isValidGitHubAccount('synth-human'), true);
+  assert.equal(isValidGitHubRepository('/tmp/file.pem'), false);
+  assert.equal(isValidGitHubRepository('acme/secret.pem'), false);
+  assert.equal(isValidGitHubRepository('not-a-repo'), false);
+  assert.equal(isValidGitHubRepository('acme/quest.js'), true);
+
+  // 5. Unbound ready/ok cannot claim non-empty repositories
+  const unboundWithRepos = normalizeGitHubAuthStatus({
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    repositories: ['acme/quest'],
+  });
+  assert.equal(unboundWithRepos.valid, false);
+  assert.equal(unboundWithRepos.status.state, 'unavailable');
+});
+
 test('fail closed: non-ok ready state or locked/unavailable with stale account never reports bound', () => {
   const badReady = normalizeGitHubAuthStatus({
     platform: 'win32',
@@ -109,7 +210,7 @@ test('fail closed: non-ok ready state or locked/unavailable with stale account n
   assert.equal(isGitHubAuthBound(lockedWithStaleAccount.status), false);
 });
 
-test('provides platform-specific actionable next steps equally for Windows, Linux, and macOS', () => {
+test('provides platform-specific honest guidance without instructing installation of undelivered services', () => {
   for (const [platform, expectedKeyword] of [
     ['win32', 'Windows Hello'],
     ['darwin', 'Touch ID'],
@@ -147,11 +248,13 @@ test('provides platform-specific actionable next steps equally for Windows, Linu
     });
     assert.equal(view.platformLabel, expectedLabel);
     assert.equal(view.canAuthorize, false);
-    assert.match(view.nextSteps.join(' '), new RegExp(expectedLabel));
+    const stepsText = view.nextSteps.join(' ');
+    assert.match(stepsText, new RegExp(expectedLabel));
+    assert.match(stepsText, /无需手动安装/);
   }
 });
 
-test('ready + ok distinguishes unbound vs bound and sanitizes repository list', () => {
+test('ready + ok distinguishes legal unbound vs bound and states approval-only scope accurately', () => {
   const unbound = normalizeGitHubAuthStatus({
     platform: 'linux',
     state: 'ready',
@@ -173,13 +276,24 @@ test('ready + ok distinguishes unbound vs bound and sanitizes repository list', 
     platform: 'linux',
     state: 'ready',
     reason: 'ok',
-    account: '  synth-human  ',
-    repositories: ['acme/quest', '  acme/quest  ', '', 'acme/docs'],
+    account: 'synth-human',
+    repositories: ['acme/quest', 'acme/quest', 'acme/docs'],
   });
   assert.equal(bound.valid, true);
   assert.equal(bound.status.account, 'synth-human');
   assert.deepEqual(bound.status.repositories, ['acme/quest', 'acme/docs']);
   assert.equal(isGitHubAuthBound(bound.status), true);
+
+  const boundView = describeGitHubAuthStatus({
+    bridgeKind: 'desktop',
+    readFailed: false,
+    status: bound.status,
+  });
+  assert.equal(boundView.bound, true);
+  assert.equal(boundView.canAuthorize, true);
+  assert.match(boundView.reasonSummary, /批准/);
+  assert.doesNotMatch(boundView.reasonSummary, /合入/);
+  assert.match(boundView.reasonSummary, /不代表对特定仓库拥有批准权限/);
 
   const openedFeedback = getGitHubAuthActionFeedback('connect', 'opened');
   assert.equal(openedFeedback.awaitingWindow, true);

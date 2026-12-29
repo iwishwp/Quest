@@ -10,6 +10,7 @@ import type {
 
 export type GitHubBridgeKind = 'web' | 'legacy_bridge' | 'desktop';
 export type NormalizedPlatform = 'win32' | 'darwin' | 'linux' | 'unknown';
+export type SupportedPlatform = 'win32' | 'darwin' | 'linux';
 
 export interface GitHubAuthSnapshot {
   bridgeKind: GitHubBridgeKind;
@@ -43,6 +44,19 @@ const VALID_REQUEST_STATUSES = new Set<GitHubAuthRequestStatus>([
   'unavailable',
   'failed',
 ]);
+const SUPPORTED_PLATFORMS = new Set<SupportedPlatform>(['win32', 'darwin', 'linux']);
+
+// GitHub usernames/owners: 1-39 chars, alphanumeric or single hyphens, no underscores, no leading/trailing hyphens.
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+// GitHub repository name: 1-100 chars of alphanumeric, dot, underscore, hyphen (excluding '.' / '..').
+const GITHUB_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
+// GitHub Device Flow user code (4-4 uppercase alphanumeric), never valid as an account login.
+const DEVICE_SHORT_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+const SENSITIVE_PREFIX_RE =
+  /^(?:qhs|qboot|gho|ghp|ghu|ghs|ghr|github[-_]?pat|glpat|sk|akia|aiza|xox[baprs])[-_]/i;
+const SENSITIVE_CONTENT_RE =
+  /private[-_\s]*key|-----begin|bearer\s|token=|password=|secret=|:\/\/|[\\]|[\r\n\t\0]/i;
+const SENSITIVE_FILE_EXT_RE = /\.(?:pem|key|p12|pfx|crt|cer|der|jks|env|sqlite|db)$/i;
 
 export function normalizePlatform(platform?: unknown): NormalizedPlatform {
   if (typeof platform !== 'string') return 'unknown';
@@ -51,6 +65,10 @@ export function normalizePlatform(platform?: unknown): NormalizedPlatform {
   if (lowered === 'darwin' || lowered === 'macos' || lowered === 'osx') return 'darwin';
   if (lowered === 'linux') return 'linux';
   return 'unknown';
+}
+
+export function isSupportedPlatform(platform: NormalizedPlatform): platform is SupportedPlatform {
+  return SUPPORTED_PLATFORMS.has(platform as SupportedPlatform);
 }
 
 export function getPlatformDisplayLabel(platform?: unknown): string {
@@ -66,6 +84,39 @@ export function getPlatformDisplayLabel(platform?: unknown): string {
   }
 }
 
+export function hasSensitivePattern(value: string): boolean {
+  return (
+    SENSITIVE_PREFIX_RE.test(value) ||
+    SENSITIVE_CONTENT_RE.test(value) ||
+    SENSITIVE_FILE_EXT_RE.test(value)
+  );
+}
+
+export function isValidGitHubAccount(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw.trim()) return false;
+  if (hasSensitivePattern(trimmed)) return false;
+  if (DEVICE_SHORT_CODE_RE.test(trimmed)) return false;
+  return GITHUB_LOGIN_RE.test(trimmed);
+}
+
+export function isValidGitHubRepository(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes(' ')) return false;
+  if (hasSensitivePattern(trimmed)) return false;
+  const parts = trimmed.split('/');
+  if (parts.length !== 2) return false;
+  const [owner, repo] = parts;
+  if (!owner || !repo) return false;
+  if (!GITHUB_LOGIN_RE.test(owner)) return false;
+  if (repo === '.' || repo === '..') return false;
+  if (!GITHUB_REPO_NAME_RE.test(repo)) return false;
+  if (hasSensitivePattern(owner) || hasSensitivePattern(repo)) return false;
+  return true;
+}
+
 export function getGitHubBridgeKind(bridge?: QuestDesktopBridge | null): GitHubBridgeKind {
   if (!bridge || bridge.isDesktop !== true) return 'web';
   if (
@@ -77,28 +128,33 @@ export function getGitHubBridgeKind(bridge?: QuestDesktopBridge | null): GitHubB
   return 'desktop';
 }
 
+function failClosedStatus(
+  platform: NormalizedPlatform,
+  reason: GitHubAuthReason = 'unreachable',
+): { status: GitHubAuthStatus; valid: false } {
+  return {
+    valid: false,
+    status: {
+      platform,
+      state: 'unavailable',
+      reason,
+      repositories: [],
+    },
+  };
+}
+
 export function normalizeGitHubAuthStatus(
   raw: unknown,
   fallbackPlatform?: string,
 ): { status: GitHubAuthStatus; valid: boolean } {
   const defaultPlatform = normalizePlatform(fallbackPlatform);
   if (!raw || typeof raw !== 'object') {
-    return {
-      valid: false,
-      status: {
-        platform: defaultPlatform,
-        state: 'unavailable',
-        reason: 'unreachable',
-        repositories: [],
-      },
-    };
+    return failClosedStatus(defaultPlatform, 'unreachable');
   }
 
   const candidate = raw as Record<string, unknown>;
-  const platform =
-    typeof candidate.platform === 'string' && candidate.platform.trim()
-      ? normalizePlatform(candidate.platform)
-      : defaultPlatform;
+  const hasExplicitPlatform = typeof candidate.platform === 'string' && candidate.platform.trim().length > 0;
+  const platform = hasExplicitPlatform ? normalizePlatform(candidate.platform) : 'unknown';
 
   if (
     typeof candidate.state !== 'string' ||
@@ -106,31 +162,25 @@ export function normalizeGitHubAuthStatus(
     typeof candidate.reason !== 'string' ||
     !VALID_REASONS.has(candidate.reason as GitHubAuthReason)
   ) {
-    return {
-      valid: false,
-      status: {
-        platform,
-        state: 'unavailable',
-        reason: 'unreachable',
-        repositories: [],
-      },
-    };
+    return failClosedStatus(isSupportedPlatform(platform) ? platform : defaultPlatform, 'unreachable');
   }
 
   const rawState = candidate.state as GitHubAuthState;
   const rawReason = candidate.reason as GitHubAuthReason;
 
-  // Fail closed: state === 'ready' is only valid when reason === 'ok'.
-  if (rawState === 'ready' && rawReason !== 'ok') {
-    return {
-      valid: false,
-      status: {
-        platform,
-        state: 'unavailable',
-        reason: rawReason,
-        repositories: [],
-      },
-    };
+  // Protocol requires repositories: string[] on every status payload.
+  if (!Array.isArray(candidate.repositories)) {
+    return failClosedStatus(isSupportedPlatform(platform) ? platform : defaultPlatform, 'unreachable');
+  }
+
+  // Fail closed: state === 'ready' requires reason === 'ok' and a supported platform.
+  if (rawState === 'ready') {
+    if (rawReason !== 'ok') {
+      return failClosedStatus(isSupportedPlatform(platform) ? platform : defaultPlatform, rawReason);
+    }
+    if (!isSupportedPlatform(platform)) {
+      return failClosedStatus('unknown', 'unsupported');
+    }
   }
 
   // Never expose stale account/repository bindings unless ready + ok.
@@ -146,21 +196,32 @@ export function normalizeGitHubAuthStatus(
     };
   }
 
-  const account =
-    typeof candidate.account === 'string' && candidate.account.trim()
-      ? candidate.account.trim()
-      : undefined;
+  // Validate optional account strictly (omitted/undefined = legal unbound; any invalid value fails closed).
+  let account: string | undefined;
+  if ('account' in candidate && candidate.account !== undefined) {
+    if (!isValidGitHubAccount(candidate.account)) {
+      return failClosedStatus(platform, 'unreachable');
+    }
+    account = candidate.account.trim();
+  }
 
+  // Validate every repository strictly as owner/repo without sensitive patterns.
   const repositories: string[] = [];
-  if (Array.isArray(candidate.repositories)) {
-    const seen = new Set<string>();
-    for (const item of candidate.repositories) {
-      if (typeof item !== 'string') continue;
-      const trimmed = item.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
+  const seen = new Set<string>();
+  for (const item of candidate.repositories) {
+    if (!isValidGitHubRepository(item)) {
+      return failClosedStatus(platform, 'unreachable');
+    }
+    const trimmed = item.trim();
+    if (!seen.has(trimmed)) {
       seen.add(trimmed);
       repositories.push(trimmed);
     }
+  }
+
+  // Unbound state cannot claim authorized repositories.
+  if (!account && repositories.length > 0) {
+    return failClosedStatus(platform, 'unreachable');
   }
 
   return {
@@ -258,15 +319,22 @@ export async function triggerGitHubAuthorization(
 }
 
 export function isGitHubAuthBound(status: GitHubAuthStatus): boolean {
-  return status.state === 'ready' && status.reason === 'ok' && Boolean(status.account);
+  const normalized = normalizeGitHubAuthStatus(status);
+  return (
+    normalized.valid &&
+    normalized.status.state === 'ready' &&
+    normalized.status.reason === 'ok' &&
+    Boolean(normalized.status.account)
+  );
 }
 
 export function canStartGitHubAuthorization(snapshot: GitHubAuthSnapshot): boolean {
+  if (snapshot.bridgeKind !== 'desktop' || snapshot.readFailed) return false;
+  const normalized = normalizeGitHubAuthStatus(snapshot.status);
   return (
-    snapshot.bridgeKind === 'desktop' &&
-    !snapshot.readFailed &&
-    snapshot.status.state === 'ready' &&
-    snapshot.status.reason === 'ok'
+    normalized.valid &&
+    normalized.status.state === 'ready' &&
+    normalized.status.reason === 'ok'
   );
 }
 
@@ -274,135 +342,80 @@ function getPlatformNextSteps(
   reason: GitHubAuthReason,
   platform: NormalizedPlatform,
 ): string[] {
+  const label = getPlatformDisplayLabel(platform);
+
   if (reason === 'service_missing') {
-    if (platform === 'win32') {
+    if (isSupportedPlatform(platform)) {
       return [
-        '安装并启动 Quest Windows OS 隔离凭据服务（运行于独立隔离服务身份）。',
-        '确认服务启动后，返回此处点击「刷新状态」重新核验。',
-      ];
-    }
-    if (platform === 'darwin') {
-      return [
-        '安装并启动 Quest macOS OS 隔离凭据辅助服务（独立系统隔离边界）。',
-        '确认服务运行后，返回此处点击「刷新状态」重新核验。',
-      ];
-    }
-    if (platform === 'linux') {
-      return [
-        '安装并启动 Quest Linux OS 隔离凭据守护服务（运行于独立系统用户隔离边界）。',
-        '确认服务套接字就绪后，返回此处点击「刷新状态」重新核验。',
+        `当前 Quest ${label} 桌面版本未内置或未启用受保护凭据服务，无需手动安装额外组件。`,
+        `请升级到支持受保护授权的 ${label} 桌面版本并重启后，点击「刷新状态」核对。`,
       ];
     }
     return [
-      '请按对应平台（Windows / Linux / macOS）文档安装并启动 Quest OS 隔离凭据服务。',
-      '服务运行后点击「刷新状态」重新读取隔离状态。',
+      '当前桌面版本尚未提供受保护凭据服务，无需手动安装额外组件。',
+      '请待支持该能力的桌面版本发布并升级后，点击「刷新状态」核对。',
     ];
   }
 
   if (reason === 'isolation_unverified') {
-    if (platform === 'win32') {
+    if (isSupportedPlatform(platform)) {
       return [
-        '核对 Quest Windows 隔离凭据服务的独立账户与访问控制策略，确保同用户普通进程与 Agent 无法读取凭据存储。',
-        '完成修复后重启隔离服务，并点击「刷新状态」重新校验。',
-      ];
-    }
-    if (platform === 'darwin') {
-      return [
-        '核对 Quest macOS 隔离凭据辅助服务的独立系统边界与签名校验，确保 Agent 与普通渲染进程无法访问凭据存储。',
-        '完成修复后重启隔离服务，并点击「刷新状态」重新校验。',
-      ];
-    }
-    if (platform === 'linux') {
-      return [
-        '核对 Quest Linux 隔离凭据服务是否运行在独立隔离用户/沙箱下（同用户文件权限或单一 safeStorage 不构成隔离）。',
-        '完成修复后重启隔离服务，并点击「刷新状态」重新校验。',
+        `请确认使用的是官方受保护版本的 Quest ${label} 桌面端（普通本地文件或单一加密存储不足以放行）。`,
+        `若当前 ${label} 版本尚未开放受保护授权校验，请等待后续版本支持后再点击「刷新状态」。`,
       ];
     }
     return [
-      '检查当前平台的 OS 隔离边界配置，确保 Agent 与普通进程无法通过文件或环境变量读取凭据。',
-      '修复隔离边界后点击「刷新状态」重新核验。',
+      '请确认当前桌面端已满足受保护凭据校验要求，未在非受控环境下运行。',
+      '满足条件或升级版本后点击「刷新状态」重新核验。',
     ];
   }
 
   if (reason === 'human_verification_required') {
     if (platform === 'win32') {
       return [
-        '在 Windows 系统中启用并完成 Windows Hello 或系统锁屏级真人核验。',
-        '完成系统核验解锁后，点击「刷新状态」重新读取服务状态。',
+        '请在 Windows 中启用并完成 Windows Hello 或系统锁屏验证。',
+        '验证完成后返回此处点击「刷新状态」。',
       ];
     }
     if (platform === 'darwin') {
       return [
-        '在 macOS 系统中启用并完成 Touch ID 或系统密码级真人核验。',
-        '完成系统核验解锁后，点击「刷新状态」重新读取服务状态。',
+        '请在 macOS 中启用并完成 Touch ID 或系统密码锁屏验证。',
+        '验证完成后返回此处点击「刷新状态」。',
       ];
     }
     if (platform === 'linux') {
       return [
-        '确认当前 Linux 桌面会话处于已解锁真人会话，并完成系统级认证（如 Polkit 或锁屏认证）。',
-        '完成系统核验后，点击「刷新状态」重新读取服务状态。',
+        '请确认当前 Linux 桌面会话已解锁，并完成系统认证（如 Polkit 或锁屏验证）。',
+        '验证完成后返回此处点击「刷新状态」。',
       ];
     }
     return [
-      '请先完成当前操作系统的系统级真人核验（Windows Hello / macOS Touch ID / Linux Polkit 或锁屏认证）。',
-      '核验通过后点击「刷新状态」继续。',
+      '请先完成系统级真人核验（Windows Hello / macOS Touch ID / Linux 锁屏或 Polkit 认证）。',
+      '验证完成后返回此处点击「刷新状态」。',
     ];
   }
 
   if (reason === 'unreachable') {
-    if (platform === 'win32') {
-      return [
-        '检查 Quest Windows 隔离凭据服务是否仍在运行且未被本机安全策略阻断。',
-        '恢复连接后点击「刷新状态」重试读取。',
-      ];
-    }
-    if (platform === 'darwin') {
-      return [
-        '检查 Quest macOS 隔离凭据辅助服务是否仍在运行且本机通道畅通。',
-        '恢复连接后点击「刷新状态」重试读取。',
-      ];
-    }
-    if (platform === 'linux') {
-      return [
-        '检查 Quest Linux 隔离凭据服务进程及本机通信通道是否正常运行。',
-        '恢复连接后点击「刷新状态」重试读取。',
-      ];
-    }
     return [
-      '确认本机隔离凭据服务正在运行且可响应状态查询。',
-      '恢复后点击「刷新状态」重新读取。',
+      `请稍后点击「刷新状态」重试；若持续失败，请重启 Quest ${isSupportedPlatform(platform) ? label : ''}桌面端。`,
+      '如当前版本尚未开放受保护授权，请等待后续支持版本后再试。',
     ];
   }
 
   // unsupported
-  if (platform === 'win32') {
+  if (isSupportedPlatform(platform)) {
     return [
-      '请确认使用支持 OS 隔离凭据服务的 Quest Windows 桌面端版本。',
-      '升级并完成隔离环境准备后点击「刷新状态」。',
-    ];
-  }
-  if (platform === 'darwin') {
-    return [
-      '请确认使用支持 OS 隔离凭据服务的 Quest macOS 桌面端版本。',
-      '升级并完成隔离环境准备后点击「刷新状态」。',
-    ];
-  }
-  if (platform === 'linux') {
-    return [
-      '请确认使用支持 OS 隔离凭据服务的 Quest Linux 桌面端版本及受支持的桌面会话环境。',
-      '完成环境准备后点击「刷新状态」。',
+      `当前 Quest ${label} 桌面版本暂未开放受保护 GitHub 本人授权，无需手动安装额外组件。`,
+      `请待支持 ${label} 受保护授权的版本发布并升级后，点击「刷新状态」确认。`,
     ];
   }
   return [
-    '请在受支持的 Windows、Linux 或 macOS Quest 桌面端中启用 OS 隔离凭据服务。',
-    '环境就绪后点击「刷新状态」。',
+    '当前平台或版本暂未支持受保护 GitHub 本人授权（仅支持受保护的 Windows / macOS / Linux 桌面端）。',
+    '请在受支持的桌面版本就绪后点击「刷新状态」。',
   ];
 }
 
 export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAuthPresentation {
-  const platform = normalizePlatform(snapshot.status.platform);
-  const platformLabel = getPlatformDisplayLabel(platform);
-
   if (snapshot.bridgeKind === 'web') {
     return {
       badgeLabel: '不可用',
@@ -410,51 +423,65 @@ export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAu
       platformLabel: '普通浏览器',
       bound: false,
       canAuthorize: false,
-      reasonTitle: '当前为普通 Web 浏览器，缺少桌面受保护桥接',
+      reasonTitle: '当前为普通 Web 浏览器，无法发起本人授权',
       reasonSummary:
-        '普通网页会话不具备 OS 级凭据隔离边界，已禁用 GitHub 本人授权。请勿在网页中粘贴任何个人令牌或私钥。',
+        '普通网页会话不具备桌面受保护授权能力，已禁用 GitHub 本人授权。请勿在网页中粘贴任何个人令牌或私钥。',
       nextSteps: [
-        '改用 Quest 桌面端（Windows / Linux / macOS）打开当前工作台。',
-        '在桌面端确认 OS 隔离凭据服务就绪后，再发起 GitHub 本人授权。',
+        '请改用受支持的 Quest 桌面端（Windows / macOS / Linux）打开工作台。',
+        '在桌面端确认受保护授权已启用后，再发起 GitHub 本人授权。',
       ],
     };
   }
 
   if (snapshot.bridgeKind === 'legacy_bridge') {
+    const platformLabel = getPlatformDisplayLabel(snapshot.status.platform);
     return {
       badgeLabel: '不可用',
       badgeTone: 'neutral',
       platformLabel,
       bound: false,
       canAuthorize: false,
-      reasonTitle: '当前桌面端桥接版本过旧',
+      reasonTitle: '当前桌面端版本过旧，缺少受保护授权接口',
       reasonSummary:
-        '检测到旧版 Quest 桌面桥接，缺少受保护的 GitHub 本人授权接口，已禁用授权操作。',
+        '检测到旧版桌面桥接，无法确认受保护授权状态，已禁用授权操作。',
       nextSteps: [
-        `请升级 ${platformLabel} 上的 Quest 桌面端至包含隔离凭据桥接的版本并重启应用。`,
+        `请升级 ${platformLabel} 上的 Quest 桌面端至支持受保护授权的版本并重启应用。`,
         '重启后重新打开设置并点击「刷新状态」确认。',
       ],
     };
   }
 
-  if (snapshot.readFailed) {
+  // Re-validate defensively so direct callers cannot bypass fail-closed checks.
+  const normalized = normalizeGitHubAuthStatus(snapshot.status);
+  const effectiveStatus = normalized.status;
+  const effectiveReadFailed = snapshot.readFailed || !normalized.valid;
+  const platform = normalizePlatform(effectiveStatus.platform);
+  const platformLabel = getPlatformDisplayLabel(platform);
+
+  if (effectiveReadFailed) {
+    const reason = effectiveStatus.reason === 'unsupported' ? 'unsupported' : 'unreachable';
     return {
       badgeLabel: '不可用',
-      badgeTone: 'danger',
+      badgeTone: reason === 'unsupported' ? 'neutral' : 'danger',
       platformLabel,
       bound: false,
       canAuthorize: false,
-      reasonTitle: '无法从隔离服务读取 GitHub 授权状态',
+      reasonTitle:
+        reason === 'unsupported'
+          ? '当前平台不受支持，已禁用授权'
+          : '无法确认受保护授权状态',
       reasonSummary:
-        '状态查询失败或返回异常，已按不可用处理并暂停授权操作，避免误报绑定状态。',
-      nextSteps: getPlatformNextSteps('unreachable', platform),
+        reason === 'unsupported'
+          ? '返回状态缺少受支持平台标识，已按不可用处理并禁用授权。'
+          : '状态读取失败或返回内容不符合协议预期，已按不可用处理并禁止发起授权。',
+      nextSteps: getPlatformNextSteps(reason, platform),
     };
   }
 
-  const { state, reason } = snapshot.status;
+  const { state, reason } = effectiveStatus;
 
   if (state === 'ready' && reason === 'ok') {
-    const bound = isGitHubAuthBound(snapshot.status);
+    const bound = Boolean(effectiveStatus.account);
     return {
       badgeLabel: bound ? '已绑定' : '未绑定',
       badgeTone: bound ? 'success' : 'info',
@@ -463,8 +490,8 @@ export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAu
       canAuthorize: true,
       reasonTitle: null,
       reasonSummary: bound
-        ? '隔离凭据服务已验证当前真人会话与系统隔离边界，可用于本人 PR 审批与合入。'
-        : '隔离凭据服务已就绪，尚未绑定 GitHub 本人账号。点击下方按钮将在受保护窗口启动授权。',
+        ? '已关联本人 GitHub 账号，可用于发起本人 PR 批准；绑定不代表对特定仓库拥有批准权限，也不代表审批功能已启用。'
+        : '受保护授权已就绪，尚未绑定本人 GitHub 账号。点击下方按钮将在受保护窗口启动授权。',
       nextSteps: [],
     };
   }
@@ -478,11 +505,11 @@ export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAu
       bound: false,
       canAuthorize: false,
       reasonTitle: isHumanVerification
-        ? '缺少系统级真人核验，当前已锁定'
-        : '隔离凭据服务当前处于锁定状态',
+        ? '需要系统级真人核验，当前已锁定'
+        : '受保护授权当前处于锁定状态',
       reasonSummary: isHumanVerification
-        ? '隔离服务尚未确认当前为已解锁的系统真人会话，已禁用授权与重认证。'
-        : '隔离凭据服务当前未解锁，暂不可发起 GitHub 本人授权。',
+        ? '尚未完成本机系统的真人身份核验，核验通过前已禁用授权与重认证。'
+        : '受保护凭据服务当前未解锁，暂不可发起 GitHub 本人授权。',
       nextSteps: getPlatformNextSteps(
         isHumanVerification ? 'human_verification_required' : reason,
         platform,
@@ -492,23 +519,23 @@ export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAu
 
   // state === 'unavailable'
   const reasonTitles: Record<GitHubAuthReason, string> = {
-    unsupported: '当前平台或运行方式暂不支持隔离授权',
-    service_missing: '未检测到 OS 隔离凭据服务',
-    isolation_unverified: 'OS 隔离边界未通过校验',
-    human_verification_required: '缺少系统级真人核验',
-    unreachable: '隔离凭据服务暂时无法连接',
-    ok: '当前隔离授权服务不可用',
+    unsupported: '当前版本暂未支持此平台的受保护授权',
+    service_missing: '当前版本未检测到受保护凭据服务',
+    isolation_unverified: '安全边界未通过校验，已禁用授权',
+    human_verification_required: '缺少系统级真人核验，已禁用授权',
+    unreachable: '暂时无法连接受保护凭据服务',
+    ok: '当前受保护授权不可用',
   };
 
   const reasonSummaries: Record<GitHubAuthReason, string> = {
-    unsupported: '当前桌面运行环境未满足隔离凭据服务要求，已默认禁用 GitHub 本人授权。',
-    service_missing: '未发现正在运行的 OS 隔离凭据服务，不会降级到普通本地文件或前端存储。',
+    unsupported: '当前桌面版本暂未在此平台开放受保护 GitHub 本人授权，已默认禁用。',
+    service_missing: '受保护凭据服务未就绪或当前版本尚未提供，不会降级到普通本地文件存储。',
     isolation_unverified:
-      '未能确认独立的 OS 级隔离边界（同用户文件权限或单一 safeStorage 不构成隔离），已禁用授权。',
+      '未能确认凭据处于受保护边界内（同用户本地文件或单一加密存储不足以放行），已禁用授权。',
     human_verification_required:
-      '系统级真人核验缺失或未启用，核验就绪前已禁用 GitHub 本人授权。',
-    unreachable: '暂时无法与隔离凭据服务通信，当前状态无法确认，已暂停授权操作。',
-    ok: '隔离凭据服务当前不可用，已暂停 GitHub 本人授权。',
+      '尚未完成系统级真人核验，核验就绪前已禁用 GitHub 本人授权。',
+    unreachable: '暂时无法与受保护凭据服务通信，当前状态无法确认，已暂停授权操作。',
+    ok: '受保护授权当前不可用，已暂停 GitHub 本人授权。',
   };
 
   return {
@@ -531,20 +558,20 @@ export function getGitHubAuthActionFeedback(
     if (status === 'cancelled') {
       return {
         tone: 'neutral',
-        message: '已取消本次受保护授权引导，已重新向隔离服务确认当前绑定状态。',
+        message: '已取消本次受保护授权引导，已重新读取当前绑定状态。',
         awaitingWindow: false,
       };
     }
     if (status === 'unavailable') {
       return {
         tone: 'danger',
-        message: '隔离服务当前不可用，未能发送取消请求，已重新读取服务状态。',
+        message: '受保护授权服务当前不可用，未能发送取消请求，已重新读取状态。',
         awaitingWindow: false,
       };
     }
     return {
       tone: 'danger',
-      message: '未能确认取消结果，已重新读取隔离服务状态，请以最新状态为准。',
+      message: '未能确认取消结果，已重新读取状态，请以最新状态为准。',
       awaitingWindow: false,
     };
   }
@@ -554,7 +581,7 @@ export function getGitHubAuthActionFeedback(
   if (status === 'opened') {
     return {
       tone: 'info',
-      message: `已启动受保护的 GitHub ${label}窗口（尚未完成绑定）。一次性验证地址与短码仅在受保护窗口中显示，完成后请点击「刷新状态」以隔离服务最新读取为准。`,
+      message: `已启动受保护的 GitHub ${label}窗口（尚未完成绑定）。一次性验证地址与短码仅在受保护窗口中显示，完成后请点击「刷新状态」核对最新结果。`,
       awaitingWindow: true,
     };
   }
@@ -570,7 +597,7 @@ export function getGitHubAuthActionFeedback(
   if (status === 'unavailable') {
     return {
       tone: 'danger',
-      message: `隔离授权服务当前不可用，未能启动受保护${label}窗口，已重新核对状态。`,
+      message: `受保护授权服务当前不可用，未能启动${label}窗口，已重新核对状态。`,
       awaitingWindow: false,
     };
   }

@@ -794,3 +794,312 @@ test('revoking repository permission on re-verification invalidates previously a
   });
   assert.equal(deniedApproval, undefined);
 });
+
+test('concurrent verifyRepositoryAccess does not let stale push:true restore revoked repo and leaves other repos intact', async () => {
+  let now = 1_700_000_000_000;
+  let questRepoCalls = 0;
+  let sessionAlive = true;
+  let releaseFirstRecheck!: () => void;
+  const firstRecheckStarted = new Promise<void>((resolve) => {
+    releaseFirstRecheck = resolve;
+  });
+  let finishFirstRecheck!: (res: GitHubHttpResponse) => void;
+
+  const service = createGitHubUserCredentialService({
+    appClientId: 'Iv1.syntheticApp',
+    isolationGuard: createPlatformIsolationGuard({
+      platform: 'linux',
+      mechanism: 'linux-systemd-user-isolated',
+      verified: true,
+    }),
+    sessionVerifier: {
+      verifyHumanSession: (sessionId, initiatorId) => (
+        sessionAlive
+          ? { sessionId, initiatorId, principalType: 'human', authenticatedAt: 1_699_999_000_000 }
+          : undefined
+      ),
+    },
+    promptChannel: { open() {}, update() {} },
+    httpTransport: async (req) => {
+      if (req.url === GITHUB_DEVICE_CODE_URL) {
+        return jsonResponse({
+          device_code: 'synth_dc_concurrent_repo',
+          user_code: 'CREP-0001',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 600,
+          interval: 5,
+        });
+      }
+      if (req.url === GITHUB_ACCESS_TOKEN_URL) {
+        return jsonResponse({
+          access_token: 'ghu_syntheticConcurrentRepoToken12345',
+          token_type: 'bearer',
+          scope: '',
+        });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/user`) {
+        return jsonResponse({ node_id: 'U_kgDOHuman1', login: 'alice', type: 'User' });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/repos/acme/quest`) {
+        questRepoCalls += 1;
+        if (questRepoCalls === 1) {
+          return jsonResponse({
+            node_id: 'R_kgDORepo1',
+            full_name: 'acme/quest',
+            archived: false,
+            disabled: false,
+            permissions: { admin: false, maintain: false, push: true, triage: true, pull: true },
+          });
+        }
+        if (questRepoCalls === 2) {
+          releaseFirstRecheck();
+          return new Promise<GitHubHttpResponse>((resolve) => {
+            finishFirstRecheck = resolve;
+          });
+        }
+        return jsonResponse({
+          node_id: 'R_kgDORepo1',
+          full_name: 'acme/quest',
+          archived: false,
+          disabled: false,
+          permissions: { admin: false, maintain: false, push: false, triage: true, pull: true },
+        });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/repos/acme/other`) {
+        return jsonResponse({
+          node_id: 'R_kgDORepo2',
+          full_name: 'acme/other',
+          archived: false,
+          disabled: false,
+          permissions: { admin: false, maintain: false, push: true, triage: true, pull: true },
+        });
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+    clock: () => now,
+  });
+
+  // Bind with acme/quest and also authorize acme/other.
+  const flow = await service.startAuthorization({
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+  now += 5_000;
+  const done = await service.pollAuthorization({ flowId: flow.flowId, sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  assert.ok(done.bindingRef);
+  const bindingId = done.bindingRef.bindingId;
+
+  const otherCheck = await service.verifyRepositoryAccess({
+    bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/other',
+  });
+  assert.equal(otherCheck.canApprove, true);
+
+  const questReadTransport = service.createScopedReadTransport({
+    bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+    number: 42,
+  });
+  const otherReadTransport = service.createScopedReadTransport({
+    bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/other',
+    number: 7,
+  });
+
+  // Start recheck #1 (will resolve late with stale push:true)
+  const recheck1 = service.verifyRepositoryAccess({
+    bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+  await firstRecheckStarted;
+
+  // Start recheck #2 (resolves first with push:false, revoking acme/quest)
+  const recheck2 = await service.verifyRepositoryAccess({
+    bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+  assert.equal(recheck2.canApprove, false);
+  assert.deepEqual(
+    service.getBindingRef(bindingId, 'sess-human-1', 'user-1')?.authorizedRepositories,
+    ['acme/other'],
+  );
+
+  // Release stale recheck #1 with push:true -> must reject and MUST NOT restore acme/quest.
+  finishFirstRecheck(jsonResponse({
+    node_id: 'R_kgDORepo1',
+    full_name: 'acme/quest',
+    archived: false,
+    disabled: false,
+    permissions: { admin: false, maintain: false, push: true, triage: true, pull: true },
+  }));
+  await assert.rejects(
+    () => recheck1,
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'stale_repository_verification',
+  );
+  assert.deepEqual(
+    service.getBindingRef(bindingId, 'sess-human-1', 'user-1')?.authorizedRepositories,
+    ['acme/other'],
+  );
+
+  // Old quest readTransport and new quest approval must stay denied.
+  await assert.rejects(
+    () => questReadTransport({
+      url: `${GITHUB_API_ORIGIN}/user`,
+      method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1000),
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'repository_not_authorized',
+  );
+  assert.equal(
+    service.authorizePullRequestApproval({
+      bindingId,
+      sessionId: 'sess-human-1',
+      initiatorId: 'user-1',
+      grant: {
+        provider: 'github',
+        origin: 'https://github.com',
+        repository: 'acme/quest',
+        repositoryId: 'R_kgDORepo1',
+        number: 42,
+        baseRef: 'main',
+        baseSha: BASE_SHA,
+        headSha: HEAD_SHA,
+        title: 'Synthetic PR',
+        review: 'Reviewed',
+        impact: 'Isolated',
+        independentReview: 'passed',
+        operation: 'approve',
+        humanId: done.bindingRef.humanId,
+      },
+    }),
+    undefined,
+  );
+
+  // Unrelated repository acme/other remains fully operational.
+  const otherUserRes = await otherReadTransport({
+    url: `${GITHUB_API_ORIGIN}/user`,
+    method: 'GET',
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(1000),
+  });
+  assert.equal(otherUserRes.status, 200);
+  assert.ok(
+    service.authorizePullRequestApproval({
+      bindingId,
+      sessionId: 'sess-human-1',
+      initiatorId: 'user-1',
+      grant: {
+        provider: 'github',
+        origin: 'https://github.com',
+        repository: 'acme/other',
+        repositoryId: 'R_kgDORepo2',
+        number: 7,
+        baseRef: 'main',
+        baseSha: BASE_SHA,
+        headSha: HEAD_SHA,
+        title: 'Other PR',
+        review: 'Reviewed',
+        impact: 'Isolated',
+        independentReview: 'passed',
+        operation: 'approve',
+        humanId: done.bindingRef.humanId,
+      },
+    }),
+  );
+
+  // Revoking session while verifyRepositoryAccess is in-flight prevents commit and rejects.
+  let releaseInFlightRevoke!: () => void;
+  const inFlightRevokeStarted = new Promise<void>((resolve) => {
+    releaseInFlightRevoke = resolve;
+  });
+  let finishInFlightRevoke!: (res: GitHubHttpResponse) => void;
+  let revokeSessionAlive = true;
+  const revokeService = createGitHubUserCredentialService({
+    appClientId: 'Iv1.syntheticApp',
+    isolationGuard: createPlatformIsolationGuard({
+      platform: 'linux',
+      mechanism: 'linux-systemd-user-isolated',
+      verified: true,
+    }),
+    sessionVerifier: {
+      verifyHumanSession: (sessionId, initiatorId) => (
+        revokeSessionAlive
+          ? { sessionId, initiatorId, principalType: 'human', authenticatedAt: 1_699_999_000_000 }
+          : undefined
+      ),
+    },
+    promptChannel: { open() {}, update() {} },
+    httpTransport: async (req) => {
+      if (req.url === GITHUB_DEVICE_CODE_URL) {
+        return jsonResponse({
+          device_code: 'synth_dc_revoke_inflight',
+          user_code: 'REVK-0001',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 600,
+          interval: 5,
+        });
+      }
+      if (req.url === GITHUB_ACCESS_TOKEN_URL) {
+        return jsonResponse({
+          access_token: 'ghu_syntheticRevokeInFlight12345',
+          token_type: 'bearer',
+          scope: '',
+        });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/user`) {
+        return jsonResponse({ node_id: 'U_kgDOHuman1', login: 'alice', type: 'User' });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/repos/acme/late`) {
+        releaseInFlightRevoke();
+        return new Promise<GitHubHttpResponse>((resolve) => {
+          finishInFlightRevoke = resolve;
+        });
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+    clock: () => now,
+  });
+  const rf = await revokeService.startAuthorization({ sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  now += 5_000;
+  const rd = await revokeService.pollAuthorization({ flowId: rf.flowId, sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  assert.ok(rd.bindingRef);
+  const inFlightCheck = revokeService.verifyRepositoryAccess({
+    bindingId: rd.bindingRef.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/late',
+  });
+  await inFlightRevokeStarted;
+  revokeSessionAlive = false;
+  finishInFlightRevoke(jsonResponse({
+    node_id: 'R_kgDORepoLate',
+    full_name: 'acme/late',
+    archived: false,
+    disabled: false,
+    permissions: { admin: false, maintain: false, push: true, triage: true, pull: true },
+  }));
+  await assert.rejects(
+    () => inFlightCheck,
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'untrusted_session',
+  );
+  // Restore session briefly to verify acme/late was NOT added to authorizedRepositories.
+  revokeSessionAlive = true;
+  assert.deepEqual(
+    revokeService.getBindingRef(rd.bindingRef.bindingId, 'sess-human-1', 'user-1')?.authorizedRepositories,
+    [],
+  );
+});

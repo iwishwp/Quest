@@ -84,6 +84,31 @@ export function createGitHubUserCredentialService(
   const transport = createGitHubUserTransportClient(config.httpTransport, {
     timeoutMs: config.timeoutMs,
   });
+  const repoVerifySeq = new Map<string, number>();
+
+  function repoVerifyKey(bindingId: string, canonicalRepo: string): string {
+    return `${bindingId}\0${canonicalRepo.toLowerCase()}`;
+  }
+
+  function nextRepoVerifySeq(bindingId: string, canonicalRepo: string): number {
+    const key = repoVerifyKey(bindingId, canonicalRepo);
+    const next = (repoVerifySeq.get(key) ?? 0) + 1;
+    repoVerifySeq.set(key, next);
+    return next;
+  }
+
+  function isLatestRepoVerifySeq(bindingId: string, canonicalRepo: string, seq: number): boolean {
+    return repoVerifySeq.get(repoVerifyKey(bindingId, canonicalRepo)) === seq;
+  }
+
+  function clearBindingRepoVerifySeq(bindingId: string): void {
+    const prefix = `${bindingId}\0`;
+    for (const key of repoVerifySeq.keys()) {
+      if (key.startsWith(prefix)) {
+        repoVerifySeq.delete(key);
+      }
+    }
+  }
 
   function emitAudit(event: Parameters<AuditSink>[0]): void {
     try {
@@ -222,9 +247,22 @@ export function createGitHubUserCredentialService(
       verifyLiveHumanSession(sessionId, initiatorId);
       const { canonical } = validateGitHubRepositoryName(repository);
       const record = requireOwnedActiveBinding(bindingId, sessionId, initiatorId);
+      const seq = nextRepoVerifySeq(bindingId, canonical);
 
       try {
         const access = await transport.fetchRepositoryAccess(record.accessToken, canonical);
+
+        // Re-verify isolation, live session, active binding, and per-(binding, repo) sequence before committing.
+        assertIsolationVerified(isolationGuard);
+        verifyLiveHumanSession(sessionId, initiatorId);
+        requireOwnedActiveBinding(bindingId, sessionId, initiatorId);
+        if (!isLatestRepoVerifySeq(bindingId, canonical, seq)) {
+          throw new GitHubUserCredentialError(
+            'stale_repository_verification',
+            '仓库权限复核结果已过期，请以最新复核结果为准',
+          );
+        }
+
         if (access.canApprove) {
           tokenStore.addAuthorizedRepository(bindingId, access.repository);
         } else {
@@ -244,9 +282,18 @@ export function createGitHubUserCredentialService(
       } catch (error) {
         if (error instanceof GitHubUserCredentialError) {
           if (error.code === 'reauth_required') {
-            tokenStore.markReauthRequired(bindingId, error.message);
-          } else if (error.code === 'repository_access_denied' || error.code === 'repository_mismatch') {
-            tokenStore.removeAuthorizedRepository(bindingId, canonical);
+            const current = tokenStore.get(bindingId);
+            if (current && current.sessionId === sessionId && current.initiatorId === initiatorId) {
+              tokenStore.markReauthRequired(bindingId, error.message);
+            }
+          } else if (
+            (error.code === 'repository_access_denied' || error.code === 'repository_mismatch') &&
+            isLatestRepoVerifySeq(bindingId, canonical, seq)
+          ) {
+            const current = tokenStore.get(bindingId);
+            if (current && current.sessionId === sessionId && current.initiatorId === initiatorId) {
+              tokenStore.removeAuthorizedRepository(bindingId, canonical);
+            }
           }
         }
         emitAudit({
@@ -280,6 +327,7 @@ export function createGitHubUserCredentialService(
         throw new GitHubUserCredentialError('binding_not_found', '未找到属于当前会话的 GitHub 用户绑定');
       }
 
+      clearBindingRepoVerifySeq(bindingId);
       await deviceFlow.cancelSessionFlows(sessionId, '用户绑定已解绑，进行中的授权流程已取消');
       const deleted = tokenStore.delete(bindingId);
       emitAudit({

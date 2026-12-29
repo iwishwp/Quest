@@ -84,7 +84,8 @@ export function gitlab(binding: Binding): Adapter {
       }
       const current = await readMergeRequest();
       requireFact(current.state === 'opened' && current.draft === false && current.sha === facts.headSha
-        && current.target_branch === baseRef && current.updated_at === string(mr.updated_at)
+        && current.target_branch === baseRef && current.title === facts.title
+        && current.updated_at === string(mr.updated_at)
         && ['mergeable', 'not_approved', 'ci_still_running', 'ci_must_pass'].includes(string(current.detailed_merge_status)),
       '合并请求已变化或平台规则未确认，请刷新核实');
       facts.checks = checks(current.head_pipeline, facts.headSha);

@@ -284,3 +284,28 @@ test('rejects unknown GitHub merge methods and cross-platform configuration', ()
   }
   assert.throws(() => createChangeProvider({ ...fixture('gitlab').config, githubMergeMethod: 'merge' }));
 });
+
+test('GitLab rejects a title change on the last MR read even with unchanged updated_at', async () => {
+  for (const operation of ['approve', 'merge']) {
+    const { config, ref, state, writes, path } = fixture('gitlab');
+    state.approved = operation === 'merge';
+    let readsAfterGrant = 0;
+    let granted = false;
+    const provider = createChangeProvider({
+      ...config,
+      authorize: grant => {
+        granted = true;
+        return config.authorize(grant);
+      },
+      read: request => {
+        if (granted && request.url === path && ++readsAfterGrant === 2) state.title = 'renamed';
+        return config.read(request);
+      },
+    });
+    const facts = await provider.inspect(ref);
+    const result = operation === 'approve' ? provider.approve(facts) : provider.merge(facts, 'worker');
+    await assert.rejects(result, ChangeWriteRejected);
+    assert.equal(readsAfterGrant, 2);
+    assert.deepEqual(writes, []);
+  }
+});

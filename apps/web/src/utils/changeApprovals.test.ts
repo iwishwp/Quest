@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AssistantState, Task } from '@quest/protocol';
 import {
-  canApprove, changeLink, changesOf, receipt, restoreChanges, upsertChange, type ChangeApproval,
+  canApprove, changeLink, changesOf, displayableChange, matchesResponse, receipt, restoreChanges, reviewIssue, upsertChange, type ChangeApproval,
 } from './changeApprovals';
 
 const empty: AssistantState = {
@@ -94,5 +94,33 @@ for (const item of pending) {
       { checks: 'unknown' }, { checks: 'failed' },
       { independentReview: 'failed' }, { status: 'stale' }, { reason: '待核实' },
     ] satisfies Partial<ChangeApproval>[]) assert.equal(canApprove({ ...item, ...patch }, task), false);
+  });
+}
+
+for (const item of pending) {
+  test(item.provider + ' 合入回执独立核对，允许目标分支前移和审查资料清空', () => {
+    const merged = { by: 'merge-bot', at: 1700000000000, sha: 'c'.repeat(40), url: item.url };
+    const done: ChangeApproval = {
+      ...item, revision: 2, status: 'merged', merged, baseSha: merged.sha,
+      checks: 'unknown', independentReview: 'unknown', review: '', impact: '',
+    };
+    assert.equal(receipt(done), merged);
+    assert.ok(matchesResponse(item, done, true));
+    assert.equal(canApprove(done, task), false);
+    for (const patch of [
+      { baseRef: 'other' }, { headSha: merged.sha }, { merged: undefined },
+      { merged: { ...merged, url: 'https://example.com' } }, { merged: { ...merged, sha: 'bad' } },
+      { status: 'confirming', merged: undefined },
+    ] satisfies Partial<ChangeApproval>[]) assert.equal(matchesResponse(item, { ...done, ...patch }, true), false);
+  });
+
+  test(item.provider + ' 无报告与不安全报告分别提示，均不能批准', () => {
+    const missing = { ...item, review: '', impact: '' };
+    assert.ok(displayableChange(missing));
+    assert.match(reviewIssue(missing)!, /缺少/);
+    assert.equal(canApprove(missing, task), false);
+    const unsafe = { ...item, review: 'token=synthetic', impact: '' };
+    assert.match(reviewIssue(unsafe)!, /已隐藏/);
+    assert.equal(canApprove(unsafe, task), false);
   });
 }

@@ -2,8 +2,8 @@ import type { QuestClient } from '@quest/client';
 import type { AssistantState, Task } from '@quest/protocol';
 import { useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import {
-  canApprove, changeClient, changeLink, changesOf, executors, receipt, sameTarget,
-  upsertChange, validFacts, type ChangeApproval, type TrackInput,
+  canApprove, changeClient, changeLink, changesOf, displayableChange, executors,
+  matchesResponse, receipt, reviewIssue, upsertChange, type ChangeApproval, type TrackInput,
 } from '../utils/changeApprovals';
 import { redactDispatchText as redact } from '../utils/operationApprovals';
 import { CompactSelect } from './CompactSelect';
@@ -62,15 +62,13 @@ export function useChangeApprovals(
         reply = await Promise.race([deadline, approve ? api.approveChange(input.id, {
           expectedRevision: input.revision, expectedHeadSha: input.headSha, clientMsgId: messageId(),
         }) : api.refreshChange(input.id)]);
-        if (!reply || !sameTarget(input, reply) || reply.revision < input.revision ||
-          (approve && (reply.status === 'pending' || reply.revision === input.revision || reply.headSha !== input.headSha ||
-            reply.baseSha !== input.baseSha || reply.baseRef !== input.baseRef))) throw Error();
+        if (!reply || !matchesResponse(input, reply, approve)) throw Error();
       } else {
         reply = await Promise.race([deadline, api.trackChange(input)]);
         if (!reply || reply.taskId !== input.taskId || reply.executorProfileId !== input.executorProfileId ||
           reply.url !== input.url) throw Error();
       }
-      if (!validFacts(reply) || !Object.hasOwn(labels, reply.status)) throw Error();
+      if (!displayableChange(reply) || !Object.hasOwn(labels, reply.status)) throw Error();
       if (session !== client.current) return;
       setState((prev) => upsertChange(prev, reply, !!item));
       if (!item) setDrafts((prev) => ({ ...prev, [input.taskId]: { url: '', executorProfileId: '', clientMsgId: '' } }));
@@ -137,7 +135,8 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
   const request = controls.requests['change:' + c.id];
   const error = request?.revision === c.revision ? request.error : undefined;
   const merged = receipt(c);
-  const valid = validFacts(c) && Object.hasOwn(labels, c.status) &&
+  const issue = reviewIssue(c);
+  const valid = displayableChange(c) && Object.hasOwn(labels, c.status) &&
     (c.status !== 'merged' || !!merged) && (!c.merged || !!merged) &&
     (!['waiting_checks', 'merging'].includes(c.status) || !!c.approvedBy?.trim());
   const eligible = valid && canApprove(c, task);
@@ -153,17 +152,17 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
         </a>
         <p>{c.title}</p>
         <p>目标 <code>{c.baseRef}</code> · 版本 <code>{c.headSha.slice(0, 12)}</code></p>
-        <p>独立审查 {results[c.independentReview]} · 检查 {results[c.checks]}</p>
+        {!merged && <p>独立审查 {results[c.independentReview]} · 检查 {results[c.checks]}</p>}
         {!c.mergeable && !merged && <p>尚未满足平台合入条件</p>}
-        <p>影响 · {c.impact}</p>
+        {issue ? !merged && <p role="alert">{issue}</p> : <p>影响 · {c.impact}</p>}
         {c.approvedBy && <p>平台确认批准人 · {redact(c.approvedBy)}</p>}
         {merged && <p>合入者 {redact(merged.by)} · {new Date(merged.at).toLocaleString()}<br />
           <a className="underline font-mono" href={merged.url} target="_blank" rel="noreferrer">{merged.sha}</a>
         </p>}
         <details key={c.revision}>
-          <summary className="cursor-pointer font-medium">核对原始报告与变更详情</summary>
+          <summary className="cursor-pointer font-medium">{issue ? '核对变更详情' : '核对原始报告与变更详情'}</summary>
           <div className="grid gap-2 pt-2">
-            <p className="whitespace-pre-wrap">{c.review}</p>
+            {!issue && <p className="whitespace-pre-wrap">{c.review}</p>}
             <p>目标提交 <code>{c.baseSha}</code></p>
             <p>源提交 <code>{c.headSha}</code></p>
             <p>执行者 {c.executorName} · {c.executorProfileId}</p>
@@ -175,7 +174,7 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
             </>}
           </div>
         </details>
-        {c.status === 'pending' && !eligible && <p role="alert">请核对执行者、独立审查和检查结果，当前无法批准。</p>}
+        {c.status === 'pending' && !issue && !eligible && <p role="alert">请核对执行者、独立审查和检查结果，当前无法批准。</p>}
       </>}
       {typeof c.reason === 'string' && c.reason && <p role="alert">{redact(c.reason)}</p>}
       {c.status === 'blocked' && <p>{auth}</p>}

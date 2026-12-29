@@ -121,10 +121,18 @@ export function executors(task: Task) {
 
 const sha = (value: string) => typeof value === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value);
 
-export function validFacts(c: ChangeApproval) {
+export function reviewIssue(c: ChangeApproval) {
+  const fields = [c.review, c.impact];
+  if (fields.some((text) => typeof text !== 'string' || (text.trim() && !complete(text)))) {
+    return '审查资料含敏感、脱敏或截断内容，已隐藏。请核对完整报告。';
+  }
+  if (!c.review.trim() || !c.impact.trim()) return '缺少独立审查报告或影响说明，请补齐后刷新核对。';
+}
+
+export function displayableChange(c: ChangeApproval) {
   const path = c.provider === 'github' ? 'pull' : '-/merge_requests';
   return (c.provider === 'github' || c.provider === 'gitlab') &&
-    [c.id, c.taskId, c.executorProfileId, c.executorName, c.repository, c.title, c.baseRef, c.review, c.impact].every(complete) &&
+    [c.id, c.taskId, c.executorProfileId, c.executorName, c.repository, c.title, c.baseRef].every(complete) &&
     Number.isSafeInteger(c.number) && Number.isSafeInteger(c.revision) && c.revision > 0 &&
     changeLink(c.url)?.pathname === '/' + c.repository + '/' + path + '/' + c.number &&
     (c.reason === undefined || typeof c.reason === 'string') &&
@@ -136,7 +144,7 @@ export function validFacts(c: ChangeApproval) {
 
 export function canApprove(c: ChangeApproval, task?: Task) {
   // 两个平台都可能要求先有本人审批，之后才会允许合入。
-  return validFacts(c) && task?.id === c.taskId && executors(task).some((p) =>
+  return displayableChange(c) && !reviewIssue(c) && task?.id === c.taskId && executors(task).some((p) =>
     p.id === c.executorProfileId && p.name === c.executorName) &&
     c.status === 'pending' && !c.reason && c.approvedBy === undefined && c.merged === undefined &&
     c.independentReview === 'passed' && (c.checks === 'passed' || c.checks === 'pending');
@@ -144,8 +152,17 @@ export function canApprove(c: ChangeApproval, task?: Task) {
 
 export function receipt(c: ChangeApproval) {
   const m = c.merged;
-  if (!m || c.status !== 'merged' || !validFacts(c) || !complete(m.by) || !sha(m.sha) ||
+  if (!m || c.status !== 'merged' || !displayableChange(c) || !complete(m.by) || !sha(m.sha) ||
     !Number.isSafeInteger(m.at) || m.at <= 0 || !Number.isFinite(new Date(m.at).getTime())) return;
   const prefix = c.provider === 'github' ? 'commit/' : '-/commit/';
   if (m.url === c.url || m.url === new URL(c.url).origin + '/' + c.repository + '/' + prefix + m.sha) return m;
+}
+
+export function matchesResponse(input: ChangeApproval, reply: ChangeApproval, approving: boolean) {
+  if (!sameTarget(input, reply) || reply.revision < input.revision) return false;
+  if (!approving) return true;
+  if (reply.revision === input.revision || reply.status === 'pending' ||
+      reply.headSha !== input.headSha || reply.baseRef !== input.baseRef) return false;
+  // 平台完成合入后回读的目标分支可能已经前移。
+  return reply.status === 'merged' ? !!receipt(reply) : reply.baseSha === input.baseSha;
 }

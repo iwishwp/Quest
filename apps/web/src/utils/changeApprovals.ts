@@ -105,14 +105,11 @@ function complete(value: unknown): value is string {
 }
 
 export function changeLink(raw: string) {
-  if (!complete(raw) || !/^https:\/\/[\w.-]+(?::\d+)?\/[\w.-]+(?:\/[\w.-]+)+\/(?:pull|-\/merge_requests)\/[1-9]\d*$/.test(raw)) return;
-  try {
-    const url = new URL(raw);
-    if (url.href !== raw) return;
-    return url;
-  } catch {
-    return;
-  }
+  if (!complete(raw)) return;
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(raw) ??
+    /^https:\/\/gitlab\.com\/([\w.-]+(?:\/[\w.-]+)+)\/-\/merge_requests\/([1-9]\d*)$/.exec(raw);
+  if (!match || !Number.isSafeInteger(Number(match[2])) || match[1].split('/').some((part) => /^\.+$/.test(part))) return;
+  return new URL(raw);
 }
 
 export function executors(task: Task) {

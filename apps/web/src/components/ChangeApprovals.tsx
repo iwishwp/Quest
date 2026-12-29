@@ -113,7 +113,7 @@ function TrackChange({ task, controls }: { task: Task; controls: ChangeControls 
           className="min-w-0 rounded-md border border-divider bg-surface-well p-2"
           value={draft.url} disabled={request?.busy}
           onChange={(e) => controls.edit(task.id, { ...draft, url: e.target.value })} />
-        {url && !changeLink(url) && <p role="alert">请使用完整 PR / MR 链接，移除参数、凭据和片段。</p>}
+        {url && !changeLink(url) && <p role="alert">仅支持 github.com 的 PR 或 gitlab.com 的 MR，请移除参数、凭据和片段。</p>}
         <CompactSelect variant="field" placement="bottom" ariaLabel="合入执行者"
           displayLabel={selected?.name ?? '选择合入执行者'} value={draft.executorProfileId}
           options={members.map((p) => ({ value: p.id, label: p.name, description: p.id }))}

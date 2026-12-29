@@ -23,7 +23,7 @@ const change: ChangeApproval = {
 test('只允许核对完整且关联当前任务执行者的 PR 或 MR', () => {
   assert.ok(canApprove(change, task));
   assert.ok(canApprove({ ...change, provider: 'gitlab', repository: 'a/b/c',
-    url: 'https://gitlab.example/a/b/c/-/merge_requests/12' }, task));
+    url: 'https://gitlab.com/a/b/c/-/merge_requests/12' }, task));
   for (const patch of [
     { review: '[已脱敏]' }, { impact: '[TRUNCATED]' }, { review: '…' },
     { headSha: '' }, { impact: '' }, { review: '' }, { baseSha: 'abc' }, { revision: -1 },
@@ -66,4 +66,13 @@ test('回执需要已合入状态与同仓库匹配链接', () => {
   assert.equal(receipt(done), undefined);
   assert.equal(receipt({ ...done, merged }), merged);
   assert.equal(receipt({ ...done, merged: { ...merged, url: 'https://other.example' } }), undefined);
+});
+
+test('只接受 github.com PR 和 gitlab.com MR，仓库路径和编号与服务端一致', () => {
+  for (const url of [
+    'https://github.com.example/a/b/pull/1', 'https://gitlab.example/a/b/-/merge_requests/1',
+    'https://github.com/a/b/c/pull/1', 'https://github.com/a/b/-/merge_requests/1',
+    'https://gitlab.com/a/b/pull/1', 'https://gitlab.com/a/.../b/-/merge_requests/1',
+    'https://github.com/a/b/pull/9007199254740992', 'https://gitlab.com/a/b/-/merge_requests/01',
+  ]) assert.equal(changeLink(url), undefined);
 });

@@ -328,3 +328,115 @@ test('a definitive merge refusal clears intent and never retries when permission
   assert.equal(attempts, 1);
   assert.equal(writes.length, 1);
 });
+
+test('profile rename preserves the original task executor and new tasks use the new name', async t => {
+  const { client, input, store, project, facts, writes } = await fixture(t);
+  const profile = store.getProfile(input.executorProfileId)!;
+  const updated = await client.updateProfile(profile.id, {
+    name: 'New executor', runtimeKind: profile.runtimeKind, expectedRevision: profile.revision,
+  });
+  const old = await client.trackChange(input);
+  assert.equal(old.executorName, profile.name);
+  assert.equal((await client.approveChange(old.id, click(old))).status, 'waiting_checks');
+  const task = await client.createTask({
+    title: 'new task', description: 'new', cwd: project.rootPath, projectId: project.id, members: [{ roleId: profile.id }],
+  });
+  facts.url = facts.url.replace(/7$/, '8');
+  facts.number = 8;
+  delete facts.approvedBy;
+  const fresh = await client.trackChange({ ...input, taskId: task.id, url: facts.url, clientMsgId: 'new' });
+  assert.equal(fresh.executorName, updated.name);
+  assert.equal(fresh.executorProfileId, old.executorProfileId);
+  assert.equal(writes.length, 1);
+});
+
+test('missing, duplicated or conflicting pinned membership is denied before platform access', async t => {
+  const { store, client, input, provider } = await fixture(t);
+  let reads = 0;
+  provider.inspect = async () => { reads++; throw new Error('unexpected read'); };
+  const task = store.getTask(input.taskId)!;
+  const pinned = task.memberProfiles![0];
+  for (const memberProfiles of [[], [pinned, pinned], [{ ...pinned, name: 'different' }]]) {
+    store.upsertTask({ ...task, memberProfiles });
+    await assert.rejects(client.trackChange(input), /403/);
+  }
+  assert.equal(reads, 0);
+});
+
+for (const invalid of [
+  { checks: 'failed' }, { checks: 'unknown' }, { review: '  ' }, { impact: '' }, { independentReview: 'unknown' },
+] as const) {
+  test('approval does not write with ' + JSON.stringify(invalid), async t => {
+    const { client, input, facts, writes } = await fixture(t);
+    Object.assign(facts, invalid);
+    const c = await client.trackChange(input);
+    assert.equal((await client.approveChange(c.id, click(c))).status, 'blocked');
+    assert.deepEqual(writes, []);
+  });
+}
+
+test('preflight validates full commit IDs, identity, target and current checks before approval', async t => {
+  const { client, input, facts, writes, provider } = await fixture(t);
+  const c = await client.trackChange(input);
+  for (const invalid of [
+    { baseSha: 'abcde' }, { headSha: 'z'.repeat(40) }, { headSha: '0'.repeat(40) },
+    { approvedBy: 'another' }, { number: 8 }, { repository: 'other/repo' },
+  ]) {
+    provider.inspect = async () => ({ ...facts, ...invalid });
+    await assert.rejects(client.approveChange(c.id, click(c)), /403/);
+  }
+  provider.inspect = async () => ({ ...facts, checks: 'failed' });
+  assert.equal((await client.approveChange(c.id, click(c))).status, 'blocked');
+  assert.deepEqual(writes, []);
+});
+
+test('approval may unlock mergeability and merged readback may omit the review and impact text', async t => {
+  const { client, input, facts, provider, state, receipt, writes } = await fixture(t);
+  facts.mergeable = false;
+  facts.checks = 'passed';
+  const c = await client.trackChange(input);
+  const approve = provider.approve;
+  provider.approve = async change => {
+    await approve(change);
+    facts.mergeable = true;
+  };
+  const merge = provider.merge;
+  provider.merge = async (change, executor) => {
+    facts.review = '';
+    facts.impact = '';
+    facts.independentReview = 'unknown';
+    await merge(change, executor);
+  };
+  await client.approveChange(c.id, click(c));
+  await until(() => state().status === 'merged');
+  assert.deepEqual(state().merged, receipt);
+  assert.equal(writes.length, 2);
+});
+
+test('existing personal approval needs explicit consent but never writes a second approval', async t => {
+  const { client, input, facts, writes, state } = await fixture(t, 'gitlab');
+  facts.approvedBy = 'owner';
+  facts.checks = 'passed';
+  const c = await client.trackChange(input);
+  assert.equal((await client.refreshChange(c.id)).status, 'pending');
+  assert.deepEqual(writes, []);
+  await client.approveChange(c.id, click(c));
+  await until(() => state().status === 'merged');
+  assert.deepEqual(writes, ['merge:role-codex:' + facts.headSha]);
+});
+
+test('withdrawal on first readback invalidates consent even if external approval later returns', async t => {
+  const { client, input, facts, provider, writes, state, store } = await fixture(t);
+  facts.approvedBy = 'owner';
+  facts.checks = 'passed';
+  const c = await client.trackChange(input);
+  provider.inspect = async () => {
+    if (state().status === 'confirming') delete facts.approvedBy;
+    return facts;
+  };
+  assert.equal((await client.approveChange(c.id, click(c))).status, 'blocked');
+  assert.equal(store.getChange(c.id)?.intent, 'none');
+  facts.approvedBy = 'owner';
+  assert.equal((await client.refreshChange(c.id)).status, 'blocked');
+  assert.deepEqual(writes, []);
+});

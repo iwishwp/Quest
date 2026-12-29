@@ -34,6 +34,12 @@ function changed(a: ChangeFacts, b: ChangeFacts) {
   return a.headSha !== b.headSha || a.baseRef !== b.baseRef || a.baseSha !== b.baseSha;
 }
 
+// Mergeability can depend on this very approval. Enforce it only before merge.
+function readyForApproval(facts: ChangeFacts) {
+  return (facts.checks === 'pending' || facts.checks === 'passed') &&
+    facts.independentReview === 'passed' && nonempty(facts.review) && nonempty(facts.impact);
+}
+
 export class ChangeFlow {
   private readonly busy = new Set<string>();
   private closed = false;
@@ -94,10 +100,15 @@ export class ChangeFlow {
     const task = this.store.getTask(taskId);
     const project = task?.projectId && this.store.getProject(task.projectId);
     const profile = this.store.getProfile(executorProfileId);
-    if (this.closed || !this.store.hasActiveHumanSession(sessionId) || !project || !project.isGitRepo ||
-        !matchesRemote(project.remoteUrl, ref) || !profile ||
-        !task?.participants.some(p => p.type === 'agent_role' && p.id === executorProfileId)) {
-      throw new ChangeError(403, '请核对人类会话、任务成员和项目仓库');
+    if (this.closed || !this.store.hasActiveHumanSession(sessionId) || !task || !project || !project.isGitRepo ||
+        !matchesRemote(project.remoteUrl, ref) || !profile) {
+      throw new ChangeError(403, '请核对人类会话、执行身份和项目仓库');
+    }
+    const members = task.participants.filter(p => p.type === 'agent_role' && p.id === profile.id);
+    const pinned = task.memberProfiles?.filter(p => p.id === profile.id) ?? [];
+    if (members.length !== 1 || pinned.length !== 1 || !nonempty(pinned[0].name) ||
+        members[0].name !== pinned[0].name || (previous && previous.change.executorName !== pinned[0].name)) {
+      throw new ChangeError(403, '任务执行成员或固定身份缺失、冲突或已变化，请核对任务');
     }
     const projectId = project.id;
     let grant;
@@ -112,7 +123,7 @@ export class ChangeFlow {
           (!receiptOnly && previous.bindingId !== grant.bindingId)))) {
       throw new ChangeError(403, '授权无效，请重新认证并核对执行者');
     }
-    return { ...grant, projectId, executorName: profile.name };
+    return { ...grant, projectId, executorName: pinned[0].name };
   }
 
   private async inspect(row: StoredChange, sessionId = row.sessionId) {
@@ -195,8 +206,8 @@ export class ChangeFlow {
       }
       if (changed(c, facts)) return this.save(row, 'stale', 'none', '版本已变化，请重新追踪', undefined, request).change;
       if (c.review !== facts.review || c.impact !== facts.impact || c.independentReview !== facts.independentReview ||
-          c.title !== facts.title || c.approvedBy !== facts.approvedBy || facts.independentReview !== 'passed') {
-        return this.save(row, 'blocked', 'none', '请重新追踪并核对独立审查与审批', facts, request).change;
+          c.title !== facts.title || c.approvedBy !== facts.approvedBy || !readyForApproval(facts)) {
+        return this.save(row, 'blocked', 'none', '请核对独立审查、影响、检查和审批后重新追踪', facts, request).change;
       }
       this.authorize(sessionId, c, 'merge', row);
       const { provider } = this.authorize(sessionId, c, 'approve', row);
@@ -252,12 +263,13 @@ export class ChangeFlow {
       if (reason === c.reason && Object.keys(facts).every(k => Reflect.get(facts, k) === Reflect.get(c, k))) return c;
       return this.save(row, c.status, 'none', reason, facts).change;
     }
-    if (facts.title !== c.title || facts.independentReview !== 'passed' || facts.review !== c.review || facts.impact !== c.impact ||
-        facts.checks === 'failed' || facts.checks === 'unknown') {
+    if (!readyForApproval(facts) || facts.title !== c.title || facts.review !== c.review || facts.impact !== c.impact) {
       return this.save(row, 'blocked', 'none', '审查或检查未通过，请重新追踪', facts).change;
     }
     if (!facts.approvedBy) {
-      if (row.intent === 'confirmed') return this.save(row, 'blocked', 'none', '审批已撤销，请重新追踪', facts).change;
+      if (row.intent === 'confirmed' || c.approvedBy) {
+        return this.save(row, 'blocked', 'none', '审批已撤销，请重新追踪', facts).change;
+      }
       const reason = '等待平台确认本人审批，请核对账号与权限';
       return c.reason === reason ? c : this.save(row, 'confirming', 'submitted', reason, facts).change;
     }

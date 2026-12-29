@@ -27,11 +27,16 @@ export function nonempty(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim();
 }
 
+function fullSha(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value) && !/^0+$/.test(value);
+}
+
 // Copy only wire fields. Never trust adapter objects as state or expose errors verbatim.
 export function checkedFacts(ref: ChangeRef, url: string, facts: ChangeFacts, login: string): ChangeFacts {
   const { title, baseRef, baseSha, headSha, review, impact, checks, independentReview, approvedBy, mergeable, merged } = facts;
   if (facts.provider !== ref.provider || facts.repository !== ref.repository || facts.number !== ref.number ||
-      facts.url !== url || ![title, baseRef, baseSha, headSha].every(nonempty) ||
+      facts.url !== url || !nonempty(title) || !nonempty(baseRef) ||
+      !fullSha(baseSha) || !fullSha(headSha) || baseSha.length !== headSha.length ||
       typeof review !== 'string' || typeof impact !== 'string' || typeof mergeable !== 'boolean' ||
       !['pending', 'passed', 'failed', 'unknown'].includes(checks) ||
       !['passed', 'failed', 'unknown'].includes(independentReview) ||
@@ -43,7 +48,7 @@ export function checkedFacts(ref: ChangeRef, url: string, facts: ChangeFacts, lo
   if (merged !== undefined) {
     const prefix = `https://${ref.provider}.com/${ref.repository}/${ref.provider === 'gitlab' ? '-/' : ''}commit/`;
     if (!merged || !nonempty(merged.by) || !Number.isSafeInteger(merged.at) || merged.at <= 0 || merged.at > 8.64e15 ||
-        !nonempty(merged.sha) || !/^[\w-]+$/.test(merged.sha) ||
+        !fullSha(merged.sha) || merged.sha.length !== headSha.length ||
         (merged.url !== url && merged.url !== prefix + merged.sha)) {
       throw new ChangeError(409, '无法核实平台合入回执');
     }

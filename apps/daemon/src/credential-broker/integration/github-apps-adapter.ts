@@ -44,6 +44,11 @@ export interface GitHubAppsBrokerAdapter {
       version: Scope,
       context?: IndependentReviewVerificationContext,
     ): Promise<TrustedReviewReport | undefined>;
+    assertReviewerBindingLive?(
+      context: IndependentReviewVerificationContext,
+      repository: string,
+      repositoryId: string,
+    ): void;
   };
   publishIndependentReview(input: ControlledReviewPublishInput): Promise<ReviewerCheckPublishResult>;
 }
@@ -145,6 +150,34 @@ export function createGitHubAppsBrokerAdapter(
       if (!reviewerBinding || reviewerBinding.status !== 'active' || reviewerBinding.role !== 'reviewer') {
         return undefined;
       }
+      const pinnedBindingId = reviewerBinding.bindingId;
+      const pinnedVersion = reviewerBinding.version;
+      const pinnedFingerprint = reviewerBinding.publicKeyFingerprint;
+
+      const assertReviewerLive = () => {
+        const currentReviewerProfileId = options.resolveReviewerProfileId({
+          projectId: context.projectId,
+          taskId: context.taskId,
+        });
+        if (currentReviewerProfileId !== reviewerProfileId) {
+          throw new Error('reviewer_profile_changed');
+        }
+        const live = options.appsService.getActiveBindingByProfile(reviewerProfileId);
+        const repoStillOk = live?.repositories.some(
+          repo => repo.fullName === version.repository && repo.nodeId === version.repositoryId,
+        );
+        if (
+          !live
+          || live.status !== 'active'
+          || live.role !== 'reviewer'
+          || live.bindingId !== pinnedBindingId
+          || live.version !== pinnedVersion
+          || live.publicKeyFingerprint !== pinnedFingerprint
+          || !repoStillOk
+        ) {
+          throw new Error('reviewer_binding_changed');
+        }
+      };
 
       try {
         const result = await options.appsService.verifyIndependentReview({
@@ -154,10 +187,12 @@ export function createGitHubAppsBrokerAdapter(
           executorId: context.executorId,
           humanId: context.humanId,
           reviewerProfileId,
-          reviewerBindingId: reviewerBinding.bindingId,
+          reviewerBindingId: pinnedBindingId,
           checkName: INDEPENDENT_REVIEW_CHECK_NAME,
+          assertReviewerLive,
         });
         if (!result) return undefined;
+        assertReviewerLive();
         return {
           provider: result.provider,
           origin: result.origin,
@@ -173,6 +208,34 @@ export function createGitHubAppsBrokerAdapter(
         };
       } catch {
         return undefined;
+      }
+    },
+
+    assertReviewerBindingLive(
+      context: IndependentReviewVerificationContext,
+      repository: string,
+      repositoryId: string,
+    ): void {
+      const reviewerProfileId = options.resolveReviewerProfileId({
+        projectId: context.projectId,
+        taskId: context.taskId,
+      });
+      if (!reviewerProfileId || reviewerProfileId === context.executorProfileId) {
+        throw new Error('reviewer_profile_invalid');
+      }
+      const live = options.appsService.getActiveBindingByProfile(reviewerProfileId);
+      const repoStillOk = live?.repositories.some(
+        repo => repo.fullName === repository && repo.nodeId === repositoryId,
+      );
+      if (
+        !live
+        || live.status !== 'active'
+        || live.role !== 'reviewer'
+        || live.botNodeId === context.executorId
+        || live.botNodeId === context.humanId
+        || !repoStillOk
+      ) {
+        throw new Error('reviewer_binding_inactive');
       }
     },
   };
@@ -191,19 +254,42 @@ export function createGitHubAppsBrokerAdapter(
     if (!reviewerBinding || reviewerBinding.status !== 'active' || reviewerBinding.role !== 'reviewer') {
       throw new Error('独立审查者 GitHub App 绑定未启用');
     }
+    const pinnedBindingId = reviewerBinding.bindingId;
+    const pinnedVersion = reviewerBinding.version;
+    const pinnedFingerprint = reviewerBinding.publicKeyFingerprint;
 
     return options.appsService.publishReviewerCheckRun({
       sessionId: input.sessionId,
       taskId: input.taskId,
       reviewerProfileId,
-      reviewerBindingId: reviewerBinding.bindingId,
+      reviewerBindingId: pinnedBindingId,
       executorProfileId: input.executorProfileId,
       version: input.version,
       name: INDEPENDENT_REVIEW_CHECK_NAME,
       conclusion: input.conclusion,
       reviewSummary: input.reviewSummary,
       impactSummary: input.impactSummary,
-      assertSessionLive: input.assertSessionLive,
+      assertSessionLive: () => {
+        input.assertSessionLive();
+        const currentReviewerProfileId = options.resolveReviewerProfileId({
+          projectId: input.projectId,
+          taskId: input.taskId,
+        });
+        if (currentReviewerProfileId !== reviewerProfileId) {
+          throw new Error('reviewer_profile_changed_during_publish');
+        }
+        const live = options.appsService.getActiveBindingByProfile(reviewerProfileId);
+        if (
+          !live
+          || live.status !== 'active'
+          || live.role !== 'reviewer'
+          || live.bindingId !== pinnedBindingId
+          || live.version !== pinnedVersion
+          || live.publicKeyFingerprint !== pinnedFingerprint
+        ) {
+          throw new Error('reviewer_binding_changed_during_publish');
+        }
+      },
     });
   }
 

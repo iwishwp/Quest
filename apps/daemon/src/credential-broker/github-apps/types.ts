@@ -166,6 +166,7 @@ export interface IndependentReviewRequest {
   readonly reviewerProfileId: string;
   readonly reviewerBindingId: string;
   readonly checkName?: string;
+  readonly assertReviewerLive?: () => void;
 }
 
 export interface IndependentReviewResult extends Scope {

@@ -116,6 +116,7 @@ function createThreeTrackHarness(options?: {
     disconnectNextMerge: false,
     failNextUserIdentifyWith401: false,
     onAccessTokenMint: undefined as (() => void) | undefined,
+    onReviewReply: undefined as (() => void) | undefined,
   };
 
   const sessionState = {
@@ -428,6 +429,7 @@ function createThreeTrackHarness(options?: {
         status: 200,
         redirected: false,
         async json() {
+          platform.onReviewReply?.();
           return { total_count: matching.length, check_runs: matching };
         },
       };
@@ -976,4 +978,139 @@ test('releases temporary approve capability cache when identify runs without sub
   });
   assert.equal(failedIdentify.status, 401);
   assert.equal(h.integrated.getPendingApproveCacheSize(), 0);
+});
+
+test('blocks merge, approve, and review publish when reviewer binding is disabled or task reviewer changes during async reply/token fetch', async t => {
+  // 1. Merge path: reviewer disabled or switched during check-runs json() reply after installation token mint.
+  for (const kind of ['disable_reviewer', 'switch_reviewer_profile'] as const) {
+    const h = createThreeTrackHarness();
+    t.after(() => h.integrated.dispose());
+    const bindings = await h.bindAllThreePrincipals();
+    await h.publishMingjianReview('success');
+
+    const access = createChangeAccess(h.integrated.changeBroker);
+    const inspectAuth = access.authorize({ ...h.scope, action: 'inspect', assertCurrent: () => {} });
+    assert.ok(inspectAuth);
+    const facts = await inspectAuth.provider.inspect(h.scope.ref);
+    const approveAuth = access.authorize({ ...h.scope, action: 'approve', assertCurrent: () => {} });
+    assert.ok(approveAuth);
+    await approveAuth.provider.approve(facts);
+
+    h.taskState.humanDecisionApprovedHeadSha = HEAD_SHA;
+    const approvedFacts = await inspectAuth.provider.inspect(h.scope.ref);
+    const mergeAuth = access.authorize({ ...h.scope, action: 'merge', assertCurrent: () => {} });
+    assert.ok(mergeAuth);
+
+    // Arm onReviewReply deterministically once the merge installation token is minted (no fixed request indices).
+    h.platform.onAccessTokenMint = () => {
+      h.platform.onAccessTokenMint = undefined;
+      h.platform.onReviewReply = () => {
+        h.platform.onReviewReply = undefined;
+        if (kind === 'disable_reviewer') {
+          h.appsService.disableBinding(bindings.mingjianBindingId);
+        } else {
+          h.taskState.reviewerProfileId = 'other';
+        }
+      };
+    };
+
+    await assert.rejects(() => mergeAuth.provider.merge(approvedFacts, 'gongshu'), ChangeWriteRejected, kind);
+    assert.equal(h.platform.merged, false, kind);
+    assert.equal(h.appHttpCalls.filter(c => c.method === 'PUT' && c.url.endsWith('/merge')).length, 0, kind);
+  }
+
+  // 2. Approve path: reviewer disabled or switched during the pre-write check-runs json() reply.
+  for (const kind of ['disable_reviewer', 'switch_reviewer_profile'] as const) {
+    const h = createThreeTrackHarness();
+    t.after(() => h.integrated.dispose());
+    const bindings = await h.bindAllThreePrincipals();
+    await h.publishMingjianReview('success');
+
+    const resolved = h.integrated.changeBroker.resolve({ ...h.scope, action: 'approve' });
+    assert.ok(resolved);
+    const send = await resolved.binding.authorize({
+      provider: 'github',
+      origin: 'https://github.com',
+      repository: REPO,
+      repositoryId: REPO_NODE_ID,
+      number: 42,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      title: h.platform.title,
+      review: '明鉴独立审查通过',
+      impact: '仅影响隔离凭据服务三线集成边界',
+      independentReview: 'passed',
+      githubMergeMethod: 'squash',
+      operation: 'approve',
+      humanId: HUMAN_ID,
+    });
+    assert.ok(send);
+
+    // Arm onReviewReply right before the single pre-write check-runs verification inside POST /reviews.
+    h.platform.onReviewReply = () => {
+      h.platform.onReviewReply = undefined;
+      if (kind === 'disable_reviewer') {
+        h.appsService.disableBinding(bindings.mingjianBindingId);
+      } else {
+        h.taskState.reviewerProfileId = 'other';
+      }
+    };
+
+    await assert.rejects(
+      () => send({
+        url: `https://api.github.com/repos/${REPO}/pulls/42/reviews`,
+        method: 'POST',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5_000),
+        body: { event: 'APPROVE', commit_id: HEAD_SHA },
+      }),
+      ChangeWriteRejected,
+      kind,
+    );
+    assert.equal(h.platform.approved, false, kind);
+    assert.equal(h.userHttpCalls.filter(c => c.method === 'POST' && c.url.endsWith('/reviews')).length, 0, kind);
+  }
+
+  // 3. Publish review path: switching task reviewer or disabling binding during token fetch aborts POST /check-runs.
+  for (const kind of ['disable_reviewer', 'switch_reviewer_profile'] as const) {
+    const h = createThreeTrackHarness();
+    t.after(() => h.integrated.dispose());
+    const bindings = await h.bindAllThreePrincipals();
+
+    h.platform.onAccessTokenMint = () => {
+      h.platform.onAccessTokenMint = undefined;
+      if (kind === 'disable_reviewer') {
+        h.appsService.disableBinding(bindings.mingjianBindingId);
+      } else {
+        h.taskState.reviewerProfileId = 'other';
+      }
+    };
+
+    await assert.rejects(() => h.publishMingjianReview('success'), /独立审查|会话|绑定/);
+    assert.equal(h.appHttpCalls.filter(c => c.method === 'POST' && c.url.endsWith('/check-runs')).length, 0, kind);
+  }
+
+  // Positive control: unchanged reviewer publishes once, approves once, and merges once.
+  const ok = createThreeTrackHarness();
+  t.after(() => ok.integrated.dispose());
+  await ok.bindAllThreePrincipals();
+  await ok.publishMingjianReview('success');
+  assert.equal(ok.appHttpCalls.filter(c => c.method === 'POST' && c.url.endsWith('/check-runs')).length, 1);
+  const access = createChangeAccess(ok.integrated.changeBroker);
+  const inspectAuth = access.authorize({ ...ok.scope, action: 'inspect', assertCurrent: () => {} });
+  assert.ok(inspectAuth);
+  const facts = await inspectAuth.provider.inspect(ok.scope.ref);
+  const approveAuth = access.authorize({ ...ok.scope, action: 'approve', assertCurrent: () => {} });
+  assert.ok(approveAuth);
+  await approveAuth.provider.approve(facts);
+  assert.equal(ok.platform.approved, true);
+  ok.taskState.humanDecisionApprovedHeadSha = HEAD_SHA;
+  const approvedFacts = await inspectAuth.provider.inspect(ok.scope.ref);
+  const mergeAuth = access.authorize({ ...ok.scope, action: 'merge', assertCurrent: () => {} });
+  assert.ok(mergeAuth);
+  await mergeAuth.provider.merge(approvedFacts, 'gongshu');
+  assert.equal(ok.platform.merged, true);
+  assert.equal(ok.appHttpCalls.filter(c => c.method === 'PUT' && c.url.endsWith('/merge')).length, 1);
 });

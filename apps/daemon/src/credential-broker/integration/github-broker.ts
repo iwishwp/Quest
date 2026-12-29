@@ -75,6 +75,11 @@ export interface GitHubIntegratedBrokerOptions {
       version: Scope,
       context?: IndependentReviewVerificationContext,
     ): Promise<TrustedReviewReport | undefined>;
+    assertReviewerBindingLive?(
+      context: IndependentReviewVerificationContext,
+      repository: string,
+      repositoryId: string,
+    ): void;
   };
   readonly executorProvider?: GitHubExecutorCredentialProvider;
   readonly grantJournal: GrantJournal;
@@ -305,6 +310,28 @@ export function createGitHubIntegratedBroker(
           }
 
           const isWritePost = input.request.method === 'POST';
+          if (isWritePost) {
+            options.grantJournal.assertInFlightNotRevokedOrExpired(input.grantId, core.brokerEpochId, now());
+            if (options.reviewVerifier.assertReviewerBindingLive) {
+              try {
+                options.reviewVerifier.assertReviewerBindingLive(
+                  {
+                    sessionId: ctx.sessionId,
+                    projectId: ctx.projectId,
+                    taskId: ctx.taskId,
+                    executorProfileId: ctx.executorProfileId,
+                    executorId: ctx.executorId,
+                    humanId: ctx.humanId,
+                  },
+                  ctx.repository,
+                  ctx.repositoryId,
+                );
+              } catch {
+                deleteApproveTransport(input.grantId);
+                throw new ChangeWriteRejected('独立审查者绑定或任务配置已变更，已阻止批准');
+              }
+            }
+          }
           try {
             const response = await entry.transport(input.request);
             // If identify (GET /user) itself failed (non-200/redirected), release immediately.
@@ -404,6 +431,18 @@ export function createGitHubIntegratedBroker(
           ) {
             throw new Error('caller_attestation_revoked');
           }
+          options.reviewVerifier.assertReviewerBindingLive?.(
+            {
+              sessionId: ctx.sessionId,
+              projectId: ctx.projectId,
+              taskId: ctx.taskId,
+              executorProfileId: ctx.executorProfileId,
+              executorId: ctx.executorId,
+              humanId: ctx.humanId,
+            },
+            ctx.repository,
+            ctx.repositoryId,
+          );
         };
 
         // Re-verify live platform facts (approval, checks, mergeable, version, title) and live

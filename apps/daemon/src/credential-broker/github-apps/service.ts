@@ -696,6 +696,7 @@ export class GitHubAppsCredentialService {
     const reviewerProfileId = request.reviewerProfileId;
     const reviewerBindingId = request.reviewerBindingId;
     const requestedCheckName = request.checkName;
+    const assertReviewerLiveCallback = request.assertReviewerLive;
 
     this.#assertIsolation('verify_independent_review', {
       profileId: reviewerProfileId,
@@ -805,6 +806,49 @@ export class GitHubAppsCredentialService {
             expectedStatuses: [200],
           }),
       );
+
+      // Synchronously re-verify isolation, reviewer binding snapshot (status/version/fingerprint),
+      // executor separation, and task reviewer assignment AFTER async check-runs JSON returns.
+      this.#assertIsolation('verify_independent_review', {
+        profileId: reviewerProfileId,
+        role: 'reviewer',
+        bindingId: reviewerBindingId,
+        repository,
+        pullNumber,
+        headSha,
+        taskId,
+      });
+      const liveReviewerBinding = this.#store.getBinding(reviewerBinding.bindingId);
+      const stillAuthorizedRepo = liveReviewerBinding?.repositories.some(
+        (repo) => repo.fullName === repository && repo.nodeId === repositoryId,
+      );
+      if (
+        !liveReviewerBinding ||
+        liveReviewerBinding.status !== 'active' ||
+        liveReviewerBinding.role !== 'reviewer' ||
+        liveReviewerBinding.profileId !== reviewerProfileId ||
+        liveReviewerBinding.version !== reviewerBinding.version ||
+        liveReviewerBinding.publicKeyFingerprint !== reviewerBinding.publicKeyFingerprint ||
+        !stillAuthorizedRepo
+      ) {
+        throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '独立审查者绑定在核验返回期间已停用、轮换或失效');
+      }
+      const liveExecutorBinding = this.#store.getActiveBindingByProfile(executorProfileId);
+      if (
+        liveExecutorBinding &&
+        (liveExecutorBinding.appId === liveReviewerBinding.appId ||
+          liveExecutorBinding.appNodeId === liveReviewerBinding.appNodeId ||
+          liveExecutorBinding.botNodeId === liveReviewerBinding.botNodeId)
+      ) {
+        throw new GitHubAppSecurityError('SEPARATION_VIOLATION', '执行者与独立审查者不得共用同一 GitHub App');
+      }
+      if (assertReviewerLiveCallback) {
+        try {
+          assertReviewerLiveCallback();
+        } catch {
+          throw new GitHubAppSecurityError('IDENTITY_MISMATCH', '任务独立审查者或绑定在核验返回期间已变更');
+        }
+      }
 
       const payload = asRecord(raw);
       const totalCount = payload?.total_count;

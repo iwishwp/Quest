@@ -1,3 +1,4 @@
+import type { ChangeControls } from './ChangeApprovals';
 import type {
   AgentProfileRuntimeKind,
   AgentRoleModelsResponse,
@@ -42,6 +43,7 @@ import type { MemberStreamingEntry } from './TaskPanel';
 
 export interface AssistantWorkspaceProps {
   assistant: AssistantState;
+  changeControls: ChangeControls;
   reportControls: ReportControls;
   dispatchControls: DispatchControls;
   projects: Project[];
@@ -102,6 +104,7 @@ function formatTime(ts: number): string {
 
 export function AssistantWorkspace({
   assistant,
+  changeControls,
   reportControls,
   dispatchControls,
   projects,
@@ -265,6 +268,9 @@ export function AssistantWorkspace({
     setShowProjectPicker(false);
   }, [activeConv?.id]);
 
+  const approvals = activeConv?.kind === 'default' ? changeControls : undefined;
+  const openChanges = approvals?.changes.filter((c) => c.status !== 'merged').length ?? 0;
+  const showReports = assistant.reports || approvals?.changes.length;
   const reports = useMemo(() => visibleReports(assistant, activeConv), [assistant.reports, activeConv]);
   const selected = selection && selection.conversation === activeConv?.id
     ? reports.find((r) => r.id === selection.id) : undefined;
@@ -667,10 +673,10 @@ export function AssistantWorkspace({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                {assistant.reports ? (
+                {showReports ? (
                   <button type="button" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}
                     className="rounded-btn border border-divider px-2.5 py-1 text-xs text-content-primary hover:bg-surface-subtle">
-                    回报 ({reports.filter((r) => r.status === 'open').length})
+                    回报 ({reports.filter((r) => r.status === 'open').length + openChanges})
                   </button>
                 ) : <span className="text-xs text-content-secondary">服务未提供回报</span>}
                 <button type="button" onClick={() => setDispatchView({ conversationId: activeConv.id })}
@@ -1191,8 +1197,8 @@ export function AssistantWorkspace({
         ) : null}
       </section>
 
-      {activeConv && assistant.reports && sidebar && (
-        <ReportSidebar tasks={dispatchControls.approval.tasks} reports={reports} selected={selected?.id} onClose={() => setSidebar(false)}
+      {activeConv && !!showReports && sidebar && (
+        <ReportSidebar approvals={approvals} tasks={dispatchControls.approval.tasks} reports={reports} selected={selected?.id} onClose={() => setSidebar(false)}
           onSelect={(report) => {
             setDispatchView(null);
             setSelection({ conversation: activeConv.id, id: report.id });

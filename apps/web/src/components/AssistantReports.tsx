@@ -1,3 +1,4 @@
+import { ChangeApprovals, type ChangeControls } from './ChangeApprovals';
 import type {
   AssistantConversation, AssistantReport, AssistantState, ChannelMessage, OperationApprovalTicket,
   Project, ResolveAssistantReportInput, Task,
@@ -23,6 +24,7 @@ const primary = 'rounded-btn bg-content-primary text-surface-bg px-3 py-1.5 disa
 const field = 'min-w-0 flex-1 rounded-md border border-divider bg-surface-well px-2 py-1.5';
 
 interface SidebarProps {
+  approvals?: ChangeControls;
   tasks: Task[];
   reports: AssistantReport[];
   selected?: string;
@@ -30,7 +32,7 @@ interface SidebarProps {
   onClose: () => void;
 }
 
-export function ReportSidebar({ tasks, reports, selected, onSelect, onClose }: SidebarProps) {
+export function ReportSidebar({ approvals, tasks, reports, selected, onSelect, onClose }: SidebarProps) {
   const codes = new Map(tasks.map((task) => [task.id, task.code]));
   const history = reports.filter((r) => r.status !== 'open').sort((a, b) => b.updatedAt - a.updatedAt);
   const entry = (r: AssistantReport) => (
@@ -52,6 +54,9 @@ export function ReportSidebar({ tasks, reports, selected, onSelect, onClose }: S
           <PanelRightClose className="w-4 h-4" />
         </button>
       </div>
+      {!!approvals?.changes.length && <div className="border-b border-divider p-2">
+        <ChangeApprovals controls={approvals} />
+      </div>}
       {Object.entries(labels).map(([kind, label]) => {
         const items = reports.filter((r) => r.kind === kind && r.status === 'open');
         return (

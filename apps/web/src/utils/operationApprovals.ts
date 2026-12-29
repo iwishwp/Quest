@@ -272,7 +272,7 @@ function toVisibleString(raw: unknown): string {
   return redactSensitiveText(trimmed);
 }
 
-function hasRedactionOrTruncation(visible: string): boolean {
+export function hasRedactionOrTruncation(visible: string): boolean {
   if (!visible) return true;
   return (
     visible.includes('[REDACTED]') ||

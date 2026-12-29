@@ -14,7 +14,8 @@ import type {
   AgentRole,
   AgentRoleModelsResponse,
   AgentSession,
-  ApproveMergeMrInput,
+  ApproveChangeInput,
+  TrackChangeInput,
   AssignTaskProjectInput,
   AssistantDispatchInput,
   BindProjectInput,
@@ -74,7 +75,13 @@ import { buildDeliveryPrompt, buildQuoteExcerpt } from './channel/prompt.js';
 import { ControlledChannelToolAdapter, redactChannelToolError } from './channel/tool-adapter.js';
 import { runCrossModelConsensus } from './consensus.js';
 import { GitLabPermissionError, GitLabService } from './gitlab/client.js';
-import { GitLabCredentialStore } from './gitlab/credentials.js';
+import {
+  GITLAB_PERSONAL_PAT_RETIRED_CODE,
+  GITLAB_PERSONAL_PAT_RETIRED_MESSAGE,
+  GitLabCredentialStore,
+  GitLabPersonalPatRetiredError,
+  hasNonEmptyPersonalPat,
+} from './gitlab/credentials.js';
 import { OperationError, QuestOperationEngine } from './operations/engine.js';
 import {
   canonicalizeForHash,
@@ -97,6 +104,8 @@ import {
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { AssistantDispatchService } from './assistant/dispatch.js';
+import { createChangeAccess, type ChangeBroker } from './change-providers/access.js';
+import { ChangeError, ChangeFlow, type ChangeAccess } from './change-flow/index.js';
 import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
@@ -128,7 +137,36 @@ import {
   WorktreeError,
 } from './worktree.js';
 
+function collectStringLeaves(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (value.length > 0) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringLeaves(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      collectStringLeaves(item, out, depth + 1);
+    }
+  }
+}
+
+function collectGitLabConfigSecrets(input: unknown): string[] {
+  if (!input || typeof input !== 'object') return [];
+  const record = input as Record<string, unknown>;
+  const secrets: string[] = [];
+  collectStringLeaves(record.personalPat, secrets);
+  collectStringLeaves(record.roleBotTokens, secrets);
+  return secrets;
+}
+
 export interface DaemonServerOptions {
+  changeBroker?: ChangeBroker;
+  /** Direct flow injection for isolated tests. */
+  changeAccess?: ChangeAccess;
   host?: string;
   port?: number;
   store: QuestStore;
@@ -601,6 +639,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     reports.refresh();
     const enabledRoles = getEnabledRoles();
     return store.getSnapshot({
+      changeApprovalEnabled: !!changes,
       roles: enabledRoles,
       agentAvailability: getCachedAvailabilityList(),
       legacyDemoData: store.inspectLegacyDemoData(),
@@ -964,7 +1003,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const reports: AssistantReports = new AssistantReports(store, broadcast, now,
     () => assistantService.busy, () => operationEngine.expireStaleApprovals());
+  const access = opts.changeBroker ? createChangeAccess(opts.changeBroker) : opts.changeAccess;
+  const changes = access && new ChangeFlow(store, access, broadcast);
   const assistantService = new PersonalAssistantService({
+    changeApprovalEnabled: !!changes,
     onIdle: () => reports.scheduleNotice(),
     reportContext: (req, conversation, id) => {
       if (!authenticateHumanBearer(extractBearer(req))) throw new HttpError(401, 'unauthorized');
@@ -3077,6 +3119,35 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           sendJson(res, 400, { error: 'operationId is required' });
           return;
         }
+        const opSecrets = [
+          presented,
+          token,
+          initialBootstrapCode,
+          ...(body.operationId === 'provider.gitlab.save_config' ? collectGitLabConfigSecrets(body.params) : []),
+        ];
+        if (
+          caller.kind === 'human' &&
+          body.operationId === 'provider.gitlab.save_config' &&
+          hasNonEmptyPersonalPat(body.params?.personalPat)
+        ) {
+          const audit = operationEngine.auditExternalExecution({
+            caller,
+            operationId: 'provider.gitlab.save_config',
+            targetId: body.targetId?.trim() || undefined,
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+            idempotencyKey: body.idempotencyKey?.trim() || undefined,
+            params: body.params,
+            secretsToRedact: opSecrets,
+          });
+          sendJson(res, 403, {
+            error: GITLAB_PERSONAL_PAT_RETIRED_MESSAGE,
+            code: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+            auditId: audit.id,
+          });
+          return;
+        }
         try {
           const result = await operationEngine.execute({
             caller,
@@ -3085,21 +3156,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             params: body.params,
             idempotencyKey: body.idempotencyKey,
             approvalId: body.approvalId,
-            secretsToRedact: [presented, token, initialBootstrapCode],
+            secretsToRedact: opSecrets,
           });
           const status = result.outcome === 'pending_approval' ? 202 : 200;
           sendJson(res, status, result);
         } catch (err) {
           if (err instanceof OperationError) {
             sendJson(res, err.status, {
-              error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+              error: redactChannelToolError(err, opSecrets),
               code: err.code,
               ...(err.auditId ? { auditId: err.auditId } : {}),
             });
           } else {
             const status = err instanceof HttpError ? err.status : 500;
             sendJson(res, status, {
-              error: redactChannelToolError(err, [presented, token, initialBootstrapCode]),
+              error: redactChannelToolError(err, opSecrets),
             });
           }
         }
@@ -3687,7 +3758,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
                 ? 'provider.gitlab.save_config'
                 : pathname.startsWith('/api/auth/grants') || pathname.startsWith('/api/auth/sessions')
                   ? 'auth.manage_grants'
-                  : pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
+                  : pathname.startsWith('/api/assistant/changes') || pathname.includes('/approvals/') || pathname.startsWith('/api/operation-approvals/')
                     ? 'task.resolve_approval'
                     : req.method === 'GET' && pathname === '/api/tasks'
                       ? 'task.list'
@@ -3961,6 +4032,31 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      const changeRoute = pathname.match(/^\/api\/assistant\/changes(?:\/([^/]+)\/(approve|refresh))?$/);
+      if (req.method === 'POST' && changeRoute) {
+        if (!changes) throw new HttpError(503, '未启用隔离审批，请先配置受信身份与执行授权');
+        const body = await readJsonBody<TrackChangeInput | ApproveChangeInput>(req);
+        const caller = authenticateHumanBearer(extractBearer(req));
+        if (!caller?.grantId) throw new HttpError(401, 'unauthorized');
+        const [, id, action] = changeRoute;
+        try {
+          const result = action === 'approve'
+            ? await changes.approve(caller.grantId, id, body as ApproveChangeInput)
+            : action === 'refresh'
+              ? await changes.refresh(id, caller.grantId)
+              : await changes.track(caller.grantId, body as TrackChangeInput);
+          sendJson(res, 200, result);
+        } catch (error) {
+          operationEngine.auditExternalExecution({
+            caller, operationId: 'task.resolve_approval', decision: 'deny', outcome: 'denied',
+            reasonCode: 'change_request_rejected', params: { action: action ?? 'track' },
+          });
+          if (error instanceof ChangeError) throw new HttpError(error.status, error.message);
+          throw new HttpError(502, '无法核实变更，请检查平台连接与授权');
+        }
+        return;
+      }
+
       const resolveReport = pathname.match(/^\/api\/assistant\/reports\/([^/]+)\/resolve$/);
       if (req.method === 'POST' && resolveReport) {
         const input = await readJsonBody<ResolveAssistantReportInput>(req);
@@ -4096,13 +4192,28 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
       if (req.method === 'PUT' && pathname === '/api/providers/gitlab/config') {
         const body = await readJsonBody<SaveGitLabConfigInput>(req);
-        gitlabCreds.update(body);
         const secretValues = [
           token,
           initialBootstrapCode,
-          ...(body.personalPat ? [body.personalPat] : []),
-          ...Object.values(body.roleBotTokens ?? {}),
+          ...collectGitLabConfigSecrets(body),
         ];
+        if (hasNonEmptyPersonalPat((body as { personalPat?: unknown }).personalPat)) {
+          operationEngine.auditExternalExecution({
+            caller: humanCaller!,
+            operationId: 'provider.gitlab.save_config',
+            decision: 'deny',
+            outcome: 'denied',
+            reasonCode: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+            params: body as unknown as Record<string, unknown>,
+            secretsToRedact: secretValues,
+          });
+          sendJson(res, 403, {
+            error: GITLAB_PERSONAL_PAT_RETIRED_MESSAGE,
+            code: GITLAB_PERSONAL_PAT_RETIRED_CODE,
+          });
+          return;
+        }
+        gitlabCreds.update(body);
         operationEngine.auditExternalExecution({
           caller: humanCaller!,
           operationId: 'provider.gitlab.save_config',
@@ -5880,36 +5991,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
-      // GitLab Human Gate: Approve & Merge strictly using personal PAT
+      // Retire the legacy personal-token shortcut, including for already paired clients.
       const mergeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/gitlab\/approve-merge$/);
       if (req.method === 'POST' && mergeMatch) {
-        const taskId = decodeURIComponent(mergeMatch[1]);
-        const task = store.getTask(taskId);
-        if (!task) {
-          sendJson(res, 404, { error: 'task_not_found' });
-          return;
-        }
-        const body = await readJsonBody<ApproveMergeMrInput>(req);
-        if (!body.clientMsgId || !body.mrIid) {
-          sendJson(res, 400, { error: 'clientMsgId and mrIid are required' });
-          return;
-        }
-        const idem = resolveScopedRouteIdempotent(body.clientMsgId, 'gitlab.approve_merge', taskId);
-        if (idem.hit) {
-          sendJson(res, 200, idem.response);
-          return;
-        }
-        try {
-          const merged = await gitlabService.approveAndMergeMergeRequest({ mrIid: body.mrIid });
-          task.status = 'done';
-          broadcast(store.upsertTask(task));
-          store.saveIdempotent(body.clientMsgId, merged, idem.fingerprint);
-          sendJson(res, 200, merged);
-        } catch (err) {
-          const status = err instanceof GitLabPermissionError ? 403 : 500;
-          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
-        }
-        return;
+        throw new HttpError(403, '已停用个人令牌直接合入，请在个人助理追踪并明确批准变更');
       }
 
       const approvalMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/approvals\/([^/]+)$/);
@@ -5983,6 +6068,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           code: err.code,
           ...(err.auditId ? { auditId: err.auditId } : {}),
         });
+      } else if (err instanceof GitLabPersonalPatRetiredError) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
       } else if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
       } else {
@@ -6066,6 +6153,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     }
   }, approvalSweepIntervalMs);
   approvalSweepTimer.unref?.();
+  changes?.start();
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : requestedPort;
@@ -6083,6 +6171,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     revokeAgentToolToken,
     async close() {
       serverClosed = true;
+      changes?.close();
       reports.close();
       clearInterval(heartbeatTimer);
       clearInterval(approvalSweepTimer);

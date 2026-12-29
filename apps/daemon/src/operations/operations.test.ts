@@ -647,18 +647,64 @@ test('M3.5.0: Denies unisolated management capabilities to Agents, ignores spoof
     });
     assert.equal(wsCloseCode, 4001);
 
-    // 4. Human saves synthetic GitLab config -> audited with secrets strictly redacted
+    // 4. Human saves synthetic GitLab project & role bot config -> succeeds & audited with secrets strictly redacted
     const synthPat = 'synth_human_pat_987654';
+    const synthOpPat = 'synth_human_op_pat_654321';
     const synthBot = 'synth_bot_token_123456';
+    const synthBlockedBot = 'synth_blocked_bot_654321';
     await humanClient.saveGitLabConfig({
       baseUrl: 'https://gitlab.example.test',
       projectId: '99',
-      personalPat: synthPat,
       roleBotTokens: { 'role-agy-coder': synthBot },
     });
 
+    // 5. Human attempting to write non-empty personalPat via PUT /api/providers/gitlab/config -> 403, no echo, no partial write
+    const rawBeforePatReject = fs.readFileSync(credsPath, 'utf8');
+    const directPatReject = await fetch(`${daemon.baseUrl}/api/providers/gitlab/config`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        baseUrl: 'https://mutated.example.test',
+        projectId: 'mutated-999',
+        personalPat: synthPat,
+        roleBotTokens: { 'role-agy-coder': synthBlockedBot },
+      }),
+    });
+    assert.equal(directPatReject.status, 403);
+    const directPatRejectText = await directPatReject.text();
+    assert.ok(!directPatRejectText.includes(synthPat), 'PUT rejection must not echo personalPat');
+    assert.ok(!directPatRejectText.includes(synthBlockedBot), 'PUT rejection must not echo roleBotTokens');
+    assert.equal(fs.readFileSync(credsPath, 'utf8'), rawBeforePatReject, 'PUT rejection must not partially write');
+
+    // 6. Human attempting to write non-empty personalPat via POST /api/operations/execute -> 403, no echo, no partial write
+    const opPatReject = await fetch(`${daemon.baseUrl}/api/operations/execute`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${daemon.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        operationId: 'provider.gitlab.save_config',
+        params: {
+          baseUrl: 'https://mutated-op.example.test',
+          projectId: 'mutated-op-999',
+          personalPat: synthOpPat,
+          roleBotTokens: { 'role-agy-coder': synthBlockedBot },
+        },
+      }),
+    });
+    assert.equal(opPatReject.status, 403);
+    const opPatRejectBody = (await opPatReject.json()) as { error: string; code: string; auditId?: string };
+    assert.equal(opPatRejectBody.code, 'personal_pat_retired');
+    assert.ok(!JSON.stringify(opPatRejectBody).includes(synthOpPat), 'operations/execute rejection must not echo personalPat');
+    assert.ok(opPatRejectBody.auditId);
+    assert.equal(fs.readFileSync(credsPath, 'utf8'), rawBeforePatReject, 'operations/execute rejection must not partially write');
+
     const auditEntries = await humanClient.listOperationAudit({ limit: 50 });
-    assert.ok(auditEntries.length >= 4);
+    assert.ok(auditEntries.length >= 6);
     assert.ok(
       auditEntries.some(
         (e) =>
@@ -675,14 +721,28 @@ test('M3.5.0: Denies unisolated management capabilities to Agents, ignores spoof
         e.outcome === 'succeeded',
     );
     assert.ok(humanGitLabAudit);
-    assert.equal(humanGitLabAudit.paramsSummary?.personalPat, '[REDACTED]');
     assert.equal(humanGitLabAudit.paramsSummary?.roleBotTokens, '[REDACTED]');
+
+    const humanDeniedPatAudits = auditEntries.filter(
+      (e) =>
+        e.operationId === 'provider.gitlab.save_config' &&
+        e.actorKind === 'human' &&
+        e.outcome === 'denied' &&
+        e.reasonCode === 'personal_pat_retired',
+    );
+    assert.equal(humanDeniedPatAudits.length, 2);
+    for (const deniedAudit of humanDeniedPatAudits) {
+      assert.equal(deniedAudit.paramsSummary?.personalPat, '[REDACTED]');
+      assert.equal(deniedAudit.paramsSummary?.roleBotTokens, '[REDACTED]');
+    }
 
     // Confirm ZERO raw synthetic secrets or bearer tokens leaked anywhere in audit entries
     const serializedAudit = JSON.stringify(auditEntries);
     for (const forbidden of [
       synthPat,
+      synthOpPat,
       synthBot,
+      synthBlockedBot,
       'synth_agent_injected_pat_111',
       'synth_agent_direct_pat_222',
       agentGrant.token,

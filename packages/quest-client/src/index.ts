@@ -13,6 +13,9 @@ import type {
   AssistantDispatchInput,
   AssistantConversation,
   AssistantState,
+  ApproveChangeInput,
+  ChangeApproval,
+  TrackChangeInput,
   AssistantReport,
   ResolveAssistantReportInput,
   BindProjectInput,
@@ -99,6 +102,12 @@ function makeClientMsgId(): string {
     return crypto.randomUUID();
   }
   return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export class QuestApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
 }
 
 /**
@@ -690,6 +699,18 @@ export class QuestClient {
     return this.request<AssistantDispatch>('POST', `/api/assistant/dispatches/${encodeURIComponent(dispatchId)}/resume`, {});
   }
 
+  async trackChange(input: TrackChangeInput): Promise<ChangeApproval> {
+    return this.request<ChangeApproval>('POST', '/api/assistant/changes', input);
+  }
+
+  async approveChange(id: string, input: ApproveChangeInput): Promise<ChangeApproval> {
+    return this.request<ChangeApproval>('POST', `/api/assistant/changes/${encodeURIComponent(id)}/approve`, input);
+  }
+
+  async refreshChange(id: string): Promise<ChangeApproval> {
+    return this.request<ChangeApproval>('POST', `/api/assistant/changes/${encodeURIComponent(id)}/refresh`, {});
+  }
+
   async resolveAssistantReport(reportId: string, input: ResolveAssistantReportInput): Promise<AssistantReport> {
     return this.request<AssistantReport>(
       'POST', `/api/assistant/reports/${encodeURIComponent(reportId)}/resolve`, input,
@@ -859,7 +880,7 @@ export class QuestClient {
         this.disconnect();
         this.notifyUnauthorized('unauthorized');
       }
-      throw new Error(`Quest API ${method} ${path} failed (${res.status}): ${errText}`);
+      throw new QuestApiError(res.status, `Quest API ${method} ${path} failed (${res.status}): ${errText}`);
     }
     return (await res.json()) as T;
   }

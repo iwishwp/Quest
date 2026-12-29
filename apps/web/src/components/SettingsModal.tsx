@@ -38,10 +38,10 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [baseUrl, setBaseUrl] = useState(gitlabConfig.baseUrl);
   const [projectId, setProjectId] = useState(gitlabConfig.projectId);
-  const [personalPat, setPersonalPat] = useState('');
   const [botTokens, setBotTokens] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
 
@@ -79,16 +79,17 @@ export function SettingsModal({
   const handleSave = async () => {
     setSaving(true);
     setSavedMsg(null);
+    setSaveError(null);
     try {
       await onSaveGitLab({
         baseUrl,
         projectId,
-        ...(personalPat.trim() ? { personalPat: personalPat.trim() } : {}),
         roleBotTokens: botTokens,
       });
-      setPersonalPat('');
       setBotTokens({});
-      setSavedMsg('已加密保存至本地 ~/.quest/credentials.json (0600)');
+      setSavedMsg('已保存至本地 ~/.quest/credentials.json (0600)');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -271,20 +272,16 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <label className="text-xs text-content-secondary flex items-center justify-between">
-              <span>你的个人 PAT（严格用于最终 Approve & Merge）</span>
-              <span className="font-mono text-[11px] text-content-tertiary">
-                {gitlabConfig.hasPersonalPat ? '● 已配置' : '○ 未配置'}
-              </span>
-            </label>
-            <input
-              type="password"
-              value={personalPat}
-              onChange={(e) => setPersonalPat(e.target.value)}
-              placeholder={gitlabConfig.hasPersonalPat ? '留空保持不变，输入则覆盖…' : 'glpat-...'}
-              className="border border-divider rounded-md px-2.5 py-1.5 text-xs font-mono bg-surface-bg text-content-primary focus:outline-none focus:ring-1 focus:ring-content-primary/20"
-            />
+          <div className="rounded-btn bg-surface-panel border border-divider p-2.5 flex flex-col gap-1 text-[11px] text-content-secondary">
+            <div className="font-medium text-content-primary">PR / MR 审批与合入说明</div>
+            <div>
+              已停用本地保存个人 GitLab PAT 供最终 Approve &amp; Merge。新的 GitHub PR / GitLab MR 审批与自动合入统一在个人助理中完成，并需受信宿主提供隔离授权。
+            </div>
+            {gitlabConfig.hasPersonalPat ? (
+              <div className="text-content-tertiary">
+                检测到本地已有历史个人 PAT 记录，已按只读兼容保留，不会用于审批或合入，也不会被自动删除。
+              </div>
+            ) : null}
           </div>
 
           <div className="flex flex-col gap-2">
@@ -315,6 +312,11 @@ export function SettingsModal({
           </div>
 
           {savedMsg ? <div className="text-xs text-success">{savedMsg}</div> : null}
+          {saveError ? (
+            <div role="alert" className="text-xs text-danger">
+              {saveError}
+            </div>
+          ) : null}
 
           <div className="flex items-center justify-end gap-2 pt-1">
             <button

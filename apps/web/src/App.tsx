@@ -1,3 +1,5 @@
+import { useChangeApprovals } from './components/ChangeApprovals';
+import { restoreChanges, upsertChange } from './utils/changeApprovals';
 import { QuestClient, type ConnectionState } from '@quest/client';
 import type {
   AgentAvailability,
@@ -322,6 +324,7 @@ export function App() {
   const approvalPanelDismissedRef = useRef(false);
   const approvalsFetchInFlightRef = useRef(false);
   const approvalSyncBusRef = useRef<ReturnType<typeof createApprovalSyncBus> | null>(null);
+  const changeControls = useChangeApprovals(clientRef, connectionState === 'connected', assistantState, setAssistantState, tasks);
   const sessionGenRef = useRef(0);
 
   useEffect(() => {
@@ -666,6 +669,10 @@ export function App() {
   );
 
   const applyEvent = useCallback((ev: QuestEvent) => {
+    if (ev.type === 'assistant.change_approval_upserted') {
+      setAssistantState((prev) => upsertChange(prev, ev.change));
+      return;
+    }
     if (ev.type === 'assistant.report_upserted') {
       setAssistantState((prev) => upsertReport(prev, ev.report));
       return;
@@ -698,7 +705,7 @@ export function App() {
         incoming,
       ));
       if (ev.snapshot.operationApprovals) setApprovalSyncNotice(null);
-      setAssistantState((prev) => restoreReportState(prev, ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE));
+      setAssistantState((prev) => restoreChanges(prev, restoreReportState(prev, ev.snapshot.assistant ?? EMPTY_ASSISTANT_STATE)));
       setAssistantStreaming({});
       return;
     }
@@ -992,6 +999,7 @@ export function App() {
     setActiveAssistantConvId('assistant-default');
     setAssistantState(EMPTY_ASSISTANT_STATE);
     setDispatchDrafts({});
+    changeControls.reset();
     setAssistantDrafts({});
     setAssistantQuotes({});
     setAssistantStreaming({});
@@ -1096,7 +1104,7 @@ export function App() {
       const initialApprovals = snap.operationApprovals ?? [];
       setOperationApprovals(initialApprovals);
       if (snap.assistant) {
-        setAssistantState(snap.assistant);
+        setAssistantState(restoreChanges(EMPTY_ASSISTANT_STATE, snap.assistant));
         setAssistantStreaming({});
       }
       const restoredTaskId = readStoredActiveTaskId();
@@ -1860,6 +1868,7 @@ export function App() {
           {activeView === 'assistant' ? (
             <AssistantWorkspace
               key={sessionEpoch}
+              changeControls={changeControls}
               assistant={assistantState}
               reportControls={{
                 messages: messagesByTask, tickets: operationApprovals, connected: connectionState === 'connected',
@@ -2096,6 +2105,7 @@ export function App() {
               <TaskPanel
                 key={activeTask.id}
                 task={activeTask}
+                changeControls={changeControls}
                 assistantDispatch={assistantState.dispatches?.find((d) => d.taskId === activeTask.id)}
                 projects={projects}
                 onAssignTaskProject={async (projectId) => {

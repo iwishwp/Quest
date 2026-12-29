@@ -154,7 +154,7 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
         <p>{c.title}</p>
         <p>目标 <code>{c.baseRef}</code> · 版本 <code>{c.headSha.slice(0, 12)}</code></p>
         <p>独立审查 {results[c.independentReview]} · 检查 {results[c.checks]}</p>
-        {!c.mergeable && !merged && <p>平台暂不允许合入</p>}
+        {!c.mergeable && !merged && <p>尚未满足平台合入条件</p>}
         <p>影响 · {c.impact}</p>
         {c.approvedBy && <p>平台确认批准人 · {redact(c.approvedBy)}</p>}
         {merged && <p>合入者 {redact(merged.by)} · {new Date(merged.at).toLocaleString()}<br />
@@ -168,14 +168,14 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
             <p>源提交 <code>{c.headSha}</code></p>
             <p>执行者 {c.executorName} · {c.executorProfileId}</p>
             {eligible && <>
-              <p>以本人身份批准后，平台确认且检查通过将由 {c.executorName} 自动合入 {c.baseRef}。</p>
+              <p>以本人身份批准后，平台确认且检查与合入条件均满足时，将由 {c.executorName} 自动合入 {c.baseRef}。</p>
               <button type="button" disabled={disabled || !!error}
                 className="rounded-btn bg-content-primary text-surface-bg px-3 py-1.5 disabled:opacity-50"
                 onClick={() => void controls.run(c, true)}>本人 Approve</button>
             </>}
           </div>
         </details>
-        {c.status === 'pending' && !eligible && <p role="alert">请核对执行者、独立审查、检查和可合入状态，当前无法批准。</p>}
+        {c.status === 'pending' && !eligible && <p role="alert">请核对执行者、独立审查和检查结果，当前无法批准。</p>}
       </>}
       {typeof c.reason === 'string' && c.reason && <p role="alert">{redact(c.reason)}</p>}
       {c.status === 'blocked' && <p>{auth}</p>}

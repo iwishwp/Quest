@@ -29,7 +29,7 @@ test('只允许核对完整且关联当前任务执行者的 PR 或 MR', () => {
     { headSha: '' }, { impact: '' }, { review: '' }, { baseSha: 'abc' }, { revision: -1 },
     { executorProfileId: 'other' }, { executorName: 'other' }, { taskId: 'other' },
     { repository: 'x' }, { number: 13 }, { provider: 'gitlab' }, { approvedBy: 'me' },
-    { independentReview: 'unknown' }, { checks: 'failed' }, { mergeable: false },
+    { independentReview: 'unknown' }, { checks: 'failed' }, { checks: 'unknown' },
     { status: 'stale' }, { status: 'confirming' }, { status: 'blocked' },
   ] satisfies Partial<ChangeApproval>[]) assert.equal(canApprove({ ...change, ...patch }, task), false);
   assert.equal(canApprove(change, { ...task, memberProfiles: [] }), false);
@@ -76,3 +76,23 @@ test('只接受 github.com PR 和 gitlab.com MR，仓库路径和编号与服务
     'https://github.com/a/b/pull/9007199254740992', 'https://gitlab.com/a/b/-/merge_requests/01',
   ]) assert.equal(changeLink(url), undefined);
 });
+
+const pending: ChangeApproval[] = [
+  { ...change, mergeable: false },
+  { ...change, mergeable: false, provider: 'gitlab', repository: 'team/sub/demo',
+    url: 'https://gitlab.com/team/sub/demo/-/merge_requests/12' },
+];
+
+for (const item of pending) {
+  test(item.provider + ' 尚不能合入时仍可本人审批，其他门禁保持生效', () => {
+    assert.ok(canApprove(item, task));
+    const incomplete = { ...item };
+    Reflect.deleteProperty(incomplete, 'mergeable');
+    assert.equal(canApprove(incomplete, task), false);
+    assert.ok(canApprove({ ...item, checks: 'passed' }, task));
+    for (const patch of [
+      { checks: 'unknown' }, { checks: 'failed' },
+      { independentReview: 'failed' }, { status: 'stale' }, { reason: '待核实' },
+    ] satisfies Partial<ChangeApproval>[]) assert.equal(canApprove({ ...item, ...patch }, task), false);
+  });
+}

@@ -135,10 +135,11 @@ export function validFacts(c: ChangeApproval) {
 }
 
 export function canApprove(c: ChangeApproval, task?: Task) {
+  // 两个平台都可能要求先有本人审批，之后才会允许合入。
   return validFacts(c) && task?.id === c.taskId && executors(task).some((p) =>
     p.id === c.executorProfileId && p.name === c.executorName) &&
     c.status === 'pending' && !c.reason && c.approvedBy === undefined && c.merged === undefined &&
-    c.independentReview === 'passed' && (c.checks === 'passed' || c.checks === 'pending') && c.mergeable;
+    c.independentReview === 'passed' && (c.checks === 'passed' || c.checks === 'pending');
 }
 
 export function receipt(c: ChangeApproval) {

@@ -107,7 +107,9 @@ export interface LiveTaskRecord {
   readonly humanDecisionRevoked?: boolean;
 }
 
-export type TrustedReviewReport = Scope & Pick<ChangeFacts, 'independentReview' | 'review' | 'impact'>;
+export type TrustedReviewReport = Scope & Pick<ChangeFacts, 'independentReview' | 'review' | 'impact'> & {
+  readonly assertVerifiedReviewerLive?: () => void;
+};
 
 export interface IndependentReviewVerificationContext {
   readonly sessionId: string;
@@ -196,6 +198,7 @@ export interface IsolatedExecutionGrantContext {
   readonly review?: string;
   readonly impact?: string;
   readonly independentReview?: ChangeFacts['independentReview'];
+  readonly assertVerifiedReviewerLive?: () => void;
 }
 
 export interface IsolatedExecutionRequest {

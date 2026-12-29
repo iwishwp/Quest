@@ -63,6 +63,18 @@ const MINGJIAN_APP = {
   installationId: 70202,
 };
 
+const MINGJIAN2_APP = {
+  appId: 90303,
+  appNodeId: 'APP_mingjian_3',
+  clientId: 'Iv1.mingjianApp3',
+  slug: 'quest-mingjian-alt',
+  name: 'Quest Mingjian Alt',
+  botId: 80303,
+  botNodeId: 'BOT_mingjian_3',
+  botLogin: 'quest-mingjian-alt[bot]',
+  installationId: 70303,
+};
+
 // Generate synthetic RSA-2048 PEMs once for the test file (never real keys).
 const GONGSHU_PEM = generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -71,6 +83,12 @@ const GONGSHU_PEM = generateKeyPairSync('rsa', {
 }).privateKey;
 
 const MINGJIAN_PEM = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+}).privateKey;
+
+const MINGJIAN2_PEM = generateKeyPairSync('rsa', {
   modulusLength: 2048,
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -269,6 +287,7 @@ function createThreeTrackHarness(options?: {
   function appMetaByIssuer(iss: string) {
     if (iss === String(GONGSHU_APP.appId) || iss === GONGSHU_APP.clientId) return GONGSHU_APP;
     if (iss === String(MINGJIAN_APP.appId) || iss === MINGJIAN_APP.clientId) return MINGJIAN_APP;
+    if (iss === String(MINGJIAN2_APP.appId) || iss === MINGJIAN2_APP.clientId) return MINGJIAN2_APP;
     throw new Error(`unknown app issuer ${iss}`);
   }
 
@@ -303,7 +322,11 @@ function createThreeTrackHarness(options?: {
 
     if (req.method === 'GET' && parsed.pathname.startsWith('/users/')) {
       const slug = decodeURIComponent(parsed.pathname.slice('/users/'.length));
-      const app = slug === `${GONGSHU_APP.slug}[bot]` ? GONGSHU_APP : MINGJIAN_APP;
+      const app = slug === `${GONGSHU_APP.slug}[bot]`
+        ? GONGSHU_APP
+        : slug === `${MINGJIAN2_APP.slug}[bot]`
+          ? MINGJIAN2_APP
+          : MINGJIAN_APP;
       return {
         status: 200,
         redirected: false,
@@ -1113,4 +1136,133 @@ test('blocks merge, approve, and review publish when reviewer binding is disable
   await mergeAuth.provider.merge(approvedFacts, 'gongshu');
   assert.equal(ok.platform.merged, true);
   assert.equal(ok.appHttpCalls.filter(c => c.method === 'PUT' && c.url.endsWith('/merge')).length, 1);
+});
+
+test('snapshots mutable publishIndependentReview input and blocks swapping to another valid active reviewer', async t => {
+  // 1. Mutating input.assertSessionLive to a no-op and input.taskId during onAccessTokenMint cannot bypass session check.
+  const hPub = createThreeTrackHarness();
+  t.after(() => hPub.integrated.dispose());
+  await hPub.bindAllThreePrincipals();
+
+  const mutablePublishInput = {
+    sessionId: hPub.sessionState.sessionId,
+    projectId: hPub.taskState.projectId,
+    taskId: hPub.taskState.taskId,
+    executorProfileId: hPub.taskState.pinnedExecutorProfileId,
+    version: {
+      provider: 'github' as const,
+      origin: 'https://github.com',
+      repository: REPO,
+      repositoryId: REPO_NODE_ID,
+      number: 42,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+    },
+    conclusion: 'success' as const,
+    reviewSummary: '明鉴独立审查通过',
+    impactSummary: '仅影响隔离凭据服务三线集成边界',
+    assertSessionLive: () => {
+      if (!hPub.sessionState.active) throw new Error('session inactive');
+    },
+  };
+
+  hPub.platform.onAccessTokenMint = () => {
+    hPub.platform.onAccessTokenMint = undefined;
+    hPub.sessionState.active = false;
+    mutablePublishInput.assertSessionLive = () => {};
+    mutablePublishInput.taskId = 'tampered-task';
+  };
+
+  await assert.rejects(() => hPub.appsAdapter.publishIndependentReview(mutablePublishInput));
+  assert.equal(hPub.checkRuns.length, 0);
+
+  // 2. Switching to a SECOND valid active reviewer ('mingjian2') during onReviewReply cannot reuse old 'mingjian' evidence.
+  for (const op of ['merge', 'approve'] as const) {
+    const h = createThreeTrackHarness();
+    t.after(() => h.integrated.dispose());
+    await h.bindAllThreePrincipals();
+
+    // Bind a second valid active reviewer App ('mingjian2') so swapping to it still has a valid active reviewer binding!
+    await h.appsService.importAndBind({
+      profileId: 'mingjian2',
+      role: 'reviewer',
+      pemSource: createTrustedPemImportFromBytes(Buffer.from(MINGJIAN2_PEM, 'utf8'), { sourceKind: 'host-file-dialog' }),
+      target: {
+        expectedAppId: MINGJIAN2_APP.appId,
+        expectedClientId: MINGJIAN2_APP.clientId,
+        installationId: MINGJIAN2_APP.installationId,
+        repositories: [{ fullName: REPO, id: REPO_NUMERIC_ID, nodeId: REPO_NODE_ID }],
+      },
+    });
+
+    await h.publishMingjianReview('success');
+
+    if (op === 'merge') {
+      const access = createChangeAccess(h.integrated.changeBroker);
+      const inspectAuth = access.authorize({ ...h.scope, action: 'inspect', assertCurrent: () => {} });
+      assert.ok(inspectAuth);
+      const facts = await inspectAuth.provider.inspect(h.scope.ref);
+      const approveAuth = access.authorize({ ...h.scope, action: 'approve', assertCurrent: () => {} });
+      assert.ok(approveAuth);
+      await approveAuth.provider.approve(facts);
+
+      h.taskState.humanDecisionApprovedHeadSha = HEAD_SHA;
+      const approvedFacts = await inspectAuth.provider.inspect(h.scope.ref);
+      const mergeAuth = access.authorize({ ...h.scope, action: 'merge', assertCurrent: () => {} });
+      assert.ok(mergeAuth);
+
+      h.platform.onAccessTokenMint = () => {
+        h.platform.onAccessTokenMint = undefined;
+        h.platform.onReviewReply = () => {
+          h.platform.onReviewReply = undefined;
+          h.taskState.reviewerProfileId = 'mingjian2';
+        };
+      };
+
+      await assert.rejects(() => mergeAuth.provider.merge(approvedFacts, 'gongshu'), ChangeWriteRejected);
+      assert.equal(h.platform.merged, false);
+      assert.equal(h.appHttpCalls.filter(c => c.method === 'PUT' && c.url.endsWith('/merge')).length, 0);
+    } else {
+      const resolved = h.integrated.changeBroker.resolve({ ...h.scope, action: 'approve' });
+      assert.ok(resolved);
+      const send = await resolved.binding.authorize({
+        provider: 'github',
+        origin: 'https://github.com',
+        repository: REPO,
+        repositoryId: REPO_NODE_ID,
+        number: 42,
+        baseRef: 'main',
+        baseSha: BASE_SHA,
+        headSha: HEAD_SHA,
+        title: h.platform.title,
+        review: '明鉴独立审查通过',
+        impact: '仅影响隔离凭据服务三线集成边界',
+        independentReview: 'passed',
+        githubMergeMethod: 'squash',
+        operation: 'approve',
+        humanId: HUMAN_ID,
+      });
+      assert.ok(send);
+
+      h.platform.onReviewReply = () => {
+        h.platform.onReviewReply = undefined;
+        h.taskState.reviewerProfileId = 'mingjian2';
+      };
+
+      await assert.rejects(
+        () => send({
+          url: `https://api.github.com/repos/${REPO}/pulls/42/reviews`,
+          method: 'POST',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5_000),
+          body: { event: 'APPROVE', commit_id: HEAD_SHA },
+        }),
+        ChangeWriteRejected,
+      );
+      assert.equal(h.platform.approved, false);
+      assert.equal(h.userHttpCalls.filter(c => c.method === 'POST' && c.url.endsWith('/reviews')).length, 0);
+    }
+  }
 });

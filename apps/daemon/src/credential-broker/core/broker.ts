@@ -965,6 +965,31 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               throw new ChangeWriteRejected(postWriteCheck.message);
             }
 
+            if (reviewNow.assertVerifiedReviewerLive) {
+              try {
+                reviewNow.assertVerifiedReviewerLive();
+              } catch {
+                options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, 'verified_reviewer_snapshot_changed', now());
+                audit({
+                  action: 'write_rejected',
+                  outcome: 'denied',
+                  reasonCode: 'verified_reviewer_snapshot_changed',
+                  sessionId: scope.sessionId,
+                  projectId: scope.projectId,
+                  taskId: scope.taskId,
+                  provider: grant.provider,
+                  repository: grant.repository,
+                  number: grant.number,
+                  operation,
+                  principalKind: targetBinding.principalKind,
+                  executorProfileId: scope.executorProfileId,
+                  bindingRefId: targetBinding.bindingRefId,
+                  grantId: oneTimeGrant.grantId,
+                });
+                throw new ChangeWriteRejected('独立审查者身份或绑定快照已变更，已阻止写入');
+              }
+            }
+
             // Atomic one-time consumption BEFORE network dispatch leaves the broker.
             options.grantJournal.beginConsume(oneTimeGrant.grantId, brokerEpochId, now());
             audit({
@@ -1012,6 +1037,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                   review: grant.review,
                   impact: grant.impact,
                   independentReview: grant.independentReview,
+                  assertVerifiedReviewerLive: reviewNow.assertVerifiedReviewerLive,
                 },
                 request: snapshotRequest,
               });

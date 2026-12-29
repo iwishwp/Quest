@@ -312,9 +312,9 @@ export function createGitHubIntegratedBroker(
           const isWritePost = input.request.method === 'POST';
           if (isWritePost) {
             options.grantJournal.assertInFlightNotRevokedOrExpired(input.grantId, core.brokerEpochId, now());
-            if (options.reviewVerifier.assertReviewerBindingLive) {
-              try {
-                options.reviewVerifier.assertReviewerBindingLive(
+            const verifyReviewerSnapshot = ctx.assertVerifiedReviewerLive ?? (
+              options.reviewVerifier.assertReviewerBindingLive
+                ? () => options.reviewVerifier.assertReviewerBindingLive!(
                   {
                     sessionId: ctx.sessionId,
                     projectId: ctx.projectId,
@@ -325,7 +325,12 @@ export function createGitHubIntegratedBroker(
                   },
                   ctx.repository,
                   ctx.repositoryId,
-                );
+                )
+                : undefined
+            );
+            if (verifyReviewerSnapshot) {
+              try {
+                verifyReviewerSnapshot();
               } catch {
                 deleteApproveTransport(input.grantId);
                 throw new ChangeWriteRejected('独立审查者绑定或任务配置已变更，已阻止批准');
@@ -363,6 +368,9 @@ export function createGitHubIntegratedBroker(
         ) {
           throw new ChangeWriteRejected('合入上下文不完整，已拒绝派发');
         }
+
+        // Per-merge-invocation immutable reviewer verification closure (never globally shared).
+        let verifiedReviewerCheck: (() => void) | undefined = ctx.assertVerifiedReviewerLive;
 
         // Live pre-send assertion invoked by Track C before & after fetching an installation token
         // and immediately before dispatching PUT /merge (blocks revocation/expiry during token fetch).
@@ -431,18 +439,22 @@ export function createGitHubIntegratedBroker(
           ) {
             throw new Error('caller_attestation_revoked');
           }
-          options.reviewVerifier.assertReviewerBindingLive?.(
-            {
-              sessionId: ctx.sessionId,
-              projectId: ctx.projectId,
-              taskId: ctx.taskId,
-              executorProfileId: ctx.executorProfileId,
-              executorId: ctx.executorId,
-              humanId: ctx.humanId,
-            },
-            ctx.repository,
-            ctx.repositoryId,
-          );
+          if (verifiedReviewerCheck) {
+            verifiedReviewerCheck();
+          } else {
+            options.reviewVerifier.assertReviewerBindingLive?.(
+              {
+                sessionId: ctx.sessionId,
+                projectId: ctx.projectId,
+                taskId: ctx.taskId,
+                executorProfileId: ctx.executorProfileId,
+                executorId: ctx.executorId,
+                humanId: ctx.humanId,
+              },
+              ctx.repository,
+              ctx.repositoryId,
+            );
+          }
         };
 
         // Re-verify live platform facts (approval, checks, mergeable, version, title) and live
@@ -523,6 +535,9 @@ export function createGitHubIntegratedBroker(
             || latestReview.impact !== ctx.impact
           ) {
             throw new ChangeWriteRejected('发包前独立审查绑定或结论已失效，已阻止合入');
+          }
+          if (latestReview.assertVerifiedReviewerLive) {
+            verifiedReviewerCheck = latestReview.assertVerifiedReviewerLive;
           }
         };
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
+import { QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import { createChangeProvider } from '../../change-providers/index.js';
 import type { Binding } from '../../change-providers/types.js';
 import {
@@ -224,7 +225,56 @@ test('service authorizes single-use PR approval compatible with createChangeProv
       signal: AbortSignal.timeout(1000),
       body: { query: 'mutation { mergePullRequest(input: {}) { clientMutationId } }' },
     }),
-    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'forbidden_graphql_mutation',
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'forbidden_graphql_query',
+  );
+  // Arbitrary read-only GraphQL queries, wrong PR/repo variables, and extra fields are also rejected (B1).
+  await assert.rejects(
+    () => readTransport({
+      url: `${GITHUB_API_ORIGIN}/graphql`,
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1000),
+      body: { query: 'query { viewer { login } }', variables: { owner: 'acme', name: 'quest', number: 42 } },
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'forbidden_graphql_query',
+  );
+  await assert.rejects(
+    () => readTransport({
+      url: `${GITHUB_API_ORIGIN}/graphql`,
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1000),
+      body: { query: QUEST_PULL_QUERY, variables: { owner: 'acme', name: 'quest', number: 43 } },
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'forbidden_graphql_variables',
+  );
+  await assert.rejects(
+    () => readTransport({
+      url: `${GITHUB_API_ORIGIN}/graphql`,
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1000),
+      body: { query: QUEST_PULL_QUERY, variables: { owner: 'other', name: 'repo', number: 42 } },
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'forbidden_graphql_variables',
+  );
+  await assert.rejects(
+    () => readTransport({
+      url: `${GITHUB_API_ORIGIN}/graphql`,
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1000),
+      body: {
+        query: QUEST_PULL_QUERY,
+        variables: { owner: 'acme', name: 'quest', number: 42 },
+        extensions: { persistedQuery: {} },
+      },
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'forbidden_graphql_query',
   );
 
   // Merge operation is unconditionally refused by user credential service.
@@ -489,4 +539,258 @@ test('repository without write permission cannot be authorized for PR approval',
   });
   assert.equal(result.state, 'failed');
   assert.equal(harness.service.listBindingRefs('sess-human-1', 'user-1').length, 0);
+});
+
+test('B2: concurrent reauth flows for the same binding replace it at most once', async () => {
+  const harness = createServiceHarness();
+  const initial = await harness.bindUser('acme/quest');
+
+  const reauth1 = await harness.service.startReauthentication({
+    bindingId: initial.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+  const reauth2 = await harness.service.startReauthentication({
+    bindingId: initial.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+
+  harness.advance(5_000);
+  const done1 = await harness.service.pollAuthorization({
+    flowId: reauth1.flowId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+  });
+  assert.equal(done1.state, 'completed');
+  assert.ok(done1.bindingRef);
+
+  // Second reauth targeting the already-replaced binding must not succeed or create a duplicate.
+  await assert.rejects(
+    () => harness.service.pollAuthorization({
+      flowId: reauth2.flowId,
+      sessionId: 'sess-human-1',
+      initiatorId: 'user-1',
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'flow_not_active',
+  );
+  const refs = harness.service.listBindingRefs('sess-human-1', 'user-1');
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0].bindingId, done1.bindingRef.bindingId);
+});
+
+test('B2: unbind while requestDeviceCode is suspended prevents flow creation and late rebind', async () => {
+  let now = 1_700_000_000_000;
+  let deviceCodeCalls = 0;
+  let releaseSecondDeviceCode!: () => void;
+  const secondDeviceCodeStarted = new Promise<void>((resolve) => {
+    releaseSecondDeviceCode = resolve;
+  });
+  let finishSecondDeviceCode!: (res: GitHubHttpResponse) => void;
+
+  const service = createGitHubUserCredentialService({
+    appClientId: 'Iv1.syntheticApp',
+    isolationGuard: createPlatformIsolationGuard({
+      platform: 'linux',
+      mechanism: 'linux-systemd-user-isolated',
+      verified: true,
+    }),
+    sessionVerifier: {
+      verifyHumanSession: (sessionId, initiatorId) => ({
+        sessionId,
+        initiatorId,
+        principalType: 'human',
+        authenticatedAt: 1_699_999_000_000,
+      }),
+    },
+    promptChannel: { open() {}, update() {} },
+    httpTransport: async (req) => {
+      if (req.url === GITHUB_DEVICE_CODE_URL) {
+        deviceCodeCalls += 1;
+        if (deviceCodeCalls === 1) {
+          return jsonResponse({
+            device_code: 'synth_dc_initial',
+            user_code: 'INIT-0001',
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 600,
+            interval: 5,
+          });
+        }
+        releaseSecondDeviceCode();
+        return new Promise<GitHubHttpResponse>((resolve) => {
+          finishSecondDeviceCode = resolve;
+        });
+      }
+      if (req.url === GITHUB_ACCESS_TOKEN_URL) {
+        return jsonResponse({
+          access_token: 'ghu_syntheticInitialToken12345',
+          token_type: 'bearer',
+          scope: '',
+        });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/user`) {
+        return jsonResponse({ node_id: 'U_kgDOHuman1', login: 'alice', type: 'User' });
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+    clock: () => now,
+  });
+
+  // Bind initial user
+  const f1 = await service.startAuthorization({ sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  now += 5_000;
+  const done1 = await service.pollAuthorization({ flowId: f1.flowId, sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  assert.ok(done1.bindingRef);
+
+  // Start reauth -> suspends inside requestDeviceCode
+  const pendingReauth = service.startReauthentication({
+    bindingId: done1.bindingRef.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+  });
+  await secondDeviceCodeStarted;
+
+  // Unbind runs while requestDeviceCode is suspended
+  await service.unbind({
+    bindingId: done1.bindingRef.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+  });
+
+  // Now requestDeviceCode resolves -> must reject and leave zero bindings
+  finishSecondDeviceCode(jsonResponse({
+    device_code: 'synth_dc_late_reauth',
+    user_code: 'LATE-0002',
+    verification_uri: 'https://github.com/login/device',
+    expires_in: 600,
+    interval: 5,
+  }));
+  await assert.rejects(
+    () => pendingReauth,
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'flow_cancelled_by_unbind',
+  );
+  assert.equal(service.listBindingRefs('sess-human-1', 'user-1').length, 0);
+});
+
+test('revoking repository permission on re-verification invalidates previously authorized repository', async () => {
+  let now = 1_700_000_000_000;
+  let allowPush = true;
+
+  const service = createGitHubUserCredentialService({
+    appClientId: 'Iv1.syntheticApp',
+    isolationGuard: createPlatformIsolationGuard({
+      platform: 'linux',
+      mechanism: 'linux-systemd-user-isolated',
+      verified: true,
+    }),
+    sessionVerifier: {
+      verifyHumanSession: (sessionId, initiatorId) => ({
+        sessionId,
+        initiatorId,
+        principalType: 'human',
+        authenticatedAt: 1_699_999_000_000,
+      }),
+    },
+    promptChannel: { open() {}, update() {} },
+    httpTransport: async (req) => {
+      if (req.url === GITHUB_DEVICE_CODE_URL) {
+        return jsonResponse({
+          device_code: 'synth_dc_repo_revoke',
+          user_code: 'REPO-0001',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 600,
+          interval: 5,
+        });
+      }
+      if (req.url === GITHUB_ACCESS_TOKEN_URL) {
+        return jsonResponse({
+          access_token: 'ghu_syntheticRepoToken12345',
+          token_type: 'bearer',
+          scope: '',
+        });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/user`) {
+        return jsonResponse({ node_id: 'U_kgDOHuman1', login: 'alice', type: 'User' });
+      }
+      if (req.url === `${GITHUB_API_ORIGIN}/repos/acme/quest`) {
+        return jsonResponse({
+          node_id: 'R_kgDORepo1',
+          full_name: 'acme/quest',
+          archived: false,
+          disabled: false,
+          permissions: { admin: false, maintain: false, push: allowPush, triage: true, pull: true },
+        });
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+    clock: () => now,
+  });
+
+  const flow = await service.startAuthorization({
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+  now += 5_000;
+  const done = await service.pollAuthorization({ flowId: flow.flowId, sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  assert.ok(done.bindingRef);
+  assert.deepEqual(done.bindingRef.authorizedRepositories, ['acme/quest']);
+
+  const readTransport = service.createScopedReadTransport({
+    bindingId: done.bindingRef.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+    number: 42,
+  });
+
+  // Downgrade permissions on platform and re-verify
+  allowPush = false;
+  const recheck = await service.verifyRepositoryAccess({
+    bindingId: done.bindingRef.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    repository: 'acme/quest',
+  });
+  assert.equal(recheck.canApprove, false);
+  assert.deepEqual(
+    service.getBindingRef(done.bindingRef.bindingId, 'sess-human-1', 'user-1')?.authorizedRepositories,
+    [],
+  );
+
+  // Existing read transport and new approval authorization must now be denied
+  await assert.rejects(
+    () => readTransport({
+      url: `${GITHUB_API_ORIGIN}/user`,
+      method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(1000),
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'repository_not_authorized',
+  );
+  const deniedApproval = service.authorizePullRequestApproval({
+    bindingId: done.bindingRef.bindingId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+    grant: {
+      provider: 'github',
+      origin: 'https://github.com',
+      repository: 'acme/quest',
+      repositoryId: 'R_kgDORepo1',
+      number: 42,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'Synthetic PR',
+      review: 'Reviewed',
+      impact: 'Isolated',
+      independentReview: 'passed',
+      operation: 'approve',
+      humanId: done.bindingRef.humanId,
+    },
+  });
+  assert.equal(deniedApproval, undefined);
 });

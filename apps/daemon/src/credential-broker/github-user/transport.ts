@@ -1,4 +1,5 @@
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
+import { QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import type {
   ChangeProviderRequest,
   ChangeProviderTransport,
@@ -139,6 +140,7 @@ export interface GitHubUserTransportClient {
   fetchRepositoryAccess(accessToken: string, repository: string): Promise<GitHubRepositoryAccess>;
   createScopedReadTransport(options: {
     repository: string;
+    pullNumber: number;
     getAccessToken: () => string;
     onAuthRejected?: (status: number) => void;
   }): ChangeProviderTransport;
@@ -371,8 +373,11 @@ export function createGitHubUserTransportClient(
       };
     },
 
-    createScopedReadTransport({ repository, getAccessToken, onAuthRejected }): ChangeProviderTransport {
+    createScopedReadTransport({ repository, pullNumber, getAccessToken, onAuthRejected }): ChangeProviderTransport {
       const { owner, name } = validateGitHubRepositoryName(repository);
+      if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) {
+        throw new GitHubUserCredentialError('invalid_pull_number', '无效的 PR 编号');
+      }
       const allowedRepoUrl = `${GITHUB_API_ORIGIN}/repos/${owner}/${name}`;
       const allowedGraphqlUrl = `${GITHUB_API_ORIGIN}/graphql`;
       const allowedUserUrl = `${GITHUB_API_ORIGIN}/user`;
@@ -386,11 +391,35 @@ export function createGitHubUserTransportClient(
         if (!isGraphqlRead && !isAllowedGet) {
           throw new GitHubUserCredentialError('forbidden_read_endpoint', '禁止通过受限只读通道访问未授权端点');
         }
+        let rebuiltBody: string | undefined;
         if (isGraphqlRead) {
-          const query = request.body && typeof request.body.query === 'string' ? request.body.query.trim() : '';
-          if (!query || /^\s*mutation\b/i.test(query)) {
-            throw new GitHubUserCredentialError('forbidden_graphql_mutation', '只读通道禁止执行 GraphQL mutation');
+          const body = request.body;
+          const bodyKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+          if (
+            !body ||
+            bodyKeys.length !== 2 ||
+            body.query !== QUEST_PULL_QUERY ||
+            !body.variables ||
+            typeof body.variables !== 'object' ||
+            Array.isArray(body.variables)
+          ) {
+            throw new GitHubUserCredentialError('forbidden_graphql_query', '只读通道仅允许固定 QuestPull 查询');
           }
+          const variables = body.variables as Record<string, unknown>;
+          const variableKeys = Object.keys(variables);
+          if (
+            variableKeys.length !== 3 ||
+            variables.owner !== owner ||
+            variables.name !== name ||
+            variables.number !== pullNumber
+          ) {
+            throw new GitHubUserCredentialError('forbidden_graphql_variables', '只读通道查询目标与授权仓库或 PR 不一致');
+          }
+          // Rebuild payload strictly from fixed query and bound target; never forward arbitrary documents or extra fields.
+          rebuiltBody = JSON.stringify({
+            query: QUEST_PULL_QUERY,
+            variables: { owner, name, number: pullNumber },
+          });
         }
         const accessToken = getAccessToken();
         const method: 'GET' | 'POST' = isGraphqlRead ? 'POST' : 'GET';
@@ -398,7 +427,7 @@ export function createGitHubUserTransportClient(
           request.url,
           method,
           apiHeaders(accessToken, isGraphqlRead),
-          isGraphqlRead && request.body ? JSON.stringify(request.body) : undefined,
+          rebuiltBody,
           request.signal,
         );
         if (response.status === 401 || response.status === 403) {

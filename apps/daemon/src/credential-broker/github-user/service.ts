@@ -227,6 +227,8 @@ export function createGitHubUserCredentialService(
         const access = await transport.fetchRepositoryAccess(record.accessToken, canonical);
         if (access.canApprove) {
           tokenStore.addAuthorizedRepository(bindingId, access.repository);
+        } else {
+          tokenStore.removeAuthorizedRepository(bindingId, canonical);
         }
         emitAudit({
           at: clock(),
@@ -240,8 +242,12 @@ export function createGitHubUserCredentialService(
         });
         return access;
       } catch (error) {
-        if (error instanceof GitHubUserCredentialError && error.code === 'reauth_required') {
-          tokenStore.markReauthRequired(bindingId, error.message);
+        if (error instanceof GitHubUserCredentialError) {
+          if (error.code === 'reauth_required') {
+            tokenStore.markReauthRequired(bindingId, error.message);
+          } else if (error.code === 'repository_access_denied' || error.code === 'repository_mismatch') {
+            tokenStore.removeAuthorizedRepository(bindingId, canonical);
+          }
         }
         emitAudit({
           at: clock(),
@@ -327,6 +333,7 @@ export function createGitHubUserCredentialService(
 
       return transport.createScopedReadTransport({
         repository: canonical,
+        pullNumber: number,
         getAccessToken: () => {
           assertIsolationVerified(isolationGuard);
           verifyLiveHumanSession(sessionId, initiatorId);

@@ -2,7 +2,7 @@ import { record, reference, request, requireFact, sha, string, timestamp, writeR
 import type { Adapter, Snapshot } from './common.js';
 import type { Binding } from './types.js';
 
-const query = `query QuestPull($owner:String!, $name:String!, $number:Int!) {
+export const QUEST_PULL_QUERY = `query QuestPull($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     id nameWithOwner
     pullRequest(number:$number) {
@@ -18,6 +18,8 @@ const query = `query QuestPull($owner:String!, $name:String!, $number:Int!) {
     }
   }
 }`;
+
+const query = QUEST_PULL_QUERY;
 
 function checks(pr: Record<string, unknown>, head: string): Snapshot['checks'] {
   const nodes = record(pr.commits).nodes;

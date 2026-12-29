@@ -51,6 +51,7 @@ export type {
   GitHubMergeMethod,
   GrantState,
   HighRiskCheckRequest,
+  IndependentReviewVerificationContext,
   IsolatedCredentialExecutor,
   IsolatedExecutionGrantContext,
   IsolatedExecutionRequest,

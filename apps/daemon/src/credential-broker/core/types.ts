@@ -109,6 +109,15 @@ export interface LiveTaskRecord {
 
 export type TrustedReviewReport = Scope & Pick<ChangeFacts, 'independentReview' | 'review' | 'impact'>;
 
+export interface IndependentReviewVerificationContext {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly executorProfileId: string;
+  readonly executorId: string;
+  readonly humanId: string;
+}
+
 export interface LiveBrokerStateProvider {
   getSession(sessionId: string): LiveSessionRecord | undefined;
   getTask(projectId: string, taskId: string): LiveTaskRecord | undefined;
@@ -124,7 +133,10 @@ export interface LiveBrokerStateProvider {
     readonly repository: string;
     readonly repositoryId: string;
   }): CredentialBindingRef | undefined;
-  verifyIndependentReview(version: Scope): Promise<TrustedReviewReport | undefined>;
+  verifyIndependentReview(
+    version: Scope,
+    context?: IndependentReviewVerificationContext,
+  ): Promise<TrustedReviewReport | undefined>;
 }
 
 export type GrantState = 'active' | 'in_flight' | 'consumed' | 'revoked' | 'uncertain' | 'expired';

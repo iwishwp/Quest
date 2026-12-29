@@ -9,6 +9,7 @@ import {
   type CredentialBindingRef,
   type GitHubMergeMethod,
   type GrantJournal,
+  type IndependentReviewVerificationContext,
   type IsolationGuard,
   type LiveBrokerStateProvider,
   type LiveSessionRecord,
@@ -19,8 +20,32 @@ import {
 } from '../core/index.js';
 import type { GitHubUserCredentialService } from '../github-user/index.js';
 
+export interface GitHubExecutorMergeAuthorizationInput {
+  readonly bindingRefId: string;
+  readonly bindingRevision: string;
+  readonly grantId: string;
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly humanId: string;
+  readonly executorProfileId: string;
+  readonly executorId: string;
+  readonly repository: string;
+  readonly repositoryId: string;
+  readonly number: number;
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly githubMergeMethod: GitHubMergeMethod;
+  readonly title: string;
+  readonly review: string;
+  readonly impact: string;
+  readonly independentReview: 'passed';
+  readonly assertSessionLive: () => void;
+}
+
 /**
- * Reserved integration seam for Track C (GitHub App / AgentProfile executor credential service).
+ * Integration seam for Track C (GitHub App / AgentProfile executor credential service).
  * Human credentials (Track B) are never allowed to fulfill this interface.
  */
 export interface GitHubExecutorCredentialProvider {
@@ -29,19 +54,7 @@ export interface GitHubExecutorCredentialProvider {
     readonly repository: string;
     readonly repositoryId: string;
   }): CredentialBindingRef | undefined;
-  authorizePullRequestMerge(input: {
-    readonly bindingRefId: string;
-    readonly bindingRevision: string;
-    readonly grantId: string;
-    readonly taskId: string;
-    readonly executorProfileId: string;
-    readonly executorId: string;
-    readonly repository: string;
-    readonly repositoryId: string;
-    readonly number: number;
-    readonly headSha: string;
-    readonly githubMergeMethod: GitHubMergeMethod;
-  }): Transport | undefined;
+  authorizePullRequestMerge(input: GitHubExecutorMergeAuthorizationInput): Transport | undefined;
 }
 
 export interface GitHubIntegratedBrokerOptions {
@@ -56,7 +69,10 @@ export interface GitHubIntegratedBrokerOptions {
     getTask(projectId: string, taskId: string): LiveTaskRecord | undefined;
   };
   readonly reviewVerifier: {
-    verifyIndependentReview(version: Scope): Promise<TrustedReviewReport | undefined>;
+    verifyIndependentReview(
+      version: Scope,
+      context?: IndependentReviewVerificationContext,
+    ): Promise<TrustedReviewReport | undefined>;
   };
   readonly executorProvider?: GitHubExecutorCredentialProvider;
   readonly grantJournal: GrantJournal;
@@ -74,7 +90,12 @@ export interface GitHubIntegratedBroker {
   revokeSession(sessionId: string): number;
   revokeBinding(bindingRefId: string): number;
   revokeTask(taskId: string): number;
+  pruneApproveCache(): number;
+  getPendingApproveCacheSize(): number;
+  dispose(): void;
 }
+
+const DEFAULT_GRANT_TTL_MS = 30_000;
 
 const DISABLED_EXECUTOR_PROVIDER: GitHubExecutorCredentialProvider = {
   getExecutorBinding: () => undefined,
@@ -83,23 +104,49 @@ const DISABLED_EXECUTOR_PROVIDER: GitHubExecutorCredentialProvider = {
 
 /**
  * Integrates Track A (CredentialBrokerCore / ChangeBroker) with Track B
- * (GitHubUserCredentialService) and reserves the Track C seam for AgentProfile
- * executor credentials. Defaults to fail-closed when isolation is unverified.
+ * (GitHubUserCredentialService) and Track C (GitHubExecutorCredentialProvider /
+ * GitHubAppsCredentialService). Defaults to fail-closed when isolation is unverified.
  */
 export function createGitHubIntegratedBroker(
   options: GitHubIntegratedBrokerOptions,
 ): GitHubIntegratedBroker {
   const isolationGuard = options.isolationGuard ?? createDefaultFailClosedIsolationGuard();
   const executorProvider = options.executorProvider ?? DISABLED_EXECUTOR_PROVIDER;
+  const grantTtlMs = options.grantTtlMs ?? DEFAULT_GRANT_TTL_MS;
+  const now = options.now ?? (() => Date.now());
 
-  // Per-grant single-use Track B approve transports so GET /user and POST /reviews
+  // Per-grant single-use Track B approve transports so GET /user (identify) and POST /reviews
   // share the exact same single-use capability without exposing raw tokens.
+  // Entries are bounded by grant TTL + unref'd timer + grantJournal state pruning so an
+  // identify call without a subsequent POST never retains temporary approval capabilities.
   const approveTransports = new Map<string, {
     readonly sessionId: string;
     readonly bindingRefId: string;
     readonly taskId: string;
+    readonly expiresAtMs: number;
+    readonly timer?: ReturnType<typeof setTimeout>;
     readonly transport: Transport;
   }>();
+
+  function deleteApproveTransport(grantId: string): boolean {
+    const entry = approveTransports.get(grantId);
+    if (!entry) return false;
+    if (entry.timer) clearTimeout(entry.timer);
+    approveTransports.delete(grantId);
+    return true;
+  }
+
+  function pruneApproveCache(): number {
+    const currentMs = now();
+    let pruned = 0;
+    for (const [grantId, entry] of approveTransports.entries()) {
+      const record = options.grantJournal.get(grantId);
+      if (currentMs > entry.expiresAtMs || !record || record.state !== 'active') {
+        if (deleteApproveTransport(grantId)) pruned += 1;
+      }
+    }
+    return pruned;
+  }
 
   const stateProvider: LiveBrokerStateProvider = {
     getSession(sessionId) {
@@ -109,6 +156,7 @@ export function createGitHubIntegratedBroker(
       return options.taskProvider.getTask(projectId, taskId);
     },
     getHumanBinding({ sessionId, provider, repository, repositoryId }) {
+      pruneApproveCache();
       if (provider !== 'github') return undefined;
       const initiatorId = options.resolveHumanInitiatorId(sessionId);
       if (!initiatorId) return undefined;
@@ -148,8 +196,8 @@ export function createGitHubIntegratedBroker(
       if (provider !== 'github') return undefined;
       return executorProvider.getExecutorBinding({ profileId, repository, repositoryId });
     },
-    verifyIndependentReview(version) {
-      return options.reviewVerifier.verifyIndependentReview(version);
+    verifyIndependentReview(version, context) {
+      return options.reviewVerifier.verifyIndependentReview(version, context);
     },
   };
 
@@ -160,12 +208,13 @@ export function createGitHubIntegratedBroker(
     grantJournal: options.grantJournal,
     auditSink: options.auditSink,
     brokerEpochId: options.brokerEpochId,
-    grantTtlMs: options.grantTtlMs,
+    grantTtlMs,
     pollMs: options.pollMs,
     writeTimeoutMs: options.writeTimeoutMs,
-    now: options.now,
+    now,
     executor: {
       async execute(input) {
+        pruneApproveCache();
         const ctx = input.context;
         if (!ctx || ctx.provider !== 'github') {
           if (input.operation !== 'read') {
@@ -235,10 +284,19 @@ export function createGitHubIntegratedBroker(
             if (!approveTransport) {
               throw new ChangeWriteRejected('GitHub 用户凭据服务拒绝签发审批能力');
             }
+            const grantRecord = options.grantJournal.get(input.grantId);
+            const expiresAtMs = grantRecord?.expiresAtMs ?? (now() + grantTtlMs);
+            const remainingMs = Math.max(1, expiresAtMs - now());
+            const timer = setTimeout(() => {
+              deleteApproveTransport(input.grantId!);
+            }, remainingMs);
+            timer.unref?.();
             entry = {
               sessionId: ctx.sessionId,
               bindingRefId: input.bindingRefId,
               taskId: ctx.taskId,
+              expiresAtMs,
+              timer,
               transport: approveTransport,
             };
             approveTransports.set(input.grantId, entry);
@@ -246,30 +304,121 @@ export function createGitHubIntegratedBroker(
 
           const isWritePost = input.request.method === 'POST';
           try {
-            return await entry.transport(input.request);
+            const response = await entry.transport(input.request);
+            // If identify (GET /user) itself failed (non-200/redirected), release immediately.
+            if (!isWritePost && (response.redirected || response.status !== 200)) {
+              deleteApproveTransport(input.grantId);
+            }
+            return response;
+          } catch (error) {
+            // Release cached capability on any identify or write error so nothing lingers.
+            deleteApproveTransport(input.grantId);
+            throw error;
           } finally {
             if (isWritePost) {
-              approveTransports.delete(input.grantId);
+              deleteApproveTransport(input.grantId);
             }
           }
         }
 
-        // Merge path: strictly delegated to reserved Track C executor seam, never Track B user credentials.
-        if (!input.grantId || !ctx.headSha) {
+        // Merge path: strictly delegated to Track C executor service, never Track B user credentials.
+        if (
+          !input.grantId
+          || !ctx.baseRef
+          || !ctx.baseSha
+          || !ctx.headSha
+          || !ctx.title
+          || !ctx.review
+          || !ctx.impact
+          || ctx.independentReview !== 'passed'
+        ) {
           throw new ChangeWriteRejected('合入上下文不完整，已拒绝派发');
         }
+
+        // Live pre-send assertion invoked by Track C right after fetching an installation token
+        // and immediately before dispatching PUT /merge (blocks revocation during token fetch).
+        const assertSessionLive = () => {
+          const iso = isolationGuard.verify();
+          if (!iso.allowed) {
+            throw new Error('isolation_revoked');
+          }
+          const liveSession = options.sessionProvider.getSession(ctx.sessionId);
+          if (!liveSession || !liveSession.active || liveSession.revokedAtMs !== undefined || liveSession.humanId !== ctx.humanId) {
+            throw new Error('session_revoked');
+          }
+          const liveTask = options.taskProvider.getTask(ctx.projectId, ctx.taskId);
+          if (
+            !liveTask
+            || !liveTask.active
+            || liveTask.repository !== ctx.repository
+            || liveTask.repositoryId !== ctx.repositoryId
+            || liveTask.pinnedExecutorProfileId !== ctx.executorProfileId
+            || liveTask.humanDecisionRevoked === true
+            || liveTask.humanDecisionApprovedHeadSha !== ctx.headSha
+          ) {
+            throw new Error('task_or_decision_revoked');
+          }
+          const liveHumanBinding = stateProvider.getHumanBinding({
+            sessionId: ctx.sessionId,
+            provider: 'github',
+            repository: ctx.repository,
+            repositoryId: ctx.repositoryId,
+          });
+          if (!liveHumanBinding || liveHumanBinding.status !== 'active' || liveHumanBinding.principalId !== ctx.humanId) {
+            throw new Error('human_binding_revoked');
+          }
+          const liveExecutorBinding = executorProvider.getExecutorBinding({
+            profileId: ctx.executorProfileId,
+            repository: ctx.repository,
+            repositoryId: ctx.repositoryId,
+          });
+          if (
+            !liveExecutorBinding
+            || liveExecutorBinding.status !== 'active'
+            || liveExecutorBinding.bindingRefId !== input.bindingRefId
+            || liveExecutorBinding.revision !== input.bindingRevision
+            || liveExecutorBinding.principalId !== ctx.executorId
+          ) {
+            throw new Error('executor_binding_revoked');
+          }
+          const caller = options.callerVerifier.verifyCaller({
+            sessionId: ctx.sessionId,
+            taskId: ctx.taskId,
+            operation: 'merge',
+            executorProfileId: ctx.executorProfileId,
+          });
+          if (
+            !caller
+            || (caller.source !== 'kernel-peer-cred' && caller.source !== 'trusted-host-channel')
+            || caller.actorKind !== 'daemon-executor'
+            || caller.executorProfileId !== ctx.executorProfileId
+          ) {
+            throw new Error('caller_attestation_revoked');
+          }
+        };
+
         const mergeTransport = executorProvider.authorizePullRequestMerge({
           bindingRefId: input.bindingRefId,
           bindingRevision: input.bindingRevision,
           grantId: input.grantId,
+          sessionId: ctx.sessionId,
+          projectId: ctx.projectId,
           taskId: ctx.taskId,
+          humanId: ctx.humanId,
           executorProfileId: ctx.executorProfileId,
           executorId: ctx.executorId,
           repository: ctx.repository,
           repositoryId: ctx.repositoryId,
           number: ctx.number,
+          baseRef: ctx.baseRef,
+          baseSha: ctx.baseSha,
           headSha: ctx.headSha,
           githubMergeMethod: ctx.githubMergeMethod ?? 'squash',
+          title: ctx.title,
+          review: ctx.review,
+          impact: ctx.impact,
+          independentReview: 'passed',
+          assertSessionLive,
         });
         if (!mergeTransport) {
           throw new ChangeWriteRejected('执行者凭据服务未接入或拒绝签发合入能力');
@@ -282,7 +431,7 @@ export function createGitHubIntegratedBroker(
   function purgeApproveTransports(predicate: (entry: { sessionId: string; bindingRefId: string; taskId: string }) => boolean): void {
     for (const [grantId, entry] of approveTransports.entries()) {
       if (predicate(entry)) {
-        approveTransports.delete(grantId);
+        deleteApproveTransport(grantId);
       }
     }
   }
@@ -301,6 +450,15 @@ export function createGitHubIntegratedBroker(
     revokeTask(taskId: string): number {
       purgeApproveTransports(entry => entry.taskId === taskId);
       return core.revokeTask(taskId);
+    },
+    pruneApproveCache,
+    getPendingApproveCacheSize(): number {
+      return approveTransports.size;
+    },
+    dispose(): void {
+      for (const grantId of Array.from(approveTransports.keys())) {
+        deleteApproveTransport(grantId);
+      }
     },
   };
 }

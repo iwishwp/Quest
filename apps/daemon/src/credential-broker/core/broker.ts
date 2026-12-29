@@ -14,6 +14,7 @@ import type {
   ChangeScopeInput,
   CredentialBindingRef,
   HighRiskCheckRequest,
+  IndependentReviewVerificationContext,
   LiveSessionRecord,
   LiveTaskRecord,
   Request,
@@ -246,18 +247,18 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
 
   async function verifyLiveReview(
     version: Scope,
-    expectedContentHash: string,
+    _expectedContentHash: string,
+    reviewContext: IndependentReviewVerificationContext,
   ): Promise<TrustedReviewReport | undefined> {
     let report: TrustedReviewReport | undefined;
     try {
-      report = await options.stateProvider.verifyIndependentReview(version);
+      report = await options.stateProvider.verifyIndependentReview(version, reviewContext);
     } catch {
       return undefined;
     }
     if (!report || !sameReviewScope(report, version)) return undefined;
     if (report.independentReview !== 'passed') return undefined;
     if (!report.review.trim() || !report.impact.trim()) return undefined;
-    // Note: title comes from the grant decision; caller hashes title+review+impact+independentReview.
     return report;
   }
 
@@ -490,7 +491,14 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           ) {
             return undefined;
           }
-          const report = await options.stateProvider.verifyIndependentReview(version);
+          const report = await options.stateProvider.verifyIndependentReview(version, {
+            sessionId: scope.sessionId,
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            executorProfileId: scope.executorProfileId,
+            executorId: executorBinding.principalId,
+            humanId: session.humanId,
+          });
           if (!report || !sameReviewScope(report, version)) return undefined;
           return report;
         },
@@ -650,7 +658,15 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             baseSha: grant.baseSha,
             headSha: grant.headSha,
           };
-          const liveReview = await verifyLiveReview(versionScope, reviewedContentHash);
+          const reviewContext: IndependentReviewVerificationContext = {
+            sessionId: scope.sessionId,
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            executorProfileId: scope.executorProfileId,
+            executorId: executorBinding.principalId,
+            humanId: session.humanId,
+          };
+          const liveReview = await verifyLiveReview(versionScope, reviewedContentHash, reviewContext);
           if (
             !liveReview
             || liveReview.review !== grant.review
@@ -864,7 +880,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             }
 
             // Live independent review check immediately before consuming & dispatching the write.
-            const reviewNow = await verifyLiveReview(versionScope, reviewedContentHash);
+            const reviewNow = await verifyLiveReview(versionScope, reviewedContentHash, reviewContext);
             if (
               !reviewNow
               || reviewNow.review !== grant.review

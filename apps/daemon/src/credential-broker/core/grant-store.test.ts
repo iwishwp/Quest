@@ -126,6 +126,18 @@ test('revokes active grants by session or binding without altering consumed/unce
   assert.equal(count, 1);
   assert.equal(journal.get(active.grantId)?.state, 'revoked');
   assert.equal(journal.get(uncertain.grantId)?.state, 'uncertain');
+
+  // In-flight grant records pre-dispatch revocation and expiry via assertInFlightNotRevokedOrExpired
+  // while keeping in_flight state intact if already dispatched.
+  const inFlight = journal.mint(sampleGrantInput({ operation: 'approve', headSha: 'e'.repeat(40), expiresAtMs: 5_000 }), 2_000);
+  journal.beginConsume(inFlight.grantId, 'epoch-1', 2_100);
+  assert.doesNotThrow(() => journal.assertInFlightNotRevokedOrExpired(inFlight.grantId, 'epoch-1', 2_200));
+  assert.throws(() => journal.assertInFlightNotRevokedOrExpired(inFlight.grantId, 'epoch-1', 5_001), ChangeWriteRejected);
+
+  const inFlightRevoked = journal.revokeByFilter(r => r.taskId === 'task-1', 'task_revoked', 2_300);
+  assert.equal(inFlightRevoked, 1);
+  assert.equal(journal.get(inFlight.grantId)?.state, 'in_flight');
+  assert.throws(() => journal.assertInFlightNotRevokedOrExpired(inFlight.grantId, 'epoch-1', 2_400), ChangeWriteRejected);
 });
 
 test('redacts synthetic PEM keys and token patterns from text', () => {

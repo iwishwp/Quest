@@ -14,6 +14,7 @@ export interface GrantJournal {
   mint(input: MintGrantInput, nowMs: number): OneTimeGrantRecord;
   get(grantId: string): OneTimeGrantRecord | undefined;
   beginConsume(grantId: string, brokerEpochId: string, nowMs: number): OneTimeGrantRecord;
+  assertInFlightNotRevokedOrExpired(grantId: string, brokerEpochId: string, nowMs: number): void;
   markConfirmed(grantId: string, nowMs: number): void;
   markRejectedBeforeDispatch(grantId: string, reasonCode: string, nowMs: number): void;
   markUncertain(grantId: string, reasonCode: string, nowMs: number): void;
@@ -139,6 +140,22 @@ abstract class BaseGrantJournal implements GrantJournal {
     return { ...record };
   }
 
+  assertInFlightNotRevokedOrExpired(grantId: string, brokerEpochId: string, nowMs: number): void {
+    const record = this.records.get(grantId);
+    if (!record || record.state !== 'in_flight') {
+      throw new ChangeWriteRejected('一次性写入授权已失效，已阻止发送');
+    }
+    if (record.brokerEpochId !== brokerEpochId) {
+      throw new ChangeWriteRejected('凭据服务已重启，已阻止发送');
+    }
+    if (record.revokeRequestedReason !== undefined) {
+      throw new ChangeWriteRejected('一次性写入授权在发包前已被撤销，已阻止发送');
+    }
+    if (nowMs > record.expiresAtMs) {
+      throw new ChangeWriteRejected('一次性写入授权在发包前已过期，已阻止发送');
+    }
+  }
+
   markConfirmed(grantId: string, nowMs: number): void {
     const record = this.records.get(grantId);
     if (!record || record.state !== 'in_flight') return;
@@ -173,10 +190,17 @@ abstract class BaseGrantJournal implements GrantJournal {
   ): number {
     let revoked = 0;
     for (const record of this.records.values()) {
-      if (record.state === 'active' && predicate(record)) {
+      if (!predicate(record)) continue;
+      if (record.state === 'active') {
         record.state = 'revoked';
         record.updatedAtMs = nowMs;
         record.reasonCode = reasonCode;
+        revoked += 1;
+      } else if (record.state === 'in_flight' && record.revokeRequestedReason === undefined) {
+        // Record pre-dispatch revocation signal without clearing in_flight state so
+        // already-dispatched writes still conservatively reconcile as uncertain on crash.
+        record.revokeRequestedReason = reasonCode;
+        record.updatedAtMs = nowMs;
         revoked += 1;
       }
     }

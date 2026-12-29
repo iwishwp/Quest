@@ -159,6 +159,8 @@ export interface OneTimeGrantRecord {
   readonly headSha: string;
   readonly reviewedContentHash: string;
   readonly humanId: string;
+  readonly humanBindingRefId?: string;
+  readonly humanBindingRevision?: string;
   readonly executorId: string;
   readonly executorProfileId: string;
   readonly bindingRefId: string;
@@ -169,6 +171,7 @@ export interface OneTimeGrantRecord {
   state: GrantState;
   updatedAtMs: number;
   reasonCode?: string;
+  revokeRequestedReason?: string;
 }
 
 export interface IsolatedExecutionGrantContext {
@@ -181,6 +184,8 @@ export interface IsolatedExecutionGrantContext {
   readonly repositoryId: string;
   readonly number: number;
   readonly humanId: string;
+  readonly humanBindingRefId?: string;
+  readonly humanBindingRevision?: string;
   readonly executorId: string;
   readonly executorProfileId: string;
   readonly githubMergeMethod?: GitHubMergeMethod;

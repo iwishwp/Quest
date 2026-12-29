@@ -1000,6 +1000,8 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                   repositoryId: grant.repositoryId,
                   number: grant.number,
                   humanId: currentLive.session.humanId,
+                  humanBindingRefId: currentLive.humanBinding.bindingRefId,
+                  humanBindingRevision: currentLive.humanBinding.revision,
                   executorId: currentLive.executorBinding.principalId,
                   executorProfileId: scope.executorProfileId,
                   githubMergeMethod,

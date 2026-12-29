@@ -461,3 +461,188 @@ test('service disconnect and raw exceptions never leak raw error text and block 
   assert.deepEqual(errAction, { status: 'unavailable' });
   assert.equal(JSON.stringify(errAction).includes('PRIVATE KEY'), false);
 });
+
+test('B1: handleSessionInvalidated locks out stale sessionId even if getter still returns old value until new session arrives', async () => {
+  let activeSessionId: string | undefined = 'sess_old';
+  let requestCalls = 0;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        account: 'synthetic-user',
+        repositories: ['acme/quest'],
+      };
+    },
+    async requestAuthorization() {
+      requestCalls += 1;
+      return { status: 'opened' };
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSessionId,
+  });
+
+  // Before invalidation, sess_old is active.
+  const initialStatus = await coordinator.getGitHubAuthStatus();
+  assert.equal(initialStatus.state, 'ready');
+
+  // Invalidate without clearing the stale getter (simulating cached startup ID).
+  coordinator.handleSessionInvalidated();
+
+  const afterInvalidationStatus = await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(afterInvalidationStatus, {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+  });
+  const afterInvalidationConnect = await coordinator.requestGitHubAuthorization('connect');
+  assert.deepEqual(afterInvalidationConnect, { status: 'failed' });
+  assert.equal(requestCalls, 0);
+
+  // Only a genuinely new non-revoked session ID unlocks the coordinator.
+  activeSessionId = 'sess_new';
+  const recoveredStatus = await coordinator.getGitHubAuthStatus();
+  assert.equal(recoveredStatus.state, 'ready');
+  assert.equal(recoveredStatus.account, 'synthetic-user');
+});
+
+test('B1: verifyActiveSession fails closed when live session is revoked or unconfirmable', async () => {
+  let verificationResult: { valid: boolean; sessionId?: string; revoked?: boolean } = {
+    valid: true,
+    sessionId: 'sess_live_1',
+  };
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return {
+        platform: 'darwin',
+        state: 'ready',
+        reason: 'ok',
+        account: 'synthetic-user',
+        repositories: ['acme/quest'],
+      };
+    },
+    async requestAuthorization() {
+      return { status: 'opened' };
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'darwin',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_live_1',
+    verifyActiveSession: async () => verificationResult,
+  });
+
+  assert.equal((await coordinator.getGitHubAuthStatus()).state, 'ready');
+
+  // Cannot confirm session (e.g., daemon unreachable): must fail closed.
+  verificationResult = { valid: false };
+  assert.deepEqual(await coordinator.getGitHubAuthStatus(), {
+    platform: 'darwin',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+  });
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), {
+    status: 'failed',
+  });
+
+  // Explicit revocation locks out sess_live_1 permanently even if verification later claims it is valid again.
+  verificationResult = { valid: false, revoked: true, sessionId: 'sess_live_1' };
+  await coordinator.getGitHubAuthStatus();
+
+  verificationResult = { valid: true, sessionId: 'sess_live_1' };
+  assert.deepEqual(await coordinator.getGitHubAuthStatus(), {
+    platform: 'darwin',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+  });
+});
+
+test('B1: replacing non-null service A with non-null service B invalidates pending responses from A', async () => {
+  const pendingStatusA = createDeferred<unknown>();
+  const pendingActionA = createDeferred<unknown>();
+  const cancelledOnA: Array<{ requestId: string; sessionId: string; reason: string }> = [];
+
+  const serviceA: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return pendingStatusA.promise;
+    },
+    async requestAuthorization() {
+      return pendingActionA.promise;
+    },
+    cancelActiveFlow(ctx) {
+      cancelledOnA.push(ctx);
+    },
+  };
+
+  const serviceB: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return {
+        platform: 'win32',
+        state: 'ready',
+        reason: 'ok',
+        account: 'service-b-user',
+        repositories: ['acme/service-b'],
+      };
+    },
+    async requestAuthorization() {
+      return { status: 'opened' };
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'win32',
+    service: serviceA,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_switch',
+  });
+
+  const statusPromiseA = coordinator.getGitHubAuthStatus();
+  const actionPromiseA = coordinator.requestGitHubAuthorization('connect');
+
+  // Switch directly from non-null serviceA to non-null serviceB.
+  coordinator.setService(serviceB);
+  assert.equal(cancelledOnA.length, 1);
+  assert.equal(cancelledOnA[0].reason, 'service_replaced');
+  assert.equal(cancelledOnA[0].sessionId, 'sess_switch');
+
+  // Late responses from A must NOT leak previous status or opened result.
+  pendingStatusA.resolve({
+    platform: 'win32',
+    state: 'ready',
+    reason: 'ok',
+    account: 'previous-service-a',
+    repositories: ['acme/previous'],
+  });
+  pendingActionA.resolve({ status: 'opened' });
+
+  assert.deepEqual(await statusPromiseA, {
+    platform: 'win32',
+    state: 'unavailable',
+    reason: 'unreachable',
+    repositories: [],
+  });
+  assert.deepEqual(await actionPromiseA, { status: 'unavailable' });
+
+  // New queries against serviceB work cleanly.
+  const statusB = await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(statusB, {
+    platform: 'win32',
+    state: 'ready',
+    reason: 'ok',
+    account: 'service-b-user',
+    repositories: ['acme/service-b'],
+  });
+});

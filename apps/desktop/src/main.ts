@@ -66,6 +66,8 @@ const githubAuthCoordinator = new DesktopGitHubAuthCoordinator({
   service: null,
   isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
   getActiveSessionId: () => daemonManager?.getSessionId(),
+  verifyActiveSession: (signal) =>
+    daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
 });
 
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
@@ -633,7 +635,12 @@ if (gotSingleInstanceLock) {
     .then(async () => {
       registerNarrowIpcHandlers();
 
-      daemonManager = new DaemonManager({ config });
+      daemonManager = new DaemonManager({
+        config,
+        onSessionInvalidated: (sessionId) => {
+          githubAuthCoordinator.handleSessionInvalidated(sessionId);
+        },
+      });
       const started = await daemonManager.start();
 
       uiBridge = await startUiBridgeServer({

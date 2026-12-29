@@ -34,6 +34,7 @@ export type FlowCancelReason =
   | 'window_destroyed'
   | 'session_invalidated'
   | 'service_disconnected'
+  | 'service_replaced'
   | 'shutdown';
 
 export interface IsolatedGitHubAuthStatusContext {
@@ -74,11 +75,18 @@ export interface IsolatedGitHubAuthService {
   }): Promise<void> | void;
 }
 
+export interface SessionVerificationResult {
+  readonly valid: boolean;
+  readonly sessionId?: string;
+  readonly revoked?: boolean;
+}
+
 export interface DesktopGitHubAuthCoordinatorOptions {
   platform?: string;
   service?: IsolatedGitHubAuthService | null;
   isWindowAlive: () => boolean;
   getActiveSessionId: () => string | undefined;
+  verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   requestTimeoutMs?: number;
 }
 
@@ -382,6 +390,7 @@ export class DesktopGitHubAuthCoordinator {
   private service: IsolatedGitHubAuthService | null;
   private readonly isWindowAlive: () => boolean;
   private readonly getActiveSessionId: () => string | undefined;
+  private readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   private readonly requestTimeoutMs: number;
 
   private epoch = 0;
@@ -389,34 +398,73 @@ export class DesktopGitHubAuthCoordinator {
   private inFlightStart: InFlightStart | null = null;
   private readonly inFlightStatusControllers = new Set<AbortController>();
   private lastCancelEventReason: FlowCancelReason | null = null;
+  private readonly revokedSessionIds = new Set<string>();
+  private lastObservedSessionId: string | undefined;
 
   constructor(options: DesktopGitHubAuthCoordinatorOptions) {
     this.platform = options.platform ?? process.platform;
     this.service = options.service ?? null;
     this.isWindowAlive = options.isWindowAlive;
     this.getActiveSessionId = options.getActiveSessionId;
+    this.verifyActiveSession = options.verifyActiveSession;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
   }
 
   /**
-   * Allows Track A wiring to attach or detach the isolated service implementation.
-   * Detaching invalidates all in-flight operations to prevent stale writes.
+   * Allows Track A wiring to attach or replace the isolated service implementation.
+   * Any service transition (including replacing service A with non-null service B)
+   * invalidates all in-flight operations from the previous service to prevent stale writes.
    */
   setService(service: IsolatedGitHubAuthService | null): void {
-    if (service === null) {
-      this.handleServiceDisconnected();
-      this.service = null;
+    if (service === this.service) {
       return;
     }
+    const reason: FlowCancelReason = service === null ? 'service_disconnected' : 'service_replaced';
+    this.abortAllInFlight(reason);
     this.service = service;
   }
 
-  private getLiveSessionId(): string | undefined {
+  private getRawSessionId(): string | undefined {
     try {
       const id = this.getActiveSessionId();
       if (typeof id !== 'string') return undefined;
       const trimmed = id.trim();
       return trimmed.length > 0 ? trimmed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private getLiveSessionId(): string | undefined {
+    const id = this.getRawSessionId();
+    if (!id || this.revokedSessionIds.has(id)) {
+      return undefined;
+    }
+    this.lastObservedSessionId = id;
+    return id;
+  }
+
+  private async resolveVerifiedSessionId(signal: AbortSignal): Promise<string | undefined> {
+    if (!this.verifyActiveSession) {
+      return this.getLiveSessionId();
+    }
+    try {
+      const verification = await this.verifyActiveSession(signal);
+      const rawId =
+        typeof verification?.sessionId === 'string' && verification.sessionId.trim().length > 0
+          ? verification.sessionId.trim()
+          : undefined;
+      if (!verification || verification.valid !== true || !rawId) {
+        if (verification?.revoked) {
+          this.handleSessionInvalidated(rawId);
+        }
+        return undefined;
+      }
+      if (this.revokedSessionIds.has(rawId)) {
+        return undefined;
+      }
+      this.lastObservedSessionId = rawId;
+      return rawId;
     } catch {
       return undefined;
     }
@@ -464,7 +512,19 @@ export class DesktopGitHubAuthCoordinator {
     this.abortAllInFlight('window_destroyed');
   }
 
-  handleSessionInvalidated(): void {
+  handleSessionInvalidated(invalidatedSessionId?: string): void {
+    const candidates = [
+      invalidatedSessionId,
+      this.inFlightStart?.sessionId,
+      this.lastObservedSessionId,
+      this.getRawSessionId(),
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        this.revokedSessionIds.add(candidate.trim());
+      }
+    }
+    this.lastObservedSessionId = undefined;
     this.abortAllInFlight('session_invalidated');
   }
 
@@ -507,11 +567,36 @@ export class DesktopGitHubAuthCoordinator {
     }
 
     const startEpoch = this.epoch;
-    const startSessionId = this.getLiveSessionId();
     const controller = new AbortController();
     this.inFlightStatusControllers.add(controller);
 
     try {
+      const startSessionId = this.verifyActiveSession
+        ? await this.resolveVerifiedSessionId(controller.signal)
+        : this.getLiveSessionId();
+      if (
+        this.shuttingDown ||
+        this.service !== service ||
+        this.epoch !== startEpoch ||
+        controller.signal.aborted ||
+        !this.safeIsWindowAlive()
+      ) {
+        if (this.lastCancelEventReason === 'session_invalidated' && !this.getLiveSessionId()) {
+          return {
+            platform: this.platform,
+            state: 'locked',
+            reason: 'human_verification_required',
+            repositories: [],
+          };
+        }
+        return {
+          platform: this.platform,
+          state: 'unavailable',
+          reason: 'unreachable',
+          repositories: [],
+        };
+      }
+
       const raw = await runWithTimeout(
         service.getStatus({
           platform: this.platform,
@@ -523,13 +608,15 @@ export class DesktopGitHubAuthCoordinator {
       );
 
       // Guard against late responses arriving after window destroy, session
-      // invalidation, service disconnect, or shutdown.
+      // invalidation, service disconnect/replacement, or shutdown.
       if (
         this.shuttingDown ||
+        this.service !== service ||
         this.epoch !== startEpoch ||
         controller.signal.aborted ||
         !this.safeIsWindowAlive() ||
-        this.getLiveSessionId() !== startSessionId
+        (startSessionId !== undefined && this.revokedSessionIds.has(startSessionId)) ||
+        (!this.verifyActiveSession && this.getLiveSessionId() !== startSessionId)
       ) {
         if (this.lastCancelEventReason === 'session_invalidated' && !this.getLiveSessionId()) {
           return {
@@ -584,11 +671,6 @@ export class DesktopGitHubAuthCoordinator {
       return this.handleCancelRequest(service);
     }
 
-    const sessionId = this.getLiveSessionId();
-    if (!sessionId) {
-      return { status: 'failed' };
-    }
-
     // Prevent duplicate concurrent start requests (connect / reauthenticate).
     if (this.inFlightStart !== null) {
       return { status: 'failed' };
@@ -596,6 +678,33 @@ export class DesktopGitHubAuthCoordinator {
 
     const startEpoch = this.epoch;
     const controller = new AbortController();
+    let sessionId: string | undefined;
+    if (this.verifyActiveSession) {
+      sessionId = await this.resolveVerifiedSessionId(controller.signal);
+      if (
+        !sessionId ||
+        this.shuttingDown ||
+        this.service !== service ||
+        this.epoch !== startEpoch ||
+        controller.signal.aborted ||
+        !this.safeIsWindowAlive() ||
+        this.inFlightStart !== null
+      ) {
+        if (
+          this.lastCancelEventReason === 'service_disconnected' ||
+          this.lastCancelEventReason === 'service_replaced'
+        ) {
+          return { status: 'unavailable' };
+        }
+        return { status: 'failed' };
+      }
+    } else {
+      sessionId = this.getLiveSessionId();
+      if (!sessionId) {
+        return { status: 'failed' };
+      }
+    }
+
     const requestId = crypto.randomUUID();
     const inFlight: InFlightStart = {
       requestId,
@@ -622,7 +731,10 @@ export class DesktopGitHubAuthCoordinator {
       if (inFlight.cancelReason === 'user_cancelled') {
         return { status: 'cancelled' };
       }
-      if (inFlight.cancelReason === 'service_disconnected') {
+      if (
+        inFlight.cancelReason === 'service_disconnected' ||
+        inFlight.cancelReason === 'service_replaced'
+      ) {
         return { status: 'unavailable' };
       }
       if (
@@ -634,10 +746,12 @@ export class DesktopGitHubAuthCoordinator {
       }
       if (
         this.shuttingDown ||
+        this.service !== service ||
         this.epoch !== startEpoch ||
         controller.signal.aborted ||
         !this.safeIsWindowAlive() ||
-        this.getLiveSessionId() !== sessionId
+        this.revokedSessionIds.has(sessionId) ||
+        (!this.verifyActiveSession && this.getLiveSessionId() !== sessionId)
       ) {
         return { status: 'failed' };
       }
@@ -647,7 +761,10 @@ export class DesktopGitHubAuthCoordinator {
       if (inFlight.cancelReason === 'user_cancelled') {
         return { status: 'cancelled' };
       }
-      if (inFlight.cancelReason === 'service_disconnected') {
+      if (
+        inFlight.cancelReason === 'service_disconnected' ||
+        inFlight.cancelReason === 'service_replaced'
+      ) {
         return { status: 'unavailable' };
       }
       if (inFlight.cancelReason !== undefined) {

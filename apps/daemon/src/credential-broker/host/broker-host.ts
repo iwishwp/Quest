@@ -68,7 +68,7 @@ export interface IsolatedBrokerHostHandle {
   readonly selfCred: KernelPeerCredentials;
   readonly activeFlowId: () => string | undefined;
   pollActiveFlowOnce(): Promise<void>;
-  verifyRepositoryAccess(repository: string, session?: TrustedPeerSessionIdentity): Promise<boolean>;
+  verifyRepositoryAccess(repository: string, session: TrustedPeerSessionIdentity): Promise<boolean>;
   revokeSession(sessionId: string): void;
   close(): Promise<void>;
 }
@@ -94,6 +94,8 @@ export async function startIsolatedBrokerHost(
   let serverSelfCred: KernelPeerCredentials | undefined;
   let activeFlow: ActiveFlowBinding | undefined;
   let startingFlow = false;
+  let closed = false;
+  let closePromise: Promise<void> | undefined;
   let autoPollTimer: ReturnType<typeof setInterval> | undefined;
 
   function evaluatePeer(
@@ -122,24 +124,40 @@ export async function startIsolatedBrokerHost(
     }).decision;
   }
 
+  // Never derive a Quest human session from OS UID alone.
+  // Production must explicitly supply both a trusted session resolver and liveness verifier.
   function resolveSessionForPeer(peerCred: KernelPeerCredentials): TrustedPeerSessionIdentity | undefined {
-    if (options.resolvePeerSession) {
-      return options.resolvePeerSession(peerCred);
+    if (closed || !options.resolvePeerSession || !options.isSessionLive) {
+      return undefined;
+    }
+    const resolved = options.resolvePeerSession(peerCred);
+    if (
+      !resolved
+      || typeof resolved.sessionId !== 'string'
+      || resolved.sessionId.trim().length === 0
+      || typeof resolved.initiatorId !== 'string'
+      || resolved.initiatorId.trim().length === 0
+    ) {
+      return undefined;
     }
     return {
-      sessionId: `linux-peer-uid-${peerCred.uid}`,
-      initiatorId: `linux-initiator-uid-${peerCred.uid}`,
+      sessionId: resolved.sessionId,
+      initiatorId: resolved.initiatorId,
     };
   }
 
   function isLiveBoundContext(ctx: BoundPeerContext | undefined): boolean {
-    if (!ctx || !serverSelfCred) {
+    if (closed || !ctx || !serverSelfCred || !options.resolvePeerSession || !options.isSessionLive) {
       return false;
     }
     if (revokedSessions.has(ctx.sessionId)) {
       return false;
     }
-    if (options.isSessionLive && !options.isSessionLive(ctx)) {
+    const bound = boundSessions.get(ctx.sessionId);
+    if (!bound || bound.initiatorId !== ctx.initiatorId) {
+      return false;
+    }
+    if (!options.isSessionLive(ctx)) {
       return false;
     }
     const decision = evaluatePeer(serverSelfCred, ctx.peerCred);
@@ -431,6 +449,13 @@ export async function startIsolatedBrokerHost(
     helperBinaryPath: options.helperBinaryPath,
     async onRequest({ payload, peerCred, selfCred }) {
       serverSelfCred = selfCred;
+      if (closed) {
+        return serializeBrokerIpcMessage({
+          version: 1,
+          ok: false,
+          code: 'service_unavailable',
+        });
+      }
       const parsed = parseBrokerIpcRequest(payload);
       if (!parsed.ok) {
         return serializeBrokerIpcMessage({
@@ -469,7 +494,7 @@ export async function startIsolatedBrokerHost(
         initiatorId: sessionIdentity.initiatorId,
         peerCred,
       };
-      if (options.isSessionLive && !options.isSessionLive(ctx)) {
+      if (!options.isSessionLive?.(ctx)) {
         return serializeBrokerIpcMessage({
           version: 1,
           ok: false,
@@ -503,38 +528,64 @@ export async function startIsolatedBrokerHost(
     pollActiveFlowOnce,
     async verifyRepositoryAccess(
       repository: string,
-      session?: TrustedPeerSessionIdentity,
+      session: TrustedPeerSessionIdentity,
     ): Promise<boolean> {
-      const ctx = session
-        ? boundSessions.get(session.sessionId)
-        : Array.from(boundSessions.values()).find((entry) => !revokedSessions.has(entry.sessionId));
-      if (!ctx || !isLiveBoundContext(ctx)) {
+      if (
+        closed
+        || !session
+        || typeof session.sessionId !== 'string'
+        || session.sessionId.trim().length === 0
+        || typeof session.initiatorId !== 'string'
+        || session.initiatorId.trim().length === 0
+      ) {
+        return false;
+      }
+      const ctx = boundSessions.get(session.sessionId);
+      if (!ctx || ctx.initiatorId !== session.initiatorId || !isLiveBoundContext(ctx)) {
         return false;
       }
       return sessionContextStorage.run(ctx, async () => {
-        const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
-        const activeBinding = refs.find((ref) => ref.status === 'active');
-        if (!activeBinding) return false;
-        const access = await userService.verifyRepositoryAccess({
-          bindingId: activeBinding.bindingId,
-          sessionId: ctx.sessionId,
-          initiatorId: ctx.initiatorId,
-          repository,
-        });
-        return access.canApprove;
+        try {
+          const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
+          const activeBinding = refs.find((ref) => ref.status === 'active');
+          if (!activeBinding) return false;
+          const access = await userService.verifyRepositoryAccess({
+            bindingId: activeBinding.bindingId,
+            sessionId: ctx.sessionId,
+            initiatorId: ctx.initiatorId,
+            repository,
+          });
+          return !closed && isLiveBoundContext(ctx) && access.canApprove;
+        } catch {
+          return false;
+        }
       });
     },
     revokeSession(sessionId: string): void {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return;
       revokedSessions.add(sessionId);
+      boundSessions.delete(sessionId);
       if (activeFlow?.sessionId === sessionId) {
         activeFlow = undefined;
         stopAutoPoll();
       }
     },
-    async close(): Promise<void> {
-      stopAutoPoll();
-      activeFlow = undefined;
-      await server.close();
+    close(): Promise<void> {
+      // Synchronously invalidate all bound contexts and in-flight flows before the first await
+      // so late-resuming polls or repo verifications cannot write back.
+      if (!closed) {
+        closed = true;
+        stopAutoPoll();
+        activeFlow = undefined;
+        for (const sessionId of boundSessions.keys()) {
+          revokedSessions.add(sessionId);
+        }
+        boundSessions.clear();
+      }
+      if (!closePromise) {
+        closePromise = server.close();
+      }
+      return closePromise;
     },
   };
 }

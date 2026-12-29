@@ -57,6 +57,8 @@ function createSyntheticGitHubTransport(options: {
   readonly repository: string;
   readonly approvedRef: { approved: boolean };
   readonly onTokenPollStart?: () => Promise<void>;
+  readonly onRepoCheckStart?: () => Promise<void>;
+  readonly repoCheckCount?: { count: number };
 }) {
   return async (req: GitHubHttpRequest): Promise<GitHubHttpResponse> => {
     const jsonResp = (status: number, body: unknown): GitHubHttpResponse => ({
@@ -102,6 +104,12 @@ function createSyntheticGitHubTransport(options: {
     }
 
     if (req.url === `https://api.github.com/repos/${options.repository}` && req.method === 'GET') {
+      if (options.repoCheckCount) {
+        options.repoCheckCount.count += 1;
+      }
+      if (options.onRepoCheckStart) {
+        await options.onRepoCheckStart();
+      }
       return jsonResp(200, {
         id: 990011,
         node_id: 'R_synth_990011',
@@ -248,6 +256,8 @@ test('M1: verified isolation+human without binding returns ready/ok (no account,
       approvedRef: { approved: false },
     }),
     // Deliberately omit promptChannel to verify connect/reauthenticate fail closed.
+    resolvePeerSession: () => ({ sessionId: 'session-m1', initiatorId: 'human-m1' }),
+    isSessionLive: () => true,
     evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
   });
 
@@ -316,6 +326,8 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
       },
     },
     clock: () => nowMs,
+    resolvePeerSession: () => ({ sessionId: 'session-synth', initiatorId: 'human-synth' }),
+    isSessionLive: () => true,
     evaluatePeerPolicy: ({ peerCred }) => {
       assert.ok(peerCred.pid > 0);
       assert.equal(peerCred.uid, process.getuid!());
@@ -381,7 +393,13 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
     approvedRef.approved = true;
     nowMs += 6_000;
     await host.pollActiveFlowOnce();
-    assert.equal(await host.verifyRepositoryAccess('acme/quest-demo'), true);
+    assert.equal(
+      await host.verifyRepositoryAccess('acme/quest-demo', {
+        sessionId: 'session-synth',
+        initiatorId: 'human-synth',
+      }),
+      true,
+    );
 
     // 7. Re-reading status from service now reports `ready` + sanitized account & repo
     const readyStatus = await client.getGitHubAuthStatus();
@@ -464,6 +482,7 @@ test('M2: live re-verification blocks mid-await poll commit on revocation, preve
     },
     clock: () => nowMs,
     resolvePeerSession: () => currentCallerSession,
+    isSessionLive: () => true,
     evaluatePeerPolicy: () =>
       humanVerified
         ? { allowed: true, reason: 'ok', humanVerified: true }
@@ -558,6 +577,187 @@ test('M2: live re-verification blocks mid-await poll commit on revocation, preve
       repositories: [],
     });
     assert.equal('account' in statusB, false, 'Session B must not see Session A account');
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Major: broker host refuses UID-derived sessions, enforces strict sessionId+initiatorId in verifyRepositoryAccess with zero upstream on mismatch/missing, and invalidates in-flight/post-close calls', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-major-'));
+  chmodSync(dir, 0o700);
+  const noResolverSock = path.join(dir, 'no-resolver.sock');
+  const mainSock = path.join(dir, 'main.sock');
+
+  // 1. Host without resolvePeerSession or isSessionLive MUST NOT derive session from UID.
+  const noResolverHost = await startIsolatedBrokerHost({
+    socketPath: noResolverSock,
+    helperBinaryPath: compiled.binaryPath,
+    appClientId: 'Iv1.synthetic000001',
+    httpTransport: createSyntheticGitHubTransport({
+      accessToken: 'ghu_synthetic_token_nr_0123456789',
+      deviceCode: 'dev_synthetic_secret_nr_9876543210',
+      userCode: 'SYNTH-1111',
+      login: 'alice-synth',
+      repository: 'acme/quest-demo',
+      approvedRef: { approved: true },
+    }),
+    promptChannel: { open() {}, update() {} },
+    evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+  });
+
+  const noResolverClient = createRestrictedGitHubAuthClient({
+    platform: 'linux',
+    adapter: createLinuxUnixSocketHostAdapter({
+      socketPath: noResolverSock,
+      helperBinaryPath: compiled.binaryPath,
+      forbidSameUid: false,
+    }),
+  });
+
+  try {
+    assert.deepEqual(await noResolverClient.getGitHubAuthStatus(), {
+      platform: 'linux',
+      state: 'locked',
+      reason: 'human_verification_required',
+      repositories: [],
+    });
+    assert.deepEqual(await noResolverClient.requestGitHubAuthorization('connect'), {
+      status: 'unavailable',
+    });
+  } finally {
+    await noResolverHost.close();
+  }
+
+  // 2. Host with explicit session resolver + liveness: test strict verifyRepositoryAccess & close() invalidation.
+  let nowMs = 1_700_000_000_000;
+  let callerSession = { sessionId: 'session-A', initiatorId: 'human-A' };
+  const repoCheckCount = { count: 0 };
+  let holdRepoCheck = false;
+  let releaseRepoCheck: (() => void) | undefined;
+
+  const host = await startIsolatedBrokerHost({
+    socketPath: mainSock,
+    helperBinaryPath: compiled.binaryPath,
+    appClientId: 'Iv1.synthetic000001',
+    httpTransport: createSyntheticGitHubTransport({
+      accessToken: 'ghu_synthetic_token_maj_0123456789',
+      deviceCode: 'dev_synthetic_secret_maj_9876543210',
+      userCode: 'SYNTH-2222',
+      login: 'alice-synth',
+      repository: 'acme/quest-demo',
+      approvedRef: { approved: true },
+      repoCheckCount,
+      onRepoCheckStart: async () => {
+        if (holdRepoCheck) {
+          holdRepoCheck = false;
+          await new Promise<void>((resolve) => {
+            releaseRepoCheck = resolve;
+          });
+        }
+      },
+    }),
+    promptChannel: { open() {}, update() {} },
+    clock: () => nowMs,
+    resolvePeerSession: () => callerSession,
+    isSessionLive: () => true,
+    evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+  });
+
+  const client = createRestrictedGitHubAuthClient({
+    platform: 'linux',
+    adapter: createLinuxUnixSocketHostAdapter({
+      socketPath: mainSock,
+      helperBinaryPath: compiled.binaryPath,
+      forbidSameUid: false,
+    }),
+  });
+
+  try {
+    // Bind session-A / human-A
+    assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'opened' });
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+
+    // Also let session-B / human-B read status so boundSessions contains both A and B
+    callerSession = { sessionId: 'session-B', initiatorId: 'human-B' };
+    assert.deepEqual(await client.getGitHubAuthStatus(), {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      repositories: [],
+    });
+
+    // Negative 1: mismatched initiatorId (session-A / human-B) -> false, ZERO upstream requests
+    assert.equal(
+      await host.verifyRepositoryAccess('acme/quest-demo', {
+        sessionId: 'session-A',
+        initiatorId: 'human-B',
+      }),
+      false,
+    );
+    assert.equal(repoCheckCount.count, 0);
+
+    // Negative 2: omitted/missing session -> false, ZERO upstream requests (no fallback to first entry)
+    assert.equal(
+      await host.verifyRepositoryAccess(
+        'acme/quest-demo',
+        undefined as unknown as { sessionId: string; initiatorId: string },
+      ),
+      false,
+    );
+    assert.equal(repoCheckCount.count, 0);
+
+    // Negative 3: unbound session-B / human-B -> false, ZERO upstream requests
+    assert.equal(
+      await host.verifyRepositoryAccess('acme/quest-demo', {
+        sessionId: 'session-B',
+        initiatorId: 'human-B',
+      }),
+      false,
+    );
+    assert.equal(repoCheckCount.count, 0);
+
+    // Positive: exact matching session-A / human-A -> true (1 upstream request)
+    assert.equal(
+      await host.verifyRepositoryAccess('acme/quest-demo', {
+        sessionId: 'session-A',
+        initiatorId: 'human-A',
+      }),
+      true,
+    );
+    assert.equal(repoCheckCount.count, 1);
+
+    // In-flight verifyRepositoryAccess invalidated synchronously by close() before first await
+    holdRepoCheck = true;
+    const inFlightVerify = host.verifyRepositoryAccess('acme/quest-demo', {
+      sessionId: 'session-A',
+      initiatorId: 'human-A',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const closePromise1 = host.close();
+    const closePromise2 = host.close(); // idempotent close
+    releaseRepoCheck?.();
+    assert.equal(await inFlightVerify, false, 'in-flight verify must fail when close() runs');
+    await Promise.all([closePromise1, closePromise2]);
+
+    // Idempotent revokeSession after close must not throw
+    host.revokeSession('session-A');
+    host.revokeSession('session-A');
+
+    // Post-close verifyRepositoryAccess with previously valid session-A / human-A -> false, ZERO upstream requests
+    const countBeforePostClose = repoCheckCount.count;
+    assert.equal(
+      await host.verifyRepositoryAccess('acme/quest-demo', {
+        sessionId: 'session-A',
+        initiatorId: 'human-A',
+      }),
+      false,
+    );
+    assert.equal(repoCheckCount.count, countBeforePostClose);
   } finally {
     await host.close();
     rmSync(dir, { recursive: true, force: true });

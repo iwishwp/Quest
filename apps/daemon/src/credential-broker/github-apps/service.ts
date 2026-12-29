@@ -400,6 +400,7 @@ export class GitHubAppsCredentialService {
     const impact = grant.impact;
     const independentReview = grant.independentReview;
     const assertSessionLive = grant.assertSessionLive;
+    const verifyBeforeSend = grant.verifyBeforeSend;
 
     this.#assertIsolation('authorize_executor_merge', {
       profileId: executorProfileId,
@@ -579,6 +580,16 @@ export class GitHubAppsCredentialService {
             async ({ token }) => {
               // Re-verify isolation, abort signal, session, binding version, and revocation right before dispatch.
               assertLivePreSend();
+              if (verifyBeforeSend) {
+                try {
+                  await verifyBeforeSend();
+                } catch (error) {
+                  if (error instanceof ChangeWriteRejected) throw error;
+                  rejectBeforeSend('PRE_SEND_REVERIFY_FAILED', '发包前实时核对平台事实或独立审查未通过，已阻止合入');
+                }
+                // Re-run synchronous pre-send checks after async platform & review re-verification.
+                assertLivePreSend();
+              }
               dispatched = true;
 
               return this.#http({

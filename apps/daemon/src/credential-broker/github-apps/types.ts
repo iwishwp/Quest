@@ -154,6 +154,7 @@ export interface ExecutorMergeGrant extends Scope {
   readonly impact: string;
   readonly independentReview: 'passed';
   readonly assertSessionLive: () => void;
+  readonly verifyBeforeSend?: () => Promise<void>;
 }
 
 export interface IndependentReviewRequest {

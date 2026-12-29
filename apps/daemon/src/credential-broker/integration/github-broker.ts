@@ -1,4 +1,5 @@
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
+import { github } from '../../change-providers/github.js';
 import {
   createCredentialBrokerCore,
   createDefaultFailClosedIsolationGuard,
@@ -42,6 +43,7 @@ export interface GitHubExecutorMergeAuthorizationInput {
   readonly impact: string;
   readonly independentReview: 'passed';
   readonly assertSessionLive: () => void;
+  readonly verifyBeforeSend?: () => Promise<void>;
 }
 
 /**
@@ -335,9 +337,10 @@ export function createGitHubIntegratedBroker(
           throw new ChangeWriteRejected('合入上下文不完整，已拒绝派发');
         }
 
-        // Live pre-send assertion invoked by Track C right after fetching an installation token
-        // and immediately before dispatching PUT /merge (blocks revocation during token fetch).
+        // Live pre-send assertion invoked by Track C before & after fetching an installation token
+        // and immediately before dispatching PUT /merge (blocks revocation/expiry during token fetch).
         const assertSessionLive = () => {
+          options.grantJournal.assertInFlightNotRevokedOrExpired(input.grantId!, core.brokerEpochId, now());
           const iso = isolationGuard.verify();
           if (!iso.allowed) {
             throw new Error('isolation_revoked');
@@ -364,7 +367,13 @@ export function createGitHubIntegratedBroker(
             repository: ctx.repository,
             repositoryId: ctx.repositoryId,
           });
-          if (!liveHumanBinding || liveHumanBinding.status !== 'active' || liveHumanBinding.principalId !== ctx.humanId) {
+          if (
+            !liveHumanBinding
+            || liveHumanBinding.status !== 'active'
+            || liveHumanBinding.principalId !== ctx.humanId
+            || (ctx.humanBindingRefId !== undefined && liveHumanBinding.bindingRefId !== ctx.humanBindingRefId)
+            || (ctx.humanBindingRevision !== undefined && liveHumanBinding.revision !== ctx.humanBindingRevision)
+          ) {
             throw new Error('human_binding_revoked');
           }
           const liveExecutorBinding = executorProvider.getExecutorBinding({
@@ -397,6 +406,87 @@ export function createGitHubIntegratedBroker(
           }
         };
 
+        // Re-verify live platform facts (approval, checks, mergeable, version, title) and live
+        // independent review (including active reviewer binding) AFTER installation token fetch
+        // and BEFORE dispatching PUT /merge, using only controlled read channels (no recursion/token leak).
+        const verifyBeforeSend = async () => {
+          const initiatorId = options.resolveHumanInitiatorId(ctx.sessionId);
+          if (!initiatorId) {
+            throw new ChangeWriteRejected('缺少可信人类会话，已阻止合入');
+          }
+          const liveHumanBinding = stateProvider.getHumanBinding({
+            sessionId: ctx.sessionId,
+            provider: 'github',
+            repository: ctx.repository,
+            repositoryId: ctx.repositoryId,
+          });
+          if (!liveHumanBinding || liveHumanBinding.status !== 'active') {
+            throw new ChangeWriteRejected('人类凭据绑定已失效，已阻止合入');
+          }
+          const controlledRead = options.githubUserService.createScopedReadTransport({
+            bindingId: liveHumanBinding.bindingRefId,
+            sessionId: ctx.sessionId,
+            initiatorId,
+            repository: ctx.repository,
+            number: ctx.number,
+          });
+          const reader = github({
+            provider: 'github',
+            repository: ctx.repository,
+            number: ctx.number,
+            repositoryId: ctx.repositoryId,
+            githubMergeMethod: ctx.githubMergeMethod ?? 'squash',
+            humanId: ctx.humanId,
+            executorId: ctx.executorId,
+            executorProfileId: ctx.executorProfileId,
+            read: controlledRead,
+            authorize: async () => undefined,
+            review: async () => undefined,
+          });
+          const latestFacts = await reader.inspect();
+          if (
+            latestFacts.merged
+            || latestFacts.title !== ctx.title
+            || latestFacts.baseRef !== ctx.baseRef
+            || latestFacts.baseSha !== ctx.baseSha
+            || latestFacts.headSha !== ctx.headSha
+            || !latestFacts.approvedBy
+            || latestFacts.checks !== 'passed'
+            || !latestFacts.mergeable
+          ) {
+            throw new ChangeWriteRejected('发包前平台事实、本人审批、检查或可合入状态已变化，已阻止合入');
+          }
+
+          const latestReview = await options.reviewVerifier.verifyIndependentReview(
+            {
+              provider: 'github',
+              origin: 'https://github.com',
+              repository: ctx.repository,
+              repositoryId: ctx.repositoryId,
+              number: ctx.number,
+              baseRef: ctx.baseRef!,
+              baseSha: ctx.baseSha!,
+              headSha: ctx.headSha!,
+            },
+            {
+              sessionId: ctx.sessionId,
+              projectId: ctx.projectId,
+              taskId: ctx.taskId,
+              executorProfileId: ctx.executorProfileId,
+              executorId: ctx.executorId,
+              humanId: ctx.humanId,
+            },
+          );
+          if (
+            !latestReview
+            || latestReview.independentReview !== 'passed'
+            || latestReview.review !== ctx.review
+            || latestReview.impact !== ctx.impact
+          ) {
+            throw new ChangeWriteRejected('发包前独立审查绑定或结论已失效，已阻止合入');
+          }
+        };
+
         const mergeTransport = executorProvider.authorizePullRequestMerge({
           bindingRefId: input.bindingRefId,
           bindingRevision: input.bindingRevision,
@@ -419,6 +509,7 @@ export function createGitHubIntegratedBroker(
           impact: ctx.impact,
           independentReview: 'passed',
           assertSessionLive,
+          verifyBeforeSend,
         });
         if (!mergeTransport) {
           throw new ChangeWriteRejected('执行者凭据服务未接入或拒绝签发合入能力');

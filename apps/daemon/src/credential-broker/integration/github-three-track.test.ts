@@ -709,10 +709,14 @@ test('3-track E2E: Mingjian controlled review publish/verify -> Human approve ->
   assert.equal(allPublic.includes('BEGIN PRIVATE KEY'), false);
 });
 
-test('revocation while waiting for installation token blocks merge with zero PUT dispatched', async t => {
+test('revocation, expiry, review drift, or platform fact drift while waiting for installation token blocks merge with zero PUT dispatched', async t => {
   const cases: Array<{
     name: string;
-    revokeDuringTokenFetch: (h: ReturnType<typeof createThreeTrackHarness>, bindings: { gongshuBindingId: string }) => void;
+    grantTtlMs?: number;
+    revokeDuringTokenFetch: (
+      h: ReturnType<typeof createThreeTrackHarness>,
+      bindings: { humanBindingId: string; gongshuBindingId: string; mingjianBindingId: string },
+    ) => void;
   }> = [
     {
       name: 'human session deactivated during installation token fetch',
@@ -726,10 +730,50 @@ test('revocation while waiting for installation token blocks merge with zero PUT
       name: 'human decision revoked during installation token fetch',
       revokeDuringTokenFetch: h => { h.taskState.humanDecisionRevoked = true; },
     },
+    // B1: reviewer binding, check-run conclusion, platform approval, and PR title drift during token fetch
+    {
+      name: 'B1: reviewer (Mingjian) binding disabled during installation token fetch',
+      revokeDuringTokenFetch: (h, b) => { h.appsService.disableBinding(b.mingjianBindingId); },
+    },
+    {
+      name: 'B1: newer failing independent review check-run pushed during installation token fetch',
+      revokeDuringTokenFetch: h => {
+        h.checkRuns.push({ ...h.checkRuns[0], id: 999_999, conclusion: 'failure' });
+      },
+    },
+    {
+      name: 'B1: platform human approval withdrawn during installation token fetch',
+      revokeDuringTokenFetch: h => { h.platform.approved = false; },
+    },
+    {
+      name: 'B1: platform PR title changed during installation token fetch',
+      revokeDuringTokenFetch: h => { h.platform.title = 'changed'; },
+    },
+    // B2: local grant TTL expiry and in-flight revokeTask / revokeSession / revokeBinding during token fetch
+    {
+      name: 'B2: grant TTL expired while waiting for installation token',
+      grantTtlMs: 5_000,
+      revokeDuringTokenFetch: h => { h.advance(6_000); },
+    },
+    {
+      name: 'B2: revokeTask called while waiting for installation token',
+      grantTtlMs: 5_000,
+      revokeDuringTokenFetch: h => { h.integrated.revokeTask(h.scope.taskId); },
+    },
+    {
+      name: 'B2: revokeSession called while waiting for installation token',
+      grantTtlMs: 5_000,
+      revokeDuringTokenFetch: h => { h.integrated.revokeSession(h.scope.sessionId); },
+    },
+    {
+      name: 'B2: revokeBinding called while waiting for installation token',
+      grantTtlMs: 5_000,
+      revokeDuringTokenFetch: (h, b) => { h.integrated.revokeBinding(b.gongshuBindingId); },
+    },
   ];
 
   for (const tc of cases) {
-    const h = createThreeTrackHarness();
+    const h = createThreeTrackHarness({ grantTtlMs: tc.grantTtlMs });
     t.after(() => h.integrated.dispose());
     const bindings = await h.bindAllThreePrincipals();
     await h.publishMingjianReview('success');
@@ -748,7 +792,7 @@ test('revocation while waiting for installation token blocks merge with zero PUT
     const mergeAuth = access.authorize({ ...h.scope, action: 'merge', assertCurrent: () => {} });
     assert.ok(mergeAuth);
 
-    // Inject revocation right when Track C requests the installation token for merge!
+    // Inject the single isolated condition right when Track C requests the installation token for merge!
     h.platform.onAccessTokenMint = () => {
       h.platform.onAccessTokenMint = undefined;
       tc.revokeDuringTokenFetch(h, bindings);
@@ -766,6 +810,26 @@ test('revocation while waiting for installation token blocks merge with zero PUT
       `expected zero merge PUTs for: ${tc.name}`,
     );
   }
+
+  // Positive control with grantTtlMs=5000 and no drift/revocation: merges exactly once.
+  const control = createThreeTrackHarness({ grantTtlMs: 5_000 });
+  t.after(() => control.integrated.dispose());
+  await control.bindAllThreePrincipals();
+  await control.publishMingjianReview('success');
+  const access = createChangeAccess(control.integrated.changeBroker);
+  const inspectAuth = access.authorize({ ...control.scope, action: 'inspect', assertCurrent: () => {} });
+  assert.ok(inspectAuth);
+  const facts = await inspectAuth.provider.inspect(control.scope.ref);
+  const approveAuth = access.authorize({ ...control.scope, action: 'approve', assertCurrent: () => {} });
+  assert.ok(approveAuth);
+  await approveAuth.provider.approve(facts);
+  control.taskState.humanDecisionApprovedHeadSha = HEAD_SHA;
+  const approvedFacts = await inspectAuth.provider.inspect(control.scope.ref);
+  const mergeAuth = access.authorize({ ...control.scope, action: 'merge', assertCurrent: () => {} });
+  assert.ok(mergeAuth);
+  await mergeAuth.provider.merge(approvedFacts, 'gongshu');
+  assert.equal(control.platform.merged, true);
+  assert.equal(control.appHttpCalls.filter(c => c.method === 'PUT' && c.url.endsWith('/merge')).length, 1);
 });
 
 test('review drift to failure or disabling executor binding blocks writes with zero upstream mutations', async t => {

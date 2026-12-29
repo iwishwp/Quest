@@ -119,6 +119,7 @@ export function createGitHubAppsBrokerAdapter(
           impact: input.impact,
           independentReview: 'passed',
           assertSessionLive: input.assertSessionLive,
+          verifyBeforeSend: input.verifyBeforeSend,
         });
       } catch {
         return undefined;

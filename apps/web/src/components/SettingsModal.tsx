@@ -363,7 +363,7 @@ export function SettingsModal({
         >
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 min-w-0">
-              <div className="text-xs font-medium text-content-tertiary">GITHUB 本人授权（OS 隔离凭据）</div>
+              <div className="text-xs font-medium text-content-tertiary">GITHUB 本人授权</div>
               {githubPresentation ? (
                 <span className="text-[11px] font-mono text-content-secondary px-1.5 py-0.5 rounded-md bg-surface-subtle border border-divider shrink-0">
                   {githubPresentation.platformLabel}
@@ -402,10 +402,10 @@ export function SettingsModal({
               )}
               <div className="flex flex-col gap-1 min-w-0">
                 <div>
-                  用途：仅用于本人批准 GitHub PR 与合入等必须代表真人的操作；仅处理本人授权，智能体 Bot App 导入暂未开放。
+                  用途：仅用于你本人批准 GitHub PR；合入由独立执行者（公输）在门禁通过后完成。仅处理本人授权，智能体 Bot 导入暂未开放。
                 </div>
                 <div className="text-content-tertiary">
-                  一次性验证地址与短码只会在受保护窗口中出现，不会出现在当前界面、Daemon、Agent、日志或聊天中；本区不接受手动输入密钥或令牌。
+                  一次性验证地址与短码只会在受保护窗口中出现，不会出现在当前界面、日志或聊天中；本区不接受手动输入密钥或令牌。
                 </div>
               </div>
             </div>
@@ -441,7 +441,7 @@ export function SettingsModal({
                       </div>
                     ) : (
                       <span className="text-[11px] text-content-tertiary">
-                        服务暂未返回仓库清单，请在受保护授权窗口或 GitHub 安装范围中核对。
+                        暂未返回仓库清单；绑定账号不代表对特定仓库拥有批准权限，请在受保护授权窗口或 GitHub 设置中确认范围。
                       </span>
                     )}
                   </div>
@@ -480,7 +480,7 @@ export function SettingsModal({
               )
             ) : (
               <div className="rounded-md bg-surface-bg border border-divider p-2.5 text-[11px] text-content-secondary">
-                正在向桌面受保护桥接读取隔离凭据状态…
+                正在读取桌面受保护授权状态…
               </div>
             )}
 

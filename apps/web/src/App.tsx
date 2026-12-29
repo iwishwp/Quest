@@ -1692,7 +1692,7 @@ export function App() {
                 className="flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm text-content-secondary hover:text-content-primary"
               >
                 <MessageSquare className="w-4 h-4" />
-                <span>通道与 Bot 设置</span>
+                <span>通道与凭据设置</span>
                 <span className="ml-auto text-[10px] font-mono text-content-tertiary">{bridges.length}</span>
               </button>
               <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-btn text-sm text-content-tertiary">
@@ -1846,7 +1846,8 @@ export function App() {
                   type="button"
                   onClick={() => setShowSettings(true)}
                   className="text-content-secondary hover:text-content-primary p-1"
-                  title="ChannelBridge 与 GitLab Bot 设置"
+                  title="通道与凭据设置"
+                  aria-label="通道与凭据设置"
                 >
                   <Settings className="w-4 h-4" />
                 </button>

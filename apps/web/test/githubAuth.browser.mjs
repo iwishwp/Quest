@@ -305,14 +305,14 @@ try {
         `GitHub section matching /${pattern}/`,
       );
     const openSettings = async () => {
-      await page.clickButton('ChannelBridge 与 GitLab Bot 设置');
+      await page.clickButton('通道与凭据设置');
       await page.waitFor((sel) => Boolean(document.querySelector(sel)), dialogSel, 'Settings dialog');
     };
 
     try {
       await page.send('Page.navigate', { url });
       await page.waitFor(
-        () => Boolean(document.querySelector('button[title="ChannelBridge 与 GitLab Bot 设置"]')),
+        () => Boolean(document.querySelector('button[aria-label="通道与凭据设置"]')),
         undefined,
         'app shell ready',
       );
@@ -323,12 +323,13 @@ try {
 
       // 1. Normal Web mode: no window.questDesktop -> unavailable, button disabled, other settings preserved
       await openSettings();
-      await waitGithubText('当前为普通 Web 浏览器，缺少桌面受保护桥接');
+      await waitGithubText('当前为普通 Web 浏览器，无法发起本人授权');
       assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
       assert.equal(
         await page.evaluate((sel) => document.querySelectorAll(`${sel} input`).length, githubSel),
         0,
       );
+      assert.match(await githubText(), /仅用于你本人批准 GitHub PR；合入由独立执行者（公输）在门禁通过后完成/);
       assert.match(await githubText(), /短码只会在受保护窗口中出现/);
       assert.match(
         await page.evaluate((sel) => document.querySelector(sel)?.innerText || '', gitlabSel),
@@ -347,7 +348,7 @@ try {
       // 2. Legacy bridge with safeStorage encryptionAvailable=true -> still unavailable (no downgrade)
       await page.evaluate(() => window.authHarness.setLegacyBridgeMode('linux'));
       await openSettings();
-      await waitGithubText('当前桌面端桥接版本过旧');
+      await waitGithubText('当前桌面端版本过旧，缺少受保护授权接口');
       assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
       assert.match(await githubText(), /Linux/);
 
@@ -364,8 +365,9 @@ try {
         });
       });
       await page.clickButton('刷新状态', githubSel);
-      await waitGithubText('未检测到 OS 隔离凭据服务');
+      await waitGithubText('当前版本未检测到受保护凭据服务');
       assert.match(await githubText(), /Windows/);
+      assert.match(await githubText(), /无需手动安装/);
       assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
 
       await page.evaluate(() => {
@@ -378,7 +380,7 @@ try {
         });
       });
       await page.clickButton('刷新状态', githubSel);
-      await waitGithubText('缺少系统级真人核验，当前已锁定');
+      await waitGithubText('需要系统级真人核验，当前已锁定');
       assert.match(await githubText(), /Touch ID/);
       assert.doesNotMatch(await githubText(), /stale-should-hide|acme\/stale/);
       assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
@@ -393,8 +395,46 @@ try {
         });
       });
       await page.clickButton('刷新状态', githubSel);
-      await waitGithubText('OS 隔离边界未通过校验');
+      await waitGithubText('安全边界未通过校验，已禁用授权');
       assert.match(await githubText(), /Linux/);
+      assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
+
+      // 3b. Malformed/anomalous ready payloads must fail closed without echoing sensitive values
+      await page.evaluate(() => {
+        window.authHarness.setStatus({
+          platform: 'unknown',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+        });
+      });
+      await page.clickButton('刷新状态', githubSel);
+      await waitGithubText('当前平台不受支持，已禁用授权');
+      assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
+
+      await page.evaluate(() => {
+        window.authHarness.setStatus({
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+        });
+      });
+      await page.clickButton('刷新状态', githubSel);
+      await waitGithubText('无法确认受保护授权状态');
+      assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
+
+      await page.evaluate(() => {
+        window.authHarness.setStatus({
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          account: 'qhs_SYNTHETIC_SAMPLE',
+          repositories: ['/tmp/file.pem'],
+        });
+      });
+      await page.clickButton('刷新状态', githubSel);
+      await waitGithubText('无法确认受保护授权状态');
+      assert.doesNotMatch(await githubText(), /qhs_SYNTHETIC_SAMPLE|file\.pem|已绑定/);
       assert.equal(await page.isButtonDisabled('发起本人授权', githubSel), true);
 
       // Status read throws raw secret/short-code/path -> no raw text leaked
@@ -402,7 +442,7 @@ try {
         window.authHarness.setNextStatusError('gho_FAKE_SECRET /home/u/.ssh/id_rsa CODE-9999');
       });
       await page.clickButton('刷新状态', githubSel);
-      await waitGithubText('无法从隔离服务读取 GitHub 授权状态');
+      await waitGithubText('无法确认受保护授权状态');
       assert.doesNotMatch(await githubText(), /gho_FAKE_SECRET|id_rsa|CODE-9999/);
 
       // 4. Ready unbound -> connect -> opened (not bound!) -> cancel -> error recovery -> connect -> refresh -> bound
@@ -460,6 +500,7 @@ try {
       await waitGithubText('synth-human');
       assert.match(await githubText(), /acme\/quest/);
       assert.match(await githubText(), /acme\/docs/);
+      assert.match(await githubText(), /绑定不代表对特定仓库拥有批准权限/);
       await shot('03-bound-ready');
 
       // Reauthenticate
@@ -537,7 +578,7 @@ try {
       await page.setInputValue('#quest-pairing-code', 'synthetic-repair');
       await page.clickButton('配对并进入');
       await page.waitFor(
-        () => Boolean(document.querySelector('button[title="ChannelBridge 与 GitLab Bot 设置"]')),
+        () => Boolean(document.querySelector('button[aria-label="通道与凭据设置"]')),
         undefined,
         're-paired app shell',
       );

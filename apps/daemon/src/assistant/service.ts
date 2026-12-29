@@ -32,6 +32,7 @@ import {
 } from './runtime-policy.js';
 
 export interface PersonalAssistantServiceDeps {
+  changeApprovalEnabled?: boolean;
   store: QuestStore;
   onIdle: () => void;
   reportContext: (req: http.IncomingMessage, conversation: AssistantConversation, id: string) => string;
@@ -488,7 +489,7 @@ export class PersonalAssistantService {
 
     // GET /api/assistant
     if (req.method === 'GET' && pathname === '/api/assistant') {
-      this.sendJson(res, 200, this.store.getAssistantState(getAssistantRuntimeCapabilities()));
+      this.sendJson(res, 200, this.store.getAssistantState(getAssistantRuntimeCapabilities(), this.deps.changeApprovalEnabled));
       return true;
     }
 

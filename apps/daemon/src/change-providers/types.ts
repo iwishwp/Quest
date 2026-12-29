@@ -1,30 +1,7 @@
-// Local until the shared protocol lands.
-export interface ChangeRef {
-  provider: 'github' | 'gitlab';
-  repository: string;
-  number: number;
-}
+import type { ChangeFacts, ChangeRef } from '@quest/protocol';
 
-export interface ChangeFacts extends ChangeRef {
-  url: string;
-  title: string;
-  baseRef: string;
-  baseSha: string;
-  headSha: string;
-  review: string;
-  impact: string;
-  checks: 'pending' | 'passed' | 'failed' | 'unknown';
-  independentReview: 'passed' | 'failed' | 'unknown';
-  approvedBy?: string;
-  mergeable: boolean;
-  merged?: { by: string; at: number; sha: string; url: string };
-}
-
-export interface ChangeProvider {
-  inspect(ref: ChangeRef): Promise<ChangeFacts>;
-  approve(change: ChangeFacts): Promise<void>;
-  merge(change: ChangeFacts, executorProfileId: string): Promise<void>;
-}
+export type { ChangeFacts, ChangeRef } from '@quest/protocol';
+export type { ChangeProvider } from '../change-flow/contracts.js';
 
 export type Version = ChangeRef & Pick<ChangeFacts, 'baseRef' | 'baseSha' | 'headSha'>;
 

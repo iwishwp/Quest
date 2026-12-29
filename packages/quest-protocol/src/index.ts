@@ -1046,6 +1046,7 @@ export interface ApproveChangeInput {
 }
 
 export interface AssistantState {
+  changeApprovalEnabled?: boolean;
   changeApprovals?: ChangeApproval[];
   reports?: AssistantReport[];
   dispatches?: AssistantDispatch[];

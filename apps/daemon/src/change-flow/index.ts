@@ -19,11 +19,11 @@ function requestFor(sessionId: string, input: { clientMsgId: string }, fields: s
   return { key: hash([sessionId, input.clientMsgId]), fingerprint: hash([target, ...fields.map(k => Reflect.get(input, k))]) };
 }
 
-async function bounded<T>(action: () => Promise<T>): Promise<T> {
+async function bounded<T>(action: () => Promise<T>, timeoutMs = 15_000): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([action(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('timeout')), 15_000);
+      timer = setTimeout(() => reject(new Error('timeout')), timeoutMs);
     })]);
   } finally {
     clearTimeout(timer);
@@ -111,9 +111,21 @@ export class ChangeFlow {
       throw new ChangeError(403, '任务执行成员或固定身份缺失、冲突或已变化，请核对任务');
     }
     const projectId = project.id;
+    const deadline = performance.now() + (this.access.writeTimeoutMs ?? 15_000);
     let grant;
     try {
-      grant = this.access.authorize({ sessionId, projectId, taskId, executorProfileId, ref, action });
+      grant = this.access.authorize({
+        sessionId, projectId, taskId, executorProfileId, ref, action,
+        // Provider preparation may await several reads. Recheck local scope immediately before dispatch.
+        assertCurrent: () => {
+          if (!previous || this.closed || action === 'inspect') throw new ChangeWriteRejected();
+          const latest = this.store.getChange(previous.change.id);
+          if (!latest || latest.change.revision !== previous.change.revision + 1 ||
+              latest.sessionId !== sessionId || latest.intent !== (action === 'approve' ? 'submitted' : 'merge_sent') ||
+              performance.now() >= deadline) throw new ChangeWriteRejected();
+          this.authorize(sessionId, target, action, previous);
+        },
+      });
     } catch {
       throw new ChangeError(403, '无法核实授权，请重新认证');
     }
@@ -214,7 +226,7 @@ export class ChangeFlow {
       const submitted = this.save(row, 'confirming', 'submitted', undefined, facts, request);
       if (!facts.approvedBy) {
         try {
-          await bounded(() => provider.approve(facts));
+          await bounded(() => provider.approve(facts), this.access.writeTimeoutMs);
         } catch (error) {
           if (error instanceof ChangeWriteRejected) return this.rejected(submitted);
           // A response loss can follow a successful write. Only read back.
@@ -296,7 +308,7 @@ export class ChangeFlow {
     }
     const sent = this.save(row, 'merging', 'merge_sent', undefined, facts);
     try {
-      await bounded(() => grant.provider.merge(facts, c.executorProfileId));
+      await bounded(() => grant.provider.merge(facts, c.executorProfileId), this.access.writeTimeoutMs);
     } catch (error) {
       if (error instanceof ChangeWriteRejected) return this.rejected(sent);
       // Never replay merge on timeout, transport failure or restart.

@@ -1,3 +1,4 @@
+import { ChangeWriteRejected } from '../change-flow/contracts.js';
 import { ProviderError, reference, requireFact, sameVersion, string } from './common.js';
 import { github } from './github.js';
 import { gitlab } from './gitlab.js';
@@ -5,10 +6,7 @@ import type { Binding, ChangeFacts, ChangeProvider, ChangeRef } from './types.js
 
 export type { Binding, ChangeFacts, ChangeProvider, ChangeRef, GitHubMergeMethod, Request, Scope, Transport, Version } from './types.js';
 
-// Only pre-dispatch failures carry this marker. Never retry an ambiguous write on its basis.
-export class ChangeWriteRejected extends Error {
-  override name = 'ChangeWriteRejected';
-}
+export { ChangeWriteRejected };
 
 function validate(binding: Binding) {
   const parts = string(binding.repository).split('/');
@@ -29,7 +27,10 @@ function validate(binding: Binding) {
 }
 
 // One trusted task binding per change. No implicit account or environment fallback.
-export function createChangeProvider(config: Binding): ChangeProvider {
+export function createChangeProvider(
+  config: Binding,
+  flowGuard?: (operation: 'approve' | 'merge') => void,
+): ChangeProvider {
   const snapshot = { ...config };
   validate(snapshot);
   if (snapshot.provider === 'github') snapshot.githubMergeMethod ??= 'squash';
@@ -54,6 +55,8 @@ export function createChangeProvider(config: Binding): ChangeProvider {
       return result;
     }
     if (report && sameVersion(report, version) && report.origin === scope.origin && report.repositoryId === scope.repositoryId
+      && typeof report.review === 'string' && report.review.trim()
+      && typeof report.impact === 'string' && report.impact.trim()
       && (report.independentReview === 'passed' || report.independentReview === 'failed')) {
       result.review = string(report.review);
       result.impact = string(report.impact);
@@ -115,17 +118,32 @@ export function createChangeProvider(config: Binding): ChangeProvider {
     }
   }
 
+  function recheck(operation: 'approve' | 'merge') {
+    try {
+      flowGuard?.(operation);
+    } catch {
+      throw new ChangeWriteRejected('授权已失效，请重新核实');
+    }
+  }
+
   return {
     inspect,
     async approve(input) {
       const { send, facts } = await prepare(input, 'approve');
-      if (facts.approvedBy) return;
+      if (facts.approvedBy) {
+        if (flowGuard && !input.approvedBy) throw new ChangeWriteRejected('平台审批已变化，请重新授权');
+        return;
+      }
+      recheck('approve');
       await adapter.approve(send, facts);
+      // The durable flow must own the first readback so a withdrawal cannot be missed.
+      if (flowGuard) return;
       const confirmed = await verify(facts);
       requireFact(confirmed.approvedBy, '审批尚未确认，请刷新核实');
     },
     async merge(input, executorProfileId) {
       const { send, facts } = await prepare(input, 'merge', executorProfileId);
+      recheck('merge');
       await adapter.merge(send, facts);
       const confirmed = await adapter.inspect();
       requireFact(confirmed.merged && confirmed.mergedById === binding.executorId

@@ -20,8 +20,10 @@ export interface ChangeAccess {
     executorProfileId: string;
     ref: ChangeRef;
     action: 'inspect' | 'approve' | 'merge';
+    assertCurrent: () => void;
   }): { provider: ChangeProvider; humanLogin: string; bindingId: string } | undefined;
   pollMs?: number;
+  writeTimeoutMs?: number;
 }
 
 export interface StoredChange {

@@ -1,3 +1,4 @@
+import { ChangeWriteRejected } from '../change-flow/contracts.js';
 import type { Binding, ChangeFacts, Request, Transport, Version } from './types.js';
 
 export class ProviderError extends Error {}
@@ -34,11 +35,17 @@ export function sameVersion(a: Version, b: Version): boolean {
 }
 
 export async function request(send: Transport, url: string, method: Request['method'] = 'GET',
-  body?: Request['body']): Promise<unknown> {
+  body?: Request['body'], write = false): Promise<unknown> {
+  let response;
+  try {
+    response = await send({ url, method, body, redirect: 'error', cache: 'no-store',
+      signal: AbortSignal.timeout(15_000) });
+  } catch (error) {
+    if (write && error instanceof ChangeWriteRejected) throw new ChangeWriteRejected('写入授权已失效');
+    throw new ProviderError('平台结果未确认，请先刷新核实');
+  }
   let status;
   try {
-    const response = await send({ url, method, body, redirect: 'error', cache: 'no-store',
-      signal: AbortSignal.timeout(15_000) });
     if (response.redirected === false && (response.status === 200 || response.status === 201)) {
       return await response.json();
     }
@@ -49,6 +56,10 @@ export async function request(send: Transport, url: string, method: Request['met
   if (status === 401 || status === 403) throw new ProviderError('请在受信凭据服务重新认证并核对仓库权限');
   if (status === 409) throw new ProviderError('变更版本冲突，请刷新并重新审查');
   throw new ProviderError('平台结果未确认，请先刷新核实');
+}
+
+export function writeRequest(send: Transport, url: string, method: 'POST' | 'PUT', body: Record<string, unknown>) {
+  return request(send, url, method, body, true);
 }
 
 export type Snapshot = Omit<ChangeFacts, 'review' | 'impact' | 'independentReview'> & { mergedById?: string };

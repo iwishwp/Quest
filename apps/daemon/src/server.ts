@@ -98,6 +98,7 @@ import {
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
 import { AssistantDispatchService } from './assistant/dispatch.js';
+import { createChangeAccess, type ChangeBroker } from './change-providers/access.js';
 import { ChangeError, ChangeFlow, type ChangeAccess } from './change-flow/index.js';
 import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
@@ -131,6 +132,8 @@ import {
 } from './worktree.js';
 
 export interface DaemonServerOptions {
+  changeBroker?: ChangeBroker;
+  /** Direct flow injection for isolated tests. */
   changeAccess?: ChangeAccess;
   host?: string;
   port?: number;
@@ -604,6 +607,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     reports.refresh();
     const enabledRoles = getEnabledRoles();
     return store.getSnapshot({
+      changeApprovalEnabled: !!changes,
       roles: enabledRoles,
       agentAvailability: getCachedAvailabilityList(),
       legacyDemoData: store.inspectLegacyDemoData(),
@@ -967,8 +971,10 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
   const reports: AssistantReports = new AssistantReports(store, broadcast, now,
     () => assistantService.busy, () => operationEngine.expireStaleApprovals());
-  const changes = opts.changeAccess && new ChangeFlow(store, opts.changeAccess, broadcast);
+  const access = opts.changeBroker ? createChangeAccess(opts.changeBroker) : opts.changeAccess;
+  const changes = access && new ChangeFlow(store, access, broadcast);
   const assistantService = new PersonalAssistantService({
+    changeApprovalEnabled: !!changes,
     onIdle: () => reports.scheduleNotice(),
     reportContext: (req, conversation, id) => {
       if (!authenticateHumanBearer(extractBearer(req))) throw new HttpError(401, 'unauthorized');

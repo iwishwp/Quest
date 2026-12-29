@@ -1,4 +1,4 @@
-import { record, reference, request, requireFact, sha, string, timestamp } from './common.js';
+import { record, reference, request, requireFact, sha, string, timestamp, writeRequest } from './common.js';
 import type { Adapter, Snapshot } from './common.js';
 import type { Binding, Transport } from './types.js';
 
@@ -101,10 +101,10 @@ export function gitlab(binding: Binding): Adapter {
       else requireFact(user.id === Number(binding.executorId) && user.state === 'active', '请核对执行器账号');
     },
     async approve(send, version) {
-      await request(send, path + '/approve', 'POST', { sha: version.headSha });
+      await writeRequest(send, path + '/approve', 'POST', { sha: version.headSha });
     },
     async merge(send, version) {
-      await request(send, path + '/merge', 'PUT', { sha: version.headSha });
+      await writeRequest(send, path + '/merge', 'PUT', { sha: version.headSha });
     },
   };
 }

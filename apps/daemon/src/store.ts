@@ -2497,6 +2497,7 @@ export class QuestStore {
   }
 
   getSnapshot(extras?: {
+    changeApprovalEnabled?: boolean;
     roles?: AgentRole[];
     profiles?: AgentProfile[];
     agentAvailability?: AgentAvailability[];
@@ -2530,7 +2531,7 @@ export class QuestStore {
       },
       messagesByTask,
       operationApprovals: this.listOperationApprovals(),
-      assistant: this.getAssistantState(getAssistantRuntimeCapabilities()),
+      assistant: this.getAssistantState(getAssistantRuntimeCapabilities(), extras?.changeApprovalEnabled),
     };
   }
 
@@ -3259,7 +3260,7 @@ export class QuestStore {
     return this.recordEvent({ type: 'assistant.dispatch_upserted', dispatch });
   }
 
-  getAssistantState(capabilities: AssistantRuntimeCapability[]): AssistantState {
+  getAssistantState(capabilities: AssistantRuntimeCapability[], changeApprovalEnabled = false): AssistantState {
     const conversations = this.getAssistantConversations();
     const messagesByConversation: Record<string, ChannelMessage[]> = {};
     for (const conv of conversations) {
@@ -3268,6 +3269,7 @@ export class QuestStore {
     return {
       config: this.getAssistantConfig(),
       reports: this.getAssistantReports(),
+      changeApprovalEnabled,
       changeApprovals: this.listChanges().map(row => row.change),
       dispatches: this.getAssistantDispatches(),
       capabilities,

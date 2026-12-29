@@ -1,4 +1,4 @@
-import { record, reference, request, requireFact, sha, string, timestamp } from './common.js';
+import { record, reference, request, requireFact, sha, string, timestamp, writeRequest } from './common.js';
 import type { Adapter, Snapshot } from './common.js';
 import type { Binding } from './types.js';
 
@@ -86,10 +86,10 @@ export function github(binding: Binding): Adapter {
       requireFact(user.node_id === binding.humanId && user.type === 'User', '请重新核对本人账号');
     },
     async approve(send, version) {
-      await request(send, pull + '/reviews', 'POST', { event: 'APPROVE', commit_id: version.headSha });
+      await writeRequest(send, pull + '/reviews', 'POST', { event: 'APPROVE', commit_id: version.headSha });
     },
     async merge(send, version) {
-      const result = record(await request(send, pull + '/merge', 'PUT', {
+      const result = record(await writeRequest(send, pull + '/merge', 'PUT', {
         sha: version.headSha, merge_method: binding.githubMergeMethod,
       }));
       requireFact(result.merged === true, '平台尚未确认合入，请刷新核实');

@@ -1,6 +1,6 @@
 # AgentProfile 凭据托管
 
-M3.6.6 已启动，当前并行开发隔离凭据服务内部组件，主进程整合、桌面 UI 与真实平台验收后续接入。首期优先覆盖 **GitHub**，**GitLab** 隔离凭据托管将在 Quest 具备可用流程后于 Quest 内开发。身份模型见 [ADR 0006](../adr/0006-agent-profile.md)，统一操作边界见 [ADR 0007](../adr/0007-quest-operations.md)。
+M3.6.6 已完成 GitHub 隔离凭据服务三线核心组件（Broker Core、人类 Device Flow 用户凭据服务、公输/明鉴独立 GitHub App 服务）的本地联合整合与合成夹具验证，**生产环境默认关闭**；真实 OS 级隔离服务、主进程整合、桌面 UI、真实平台账号与三平台实机验收仍待后续实施。首期优先覆盖 **GitHub**，**GitLab** 隔离凭据托管将在 Quest 具备可用流程后于 Quest 内开发。身份模型见 [ADR 0006](../adr/0006-agent-profile.md)，统一操作边界见 [ADR 0007](../adr/0007-quest-operations.md)。
 
 ## 身份分离与交互边界
 

@@ -35,7 +35,7 @@
 | M3.6.3 消息委派 | 已合入 | [PR #13](https://github.com/iwishwp/Quest/pull/13) 已合入 main（`60e6a0b`）。 |
 | M3.6.4 后台回报与侧栏队列 | 已合入 | [PR #14](https://github.com/iwishwp/Quest/pull/14)（`d2fc2eb`）已合入 `main`。[回报与待办](../specs/personal-assistant.md)已接入共享协议。Linux Chrome 双窗口使用真实 Daemon 与模拟 Runtime 验证原处续办、重连和任务完成后的验收。Windows、macOS 待实测。 |
 | M3.6.5 PR/MR 站内批准与合入 | 已合入，默认关闭 | [PR #15](https://github.com/iwishwp/Quest/pull/15)（`136f97f`）已合入 `main`。[本人批准，Agent 合入](../specs/change-approval.md)已接通 Web、Client、Daemon、SQLite 和两种适配器。Linux Chrome 明暗双窗验证审批与合入、撤销和重启防重。平台传输与受信服务使用夹具。真实授权、平台与 Windows、macOS 未验证。 |
-| M3.6.6 凭据隔离与身份托管 | 已启动 | 按[凭据托管 Spec](../specs/profile-credentials.md)并行开发隔离服务内部组件。优先 GitHub（人类专用 Quest App Device Flow、公输/明鉴独立 App、可靠真人来源下日常一次点击、高风险操作需系统级验证、三系统隔离设计及缺失拒绝）；GitLab（个人 OAuth PKCE、自建实例 SSO 与组织策略、独立 Bot/项目令牌绑定 Profile、撤销轮换、禁止个人令牌兜底）后续在 Quest 内开发。主进程整合、桌面 UI、真实平台账号与 Windows、macOS、Linux 系统级隔离实测待后续核实。 |
+| M3.6.6 凭据隔离与身份托管 | 三线本地整合，默认关闭 | 按[凭据托管 Spec](../specs/profile-credentials.md)在开发分支完成 GitHub 三线核心组件（Broker Core、`github-user` 人类 Device Flow、`github-apps` 公输/明鉴独立 App）与 `ChangeBroker`/`ChangeProvider` 本地整合。Linux 合成 HTTP/OS/会话夹具已验证固定 `QUEST_PULL_QUERY` 受控读、明鉴独审受控发布与核验、人类单次批准、公输单次合入、安装令牌等待期撤销阻断、断连重启防重放与零秘密泄漏。生产保持默认禁用；真实 OS 级隔离服务、系统级验证、主进程与桌面 UI、真实 GitHub/GitLab 账号及 Windows/macOS 实机均待后续验证。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

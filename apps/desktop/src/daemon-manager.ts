@@ -124,6 +124,10 @@ export class DaemonManager {
     return this.sessionToken;
   }
 
+  getSessionId(): string | undefined {
+    return this.sessionId;
+  }
+
   getRecentLogs(): string[] {
     return [...this.recentLogs];
   }

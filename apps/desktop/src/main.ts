@@ -15,6 +15,8 @@ import {
 } from 'electron';
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
+import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
+import { isTrustedMainWindowIpcEvent, parseGitHubAuthAction } from './ipc-guard.js';
 import { DesktopLifecycleController } from './lifecycle.js';
 import {
   buildInitialWindowUrl,
@@ -58,10 +60,22 @@ let uiBridge: RunningUiBridgeServer | null = null;
 let lifecycle: DesktopLifecycleController | null = null;
 let shuttingDown = false;
 
+const githubAuthCoordinator = new DesktopGitHubAuthCoordinator({
+  platform: config.platform,
+  // Fail-closed by default until Track A OS-isolated credential service is wired in.
+  service: null,
+  isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+  getActiveSessionId: () => daemonManager?.getSessionId(),
+});
+
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
-  if (!uiBridge) return false;
-  const senderUrl = event.senderFrame?.url ?? '';
-  return isAllowedDesktopNavigation(senderUrl, uiBridge.baseUrl);
+  const windowAlive = Boolean(mainWindow && !mainWindow.isDestroyed());
+  const mainWindowWebContentsId = windowAlive && mainWindow ? mainWindow.webContents.id : null;
+  return isTrustedMainWindowIpcEvent(event, {
+    allowedOrigin: uiBridge?.baseUrl,
+    mainWindowAlive: windowAlive,
+    mainWindowWebContentsId,
+  });
 }
 
 function registerNarrowIpcHandlers(): void {
@@ -87,6 +101,24 @@ function registerNarrowIpcHandlers(): void {
       encryptionAvailable = false;
     }
     return buildDesktopSystemAuthStatus(config.platform, encryptionAvailable);
+  });
+
+  ipcMain.handle('quest:github-auth-status', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubAuthCoordinator.getGitHubAuthStatus();
+  });
+
+  ipcMain.handle('quest:github-auth-request', async (event, rawAction: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    const action = parseGitHubAuthAction(rawAction);
+    if (!action) {
+      throw new Error('Invalid authorization action');
+    }
+    return githubAuthCoordinator.requestGitHubAuthorization(action);
   });
 
   ipcMain.handle(
@@ -171,6 +203,7 @@ function ensureMainWindow(): BrowserWindow {
     webPreferences: {
       preload: PRELOAD_PATH,
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
@@ -204,9 +237,20 @@ function ensureMainWindow(): BrowserWindow {
     }
   });
 
+  win.webContents.on('did-navigate', (_event, targetUrl) => {
+    if (!isAllowedDesktopNavigation(targetUrl, allowedOrigin)) {
+      githubAuthCoordinator.handleWindowDestroyed();
+    }
+  });
+
+  win.webContents.on('render-process-gone', () => {
+    githubAuthCoordinator.handleWindowDestroyed();
+  });
+
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null;
+      githubAuthCoordinator.handleWindowDestroyed();
     }
   });
 
@@ -332,6 +376,7 @@ function setupTrayAndMenus(): void {
 async function shutdownAll(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  githubAuthCoordinator.shutdown();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -462,6 +507,66 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
         evaluation = {
           passed: false,
           failureReasons: [...evaluation.failureReasons, 'theme_toggle_failed'],
+        };
+      }
+
+      const githubAuthBridgeCheck = (await win.webContents.executeJavaScript(`(async () => {
+        if (!window.questDesktop || typeof window.questDesktop.getGitHubAuthStatus !== 'function' || typeof window.questDesktop.requestGitHubAuthorization !== 'function') {
+          return { githubAuthBridgeVerified: false, reason: 'methods_missing' };
+        }
+        const status = await window.questDesktop.getGitHubAuthStatus();
+        const statusKeys = Object.keys(status).sort().join(',');
+        const connectResult = await window.questDesktop.requestGitHubAuthorization('connect');
+        const connectKeys = Object.keys(connectResult).sort().join(',');
+        let unknownRejected = false;
+        let unknownErrorClean = false;
+        try {
+          await window.questDesktop.requestGitHubAuthorization('import_bot_secret_probe');
+        } catch (err) {
+          unknownRejected = true;
+          const msg = err && typeof err.message === 'string' ? err.message : '';
+          unknownErrorClean = !msg.includes('import_bot_secret_probe');
+        }
+        const iframe = document.createElement('iframe');
+        iframe.src = window.location.origin + '/';
+        document.body.appendChild(iframe);
+        await new Promise((resolve) => {
+          iframe.addEventListener('load', resolve, { once: true });
+          setTimeout(resolve, 1500);
+        });
+        let subframeHasBridge = true;
+        try {
+          subframeHasBridge = Boolean(iframe.contentWindow && iframe.contentWindow.questDesktop);
+        } catch {
+          subframeHasBridge = false;
+        }
+        iframe.remove();
+        const statusValid =
+          status.state === 'unavailable' &&
+          status.reason === 'service_missing' &&
+          Array.isArray(status.repositories) &&
+          status.repositories.length === 0 &&
+          statusKeys === 'platform,reason,repositories,state';
+        const connectValid =
+          connectResult.status === 'unavailable' &&
+          connectKeys === 'status';
+        return {
+          githubAuthBridgeVerified:
+            statusValid && connectValid && unknownRejected && unknownErrorClean && !subframeHasBridge,
+          statusValid,
+          connectValid,
+          unknownRejected,
+          unknownErrorClean,
+          subframeHasBridge,
+          githubAuthStatus: status,
+          githubAuthConnectResult: connectResult,
+        };
+      })()`)) as Record<string, unknown>;
+      Object.assign(report, githubAuthBridgeCheck);
+      if (githubAuthBridgeCheck.githubAuthBridgeVerified !== true) {
+        evaluation = {
+          passed: false,
+          failureReasons: [...evaluation.failureReasons, 'github_auth_bridge_check_failed'],
         };
       }
     }

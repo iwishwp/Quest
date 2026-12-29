@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,7 +15,7 @@ import type {
 import { startIsolatedBrokerHost } from './broker-host.js';
 import {
   cleanupCachedLinuxPeerCredHelper,
-  ensureLinuxPeerCredHelperBinary,
+  compileLinuxPeerCredHelperForTest,
 } from './linux-peercred.js';
 import { createLinuxUnixSocketHostAdapter } from './platform-adapters.js';
 import { createRestrictedGitHubAuthClient } from './restricted-client.js';
@@ -56,6 +56,7 @@ function createSyntheticGitHubTransport(options: {
   readonly login: string;
   readonly repository: string;
   readonly approvedRef: { approved: boolean };
+  readonly onTokenPollStart?: () => Promise<void>;
 }) {
   return async (req: GitHubHttpRequest): Promise<GitHubHttpResponse> => {
     const jsonResp = (status: number, body: unknown): GitHubHttpResponse => ({
@@ -77,6 +78,9 @@ function createSyntheticGitHubTransport(options: {
     }
 
     if (req.url === 'https://github.com/login/oauth/access_token' && req.method === 'POST') {
+      if (options.onTokenPollStart) {
+        await options.onTokenPollStart();
+      }
       if (!options.approvedRef.approved) {
         return jsonResp(200, { error: 'authorization_pending' });
       }
@@ -119,10 +123,11 @@ function createSyntheticGitHubTransport(options: {
 }
 
 test('standalone Linux broker host child process rejects same-UID client, forged identity, generic commands, and env bypass', { skip: process.platform !== 'linux' }, async () => {
-  const compiled = ensureLinuxPeerCredHelperBinary();
+  const compiled = compileLinuxPeerCredHelperForTest();
   assert.equal(compiled.ok, true);
 
   const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-proc-'));
+  chmodSync(dir, 0o700);
   const socketPath = path.join(dir, 'broker.sock');
 
   const child = spawn(
@@ -132,7 +137,6 @@ test('standalone Linux broker host child process rejects same-UID client, forged
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         ...process.env,
-        // Deliberately pass fake bypass env vars to verify they are completely ignored.
         QUEST_BYPASS_ISOLATION: '1',
         QUEST_ALLOW_SAME_UID: 'true',
         QUEST_HUMAN_VERIFIED: 'true',
@@ -159,11 +163,12 @@ test('standalone Linux broker host child process rejects same-UID client, forged
   assert.equal(ready.pid, child.pid);
 
   try {
-    // 1. Restricted client MUST see isolation_unverified (same-UID client rejected by kernel SO_PEERCRED).
+    // 1. Restricted client MUST see isolation_unverified (pinned server UID required + same-UID rejected).
     const client = createRestrictedGitHubAuthClient({
       platform: 'linux',
       linux: {
         socketPath,
+        expectServerUid: process.getuid!() + 1,
         helperBinaryPath: compiled.binaryPath,
       },
     });
@@ -222,11 +227,64 @@ test('standalone Linux broker host child process rejects same-UID client, forged
   }
 });
 
+test('M1: verified isolation+human without binding returns ready/ok (no account, empty repos); missing promptChannel never reports opened', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-m1-'));
+  chmodSync(dir, 0o700);
+  const socketPath = path.join(dir, 'broker.sock');
+
+  const host = await startIsolatedBrokerHost({
+    socketPath,
+    helperBinaryPath: compiled.binaryPath,
+    appClientId: 'Iv1.synthetic000001',
+    httpTransport: createSyntheticGitHubTransport({
+      accessToken: 'ghu_synthetic_token_0123456789abcdef',
+      deviceCode: 'dev_synthetic_secret_code_9876543210',
+      userCode: 'SYNTH-4242',
+      login: 'alice-synth',
+      repository: 'acme/quest-demo',
+      approvedRef: { approved: false },
+    }),
+    // Deliberately omit promptChannel to verify connect/reauthenticate fail closed.
+    evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+  });
+
+  const client = createRestrictedGitHubAuthClient({
+    platform: 'linux',
+    adapter: createLinuxUnixSocketHostAdapter({
+      socketPath,
+      helperBinaryPath: compiled.binaryPath,
+      forbidSameUid: false,
+    }),
+  });
+
+  try {
+    const unboundStatus = await client.getGitHubAuthStatus();
+    assert.deepEqual(unboundStatus, {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      repositories: [],
+    });
+    assert.equal('account' in unboundStatus, false);
+
+    assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+    assert.deepEqual(await client.requestGitHubAuthorization('reauthenticate'), { status: 'unavailable' });
+    assert.equal(host.activeFlowId(), undefined);
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('isolated broker host completes synthetic Device Flow over real Unix socket with status re-read and zero secret/code/path leaks', { skip: process.platform !== 'linux' }, async () => {
-  const compiled = ensureLinuxPeerCredHelperBinary();
+  const compiled = compileLinuxPeerCredHelperForTest();
   assert.equal(compiled.ok, true);
 
   const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-synth-'));
+  chmodSync(dir, 0o700);
   const socketPath = path.join(dir, 'broker.sock');
 
   const syntheticToken = 'ghu_synthetic_token_0123456789abcdef';
@@ -258,7 +316,6 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
       },
     },
     clock: () => nowMs,
-    // Programmatic test-only policy for unprivileged dev/CI where creating a second Linux UID is forbidden.
     evaluatePeerPolicy: ({ peerCred }) => {
       assert.ok(peerCred.pid > 0);
       assert.equal(peerCred.uid, process.getuid!());
@@ -269,16 +326,13 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
     },
   });
 
-  // Test-only adapter with forbidSameUid: false so the real Unix socket + SO_PEERCRED
-  // round-trip can exercise the synthetic Device Flow under a single unprivileged user.
-  const testAdapter = createLinuxUnixSocketHostAdapter({
-    socketPath,
-    helperBinaryPath: compiled.binaryPath,
-    forbidSameUid: false,
-  });
   const client = createRestrictedGitHubAuthClient({
     platform: 'linux',
-    adapter: testAdapter,
+    adapter: createLinuxUnixSocketHostAdapter({
+      socketPath,
+      helperBinaryPath: compiled.binaryPath,
+      forbidSameUid: false,
+    }),
   });
 
   try {
@@ -292,13 +346,13 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
     });
     assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'unavailable' });
 
-    // 2. Enable human verification; still locked until Device Flow finishes
+    // 2. Enable human verification -> ready/ok with no account and empty repos (allows initial connect)
     humanVerified = true;
     const preConnectStatus = await client.getGitHubAuthStatus();
     assert.deepEqual(preConnectStatus, {
       platform: 'linux',
-      state: 'locked',
-      reason: 'human_verification_required',
+      state: 'ready',
+      reason: 'ok',
       repositories: [],
     });
 
@@ -307,23 +361,29 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
     assert.deepEqual(connectResult, { status: 'opened' });
     assert.equal(promptsOpened.length, 1);
     assert.equal(promptsOpened[0]?.userCode, syntheticUserCode);
+    const firstFlowId = host.activeFlowId();
+    assert.ok(firstFlowId);
 
-    // 4. Re-reading status immediately after `opened` MUST still be `locked` (not `ready`)
+    // 4. Re-reading status immediately after `opened` still has no account (binding not completed yet)
     const pendingStatus = await client.getGitHubAuthStatus();
     assert.deepEqual(pendingStatus, {
       platform: 'linux',
-      state: 'locked',
-      reason: 'human_verification_required',
+      state: 'ready',
+      reason: 'ok',
       repositories: [],
     });
 
-    // 5. Simulate synthetic user completing authorization and broker polling + verifying repo
+    // 5. Duplicate connect while flow is active MUST be rejected without overwriting activeFlowId
+    assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'failed' });
+    assert.equal(host.activeFlowId(), firstFlowId);
+
+    // 6. Simulate synthetic user completing authorization and broker polling + verifying repo
     approvedRef.approved = true;
     nowMs += 6_000;
     await host.pollActiveFlowOnce();
     assert.equal(await host.verifyRepositoryAccess('acme/quest-demo'), true);
 
-    // 6. Re-reading status from service now reports `ready` + sanitized account & repo
+    // 7. Re-reading status from service now reports `ready` + sanitized account & repo
     const readyStatus = await client.getGitHubAuthStatus();
     assert.deepEqual(readyStatus, {
       platform: 'linux',
@@ -333,7 +393,7 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
       repositories: ['acme/quest-demo'],
     });
 
-    // 7. Reauthenticate opens new protected flow; cancel cancels it cleanly
+    // 8. Reauthenticate opens new protected flow; cancel cancels it cleanly
     const reauthResult = await client.requestGitHubAuthorization('reauthenticate');
     assert.deepEqual(reauthResult, { status: 'opened' });
     assert.equal(promptsOpened.length, 2);
@@ -342,7 +402,7 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
     assert.deepEqual(cancelResult, { status: 'cancelled' });
     assert.equal(host.activeFlowId(), undefined);
 
-    // 8. Verify zero leakage of tokens, device codes, short codes, PEMs, or socket paths
+    // 9. Verify zero leakage of tokens, device codes, short codes, PEMs, or socket paths
     const observedSerialized = JSON.stringify({
       lockedStatus,
       preConnectStatus,
@@ -357,6 +417,147 @@ test('isolated broker host completes synthetic Device Flow over real Unix socket
     assert.equal(observedSerialized.includes(syntheticUserCode), false);
     assert.equal(observedSerialized.includes(socketPath), false);
     assert.equal(observedSerialized.includes('PRIVATE KEY'), false);
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M2: live re-verification blocks mid-await poll commit on revocation, prevents cross-session read/cancel, and old poll cannot clear new flow', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-m2-'));
+  chmodSync(dir, 0o700);
+  const socketPath = path.join(dir, 'broker.sock');
+
+  const approvedRef = { approved: true };
+  let nowMs = 1_700_000_000_000;
+  let currentCallerSession = { sessionId: 'session-A', initiatorId: 'human-A' };
+  let humanVerified = true;
+  let releasePollGate: (() => void) | undefined;
+  let holdNextPoll = false;
+
+  const host = await startIsolatedBrokerHost({
+    socketPath,
+    helperBinaryPath: compiled.binaryPath,
+    appClientId: 'Iv1.synthetic000001',
+    httpTransport: createSyntheticGitHubTransport({
+      accessToken: 'ghu_synthetic_token_m2_0123456789',
+      deviceCode: 'dev_synthetic_secret_m2_9876543210',
+      userCode: 'SYNTH-9999',
+      login: 'alice-synth',
+      repository: 'acme/quest-demo',
+      approvedRef,
+      onTokenPollStart: async () => {
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          await new Promise<void>((resolve) => {
+            releasePollGate = resolve;
+          });
+        }
+      },
+    }),
+    promptChannel: {
+      open() {},
+      update() {},
+    },
+    clock: () => nowMs,
+    resolvePeerSession: () => currentCallerSession,
+    evaluatePeerPolicy: () =>
+      humanVerified
+        ? { allowed: true, reason: 'ok', humanVerified: true }
+        : { allowed: false, reason: 'human_verification_required', humanVerified: false },
+  });
+
+  const client = createRestrictedGitHubAuthClient({
+    platform: 'linux',
+    adapter: createLinuxUnixSocketHostAdapter({
+      socketPath,
+      helperBinaryPath: compiled.binaryPath,
+      forbidSameUid: false,
+    }),
+  });
+
+  try {
+    // 1. Session A starts connect.
+    assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'opened' });
+    const flowA = host.activeFlowId();
+    assert.ok(flowA);
+
+    // 2. Session B CANNOT cancel Session A's active flow.
+    currentCallerSession = { sessionId: 'session-B', initiatorId: 'human-B' };
+    assert.deepEqual(await client.requestGitHubAuthorization('cancel'), { status: 'failed' });
+    assert.equal(host.activeFlowId(), flowA, 'Session B must not cancel Session A flow');
+
+    // 3. Mid-await revocation during pollActiveFlowOnce MUST discard token and commit NO binding.
+    currentCallerSession = { sessionId: 'session-A', initiatorId: 'human-A' };
+    nowMs += 6_000;
+    holdNextPoll = true;
+    const pollPromise = host.pollActiveFlowOnce();
+    // Wait a tick for poll to enter transport await, then revoke human verification mid-await.
+    await new Promise((r) => setTimeout(r, 20));
+    humanVerified = false;
+    releasePollGate?.();
+    await pollPromise;
+
+    // Re-enable human verification and confirm NO binding was committed from the revoked poll.
+    humanVerified = true;
+    const statusAfterRevokedPoll = await client.getGitHubAuthStatus();
+    assert.deepEqual(statusAfterRevokedPoll, {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      repositories: [],
+    });
+    assert.equal('account' in statusAfterRevokedPoll, false);
+    assert.equal(host.activeFlowId(), undefined);
+
+    // 4. Start a fresh flow for Session A, suspend its poll, cancel + start flow B, then release old poll:
+    //    old poll finishing late MUST NOT clear the newer activeFlowId!
+    assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'opened' });
+    const flowOld = host.activeFlowId();
+    assert.ok(flowOld);
+    nowMs += 6_000;
+    holdNextPoll = true;
+    const oldPollPromise = host.pollActiveFlowOnce();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Cancel old flow and start a new flow while oldPollPromise is still suspended.
+    assert.deepEqual(await client.requestGitHubAuthorization('cancel'), { status: 'cancelled' });
+    assert.deepEqual(await client.requestGitHubAuthorization('connect'), { status: 'opened' });
+    const flowNew = host.activeFlowId();
+    assert.ok(flowNew);
+    assert.notEqual(flowNew, flowOld);
+
+    // Release old suspended poll -> MUST NOT clear flowNew!
+    releasePollGate?.();
+    await oldPollPromise;
+    assert.equal(host.activeFlowId(), flowNew, 'stale poll must not clear newer active flow');
+
+    // 5. Complete flowNew for Session A, then verify Session B CANNOT read Session A's bound account.
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+    assert.equal(await host.verifyRepositoryAccess('acme/quest-demo', { sessionId: 'session-A', initiatorId: 'human-A' }), true);
+
+    const statusA = await client.getGitHubAuthStatus();
+    assert.deepEqual(statusA, {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'alice-synth',
+      repositories: ['acme/quest-demo'],
+    });
+
+    currentCallerSession = { sessionId: 'session-B', initiatorId: 'human-B' };
+    const statusB = await client.getGitHubAuthStatus();
+    assert.deepEqual(statusB, {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      repositories: [],
+    });
+    assert.equal('account' in statusB, false, 'Session B must not see Session A account');
   } finally {
     await host.close();
     rmSync(dir, { recursive: true, force: true });

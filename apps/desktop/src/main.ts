@@ -239,6 +239,12 @@ function ensureMainWindow(): BrowserWindow {
     }
   });
 
+  win.webContents.on('did-start-navigation', (_event, _targetUrl, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      githubAuthCoordinator.handleMainDocumentReloaded();
+    }
+  });
+
   win.webContents.on('did-navigate', (_event, targetUrl) => {
     if (!isAllowedDesktopNavigation(targetUrl, allowedOrigin)) {
       githubAuthCoordinator.handleWindowDestroyed();

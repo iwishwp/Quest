@@ -32,14 +32,24 @@ export interface GitHubAuthActionResult {
 export type FlowCancelReason =
   | 'user_cancelled'
   | 'window_destroyed'
+  | 'window_reloaded'
   | 'session_invalidated'
+  | 'flow_timeout'
   | 'service_disconnected'
   | 'service_replaced'
   | 'shutdown';
 
+export type IsolatedFlowLifecycleState =
+  | 'pending'
+  | 'completed'
+  | 'cancelled'
+  | 'expired'
+  | 'failed';
+
 export interface IsolatedGitHubAuthStatusContext {
   readonly platform: string;
   readonly sessionId?: string;
+  readonly activeRequestId?: string;
   readonly signal: AbortSignal;
 }
 
@@ -88,6 +98,7 @@ export interface DesktopGitHubAuthCoordinatorOptions {
   getActiveSessionId: () => string | undefined;
   verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   requestTimeoutMs?: number;
+  flowTimeoutMs?: number;
 }
 
 const ALLOWED_STATES = new Set<string>(['unavailable', 'locked', 'ready']);
@@ -330,13 +341,38 @@ function isServiceUnreachableError(err: unknown): boolean {
   return false;
 }
 
-interface InFlightStart {
+const TERMINAL_FLOW_STATES = new Set<string>(['completed', 'cancelled', 'expired', 'failed']);
+
+function isTerminalFlowReported(raw: unknown, activeRequestId: string): boolean {
+  if (!isPlainRecord(raw)) {
+    return false;
+  }
+  if (raw.activeFlowRequestId === null) {
+    return true;
+  }
+  if (
+    typeof raw.activeFlowRequestId === 'string' &&
+    raw.activeFlowRequestId.trim().length > 0 &&
+    raw.activeFlowRequestId.trim() !== activeRequestId
+  ) {
+    return true;
+  }
+  if (typeof raw.activeFlowState === 'string' && TERMINAL_FLOW_STATES.has(raw.activeFlowState)) {
+    return true;
+  }
+  return false;
+}
+
+interface ActiveAuthorizationFlow {
   readonly requestId: string;
   readonly action: 'connect' | 'reauthenticate';
   readonly epoch: number;
   readonly sessionId: string;
-  readonly controller: AbortController;
+  readonly service: IsolatedGitHubAuthService;
+  phase: 'starting' | 'opened';
+  controller?: AbortController;
   cancelReason?: FlowCancelReason;
+  timeoutTimer?: ReturnType<typeof setTimeout>;
 }
 
 function runWithTimeout<T>(
@@ -392,10 +428,11 @@ export class DesktopGitHubAuthCoordinator {
   private readonly getActiveSessionId: () => string | undefined;
   private readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   private readonly requestTimeoutMs: number;
+  private readonly flowTimeoutMs: number;
 
   private epoch = 0;
   private shuttingDown = false;
-  private inFlightStart: InFlightStart | null = null;
+  private activeFlow: ActiveAuthorizationFlow | null = null;
   private readonly inFlightStatusControllers = new Set<AbortController>();
   private lastCancelEventReason: FlowCancelReason | null = null;
   private readonly revokedSessionIds = new Set<string>();
@@ -408,6 +445,7 @@ export class DesktopGitHubAuthCoordinator {
     this.getActiveSessionId = options.getActiveSessionId;
     this.verifyActiveSession = options.verifyActiveSession;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
+    this.flowTimeoutMs = options.flowTimeoutMs ?? 15 * 60 * 1000;
   }
 
   /**
@@ -478,6 +516,49 @@ export class DesktopGitHubAuthCoordinator {
     }
   }
 
+  private releaseActiveFlow(flow: ActiveAuthorizationFlow): void {
+    if (flow.timeoutTimer) {
+      clearTimeout(flow.timeoutTimer);
+      flow.timeoutTimer = undefined;
+    }
+    if (this.activeFlow === flow) {
+      this.activeFlow = null;
+    }
+  }
+
+  private cancelFlowRecord(flow: ActiveAuthorizationFlow, reason: FlowCancelReason): void {
+    this.releaseActiveFlow(flow);
+    if (!flow.cancelReason) {
+      flow.cancelReason = reason;
+    }
+    flow.controller?.abort();
+    if (flow.service.cancelActiveFlow && reason !== 'service_disconnected') {
+      try {
+        void Promise.resolve(
+          flow.service.cancelActiveFlow({
+            requestId: flow.requestId,
+            sessionId: flow.sessionId,
+            reason,
+          }),
+        ).catch(() => {});
+      } catch {
+        // Swallow raw service errors.
+      }
+    }
+  }
+
+  private armFlowTimeout(flow: ActiveAuthorizationFlow): void {
+    if (flow.timeoutTimer) {
+      clearTimeout(flow.timeoutTimer);
+    }
+    flow.timeoutTimer = setTimeout(() => {
+      if (this.activeFlow === flow) {
+        this.cancelFlowRecord(flow, 'flow_timeout');
+      }
+    }, Math.max(10, this.flowTimeoutMs));
+    flow.timeoutTimer.unref();
+  }
+
   private abortAllInFlight(reason: FlowCancelReason): void {
     this.epoch += 1;
     this.lastCancelEventReason = reason;
@@ -487,24 +568,9 @@ export class DesktopGitHubAuthCoordinator {
     }
     this.inFlightStatusControllers.clear();
 
-    const active = this.inFlightStart;
+    const active = this.activeFlow;
     if (active) {
-      active.cancelReason = reason;
-      this.inFlightStart = null;
-      active.controller.abort();
-      if (this.service?.cancelActiveFlow && reason !== 'service_disconnected') {
-        try {
-          void Promise.resolve(
-            this.service.cancelActiveFlow({
-              requestId: active.requestId,
-              sessionId: active.sessionId,
-              reason,
-            }),
-          ).catch(() => {});
-        } catch {
-          // Swallow raw service errors.
-        }
-      }
+      this.cancelFlowRecord(active, reason);
     }
   }
 
@@ -512,10 +578,14 @@ export class DesktopGitHubAuthCoordinator {
     this.abortAllInFlight('window_destroyed');
   }
 
+  handleMainDocumentReloaded(): void {
+    this.abortAllInFlight('window_reloaded');
+  }
+
   handleSessionInvalidated(invalidatedSessionId?: string): void {
     const candidates = [
       invalidatedSessionId,
-      this.inFlightStart?.sessionId,
+      this.activeFlow?.sessionId,
       this.lastObservedSessionId,
       this.getRawSessionId(),
     ];
@@ -597,10 +667,19 @@ export class DesktopGitHubAuthCoordinator {
         };
       }
 
+      const trackedFlow =
+        this.activeFlow &&
+        this.activeFlow.phase === 'opened' &&
+        this.activeFlow.service === service &&
+        this.activeFlow.sessionId === startSessionId
+          ? this.activeFlow
+          : null;
+
       const raw = await runWithTimeout(
         service.getStatus({
           platform: this.platform,
           sessionId: startSessionId,
+          activeRequestId: trackedFlow?.requestId,
           signal: controller.signal,
         }),
         this.requestTimeoutMs,
@@ -632,6 +711,12 @@ export class DesktopGitHubAuthCoordinator {
           reason: 'unreachable',
           repositories: [],
         };
+      }
+
+      // Release owned opened flow only when the isolated service explicitly
+      // reports a terminal flow state (works for same-account reauthentication).
+      if (trackedFlow && this.activeFlow === trackedFlow && isTerminalFlowReported(raw, trackedFlow.requestId)) {
+        this.releaseActiveFlow(trackedFlow);
       }
 
       return sanitizeGitHubAuthStatus(this.platform, raw, Boolean(startSessionId));
@@ -671,8 +756,9 @@ export class DesktopGitHubAuthCoordinator {
       return this.handleCancelRequest(service);
     }
 
-    // Prevent duplicate concurrent start requests (connect / reauthenticate).
-    if (this.inFlightStart !== null) {
+    // Prevent duplicate concurrent or sequential start requests while a flow
+    // is starting OR already opened and awaiting completion/cancellation.
+    if (this.activeFlow !== null) {
       return { status: 'failed' };
     }
 
@@ -688,7 +774,7 @@ export class DesktopGitHubAuthCoordinator {
         this.epoch !== startEpoch ||
         controller.signal.aborted ||
         !this.safeIsWindowAlive() ||
-        this.inFlightStart !== null
+        this.activeFlow !== null
       ) {
         if (
           this.lastCancelEventReason === 'service_disconnected' ||
@@ -706,15 +792,18 @@ export class DesktopGitHubAuthCoordinator {
     }
 
     const requestId = crypto.randomUUID();
-    const inFlight: InFlightStart = {
+    const flow: ActiveAuthorizationFlow = {
       requestId,
       action,
       epoch: startEpoch,
       sessionId,
+      service,
+      phase: 'starting',
       controller,
     };
-    this.inFlightStart = inFlight;
+    this.activeFlow = flow;
 
+    let keepOpenedFlow = false;
     try {
       const raw = await runWithTimeout(
         service.requestAuthorization(action, {
@@ -728,19 +817,21 @@ export class DesktopGitHubAuthCoordinator {
       );
 
       // Anti-late-write / stale-response guard.
-      if (inFlight.cancelReason === 'user_cancelled') {
+      if (flow.cancelReason === 'user_cancelled') {
         return { status: 'cancelled' };
       }
       if (
-        inFlight.cancelReason === 'service_disconnected' ||
-        inFlight.cancelReason === 'service_replaced'
+        flow.cancelReason === 'service_disconnected' ||
+        flow.cancelReason === 'service_replaced'
       ) {
         return { status: 'unavailable' };
       }
       if (
-        inFlight.cancelReason === 'window_destroyed' ||
-        inFlight.cancelReason === 'session_invalidated' ||
-        inFlight.cancelReason === 'shutdown'
+        flow.cancelReason === 'window_destroyed' ||
+        flow.cancelReason === 'window_reloaded' ||
+        flow.cancelReason === 'session_invalidated' ||
+        flow.cancelReason === 'flow_timeout' ||
+        flow.cancelReason === 'shutdown'
       ) {
         return { status: 'failed' };
       }
@@ -756,18 +847,25 @@ export class DesktopGitHubAuthCoordinator {
         return { status: 'failed' };
       }
 
-      return sanitizeGitHubAuthActionResult(raw, action);
+      const result = sanitizeGitHubAuthActionResult(raw, action);
+      if (result.status === 'opened' && this.activeFlow === flow) {
+        flow.phase = 'opened';
+        flow.controller = undefined;
+        this.armFlowTimeout(flow);
+        keepOpenedFlow = true;
+      }
+      return result;
     } catch (err) {
-      if (inFlight.cancelReason === 'user_cancelled') {
+      if (flow.cancelReason === 'user_cancelled') {
         return { status: 'cancelled' };
       }
       if (
-        inFlight.cancelReason === 'service_disconnected' ||
-        inFlight.cancelReason === 'service_replaced'
+        flow.cancelReason === 'service_disconnected' ||
+        flow.cancelReason === 'service_replaced'
       ) {
         return { status: 'unavailable' };
       }
-      if (inFlight.cancelReason !== undefined) {
+      if (flow.cancelReason !== undefined) {
         return { status: 'failed' };
       }
       if (isServiceUnreachableError(err)) {
@@ -775,8 +873,8 @@ export class DesktopGitHubAuthCoordinator {
       }
       return { status: 'failed' };
     } finally {
-      if (this.inFlightStart === inFlight) {
-        this.inFlightStart = null;
+      if (!keepOpenedFlow && this.activeFlow === flow) {
+        this.releaseActiveFlow(flow);
       }
     }
   }
@@ -784,52 +882,75 @@ export class DesktopGitHubAuthCoordinator {
   private async handleCancelRequest(
     service: IsolatedGitHubAuthService,
   ): Promise<GitHubAuthActionResult> {
-    const active = this.inFlightStart;
-    if (active) {
-      active.cancelReason = 'user_cancelled';
-      this.inFlightStart = null;
-      active.controller.abort();
-      if (service.cancelActiveFlow) {
-        try {
-          await Promise.resolve(
-            service.cancelActiveFlow({
-              requestId: active.requestId,
-              sessionId: active.sessionId,
-              reason: 'user_cancelled',
-            }),
-          );
-        } catch {
-          // Continue to explicit cancel request below or fall back cleanly.
+    const startEpoch = this.epoch;
+    const controller = new AbortController();
+    const currentSessionId = this.verifyActiveSession
+      ? await this.resolveVerifiedSessionId(controller.signal)
+      : this.getLiveSessionId();
+
+    const active = this.activeFlow;
+    let cancelledFlow: ActiveAuthorizationFlow | null = null;
+    if (
+      active &&
+      active.service === service &&
+      (currentSessionId === undefined || active.sessionId === currentSessionId)
+    ) {
+      // Only cancel the flow bound to the same session; never let a stale
+      // cancel touch a different session's active flow.
+      if (currentSessionId !== undefined && active.sessionId === currentSessionId) {
+        cancelledFlow = active;
+        this.releaseActiveFlow(active);
+        active.cancelReason = 'user_cancelled';
+        active.controller?.abort();
+        if (service.cancelActiveFlow) {
+          try {
+            await Promise.resolve(
+              service.cancelActiveFlow({
+                requestId: active.requestId,
+                sessionId: active.sessionId,
+                reason: 'user_cancelled',
+              }),
+            );
+          } catch {
+            // Continue to explicit cancel request below or fall back cleanly.
+          }
         }
       }
     }
 
-    const sessionId = this.getLiveSessionId();
-    if (!sessionId) {
-      return active ? { status: 'cancelled' } : { status: 'failed' };
+    if (!currentSessionId) {
+      return { status: 'failed' };
     }
 
-    const startEpoch = this.epoch;
-    const controller = new AbortController();
-    const requestId = active?.requestId ?? crypto.randomUUID();
+    const requestId = cancelledFlow?.requestId ?? crypto.randomUUID();
+    const targetSessionId = cancelledFlow?.sessionId ?? currentSessionId;
 
     try {
       const raw = await runWithTimeout(
         service.requestAuthorization('cancel', {
           platform: this.platform,
           requestId,
-          sessionId,
+          sessionId: targetSessionId,
           signal: controller.signal,
         }),
         this.requestTimeoutMs,
         controller,
       );
 
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.safeIsWindowAlive()) {
-        if (this.lastCancelEventReason === 'service_disconnected') {
+      if (
+        this.shuttingDown ||
+        this.service !== service ||
+        this.epoch !== startEpoch ||
+        !this.safeIsWindowAlive() ||
+        this.revokedSessionIds.has(targetSessionId)
+      ) {
+        if (
+          this.lastCancelEventReason === 'service_disconnected' ||
+          this.lastCancelEventReason === 'service_replaced'
+        ) {
           return { status: 'unavailable' };
         }
-        return active ? { status: 'cancelled' } : { status: 'failed' };
+        return cancelledFlow ? { status: 'cancelled' } : { status: 'failed' };
       }
 
       return sanitizeGitHubAuthActionResult(raw, 'cancel');
@@ -837,7 +958,7 @@ export class DesktopGitHubAuthCoordinator {
       if (isServiceUnreachableError(err)) {
         return { status: 'unavailable' };
       }
-      return active ? { status: 'cancelled' } : { status: 'failed' };
+      return cancelledFlow ? { status: 'cancelled' } : { status: 'failed' };
     }
   }
 }

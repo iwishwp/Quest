@@ -117,7 +117,8 @@ for (const kind of ['github', 'gitlab'] as const) {
     assert.deepEqual(writes, [
       { role: 'human', url: path + (kind === 'github' ? '/reviews' : '/approve'), method: 'POST',
         body: kind === 'github' ? { event: 'APPROVE', commit_id: head } : { sha: head } },
-      { role: 'executor', url: path + '/merge', method: 'PUT', body: { sha: head } },
+      { role: 'executor', url: path + '/merge', method: 'PUT',
+        body: kind === 'github' ? { sha: head, merge_method: 'squash' } : { sha: head } },
     ]);
   });
 
@@ -256,3 +257,30 @@ for (const kind of ['github', 'gitlab'] as const) {
     });
   }
 }
+
+test('GitHub binds both grants and the merge request to the trusted method only', async () => {
+  for (const method of [undefined, 'merge', 'rebase', 'squash'] as const) {
+    const { config, ref, writes } = fixture('github');
+    const grants: unknown[] = [];
+    const binding: Binding = { ...config, githubMergeMethod: method, authorize: grant => {
+      grants.push(grant.githubMergeMethod);
+      return config.authorize(grant);
+    } };
+    const provider = createChangeProvider(binding);
+    binding.githubMergeMethod = 'merge';
+    const override = { githubMergeMethod: 'rebase', merge_method: 'merge' };
+    await provider.approve({ ...await provider.inspect(ref), ...override });
+    await provider.merge({ ...await provider.inspect(ref), ...override }, 'worker');
+    const expected = method ?? 'squash';
+    assert.deepEqual(grants, [expected, expected]);
+    assert.deepEqual(writes[1].body, { sha: head, merge_method: expected });
+  }
+});
+
+test('rejects unknown GitHub merge methods and cross-platform configuration', () => {
+  const { config } = fixture('github');
+  for (const method of ['auto', null, '']) {
+    assert.throws(() => createChangeProvider({ ...config, githubMergeMethod: method } as Binding));
+  }
+  assert.throws(() => createChangeProvider({ ...fixture('gitlab').config, githubMergeMethod: 'merge' }));
+});

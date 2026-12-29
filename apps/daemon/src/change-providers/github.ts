@@ -89,7 +89,9 @@ export function github(binding: Binding): Adapter {
       await request(send, pull + '/reviews', 'POST', { event: 'APPROVE', commit_id: version.headSha });
     },
     async merge(send, version) {
-      const result = record(await request(send, pull + '/merge', 'PUT', { sha: version.headSha }));
+      const result = record(await request(send, pull + '/merge', 'PUT', {
+        sha: version.headSha, merge_method: binding.githubMergeMethod,
+      }));
       requireFact(result.merged === true, '平台尚未确认合入，请刷新核实');
     },
   };

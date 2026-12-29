@@ -3,7 +3,7 @@ import { github } from './github.js';
 import { gitlab } from './gitlab.js';
 import type { Binding, ChangeFacts, ChangeProvider, ChangeRef } from './types.js';
 
-export type { Binding, ChangeFacts, ChangeProvider, ChangeRef, Request, Scope, Transport, Version } from './types.js';
+export type { Binding, ChangeFacts, ChangeProvider, ChangeRef, GitHubMergeMethod, Request, Scope, Transport, Version } from './types.js';
 
 // Only pre-dispatch failures carry this marker. Never retry an ambiguous write on its basis.
 export class ChangeWriteRejected extends Error {
@@ -19,16 +19,21 @@ function validate(binding: Binding) {
   string(binding.executorProfileId);
   requireFact(binding.humanId !== binding.executorId);
   if (binding.provider === 'github') {
+    requireFact(binding.githubMergeMethod === undefined || ['squash', 'merge', 'rebase'].includes(binding.githubMergeMethod),
+      '不支持的 GitHub 合入方式');
     requireFact(parts.length === 2 && binding.gitlabOrigin === undefined);
   } else {
+    requireFact(binding.githubMergeMethod === undefined);
     requireFact(binding.provider === 'gitlab' && ids.every(id => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))));
   }
 }
 
 // One trusted task binding per change. No implicit account or environment fallback.
 export function createChangeProvider(config: Binding): ChangeProvider {
-  const binding = Object.freeze({ ...config });
-  validate(binding);
+  const snapshot = { ...config };
+  validate(snapshot);
+  if (snapshot.provider === 'github') snapshot.githubMergeMethod ??= 'squash';
+  const binding = Object.freeze(snapshot);
   const ref = reference(binding);
   const scope = { ...ref, repositoryId: binding.repositoryId,
     origin: ref.provider === 'github' ? 'https://github.com' : binding.gitlabOrigin ?? 'https://gitlab.com' };
@@ -85,7 +90,8 @@ export function createChangeProvider(config: Binding): ChangeProvider {
       const facts = await verify(expected);
       if (operation === 'merge') checkMerge(facts);
       const { baseRef, baseSha, headSha, title, review, impact, independentReview } = facts;
-      const decision = { ...scope, baseRef, baseSha, headSha, title, review, impact, independentReview };
+      const decision = { ...scope, baseRef, baseSha, headSha, title, review, impact, independentReview,
+        githubMergeMethod: binding.githubMergeMethod };
       let send;
       try {
         send = await binding.authorize(operation === 'approve'

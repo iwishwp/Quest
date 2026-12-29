@@ -50,7 +50,10 @@ export type Transport = (request: Request) => Promise<{
   json(): Promise<unknown>;
 }>;
 
+export type GitHubMergeMethod = 'squash' | 'merge' | 'rebase';
+
 export interface Binding extends ChangeRef {
+  githubMergeMethod?: GitHubMergeMethod;
   // Immutable platform IDs (GitHub GraphQL node IDs or decimal GitLab IDs).
   repositoryId: string;
   gitlabOrigin?: string;
@@ -60,7 +63,7 @@ export interface Binding extends ChangeRef {
   read: Transport;
   // Return a scoped transport only after checking an explicit human decision
   // or its delegated merge grant, respectively. The broker verifies principal IDs.
-  authorize: (grant: Scope & Pick<ChangeFacts, 'title' | 'review' | 'impact' | 'independentReview'> & (
+  authorize: (grant: Scope & { githubMergeMethod?: GitHubMergeMethod } & Pick<ChangeFacts, 'title' | 'review' | 'impact' | 'independentReview'> & (
     | { operation: 'approve'; humanId: string }
     | { operation: 'merge'; executorId: string; executorProfileId: string }
   )) => Promise<Transport | undefined>;

@@ -27,7 +27,7 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 | M3.5.3 | [项目](specs/projects.md)支持本地绑定、克隆与任务归属，验证 GUI 和 Agent 调用（已通过 [PR #6](https://github.com/iwishwp/Quest/pull/6) 合入 `main` `6204c09`；Linux Web/桌面与 Agent 联调已验证，Windows、macOS 桌面仍待实测） |
 | M3.5.4 | 提供 [Quest CLI](specs/quest-cli.md) 与 Skill，逐步覆盖[任务、工作树](specs/task-worktree-operations.md)和进度管理，保留 MCP（M3.5.4 A 已通过 [PR #7](https://github.com/iwishwp/Quest/pull/7) 合入 `main` `5b8f4f8`；M3.5.4 B 任务与工作树后台操作已通过 [PR #8](https://github.com/iwishwp/Quest/pull/8) 合入 `main` `951a5b0`；Windows、macOS 实机仍待验证） |
 | M3.5.5 | [审批与凭据请求](specs/operation-approval.md)统一呈现，验证重启和跨端处理（第一批已通过 [PR #9](https://github.com/iwishwp/Quest/pull/9) 合入 `main` `b0b3796`；第二批实时事件/快照推送、已批未执行显式撤销与批准后 24 小时自动过期已通过 [PR #11](https://github.com/iwishwp/Quest/pull/11) 合入 `main` `9ec0e82`；显式关联任务字段、受保护系统凭据交互及 Windows、macOS 实机验证仍待后续补齐） |
-| M3.6 | M3.6.1 [智能体身份管理](specs/agent-profile.md)已通过 [PR #10](https://github.com/iwishwp/Quest/pull/10) 合入 `main` `e583f2b`（按 [ADR 0006](adr/0006-agent-profile.md) 管理身份并保留既有任务执行配置）；[个人助理](specs/personal-assistant.md)默认与专题对话（M3.6.2，[PR #12](https://github.com/iwishwp/Quest/pull/12) 已合入 `cc9648f`），M3.6.3 消息委派已通过 [PR #13](https://github.com/iwishwp/Quest/pull/13) 合入。M3.6.4 [后台回报与侧栏队列](specs/personal-assistant.md)已通过 [PR #14](https://github.com/iwishwp/Quest/pull/14) 合入 `main`（`d2fc2eb`）。M3.6.5 [站内批准与合入](specs/change-approval.md)第一批已整合。Linux Chrome 双窗验证追踪、本人授权、自动合入与回执。默认关闭，待接真实隔离授权和平台 |
+| M3.6 | M3.6.1 [智能体身份管理](specs/agent-profile.md)已通过 [PR #10](https://github.com/iwishwp/Quest/pull/10) 合入 `main` `e583f2b`（按 [ADR 0006](adr/0006-agent-profile.md) 管理身份并保留既有任务执行配置）；[个人助理](specs/personal-assistant.md)默认与专题对话（M3.6.2，[PR #12](https://github.com/iwishwp/Quest/pull/12) 已合入 `cc9648f`），M3.6.3 消息委派已通过 [PR #13](https://github.com/iwishwp/Quest/pull/13) 合入。M3.6.4 [后台回报与侧栏队列](specs/personal-assistant.md)已通过 [PR #14](https://github.com/iwishwp/Quest/pull/14) 合入 `main`（`d2fc2eb`）。M3.6.5 [站内批准与合入](specs/change-approval.md)第一批已通过 [PR #15](https://github.com/iwishwp/Quest/pull/15) 合入 `main`（`136f97f`，Linux Chrome 双窗验证追踪、本人授权、自动合入与回执，默认关闭）。M3.6.6 [凭据隔离与身份托管](specs/profile-credentials.md)已完成 GitHub 三线核心组件（Broker Core、人类 Device Flow、公输/明鉴独立 App）本地整合与合成验证，生产默认关闭，待接入真实 OS 隔离、桌面 UI 与真实平台；GitLab（个人 OAuth PKCE、自建实例 SSO 与组织策略、独立 Bot/项目令牌绑定 Profile、撤销轮换、禁止个人令牌兜底）后续在 Quest 内开发 |
 | M3.4 | 根据实际使用完善执行管理、并行隔离和异常处理 |
 
 在审批或隔离条件就绪前，拒绝需要这些保护的操作。M3.5.4 起先用 Herdr 中的 Agent 试用已开放的能力，保留人工接管路径。
@@ -61,7 +61,7 @@ Quest 是本地优先的工作台。用户定义目标、组织协作、处理�
 
 **后续独立迁移**。按 [ADR 0006](adr/0006-agent-profile.md) 从 AgentRole 逐步迁移到 AgentProfile。用户按身份点名公输或明鉴，更换基座后保留历史归属。外部账号跟随身份，分工由任务决定。M3.3 不依赖这次迁移。
 
-**身份接入与凭据托管（待开发）**。从 GitHub App 开始，由 Quest 自动处理注册配置、首次密钥接收与安全保管，对必须人工完成的授权及导入提供分步指引。按 AgentProfile 隔离凭据使用权限。详见[验收场景](specs/profile-credentials.md)。
+**身份接入与凭据托管（M3.6.6 已启动）**。优先覆盖 GitHub（人类专用 Quest App Device Flow 与公输/明鉴独立 App），可靠验证真人来源时日常一次点击，高风险操作需系统级验证，三系统隔离缺失时禁用；GitLab（个人 OAuth PKCE、自建实例 SSO 与组织策略、独立 Bot/项目令牌绑定 Profile、撤销轮换、禁止个人令牌兜底）后续在 Quest 内开发。详见[凭据托管 Spec](specs/profile-credentials.md)。
 
 **最终验收**。用户在一个 Task 指定 Antigravity 开发、Codex 审查，发送一次需求。双方在授权范围内交接明确的提交，独立复现问题、修复并复验。用户无需手动转述，遇到关键决策可以介入，最后能看到交付证据和未验证项。
 

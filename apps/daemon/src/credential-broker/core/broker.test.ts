@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import { createChangeAccess } from '../../change-providers/access.js';
 import {
@@ -482,7 +483,35 @@ test('blocks arbitrary URLs, generic forwarding, GraphQL mutations, and mismatch
       signal: AbortSignal.timeout(5_000),
       body: { query: 'mutation { mergePullRequest(input:{}) { clientMutationId } }' },
     }),
-    /mutation/,
+    /固定 QuestPull/,
+  );
+  await assert.rejects(
+    () => resolved.binding.read({
+      url: 'https://api.github.com/graphql',
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5_000),
+      body: {
+        query: 'query ArbitraryRead { viewer { login } }',
+        variables: { owner: 'org', name: 'repo', number: 42 },
+      },
+    }),
+    /固定 QuestPull/,
+  );
+  await assert.rejects(
+    () => resolved.binding.read({
+      url: 'https://api.github.com/graphql',
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5_000),
+      body: {
+        query: QUEST_PULL_QUERY,
+        variables: { owner: 'org', name: 'other-repo', number: 42 },
+      },
+    }),
+    /查询参数与绑定仓库或 PR 不一致/,
   );
 
   // Authorize a one-time approve transport, then attempt arbitrary URL and wrong commit_id.

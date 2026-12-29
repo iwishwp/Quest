@@ -1,4 +1,5 @@
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
+import { QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import type {
   BrokerOperation,
   ChangeRef,
@@ -73,15 +74,31 @@ function validateGitHubRequest(
   }
 
   const pullBase = `/repos/${ctx.repository}/pulls/${ctx.number}`;
+  const [owner, name] = ctx.repository.split('/');
 
   if (ctx.operation === 'read') {
     if (request.method === 'POST' && parsed.pathname === '/graphql') {
-      const query = request.body?.query;
-      if (typeof query !== 'string') {
-        reject('仅允许受控 GraphQL 只读查询');
+      const body = request.body;
+      const bodyKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (
+        !body
+        || bodyKeys.length !== 2
+        || body.query !== QUEST_PULL_QUERY
+        || !body.variables
+        || typeof body.variables !== 'object'
+        || Array.isArray(body.variables)
+      ) {
+        reject('只读通道仅允许固定 QuestPull 查询文档');
       }
-      if (/^\s*mutation\b/i.test(query as string)) {
-        reject('只读通道禁止 GraphQL mutation');
+      const variables = body!.variables as Record<string, unknown>;
+      const variableKeys = Object.keys(variables);
+      if (
+        variableKeys.length !== 3
+        || variables.owner !== owner
+        || variables.name !== name
+        || variables.number !== ctx.number
+      ) {
+        reject('只读通道查询参数与绑定仓库或 PR 不一致');
       }
       return { isWriteDispatch: false, normalizedUrl: parsed.toString() };
     }
@@ -94,7 +111,9 @@ function validateGitHubRequest(
       return { isWriteDispatch: false, normalizedUrl: parsed.toString() };
     }
     if (request.method === 'POST' && parsed.pathname === `${pullBase}/reviews`) {
-      if (!request.body || request.body.event !== 'APPROVE' || request.body.commit_id !== ctx.headSha) {
+      const body = request.body;
+      const bodyKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (!body || bodyKeys.length !== 2 || body.event !== 'APPROVE' || body.commit_id !== ctx.headSha) {
         reject('审批写入参数与绑定提交不匹配');
       }
       return { isWriteDispatch: true, normalizedUrl: parsed.toString() };
@@ -105,10 +124,13 @@ function validateGitHubRequest(
   if (ctx.operation === 'merge') {
     if (request.method === 'PUT' && parsed.pathname === `${pullBase}/merge`) {
       const expectedMethod = ctx.githubMergeMethod ?? 'squash';
+      const body = request.body;
+      const bodyKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
       if (
-        !request.body
-        || request.body.sha !== ctx.headSha
-        || request.body.merge_method !== expectedMethod
+        !body
+        || bodyKeys.length !== 2
+        || body.sha !== ctx.headSha
+        || body.merge_method !== expectedMethod
       ) {
         reject('合入写入参数与绑定提交或合入方式不匹配');
       }

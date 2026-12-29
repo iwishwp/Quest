@@ -350,6 +350,20 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         bindingRefId: pinned.humanBindingRefId,
         bindingRevision: pinned.humanBindingRevision,
         operation: 'read',
+        context: {
+          sessionId: scope.sessionId,
+          projectId: scope.projectId,
+          taskId: scope.taskId,
+          provider: scope.ref.provider,
+          origin: pinned.origin,
+          repository: scope.ref.repository,
+          repositoryId: pinned.repositoryId,
+          number: scope.ref.number,
+          humanId: pinned.humanId,
+          executorId: live.executorBinding.principalId,
+          executorProfileId: scope.executorProfileId,
+          githubMergeMethod: live.executorBinding.githubMergeMethod,
+        },
         request,
       });
     };
@@ -818,11 +832,33 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               ) {
                 throw new ChangeWriteRejected('一次性写入授权已失效，请重新核实');
               }
+              const writeContext = {
+                sessionId: scope.sessionId,
+                projectId: scope.projectId,
+                taskId: scope.taskId,
+                provider: grant.provider,
+                origin: grant.origin,
+                repository: grant.repository,
+                repositoryId: grant.repositoryId,
+                number: grant.number,
+                humanId: currentLive.session.humanId,
+                executorId: currentLive.executorBinding.principalId,
+                executorProfileId: scope.executorProfileId,
+                githubMergeMethod,
+                baseRef: grant.baseRef,
+                baseSha: grant.baseSha,
+                headSha: grant.headSha,
+                title: grant.title,
+                review: grant.review,
+                impact: grant.impact,
+                independentReview: grant.independentReview,
+              };
               return options.executor.execute({
                 bindingRefId: targetBinding.bindingRefId,
                 bindingRevision: targetBinding.revision,
                 operation,
                 grantId: oneTimeGrant.grantId,
+                context: writeContext,
                 request: snapshotRequest,
               });
             }
@@ -938,6 +974,27 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                 bindingRevision: targetBinding.revision,
                 operation,
                 grantId: oneTimeGrant.grantId,
+                context: {
+                  sessionId: scope.sessionId,
+                  projectId: scope.projectId,
+                  taskId: scope.taskId,
+                  provider: grant.provider,
+                  origin: grant.origin,
+                  repository: grant.repository,
+                  repositoryId: grant.repositoryId,
+                  number: grant.number,
+                  humanId: currentLive.session.humanId,
+                  executorId: currentLive.executorBinding.principalId,
+                  executorProfileId: scope.executorProfileId,
+                  githubMergeMethod,
+                  baseRef: grant.baseRef,
+                  baseSha: grant.baseSha,
+                  headSha: grant.headSha,
+                  title: grant.title,
+                  review: grant.review,
+                  impact: grant.impact,
+                  independentReview: grant.independentReview,
+                },
                 request: snapshotRequest,
               });
               if (response.redirected === false && (response.status === 200 || response.status === 201)) {

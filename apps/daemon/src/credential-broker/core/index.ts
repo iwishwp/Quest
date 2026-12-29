@@ -52,6 +52,7 @@ export type {
   GrantState,
   HighRiskCheckRequest,
   IsolatedCredentialExecutor,
+  IsolatedExecutionGrantContext,
   IsolatedExecutionRequest,
   IsolatedExecutionResponse,
   LiveBrokerStateProvider,

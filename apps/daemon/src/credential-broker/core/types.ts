@@ -159,11 +159,34 @@ export interface OneTimeGrantRecord {
   reasonCode?: string;
 }
 
+export interface IsolatedExecutionGrantContext {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly provider: ChangeRef['provider'];
+  readonly origin: string;
+  readonly repository: string;
+  readonly repositoryId: string;
+  readonly number: number;
+  readonly humanId: string;
+  readonly executorId: string;
+  readonly executorProfileId: string;
+  readonly githubMergeMethod?: GitHubMergeMethod;
+  readonly baseRef?: string;
+  readonly baseSha?: string;
+  readonly headSha?: string;
+  readonly title?: string;
+  readonly review?: string;
+  readonly impact?: string;
+  readonly independentReview?: ChangeFacts['independentReview'];
+}
+
 export interface IsolatedExecutionRequest {
   readonly bindingRefId: string;
   readonly bindingRevision: string;
   readonly operation: BrokerOperation;
   readonly grantId?: string;
+  readonly context?: IsolatedExecutionGrantContext;
   readonly request: Request;
 }
 

@@ -33,6 +33,8 @@ export class InstallationTokenManager {
   readonly #http: GitHubHttpClient;
   readonly #now: () => number;
   readonly #cache = new Map<string, CachedToken>();
+  readonly #bindingEpoch = new Map<string, number>();
+  #globalEpoch = 0;
 
   constructor(options: {
     readonly store: GitHubAppBindingStore;
@@ -45,6 +47,7 @@ export class InstallationTokenManager {
   }
 
   invalidateBinding(bindingId: string): void {
+    this.#bindingEpoch.set(bindingId, (this.#bindingEpoch.get(bindingId) ?? 0) + 1);
     for (const [key, entry] of this.#cache.entries()) {
       if (entry.bindingId === bindingId) {
         this.#cache.delete(key);
@@ -53,6 +56,7 @@ export class InstallationTokenManager {
   }
 
   invalidateAll(): void {
+    this.#globalEpoch += 1;
     this.#cache.clear();
   }
 
@@ -64,6 +68,7 @@ export class InstallationTokenManager {
     params: {
       readonly bindingId: string;
       readonly expectedVersion?: number;
+      readonly expectedFingerprint?: string;
       readonly repositoryFullName: string;
       readonly repositoryNodeId: string;
       readonly permissions: GitHubPermissions;
@@ -78,6 +83,12 @@ export class InstallationTokenManager {
     const { binding, privateKey } = this.#store.getActiveKeyMaterial(params.bindingId);
     if (params.expectedVersion !== undefined && binding.version !== params.expectedVersion) {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', 'GitHub App 绑定版本已变更，请重新授权');
+    }
+    if (
+      params.expectedFingerprint !== undefined &&
+      binding.publicKeyFingerprint !== params.expectedFingerprint
+    ) {
+      throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', 'GitHub App 密钥指纹已变更，请重新授权');
     }
 
     const repository = binding.repositories.find(
@@ -107,6 +118,9 @@ export class InstallationTokenManager {
     const nowMs = this.#now();
     let cached = this.#cache.get(cacheKey);
     if (!cached || cached.expiresAtMs - EXPIRY_SAFETY_BUFFER_MS <= nowMs) {
+      const epochBefore = this.#bindingEpoch.get(binding.bindingId) ?? 0;
+      const globalEpochBefore = this.#globalEpoch;
+
       const issued = await requestScopedInstallationToken(this.#http, {
         issuer: binding.clientId,
         privateKey,
@@ -116,6 +130,27 @@ export class InstallationTokenManager {
         repositoryIds: [repository.id],
         nowMs,
       });
+
+      // Re-verify binding was NOT disabled, unbound, rotated, or invalidated while minting.
+      const epochAfter = this.#bindingEpoch.get(binding.bindingId) ?? 0;
+      const latestBinding = this.#store.getBinding(binding.bindingId);
+      const stillAuthorizedRepo = latestBinding?.repositories.some(
+        (repo) => repo.id === repository.id && repo.nodeId === repository.nodeId,
+      );
+      if (
+        epochAfter !== epochBefore ||
+        this.#globalEpoch !== globalEpochBefore ||
+        !latestBinding ||
+        latestBinding.status !== 'active' ||
+        latestBinding.version !== binding.version ||
+        latestBinding.publicKeyFingerprint !== binding.publicKeyFingerprint ||
+        !stillAuthorizedRepo
+      ) {
+        throw new GitHubAppSecurityError(
+          'BINDING_NOT_ACTIVE',
+          '安装令牌签发期间绑定已停用、解绑或轮换，已丢弃令牌并中止操作',
+        );
+      }
 
       if (issued.repositories) {
         const matched = issued.repositories.some(

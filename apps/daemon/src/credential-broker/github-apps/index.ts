@@ -50,6 +50,7 @@ export {
 
 export {
   GitHubAppsCredentialService,
+  INDEPENDENT_REVIEW_CHECK_NAME,
   type GitHubAppsCredentialServiceOptions,
   type ImportAndBindRequest,
   type RotateBindingKeyRequest,

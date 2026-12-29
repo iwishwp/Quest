@@ -352,3 +352,61 @@ test('InstallationTokenManager caches short-lived tokens internally, expires, an
     (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'BINDING_NOT_ACTIVE',
   );
 });
+
+test('B1: InstallationTokenManager discards token and never backfills cache when binding is unbound mid-mint', async () => {
+  const { privateKey, config } = makeFixture();
+  let onTokenMint: (() => void) | undefined;
+  const { http } = createMockGitHub(config, {
+    onTokenIssued: () => onTokenMint?.(),
+  });
+
+  let tokenManager!: InstallationTokenManager;
+  const store = new GitHubAppBindingStore({
+    onInvalidate: (id) => tokenManager.invalidateBinding(id),
+  });
+  tokenManager = new InstallationTokenManager({ store, http });
+
+  const snapshot = await verifyGitHubAppInstallation(http, {
+    role: 'executor',
+    privateKey,
+    target: {
+      expectedAppId: 1001,
+      installationId: 3001,
+      repositories: [{ fullName: 'acme-owner/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+
+  const { binding } = store.saveBinding({
+    profileId: 'profile-gongshu',
+    role: 'executor',
+    snapshot,
+    privateKey,
+    publicKeyFingerprint: 'sha256:test',
+    shouldRemindUserToHandleDownload: true,
+  });
+
+  onTokenMint = () => {
+    store.unbindBinding(binding.bindingId);
+  };
+
+  let callbackRan = false;
+  await assert.rejects(
+    () =>
+      tokenManager.withInstallationToken(
+        {
+          bindingId: binding.bindingId,
+          expectedVersion: binding.version,
+          repositoryFullName: 'acme-owner/quest',
+          repositoryNodeId: 'R_repo_4001',
+          permissions: { contents: 'write', pull_requests: 'write' },
+        },
+        async () => {
+          callbackRan = true;
+        },
+      ),
+    (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'BINDING_NOT_ACTIVE',
+  );
+
+  assert.equal(callbackRan, false);
+  assert.equal(tokenManager.getCachedCountForTest(), 0);
+});

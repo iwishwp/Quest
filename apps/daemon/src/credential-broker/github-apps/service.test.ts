@@ -27,14 +27,18 @@ interface StoredCheckRun {
   id: number;
   name: string;
   head_sha: string;
+  external_id?: string;
   status: string;
-  conclusion: string;
+  conclusion: string | null;
   app: { id: number; node_id: string };
   output: { title: string; summary: string; text: string };
   html_url: string;
 }
 
-function createSyntheticPlatform() {
+function createSyntheticPlatform(options?: {
+  onBeforeTokenIssue?: (app: AppRecord) => Promise<void> | void;
+  totalCountOverride?: () => number | undefined;
+}) {
   const owner = { id: 10, node_id: 'U_owner_10', login: 'acme', type: 'User' as const };
   const repo = {
     id: 4001,
@@ -145,6 +149,7 @@ function createSyntheticPlatform() {
       if (!app || app.installationId !== Number(tokenMatch[1])) {
         return { status: 404, redirected: false, json: async () => ({}) };
       }
+      await options?.onBeforeTokenIssue?.(app);
       const body = JSON.parse(req.body ?? '{}') as { permissions?: Record<string, string> };
       tokenCounter += 1;
       const token = ['ghs', 'mock', app.slug, String(tokenCounter), 'abcdef123456'].join('_');
@@ -194,6 +199,7 @@ function createSyntheticPlatform() {
       const body = JSON.parse(req.body ?? '{}') as {
         name: string;
         head_sha: string;
+        external_id?: string;
         status: string;
         conclusion: string;
         output: { title: string; summary: string; text: string };
@@ -203,6 +209,7 @@ function createSyntheticPlatform() {
         id: checkRunCounter,
         name: body.name,
         head_sha: body.head_sha,
+        external_id: body.external_id,
         status: body.status,
         conclusion: body.conclusion,
         app: { id: session.app.appId, node_id: session.app.appNodeId },
@@ -216,12 +223,16 @@ function createSyntheticPlatform() {
     const checkListMatch = url.pathname.match(/^\/repos\/acme\/quest\/commits\/([0-9a-f]{40})\/check-runs$/);
     if (req.method === 'GET' && checkListMatch) {
       const sha = checkListMatch[1];
+      const checkNameFilter = url.searchParams.get('check_name');
+      const filtered = checkRuns.filter(
+        (r) => r.head_sha === sha && (!checkNameFilter || r.name === checkNameFilter),
+      );
       return {
         status: 200,
         redirected: false,
         json: async () => ({
-          total_count: checkRuns.filter((r) => r.head_sha === sha).length,
-          check_runs: checkRuns.filter((r) => r.head_sha === sha),
+          total_count: options?.totalCountOverride?.() ?? filtered.length,
+          check_runs: filtered,
         }),
       };
     }
@@ -558,4 +569,379 @@ test('service disables all capabilities when isolation boundary is not verified 
   assert.equal(service.getAuditLog().length, 1);
   assert.equal(service.getAuditLog()[0].outcome, 'denied');
   assert.equal(service.getAuditLog()[0].reasonCode, 'ISOLATION_UNAVAILABLE');
+});
+
+test('B1: concurrent mergeTransport calls consume exclusively before first await and never double-merge', async () => {
+  let releaseTokenIssue!: () => void;
+  let tokenIssueCount = 0;
+  const platform = createSyntheticPlatform({
+    onBeforeTokenIssue: async () => {
+      tokenIssueCount += 1;
+      // Pause only on the merge token issuance (call #2 after initial import verification)
+      if (tokenIssueCount === 2) {
+        await new Promise<void>((resolve) => {
+          releaseTokenIssue = resolve;
+        });
+      }
+    },
+  });
+  const gongshuKeys = platform.registerApp({
+    appId: 1001,
+    appNodeId: 'APP_gongshu',
+    clientId: 'Iv1.gongshu',
+    slug: 'gongshu-bot',
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    installationId: 3001,
+    botId: 2001,
+    botNodeId: 'BOT_gongshu',
+  });
+
+  const service = new GitHubAppsCredentialService({
+    isolation: { platform: 'linux', mechanism: 'separate-os-user', verified: true },
+    http: platform.http,
+  });
+
+  const gongshu = await service.importAndBind({
+    profileId: 'profile-gongshu',
+    role: 'executor',
+    pemSource: createTrustedPemImportFromBytes(gongshuKeys.pem, { sourceKind: 'host-file-dialog' }),
+    target: {
+      expectedAppId: 1001,
+      expectedClientId: 'Iv1.gongshu',
+      installationId: 3001,
+      repositories: [{ fullName: 'acme/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+
+  const mergeTransport = service.createExecutorMergeTransport({
+    ...PR_SCOPE,
+    sessionId: 'sess-concurrent',
+    taskId: 'task-concurrent',
+    bindingId: gongshu.binding.bindingId,
+    bindingVersion: gongshu.binding.version,
+    humanId: 'U_human_1',
+    executorId: 'BOT_gongshu',
+    executorProfileId: 'profile-gongshu',
+    githubMergeMethod: 'squash',
+    title: 'Concurrent PR',
+    review: 'LGTM',
+    impact: 'Isolated',
+    independentReview: 'passed',
+    assertSessionLive: () => undefined,
+  });
+
+  const req = {
+    url: 'https://api.github.com/repos/acme/quest/pulls/42/merge',
+    method: 'PUT' as const,
+    redirect: 'error' as const,
+    cache: 'no-store' as const,
+    signal: AbortSignal.timeout(5000),
+    body: { sha: HEAD_SHA, merge_method: 'squash' },
+  };
+
+  const pending = Promise.allSettled([mergeTransport(req), mergeTransport(req)]);
+  // Yield until token issuance hook is armed, then release it
+  await new Promise((r) => setTimeout(r, 10));
+  releaseTokenIssue();
+
+  const [first, second] = await pending;
+  const fulfilled = [first, second].filter((r) => r.status === 'fulfilled');
+  const rejected = [first, second].filter((r) => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.ok(rejected[0].reason instanceof ChangeWriteRejected);
+  assert.equal(platform.merges.length, 1);
+});
+
+test('B1: unbind/rotation or session expiry mid-token-mint blocks merge and reviewer check publish', async () => {
+  let onTokenHook: ((app: AppRecord) => void) | undefined;
+  const platform = createSyntheticPlatform({
+    onBeforeTokenIssue: (app) => {
+      onTokenHook?.(app);
+    },
+  });
+  const gongshuKeys = platform.registerApp({
+    appId: 1001,
+    appNodeId: 'APP_gongshu',
+    clientId: 'Iv1.gongshu',
+    slug: 'gongshu-bot',
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    installationId: 3001,
+    botId: 2001,
+    botNodeId: 'BOT_gongshu',
+  });
+  const mingjianKeys = platform.registerApp({
+    appId: 1002,
+    appNodeId: 'APP_mingjian',
+    clientId: 'Iv1.mingjian',
+    slug: 'mingjian-bot',
+    permissions: { checks: 'write', pull_requests: 'read', metadata: 'read' },
+    installationId: 3002,
+    botId: 2002,
+    botNodeId: 'BOT_mingjian',
+  });
+
+  const service = new GitHubAppsCredentialService({
+    isolation: { platform: 'linux', mechanism: 'separate-os-user', verified: true },
+    http: platform.http,
+  });
+
+  const gongshu = await service.importAndBind({
+    profileId: 'profile-gongshu',
+    role: 'executor',
+    pemSource: createTrustedPemImportFromBytes(gongshuKeys.pem, { sourceKind: 'host-file-dialog' }),
+    target: {
+      expectedAppId: 1001,
+      expectedClientId: 'Iv1.gongshu',
+      installationId: 3001,
+      repositories: [{ fullName: 'acme/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+  const mingjian = await service.importAndBind({
+    profileId: 'profile-mingjian',
+    role: 'reviewer',
+    pemSource: createTrustedPemImportFromBytes(mingjianKeys.pem, { sourceKind: 'host-file-dialog' }),
+    target: {
+      expectedAppId: 1002,
+      expectedClientId: 'Iv1.mingjian',
+      installationId: 3002,
+      repositories: [{ fullName: 'acme/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+
+  // Unbind Gongshu right in the middle of installation token minting
+  onTokenHook = (app) => {
+    if (app.appId === 1001) {
+      service.unbindBinding(gongshu.binding.bindingId);
+    }
+  };
+  const mergeTransport = service.createExecutorMergeTransport({
+    ...PR_SCOPE,
+    sessionId: 'sess-unbind',
+    taskId: 'task-unbind',
+    bindingId: gongshu.binding.bindingId,
+    bindingVersion: gongshu.binding.version,
+    humanId: 'U_human_1',
+    executorId: 'BOT_gongshu',
+    executorProfileId: 'profile-gongshu',
+    githubMergeMethod: 'squash',
+    title: 'Unbind mid-mint',
+    review: 'LGTM',
+    impact: 'Isolated',
+    independentReview: 'passed',
+    assertSessionLive: () => undefined,
+  });
+  await assert.rejects(
+    () =>
+      mergeTransport({
+        url: 'https://api.github.com/repos/acme/quest/pulls/42/merge',
+        method: 'PUT',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5000),
+        body: { sha: HEAD_SHA, merge_method: 'squash' },
+      }),
+    (err: unknown) => err instanceof ChangeWriteRejected,
+  );
+  assert.equal(platform.merges.length, 0);
+
+  // Disable Mingjian right in the middle of installation token minting for publishReviewerCheckRun
+  onTokenHook = (app) => {
+    if (app.appId === 1002) {
+      service.disableBinding(mingjian.binding.bindingId);
+    }
+  };
+  await assert.rejects(
+    () =>
+      service.publishReviewerCheckRun({
+        sessionId: 'sess-rev-disable',
+        taskId: 'task-rev-disable',
+        reviewerProfileId: 'profile-mingjian',
+        reviewerBindingId: mingjian.binding.bindingId,
+        executorProfileId: 'profile-gongshu',
+        version: PR_SCOPE,
+        name: 'Quest Independent Review',
+        conclusion: 'success',
+        reviewSummary: 'LGTM',
+        impactSummary: 'Impact',
+        assertSessionLive: () => undefined,
+      }),
+    (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'BINDING_NOT_ACTIVE',
+  );
+  assert.equal(platform.checkRuns.length, 0);
+});
+
+test('B2: independent review binds exact PR/base/head/task/identity, fixed check name, latest status, and pagination', async () => {
+  let totalCountOverride: number | undefined;
+  const platform = createSyntheticPlatform({
+    totalCountOverride: () => totalCountOverride,
+  });
+  const mingjianKeys = platform.registerApp({
+    appId: 1002,
+    appNodeId: 'APP_mingjian',
+    clientId: 'Iv1.mingjian',
+    slug: 'mingjian-bot',
+    permissions: { checks: 'write', pull_requests: 'read', metadata: 'read' },
+    installationId: 3002,
+    botId: 2002,
+    botNodeId: 'BOT_mingjian',
+  });
+
+  const service = new GitHubAppsCredentialService({
+    isolation: { platform: 'linux', mechanism: 'separate-os-user', verified: true },
+    http: platform.http,
+  });
+
+  const mingjian = await service.importAndBind({
+    profileId: 'profile-mingjian',
+    role: 'reviewer',
+    pemSource: createTrustedPemImportFromBytes(mingjianKeys.pem, { sourceKind: 'host-file-dialog' }),
+    target: {
+      expectedAppId: 1002,
+      expectedClientId: 'Iv1.mingjian',
+      installationId: 3002,
+      repositories: [{ fullName: 'acme/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+
+  // Publish review strictly for PR #42, BASE_SHA, HEAD_SHA, task-1
+  await service.publishReviewerCheckRun({
+    sessionId: 'sess-b2',
+    taskId: 'task-1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+    executorProfileId: 'profile-gongshu',
+    version: PR_SCOPE,
+    name: 'Quest Independent Review',
+    conclusion: 'success',
+    reviewSummary: 'PR42 passed',
+    impactSummary: 'PR42 impact',
+    assertSessionLive: () => undefined,
+  });
+
+  // Positive case: exact match for PR #42 passes and returns verified evidence
+  const exact = await service.verifyIndependentReview({
+    version: PR_SCOPE,
+    taskId: 'task-1',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.ok(exact);
+  assert.equal(exact.independentReview, 'passed');
+  assert.equal(exact.number, 42);
+  assert.equal(exact.baseSha, BASE_SHA);
+
+  // Negative case 1: PR #43 with different baseSha but same headSha MUST NOT match PR #42's review
+  const otherPr = await service.verifyIndependentReview({
+    version: { ...PR_SCOPE, number: 43, baseSha: 'c'.repeat(40) },
+    taskId: 'task-1',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.equal(otherPr, undefined);
+
+  // Negative case 2: Same PR #42 but baseSha drifted MUST NOT pass
+  const driftedBase = await service.verifyIndependentReview({
+    version: { ...PR_SCOPE, baseSha: 'd'.repeat(40) },
+    taskId: 'task-1',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.equal(driftedBase, undefined);
+
+  // Negative case 3: Different taskId MUST NOT reuse PR #42's review
+  const otherTask = await service.verifyIndependentReview({
+    version: PR_SCOPE,
+    taskId: 'task-2',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.equal(otherTask, undefined);
+
+  // Negative case 4: Custom non-fixed check name is rejected
+  await assert.rejects(
+    () =>
+      service.verifyIndependentReview({
+        version: PR_SCOPE,
+        taskId: 'task-1',
+        executorProfileId: 'profile-gongshu',
+        executorId: 'BOT_gongshu',
+        humanId: 'U_human_1',
+        reviewerProfileId: 'profile-mingjian',
+        reviewerBindingId: mingjian.binding.bindingId,
+        checkName: 'Arbitrary Other Check',
+      }),
+    (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'REQUEST_FORBIDDEN',
+  );
+
+  // Negative case 5: Incomplete pagination (total_count > returned check_runs) fails closed
+  totalCountOverride = 105;
+  const truncated = await service.verifyIndependentReview({
+    version: PR_SCOPE,
+    taskId: 'task-1',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.equal(truncated, undefined);
+  totalCountOverride = undefined;
+
+  // Negative case 6: Newer in-progress review round MUST NOT fall back to older completed pass
+  platform.checkRuns.push({
+    id: 900,
+    name: 'Quest Independent Review',
+    head_sha: HEAD_SHA,
+    external_id: platform.checkRuns[0].external_id,
+    status: 'in_progress',
+    conclusion: null,
+    app: { id: 1002, node_id: 'APP_mingjian' },
+    output: { title: 'Quest Independent Review', summary: 'Running', text: 'Pending' },
+    html_url: 'https://github.com/acme/quest/runs/900',
+  });
+  const inProgress = await service.verifyIndependentReview({
+    version: PR_SCOPE,
+    taskId: 'task-1',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.equal(inProgress, undefined);
+
+  // Negative case 7: Newer completed run missing bound external_id evidence MUST NOT pass
+  platform.checkRuns.push({
+    id: 901,
+    name: 'Quest Independent Review',
+    head_sha: HEAD_SHA,
+    status: 'completed',
+    conclusion: 'success',
+    app: { id: 1002, node_id: 'APP_mingjian' },
+    output: { title: 'Quest Independent Review', summary: 'Unbound pass', text: 'Unbound impact' },
+    html_url: 'https://github.com/acme/quest/runs/901',
+  });
+  const missingEvidence = await service.verifyIndependentReview({
+    version: PR_SCOPE,
+    taskId: 'task-1',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.equal(missingEvidence, undefined);
 });

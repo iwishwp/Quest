@@ -944,4 +944,176 @@ test('B2: independent review binds exact PR/base/head/task/identity, fixed check
     reviewerBindingId: mingjian.binding.bindingId,
   });
   assert.equal(missingEvidence, undefined);
+
+  // Verify external_id uses opaque digest and does NOT expose internal IDs (taskId/bindingId/profileId)
+  const publishedExternalId = platform.checkRuns[0].external_id ?? '';
+  assert.match(publishedExternalId, /^quest-review-v1:[0-9a-f]{16}:[0-9a-f]{64}$/);
+  assert.ok(!publishedExternalId.includes('task-1'));
+  assert.ok(!publishedExternalId.includes('profile-mingjian'));
+  assert.ok(!publishedExternalId.includes('profile-gongshu'));
+  assert.ok(!publishedExternalId.includes(mingjian.binding.bindingId));
+});
+
+test('Major: mutating reviewReq or grant after invocation before await cannot tamper with conclusion, merge_method, or session check', async () => {
+  const platform = createSyntheticPlatform();
+  const gongshuKeys = platform.registerApp({
+    appId: 1001,
+    appNodeId: 'APP_gongshu',
+    clientId: 'Iv1.gongshu',
+    slug: 'gongshu-bot',
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    installationId: 3001,
+    botId: 2001,
+    botNodeId: 'BOT_gongshu',
+  });
+  const mingjianKeys = platform.registerApp({
+    appId: 1002,
+    appNodeId: 'APP_mingjian',
+    clientId: 'Iv1.mingjian',
+    slug: 'mingjian-bot',
+    permissions: { checks: 'write', pull_requests: 'read', metadata: 'read' },
+    installationId: 3002,
+    botId: 2002,
+    botNodeId: 'BOT_mingjian',
+  });
+
+  const service = new GitHubAppsCredentialService({
+    isolation: { platform: 'linux', mechanism: 'separate-os-user', verified: true },
+    http: platform.http,
+  });
+
+  const gongshu = await service.importAndBind({
+    profileId: 'profile-gongshu',
+    role: 'executor',
+    pemSource: createTrustedPemImportFromBytes(gongshuKeys.pem, { sourceKind: 'host-file-dialog' }),
+    target: {
+      expectedAppId: 1001,
+      expectedClientId: 'Iv1.gongshu',
+      installationId: 3001,
+      repositories: [{ fullName: 'acme/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+  const mingjian = await service.importAndBind({
+    profileId: 'profile-mingjian',
+    role: 'reviewer',
+    pemSource: createTrustedPemImportFromBytes(mingjianKeys.pem, { sourceKind: 'host-file-dialog' }),
+    target: {
+      expectedAppId: 1002,
+      expectedClientId: 'Iv1.mingjian',
+      installationId: 3002,
+      repositories: [{ fullName: 'acme/quest', id: 4001, nodeId: 'R_repo_4001' }],
+    },
+  });
+
+  // 1. Mutating reviewReq.conclusion from 'failure' to 'success' right after calling publishReviewerCheckRun
+  let reviewSessionLive = true;
+  const reviewReq = {
+    sessionId: 'sess-mut-rev',
+    taskId: 'task-mut',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+    executorProfileId: 'profile-gongshu',
+    version: { ...PR_SCOPE },
+    name: 'Quest Independent Review',
+    conclusion: 'failure' as 'success' | 'failure',
+    reviewSummary: 'Found blocker',
+    impactSummary: 'Blocked',
+    assertSessionLive: () => {
+      if (!reviewSessionLive) throw new Error('expired');
+    },
+  };
+  const publishPromise = service.publishReviewerCheckRun(reviewReq);
+  // Immediately tamper with mutable object before await settles
+  reviewReq.conclusion = 'success';
+  reviewReq.assertSessionLive = () => undefined;
+  const publishResult = await publishPromise;
+  assert.equal(publishResult.conclusion, 'failure');
+  assert.equal(platform.checkRuns[0].conclusion, 'failure');
+
+  const verified = await service.verifyIndependentReview({
+    version: PR_SCOPE,
+    taskId: 'task-mut',
+    executorProfileId: 'profile-gongshu',
+    executorId: 'BOT_gongshu',
+    humanId: 'U_human_1',
+    reviewerProfileId: 'profile-mingjian',
+    reviewerBindingId: mingjian.binding.bindingId,
+  });
+  assert.ok(verified);
+  assert.equal(verified.independentReview, 'failed');
+
+  // 2. Mutating grant.githubMergeMethod from 'squash' to 'rebase' and replacing assertSessionLive before await
+  let mergeSessionLive = true;
+  const grant = {
+    ...PR_SCOPE,
+    sessionId: 'sess-mut-merge',
+    taskId: 'task-mut',
+    bindingId: gongshu.binding.bindingId,
+    bindingVersion: gongshu.binding.version,
+    humanId: 'U_human_1',
+    executorId: 'BOT_gongshu',
+    executorProfileId: 'profile-gongshu',
+    githubMergeMethod: 'squash' as 'squash' | 'merge' | 'rebase',
+    title: 'Mutation test PR',
+    review: 'LGTM',
+    impact: 'Isolated',
+    independentReview: 'passed' as const,
+    assertSessionLive: () => {
+      if (!mergeSessionLive) throw new Error('expired');
+    },
+  };
+  const mergeTransport = service.createExecutorMergeTransport(grant);
+  const mergePromise = mergeTransport({
+    url: 'https://api.github.com/repos/acme/quest/pulls/42/merge',
+    method: 'PUT',
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(5000),
+    body: { sha: HEAD_SHA, merge_method: 'squash' },
+  });
+  // Immediately mutate grant before await settles
+  grant.githubMergeMethod = 'rebase';
+  grant.assertSessionLive = () => undefined;
+
+  const mergeResp = await mergePromise;
+  assert.equal(mergeResp.status, 200);
+  assert.equal(platform.merges.length, 1);
+  assert.equal(platform.merges[0].mergeMethod, 'squash');
+
+  // 3. Replacing grant.assertSessionLive on the object cannot bypass real session revocation
+  const grant2 = {
+    ...PR_SCOPE,
+    sessionId: 'sess-mut-revoke',
+    taskId: 'task-mut-2',
+    bindingId: gongshu.binding.bindingId,
+    bindingVersion: gongshu.binding.version,
+    humanId: 'U_human_1',
+    executorId: 'BOT_gongshu',
+    executorProfileId: 'profile-gongshu',
+    githubMergeMethod: 'squash' as const,
+    title: 'Revocation test PR',
+    review: 'LGTM',
+    impact: 'Isolated',
+    independentReview: 'passed' as const,
+    assertSessionLive: () => {
+      if (!mergeSessionLive) throw new Error('expired');
+    },
+  };
+  const mergeTransport2 = service.createExecutorMergeTransport(grant2);
+  // Attacker swaps callback on grant2, then real session expires
+  grant2.assertSessionLive = () => undefined;
+  mergeSessionLive = false;
+  await assert.rejects(
+    () =>
+      mergeTransport2({
+        url: 'https://api.github.com/repos/acme/quest/pulls/42/merge',
+        method: 'PUT',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5000),
+        body: { sha: HEAD_SHA, merge_method: 'squash' },
+      }),
+    (err: unknown) => err instanceof ChangeWriteRejected,
+  );
+  assert.equal(platform.merges.length, 1);
 });

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import { callGitHubApi, GITHUB_API_ORIGIN, GITHUB_API_VERSION, verifyGitHubAppInstallation } from './github-api.js';
 import { importTrustedPem } from './pem-import.js';
@@ -83,46 +84,58 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
-function parseIndependentReviewEvidence(raw: unknown): IndependentReviewEvidence | undefined {
-  if (typeof raw !== 'string' || !raw.trim()) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  const obj = asRecord(parsed);
-  if (!obj || obj.schema !== INDEPENDENT_REVIEW_EVIDENCE_SCHEMA) return undefined;
-  if (obj.provider !== 'github' || obj.origin !== 'https://github.com') return undefined;
-  if (
-    typeof obj.repository !== 'string' ||
-    typeof obj.repositoryId !== 'string' ||
-    typeof obj.number !== 'number' ||
-    !Number.isSafeInteger(obj.number) ||
-    obj.number <= 0 ||
-    typeof obj.baseRef !== 'string' ||
-    !obj.baseRef.trim() ||
-    typeof obj.baseSha !== 'string' ||
-    typeof obj.headSha !== 'string' ||
-    typeof obj.taskId !== 'string' ||
-    !obj.taskId.trim() ||
-    typeof obj.executorProfileId !== 'string' ||
-    !obj.executorProfileId.trim() ||
-    typeof obj.reviewerProfileId !== 'string' ||
-    !obj.reviewerProfileId.trim() ||
-    typeof obj.reviewerBindingId !== 'string' ||
-    !obj.reviewerBindingId.trim() ||
-    typeof obj.reviewerAppId !== 'number' ||
-    !Number.isSafeInteger(obj.reviewerAppId) ||
-    obj.reviewerAppId <= 0 ||
-    typeof obj.reviewerAppNodeId !== 'string' ||
-    !obj.reviewerAppNodeId.trim() ||
-    typeof obj.reviewerBotNodeId !== 'string' ||
-    !obj.reviewerBotNodeId.trim()
-  ) {
-    return undefined;
-  }
-  return obj as unknown as IndependentReviewEvidence;
+function computeReviewEvidenceExternalId(evidence: IndependentReviewEvidence): {
+  readonly scopeTag: string;
+  readonly fullDigest: string;
+  readonly externalId: string;
+} {
+  const scopeTag = createHash('sha256')
+    .update(JSON.stringify([evidence.repositoryId, evidence.number, evidence.taskId]))
+    .digest('hex')
+    .slice(0, 16);
+  const fullDigest = createHash('sha256')
+    .update(
+      JSON.stringify([
+        evidence.schema,
+        evidence.provider,
+        evidence.origin,
+        evidence.repository,
+        evidence.repositoryId,
+        evidence.number,
+        evidence.baseRef,
+        evidence.baseSha,
+        evidence.headSha,
+        evidence.taskId,
+        evidence.executorProfileId,
+        evidence.reviewerProfileId,
+        evidence.reviewerBindingId,
+        evidence.reviewerAppId,
+        evidence.reviewerAppNodeId,
+        evidence.reviewerBotNodeId,
+      ]),
+    )
+    .digest('hex');
+  return {
+    scopeTag,
+    fullDigest,
+    externalId: `quest-review-v1:${scopeTag}:${fullDigest}`,
+  };
+}
+
+function parseReviewEvidenceExternalId(raw: unknown): {
+  readonly scopeTag: string;
+  readonly fullDigest: string;
+} | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const match = /^quest-review-v1:([0-9a-f]{16}):([0-9a-f]{64})$/.exec(raw);
+  if (!match) return undefined;
+  return { scopeTag: match[1], fullDigest: match[2] };
+}
+
+function digestsEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
 /**
@@ -365,61 +378,87 @@ export class GitHubAppsCredentialService {
    * { sha, merge_method } body for an active executor binding.
    */
   createExecutorMergeTransport(grant: ExecutorMergeGrant): Transport {
+    // Snapshot all grant semantics and callbacks upfront so post-call mutations cannot alter behavior.
+    const provider = grant.provider;
+    const origin = grant.origin;
+    const rawRepository = grant.repository;
+    const repositoryId = grant.repositoryId;
+    const rawPullNumber = grant.number;
+    const rawBaseRef = grant.baseRef;
+    const rawBaseSha = grant.baseSha;
+    const rawHeadSha = grant.headSha;
+    const sessionId = grant.sessionId;
+    const taskId = grant.taskId;
+    const bindingId = grant.bindingId;
+    const bindingVersion = grant.bindingVersion;
+    const humanId = grant.humanId;
+    const executorId = grant.executorId;
+    const executorProfileId = grant.executorProfileId;
+    const mergeMethod = grant.githubMergeMethod;
+    const title = grant.title;
+    const review = grant.review;
+    const impact = grant.impact;
+    const independentReview = grant.independentReview;
+    const assertSessionLive = grant.assertSessionLive;
+
     this.#assertIsolation('authorize_executor_merge', {
-      profileId: grant.executorProfileId,
+      profileId: executorProfileId,
       role: 'executor',
-      bindingId: grant.bindingId,
-      repository: grant.repository,
-      pullNumber: grant.number,
-      headSha: grant.headSha,
-      sessionId: grant.sessionId,
-      taskId: grant.taskId,
+      bindingId,
+      repository: rawRepository,
+      pullNumber: rawPullNumber,
+      headSha: rawHeadSha,
+      sessionId,
+      taskId,
     });
 
     try {
-      if (grant.provider !== 'github' || grant.origin !== 'https://github.com') {
+      if (provider !== 'github' || origin !== 'https://github.com') {
         throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '仅支持 github.com 的执行者合入授权');
       }
-      const repository = validateRepositoryFullName(grant.repository);
-      const pullNumber = validatePositiveSafeInt(grant.number, 'pull number');
-      const headSha = validateSha(grant.headSha);
-      validateSha(grant.baseSha);
-      validateNonEmptyString(grant.baseRef, 'baseRef');
-      validateNonEmptyString(grant.title, 'title');
-      validateNonEmptyString(grant.review, 'review');
-      validateNonEmptyString(grant.impact, 'impact');
-      if (grant.independentReview !== 'passed') {
+      const repository = validateRepositoryFullName(rawRepository);
+      const pullNumber = validatePositiveSafeInt(rawPullNumber, 'pull number');
+      const headSha = validateSha(rawHeadSha);
+      validateSha(rawBaseSha);
+      validateNonEmptyString(rawBaseRef, 'baseRef');
+      validateNonEmptyString(title, 'title');
+      validateNonEmptyString(review, 'review');
+      validateNonEmptyString(impact, 'impact');
+      if (independentReview !== 'passed') {
         throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '独立审查未通过，拒绝签发合入能力');
       }
-      if (!VALID_MERGE_METHODS.has(grant.githubMergeMethod)) {
+      if (!VALID_MERGE_METHODS.has(mergeMethod)) {
         throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '不支持的 GitHub 合入方式');
       }
-      if (grant.humanId === grant.executorId) {
+      if (humanId === executorId) {
         throw new GitHubAppSecurityError('SEPARATION_VIOLATION', '批准人与执行者身份不得相同');
+      }
+      if (typeof assertSessionLive !== 'function') {
+        throw new GitHubAppSecurityError('SESSION_INVALID', '缺少有效的会话存活检查函数');
       }
 
       try {
-        grant.assertSessionLive();
+        assertSessionLive();
       } catch {
         throw new GitHubAppSecurityError('SESSION_INVALID', '会话已失效，拒绝签发合入能力');
       }
 
-      const binding = this.#store.getBinding(grant.bindingId);
+      const binding = this.#store.getBinding(bindingId);
       if (!binding || binding.status !== 'active') {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '执行者 GitHub App 绑定不存在或已失效');
       }
       if (binding.role !== 'executor') {
         throw new GitHubAppSecurityError('ROLE_VIOLATION', '非执行者角色（如明鉴）禁止获取合入能力');
       }
-      if (binding.profileId !== grant.executorProfileId || binding.botNodeId !== grant.executorId) {
+      if (binding.profileId !== executorProfileId || binding.botNodeId !== executorId) {
         throw new GitHubAppSecurityError('IDENTITY_MISMATCH', '执行者 Profile 或 Bot immutable ID 与绑定不匹配');
       }
-      if (grant.bindingVersion !== undefined && binding.version !== grant.bindingVersion) {
+      if (bindingVersion !== undefined && binding.version !== bindingVersion) {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '绑定版本已变更，请重新授权');
       }
 
       const repoBinding = binding.repositories.find(
-        (repo) => repo.fullName === repository && repo.nodeId === grant.repositoryId,
+        (repo) => repo.fullName === repository && repo.nodeId === repositoryId,
       );
       if (!repoBinding) {
         throw new GitHubAppSecurityError('REPOSITORY_MISMATCH', '目标仓库不在执行者绑定授权范围内');
@@ -441,8 +480,8 @@ export class GitHubAppsCredentialService {
         repository,
         pullNumber,
         headSha,
-        sessionId: grant.sessionId,
-        taskId: grant.taskId,
+        sessionId,
+        taskId,
       });
 
       return async (req) => {
@@ -458,36 +497,37 @@ export class GitHubAppsCredentialService {
             repository,
             pullNumber,
             headSha,
-            sessionId: grant.sessionId,
-            taskId: grant.taskId,
+            sessionId,
+            taskId,
           });
           throw new ChangeWriteRejected(message);
         };
 
+        const signal = req.signal;
         const assertLivePreSend = () => {
           try {
             assertIsolationBoundary(this.#isolation);
           } catch {
             rejectBeforeSend('ISOLATION_UNAVAILABLE', '隔离边界不可用，拒绝合入');
           }
-          if (req.signal.aborted) {
+          if (signal.aborted) {
             rejectBeforeSend('REQUEST_ABORTED', '合入请求在发送前已超时或取消');
           }
           try {
-            grant.assertSessionLive();
+            assertSessionLive();
           } catch {
             rejectBeforeSend('SESSION_INVALID', '会话已失效，阻止发出合入请求');
           }
-          const liveBinding = this.#store.getBinding(grant.bindingId);
+          const liveBinding = this.#store.getBinding(bindingId);
           const stillAuthorizedRepo = liveBinding?.repositories.some(
-            (repo) => repo.fullName === repository && repo.nodeId === grant.repositoryId,
+            (repo) => repo.fullName === repository && repo.nodeId === repositoryId,
           );
           if (
             !liveBinding ||
             liveBinding.status !== 'active' ||
             liveBinding.role !== 'executor' ||
-            liveBinding.profileId !== grant.executorProfileId ||
-            liveBinding.botNodeId !== grant.executorId ||
+            liveBinding.profileId !== executorProfileId ||
+            liveBinding.botNodeId !== executorId ||
             liveBinding.version !== pinnedVersion ||
             liveBinding.publicKeyFingerprint !== pinnedFingerprint ||
             !stillAuthorizedRepo
@@ -513,7 +553,7 @@ export class GitHubAppsCredentialService {
           Array.isArray(req.body) ||
           Object.keys(req.body).length !== 2 ||
           req.body.sha !== headSha ||
-          req.body.merge_method !== grant.githubMergeMethod
+          req.body.merge_method !== mergeMethod
         ) {
           rejectBeforeSend('REQUEST_FORBIDDEN', '合入请求体与已授权版本或合入方式不匹配');
         }
@@ -523,16 +563,17 @@ export class GitHubAppsCredentialService {
         // Exclusive consumption BEFORE the first await prevents concurrent double-merge races.
         consumed = true;
         let dispatched = false;
+        const serializedMergeBody = JSON.stringify({ sha: headSha, merge_method: mergeMethod });
 
         let response;
         try {
           response = await this.#tokenManager.withInstallationToken(
             {
-              bindingId: grant.bindingId,
+              bindingId,
               expectedVersion: pinnedVersion,
               expectedFingerprint: pinnedFingerprint,
               repositoryFullName: repository,
-              repositoryNodeId: grant.repositoryId,
+              repositoryNodeId: repositoryId,
               permissions: { contents: 'write', pull_requests: 'write' },
             },
             async ({ token }) => {
@@ -550,10 +591,10 @@ export class GitHubAppsCredentialService {
                   'X-GitHub-Api-Version': GITHUB_API_VERSION,
                   'User-Agent': 'Quest-Credential-Broker/1.0',
                 },
-                body: JSON.stringify({ sha: headSha, merge_method: grant.githubMergeMethod }),
+                body: serializedMergeBody,
                 redirect: 'error',
                 cache: 'no-store',
-                signal: req.signal,
+                signal,
               });
             },
           );
@@ -575,8 +616,8 @@ export class GitHubAppsCredentialService {
             repository,
             pullNumber,
             headSha,
-            sessionId: grant.sessionId,
-            taskId: grant.taskId,
+            sessionId,
+            taskId,
           });
           // Once dispatched, do NOT throw ChangeWriteRejected; caller must reconcile via readback.
           throw new Error('合入请求结果未确认，请刷新核实');
@@ -592,8 +633,8 @@ export class GitHubAppsCredentialService {
           repository,
           pullNumber,
           headSha,
-          sessionId: grant.sessionId,
-          taskId: grant.taskId,
+          sessionId,
+          taskId,
         });
 
         return {
@@ -607,14 +648,14 @@ export class GitHubAppsCredentialService {
         action: 'authorize_executor_merge',
         outcome: 'denied',
         reasonCode: error instanceof GitHubAppSecurityError ? error.code : 'AUTHORIZE_FAILED',
-        profileId: grant.executorProfileId,
+        profileId: executorProfileId,
         role: 'executor',
-        bindingId: grant.bindingId,
-        repository: grant.repository,
-        pullNumber: grant.number,
-        headSha: grant.headSha,
-        sessionId: grant.sessionId,
-        taskId: grant.taskId,
+        bindingId,
+        repository: rawRepository,
+        pullNumber: rawPullNumber,
+        headSha: rawHeadSha,
+        sessionId,
+        taskId,
       });
       throw error;
     }
@@ -628,28 +669,44 @@ export class GitHubAppsCredentialService {
   async verifyIndependentReview(
     request: IndependentReviewRequest,
   ): Promise<IndependentReviewResult | undefined> {
+    // Snapshot mutable inputs upfront so post-call mutations cannot alter verification.
+    const provider = request.version.provider;
+    const origin = request.version.origin;
+    const rawRepository = request.version.repository;
+    const repositoryId = request.version.repositoryId;
+    const rawPullNumber = request.version.number;
+    const rawBaseRef = request.version.baseRef;
+    const rawBaseSha = request.version.baseSha;
+    const rawHeadSha = request.version.headSha;
+    const rawTaskId = request.taskId;
+    const executorProfileId = request.executorProfileId;
+    const executorId = request.executorId;
+    const humanId = request.humanId;
+    const reviewerProfileId = request.reviewerProfileId;
+    const reviewerBindingId = request.reviewerBindingId;
+    const requestedCheckName = request.checkName;
+
     this.#assertIsolation('verify_independent_review', {
-      profileId: request.reviewerProfileId,
+      profileId: reviewerProfileId,
       role: 'reviewer',
-      bindingId: request.reviewerBindingId,
-      repository: request.version.repository,
-      pullNumber: request.version.number,
-      headSha: request.version.headSha,
-      taskId: request.taskId,
+      bindingId: reviewerBindingId,
+      repository: rawRepository,
+      pullNumber: rawPullNumber,
+      headSha: rawHeadSha,
+      taskId: rawTaskId,
     });
 
     try {
-      const { version } = request;
-      if (version.provider !== 'github' || version.origin !== 'https://github.com') {
+      if (provider !== 'github' || origin !== 'https://github.com') {
         throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '仅支持核对 github.com 独立审查来源');
       }
-      const repository = validateRepositoryFullName(version.repository);
-      const headSha = validateSha(version.headSha);
-      const baseSha = validateSha(version.baseSha);
-      const baseRef = validateNonEmptyString(version.baseRef, 'baseRef');
-      const pullNumber = validatePositiveSafeInt(version.number, 'pull number');
-      const taskId = validateNonEmptyString(request.taskId, 'taskId');
-      const expectedCheckName = request.checkName ?? INDEPENDENT_REVIEW_CHECK_NAME;
+      const repository = validateRepositoryFullName(rawRepository);
+      const headSha = validateSha(rawHeadSha);
+      const baseSha = validateSha(rawBaseSha);
+      const baseRef = validateNonEmptyString(rawBaseRef, 'baseRef');
+      const pullNumber = validatePositiveSafeInt(rawPullNumber, 'pull number');
+      const taskId = validateNonEmptyString(rawTaskId, 'taskId');
+      const expectedCheckName = requestedCheckName ?? INDEPENDENT_REVIEW_CHECK_NAME;
       if (expectedCheckName !== INDEPENDENT_REVIEW_CHECK_NAME) {
         throw new GitHubAppSecurityError(
           'REQUEST_FORBIDDEN',
@@ -658,26 +715,26 @@ export class GitHubAppsCredentialService {
       }
 
       // Enforce ADR 0006 strict separation between executor and independent reviewer
-      if (request.reviewerProfileId === request.executorProfileId) {
+      if (reviewerProfileId === executorProfileId) {
         throw new GitHubAppSecurityError(
           'SEPARATION_VIOLATION',
           '实现者与独立审查者不得为同一 AgentProfile（换基座也不允许自审）',
         );
       }
 
-      const reviewerBinding = this.#store.getBinding(request.reviewerBindingId);
+      const reviewerBinding = this.#store.getBinding(reviewerBindingId);
       if (!reviewerBinding || reviewerBinding.status !== 'active') {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '独立审查者 GitHub App 绑定未启用');
       }
       if (reviewerBinding.role !== 'reviewer') {
         throw new GitHubAppSecurityError('ROLE_VIOLATION', '独立审查来源必须绑定为 reviewer 角色');
       }
-      if (reviewerBinding.profileId !== request.reviewerProfileId) {
+      if (reviewerBinding.profileId !== reviewerProfileId) {
         throw new GitHubAppSecurityError('IDENTITY_MISMATCH', '独立审查者 Profile 与绑定不一致');
       }
       if (
-        reviewerBinding.botNodeId === request.executorId ||
-        reviewerBinding.botNodeId === request.humanId
+        reviewerBinding.botNodeId === executorId ||
+        reviewerBinding.botNodeId === humanId
       ) {
         throw new GitHubAppSecurityError(
           'SEPARATION_VIOLATION',
@@ -685,7 +742,7 @@ export class GitHubAppsCredentialService {
         );
       }
 
-      const executorBinding = this.#store.getActiveBindingByProfile(request.executorProfileId);
+      const executorBinding = this.#store.getActiveBindingByProfile(executorProfileId);
       if (
         executorBinding &&
         (executorBinding.appId === reviewerBinding.appId ||
@@ -698,6 +755,26 @@ export class GitHubAppsCredentialService {
         );
       }
 
+      const expectedEvidence: IndependentReviewEvidence = {
+        schema: INDEPENDENT_REVIEW_EVIDENCE_SCHEMA,
+        provider: 'github',
+        origin: 'https://github.com',
+        repository,
+        repositoryId,
+        number: pullNumber,
+        baseRef,
+        baseSha,
+        headSha,
+        taskId,
+        executorProfileId,
+        reviewerProfileId: reviewerBinding.profileId,
+        reviewerBindingId: reviewerBinding.bindingId,
+        reviewerAppId: reviewerBinding.appId,
+        reviewerAppNodeId: reviewerBinding.appNodeId,
+        reviewerBotNodeId: reviewerBinding.botNodeId,
+      };
+      const expectedDigest = computeReviewEvidenceExternalId(expectedEvidence);
+
       const [owner, repoName] = repository.split('/');
       const raw = await this.#tokenManager.withInstallationToken(
         {
@@ -705,7 +782,7 @@ export class GitHubAppsCredentialService {
           expectedVersion: reviewerBinding.version,
           expectedFingerprint: reviewerBinding.publicKeyFingerprint,
           repositoryFullName: repository,
-          repositoryNodeId: version.repositoryId,
+          repositoryNodeId: repositoryId,
           permissions: { checks: 'read', pull_requests: 'read' },
           requireCheckWrite: false,
         },
@@ -744,8 +821,8 @@ export class GitHubAppsCredentialService {
       }
 
       // Match ALL check runs (including queued/in_progress!) authored by the bound reviewer App
-      // with the fixed check name for this commit, so an unfinished newer round can never fall back
-      // to an older completed pass.
+      // with the fixed check name for this commit, ignoring runs scoped to other PR/task tags
+      // while retaining unlabelled/ambiguous runs so an unfinished newer round blocks stale reuse.
       const reviewerRuns = runs
         .map(asRecord)
         .filter((run): run is Record<string, unknown> => {
@@ -758,17 +835,8 @@ export class GitHubAppsCredentialService {
           if (run.head_sha !== headSha || run.name !== expectedCheckName) {
             return false;
           }
-          // Ignore runs explicitly bound to a different PR/task on the same headSha;
-          // keep runs for this (repo, PR, task) OR runs with missing/unparseable evidence
-          // so ambiguous/unfinished latest runs block stale reuse.
-          const evidence = parseIndependentReviewEvidence(run.external_id);
-          if (
-            evidence &&
-            (evidence.repository !== repository ||
-              evidence.repositoryId !== version.repositoryId ||
-              evidence.number !== pullNumber ||
-              evidence.taskId !== taskId)
-          ) {
+          const parsedExternalId = parseReviewEvidenceExternalId(run.external_id);
+          if (parsedExternalId && parsedExternalId.scopeTag !== expectedDigest.scopeTag) {
             return false;
           }
           return true;
@@ -808,24 +876,11 @@ export class GitHubAppsCredentialService {
         return undefined;
       }
 
-      const evidence = parseIndependentReviewEvidence(latest.external_id);
+      const parsedExternalId = parseReviewEvidenceExternalId(latest.external_id);
       if (
-        !evidence ||
-        evidence.provider !== 'github' ||
-        evidence.origin !== 'https://github.com' ||
-        evidence.repository !== repository ||
-        evidence.repositoryId !== version.repositoryId ||
-        evidence.number !== pullNumber ||
-        evidence.baseRef !== baseRef ||
-        evidence.baseSha !== baseSha ||
-        evidence.headSha !== headSha ||
-        evidence.taskId !== taskId ||
-        evidence.executorProfileId !== request.executorProfileId ||
-        evidence.reviewerProfileId !== reviewerBinding.profileId ||
-        evidence.reviewerBindingId !== reviewerBinding.bindingId ||
-        evidence.reviewerAppId !== reviewerBinding.appId ||
-        evidence.reviewerAppNodeId !== reviewerBinding.appNodeId ||
-        evidence.reviewerBotNodeId !== reviewerBinding.botNodeId
+        !parsedExternalId ||
+        !digestsEqual(parsedExternalId.scopeTag, expectedDigest.scopeTag) ||
+        !digestsEqual(parsedExternalId.fullDigest, expectedDigest.fullDigest)
       ) {
         this.#recordAudit({
           action: 'verify_independent_review',
@@ -890,30 +945,29 @@ export class GitHubAppsCredentialService {
         profileId: reviewerBinding.profileId,
         role: reviewerBinding.role,
         bindingId: reviewerBinding.bindingId,
-        repository: evidence.repository,
-        pullNumber: evidence.number,
-        headSha: evidence.headSha,
-        taskId: evidence.taskId,
+        repository: expectedEvidence.repository,
+        pullNumber: expectedEvidence.number,
+        headSha: expectedEvidence.headSha,
+        taskId: expectedEvidence.taskId,
       });
 
-      // Construct returned scope exclusively from verified evidence (never echo request.version blindly).
       return {
-        provider: evidence.provider,
-        origin: evidence.origin,
-        repository: evidence.repository,
-        repositoryId: evidence.repositoryId,
-        number: evidence.number,
-        baseRef: evidence.baseRef,
-        baseSha: evidence.baseSha,
-        headSha: evidence.headSha,
+        provider: expectedEvidence.provider,
+        origin: expectedEvidence.origin,
+        repository: expectedEvidence.repository,
+        repositoryId: expectedEvidence.repositoryId,
+        number: expectedEvidence.number,
+        baseRef: expectedEvidence.baseRef,
+        baseSha: expectedEvidence.baseSha,
+        headSha: expectedEvidence.headSha,
         independentReview,
         review,
         impact,
-        reviewerProfileId: evidence.reviewerProfileId,
-        reviewerBindingId: evidence.reviewerBindingId,
-        reviewerAppId: evidence.reviewerAppId,
-        reviewerAppNodeId: evidence.reviewerAppNodeId,
-        reviewerBotNodeId: evidence.reviewerBotNodeId,
+        reviewerProfileId: expectedEvidence.reviewerProfileId,
+        reviewerBindingId: expectedEvidence.reviewerBindingId,
+        reviewerAppId: expectedEvidence.reviewerAppId,
+        reviewerAppNodeId: expectedEvidence.reviewerAppNodeId,
+        reviewerBotNodeId: expectedEvidence.reviewerBotNodeId,
         checkRunId,
       };
     } catch (error) {
@@ -921,13 +975,13 @@ export class GitHubAppsCredentialService {
         action: 'verify_independent_review',
         outcome: 'denied',
         reasonCode: error instanceof GitHubAppSecurityError ? error.code : 'REVIEW_VERIFY_FAILED',
-        profileId: request.reviewerProfileId,
+        profileId: reviewerProfileId,
         role: 'reviewer',
-        bindingId: request.reviewerBindingId,
-        repository: request.version.repository,
-        pullNumber: request.version.number,
-        headSha: request.version.headSha,
-        taskId: request.taskId,
+        bindingId: reviewerBindingId,
+        repository: rawRepository,
+        pullNumber: rawPullNumber,
+        headSha: rawHeadSha,
+        taskId: rawTaskId,
       });
       throw error;
     }
@@ -940,60 +994,86 @@ export class GitHubAppsCredentialService {
   async publishReviewerCheckRun(
     request: ReviewerCheckPublishRequest,
   ): Promise<ReviewerCheckPublishResult> {
+    // Snapshot all mutable request fields and session callback upfront before any await.
+    const sessionId = request.sessionId;
+    const rawTaskId = request.taskId;
+    const reviewerProfileId = request.reviewerProfileId;
+    const reviewerBindingId = request.reviewerBindingId;
+    const rawExecutorProfileId = request.executorProfileId;
+    const provider = request.version.provider;
+    const origin = request.version.origin;
+    const rawRepository = request.version.repository;
+    const repositoryId = request.version.repositoryId;
+    const rawPullNumber = request.version.number;
+    const rawBaseRef = request.version.baseRef;
+    const rawBaseSha = request.version.baseSha;
+    const rawHeadSha = request.version.headSha;
+    const rawName = request.name;
+    const conclusion = request.conclusion;
+    const rawReviewSummary = request.reviewSummary;
+    const rawImpactSummary = request.impactSummary;
+    const assertSessionLive = request.assertSessionLive;
+
     this.#assertIsolation('publish_reviewer_check', {
-      profileId: request.reviewerProfileId,
+      profileId: reviewerProfileId,
       role: 'reviewer',
-      bindingId: request.reviewerBindingId,
-      repository: request.version.repository,
-      pullNumber: request.version.number,
-      headSha: request.version.headSha,
-      sessionId: request.sessionId,
-      taskId: request.taskId,
+      bindingId: reviewerBindingId,
+      repository: rawRepository,
+      pullNumber: rawPullNumber,
+      headSha: rawHeadSha,
+      sessionId,
+      taskId: rawTaskId,
     });
 
     try {
-      if (request.reviewerProfileId === request.executorProfileId) {
+      if (reviewerProfileId === rawExecutorProfileId) {
         throw new GitHubAppSecurityError('SEPARATION_VIOLATION', '禁止实现者为自己的任务发布独立审查检查');
       }
-      if (request.version.provider !== 'github' || request.version.origin !== 'https://github.com') {
+      if (provider !== 'github' || origin !== 'https://github.com') {
         throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '仅支持向 github.com 发布审查检查');
       }
-      const repository = validateRepositoryFullName(request.version.repository);
-      const headSha = validateSha(request.version.headSha);
-      const baseSha = validateSha(request.version.baseSha);
-      const baseRef = validateNonEmptyString(request.version.baseRef, 'baseRef');
-      const pullNumber = validatePositiveSafeInt(request.version.number, 'pull number');
-      const taskId = validateNonEmptyString(request.taskId, 'taskId');
-      const executorProfileId = validateNonEmptyString(request.executorProfileId, 'executorProfileId');
-      const name = validateNonEmptyString(request.name, 'check name');
+      if (conclusion !== 'success' && conclusion !== 'failure') {
+        throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '审查结论必须为 success 或 failure');
+      }
+      if (typeof assertSessionLive !== 'function') {
+        throw new GitHubAppSecurityError('SESSION_INVALID', '缺少有效的会话存活检查函数');
+      }
+      const repository = validateRepositoryFullName(rawRepository);
+      const headSha = validateSha(rawHeadSha);
+      const baseSha = validateSha(rawBaseSha);
+      const baseRef = validateNonEmptyString(rawBaseRef, 'baseRef');
+      const pullNumber = validatePositiveSafeInt(rawPullNumber, 'pull number');
+      const taskId = validateNonEmptyString(rawTaskId, 'taskId');
+      const executorProfileId = validateNonEmptyString(rawExecutorProfileId, 'executorProfileId');
+      const name = validateNonEmptyString(rawName, 'check name');
       if (name !== INDEPENDENT_REVIEW_CHECK_NAME) {
         throw new GitHubAppSecurityError(
           'REQUEST_FORBIDDEN',
           `独立审查检查名必须固定为 ${INDEPENDENT_REVIEW_CHECK_NAME}`,
         );
       }
-      const reviewSummary = validateNonEmptyString(request.reviewSummary, 'reviewSummary');
-      const impactSummary = validateNonEmptyString(request.impactSummary, 'impactSummary');
+      const reviewSummary = validateNonEmptyString(rawReviewSummary, 'reviewSummary');
+      const impactSummary = validateNonEmptyString(rawImpactSummary, 'impactSummary');
 
       const assertReviewerLive = (pinnedVersion: number, pinnedFingerprint: string) => {
         assertIsolationBoundary(this.#isolation);
         try {
-          request.assertSessionLive();
+          assertSessionLive();
         } catch {
           throw new GitHubAppSecurityError('SESSION_INVALID', '会话已失效，拒绝发布审查检查');
         }
-        const live = this.#store.getBinding(request.reviewerBindingId);
+        const live = this.#store.getBinding(reviewerBindingId);
         if (!live || live.status !== 'active') {
           throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '独立审查者绑定未启用或已失效');
         }
         if (live.role !== 'reviewer') {
           throw new GitHubAppSecurityError('ROLE_VIOLATION', '仅 reviewer 角色允许发布独立审查检查');
         }
-        if (live.profileId !== request.reviewerProfileId) {
+        if (live.profileId !== reviewerProfileId) {
           throw new GitHubAppSecurityError('IDENTITY_MISMATCH', '审查者 Profile 与绑定不一致');
         }
         const stillAuthorizedRepo = live.repositories.some(
-          (repo) => repo.fullName === repository && repo.nodeId === request.version.repositoryId,
+          (repo) => repo.fullName === repository && repo.nodeId === repositoryId,
         );
         if (
           live.version !== pinnedVersion ||
@@ -1005,7 +1085,7 @@ export class GitHubAppsCredentialService {
         return live;
       };
 
-      const initialBinding = this.#store.getBinding(request.reviewerBindingId);
+      const initialBinding = this.#store.getBinding(reviewerBindingId);
       if (!initialBinding || initialBinding.status !== 'active') {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '独立审查者绑定未启用');
       }
@@ -1018,7 +1098,7 @@ export class GitHubAppsCredentialService {
         provider: 'github',
         origin: 'https://github.com',
         repository,
-        repositoryId: request.version.repositoryId,
+        repositoryId,
         number: pullNumber,
         baseRef,
         baseSha,
@@ -1031,6 +1111,20 @@ export class GitHubAppsCredentialService {
         reviewerAppNodeId: binding.appNodeId,
         reviewerBotNodeId: binding.botNodeId,
       };
+      const { externalId } = computeReviewEvidenceExternalId(evidence);
+
+      const frozenPayload = {
+        name: INDEPENDENT_REVIEW_CHECK_NAME,
+        head_sha: headSha,
+        external_id: externalId,
+        status: 'completed',
+        conclusion,
+        output: {
+          title: INDEPENDENT_REVIEW_CHECK_NAME,
+          summary: reviewSummary,
+          text: impactSummary,
+        },
+      };
 
       const [owner, repoName] = repository.split('/');
       const created = await this.#tokenManager.withInstallationToken(
@@ -1039,7 +1133,7 @@ export class GitHubAppsCredentialService {
           expectedVersion: pinnedVersion,
           expectedFingerprint: pinnedFingerprint,
           repositoryFullName: repository,
-          repositoryNodeId: request.version.repositoryId,
+          repositoryNodeId: repositoryId,
           permissions: { checks: 'write', pull_requests: 'read' },
         },
         async ({ token }) => {
@@ -1049,18 +1143,7 @@ export class GitHubAppsCredentialService {
             path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/check-runs`,
             method: 'POST',
             bearerToken: token,
-            body: {
-              name: INDEPENDENT_REVIEW_CHECK_NAME,
-              head_sha: headSha,
-              external_id: JSON.stringify(evidence),
-              status: 'completed',
-              conclusion: request.conclusion,
-              output: {
-                title: INDEPENDENT_REVIEW_CHECK_NAME,
-                summary: reviewSummary,
-                text: impactSummary,
-              },
-            },
+            body: frozenPayload,
             expectedStatuses: [201],
           });
         },
@@ -1078,31 +1161,31 @@ export class GitHubAppsCredentialService {
         role: binding.role,
         bindingId: binding.bindingId,
         repository,
-        pullNumber: request.version.number,
+        pullNumber,
         headSha,
-        sessionId: request.sessionId,
-        taskId: request.taskId,
+        sessionId,
+        taskId,
       });
 
       return {
         checkRunId,
         htmlUrl,
         headSha,
-        conclusion: request.conclusion,
+        conclusion,
       };
     } catch (error) {
       this.#recordAudit({
         action: 'publish_reviewer_check',
         outcome: 'denied',
         reasonCode: error instanceof GitHubAppSecurityError ? error.code : 'PUBLISH_CHECK_FAILED',
-        profileId: request.reviewerProfileId,
+        profileId: reviewerProfileId,
         role: 'reviewer',
-        bindingId: request.reviewerBindingId,
-        repository: request.version.repository,
-        pullNumber: request.version.number,
-        headSha: request.version.headSha,
-        sessionId: request.sessionId,
-        taskId: request.taskId,
+        bindingId: reviewerBindingId,
+        repository: rawRepository,
+        pullNumber: rawPullNumber,
+        headSha: rawHeadSha,
+        sessionId,
+        taskId: rawTaskId,
       });
       throw error;
     }

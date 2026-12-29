@@ -199,10 +199,12 @@ export interface StoredGitHubUserTokenRecord {
 
 export interface ProtectedTokenStore {
   put(record: StoredGitHubUserTokenRecord): void;
+  replace(oldBindingId: string, nextRecord: StoredGitHubUserTokenRecord): boolean;
   get(bindingId: string): StoredGitHubUserTokenRecord | undefined;
   findBySession(sessionId: string): StoredGitHubUserTokenRecord | undefined;
   markReauthRequired(bindingId: string, reason: string): GitHubUserBindingRef | undefined;
   addAuthorizedRepository(bindingId: string, repository: string): GitHubUserBindingRef | undefined;
+  removeAuthorizedRepository(bindingId: string, repository: string): GitHubUserBindingRef | undefined;
   delete(bindingId: string): boolean;
   listRefs(): GitHubUserBindingRef[];
 }

@@ -325,3 +325,160 @@ test('untrusted session cannot start, poll, or cancel another session flow', asy
     (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'untrusted_session',
   );
 });
+
+test('M1: advancing clock past expiry while poll is in-flight expires flow and stores no binding', async () => {
+  let advanceOnTokenPoll!: () => void;
+  const harness = createHarness(async (req) => {
+    if (req.url === GITHUB_DEVICE_CODE_URL) {
+      return jsonResponse({
+        device_code: 'synth_dc_expire_inflight',
+        user_code: 'EXP9-0001',
+        verification_uri: 'https://github.com/login/device',
+        expires_in: 900,
+        interval: 5,
+      });
+    }
+    if (req.url === GITHUB_ACCESS_TOKEN_URL) {
+      advanceOnTokenPoll();
+      return jsonResponse({
+        access_token: 'ghu_syntheticLateExpiredToken12345',
+        token_type: 'bearer',
+        scope: '',
+      });
+    }
+    throw new Error(`Should not call ${req.url} after expiry`);
+  });
+
+  const started = await harness.manager.start({ sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  harness.advance(5_000);
+  // Advance 901s total before pollDeviceToken returns (expires_in is 900s).
+  advanceOnTokenPoll = () => harness.advance(896_000);
+  const result = await harness.manager.poll({
+    flowId: started.flowId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+  });
+  assert.equal(result.state, 'expired');
+  assert.equal(harness.tokenStore.listRefs().length, 0);
+});
+
+test('M1: inFlight lock covers identity verification and late failure cannot overwrite cancelled terminal state', async () => {
+  let releaseUserFetch!: () => void;
+  const userFetchStarted = new Promise<void>((resolve) => {
+    releaseUserFetch = resolve;
+  });
+  let rejectUserFetch!: (err: Error) => void;
+
+  const harness = createHarness(async (req) => {
+    if (req.url === GITHUB_DEVICE_CODE_URL) {
+      return jsonResponse({
+        device_code: 'synth_dc_inflight_lock',
+        user_code: 'LOCK-0001',
+        verification_uri: 'https://github.com/login/device',
+        expires_in: 600,
+        interval: 5,
+      });
+    }
+    if (req.url === GITHUB_ACCESS_TOKEN_URL) {
+      return jsonResponse({
+        access_token: 'ghu_syntheticLockToken12345',
+        token_type: 'bearer',
+        scope: '',
+      });
+    }
+    if (req.url === `${GITHUB_API_ORIGIN}/user`) {
+      releaseUserFetch();
+      return new Promise<GitHubHttpResponse>((_, reject) => {
+        rejectUserFetch = reject;
+      });
+    }
+    throw new Error(`Unexpected URL: ${req.url}`);
+  });
+
+  const started = await harness.manager.start({ sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  harness.advance(5_000);
+
+  const pollPromise = harness.manager.poll({
+    flowId: started.flowId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+  });
+  await userFetchStarted;
+
+  // Concurrent poll while fetchAuthenticatedUser is awaiting must be rejected by inFlight lock.
+  await assert.rejects(
+    () => harness.manager.poll({
+      flowId: started.flowId,
+      sessionId: 'sess-human-1',
+      initiatorId: 'user-1',
+    }),
+    (err: unknown) => err instanceof GitHubUserCredentialError && err.code === 'poll_in_flight',
+  );
+
+  // Cancel while fetchAuthenticatedUser is still awaiting.
+  const cancelled = await harness.manager.cancel({
+    flowId: started.flowId,
+    sessionId: 'sess-human-1',
+    initiatorId: 'user-1',
+  });
+  assert.equal(cancelled.state, 'cancelled');
+
+  // Late failure in fetchAuthenticatedUser must NOT overwrite 'cancelled' with 'failed'.
+  rejectUserFetch(new Error('network reset'));
+  const pollResult = await pollPromise;
+  assert.equal(pollResult.state, 'cancelled');
+  assert.equal(harness.manager.getStatus(started.flowId, 'sess-human-1', 'user-1')?.state, 'cancelled');
+  assert.equal(harness.tokenStore.listRefs().length, 0);
+});
+
+test('M1: isolation revocation during poll discards token and fails closed', async () => {
+  let now = 1_700_000_000_000;
+  let isolationVerified = true;
+  const tokenStore = createInMemoryProtectedTokenStore();
+
+  const manager = createDeviceFlowManager({
+    appClientId: 'Iv1.syntheticClientId',
+    isolationGuard: {
+      evaluate: () => ({
+        platform: 'linux',
+        mechanism: 'linux-systemd-user-isolated',
+        verified: isolationVerified,
+        reason: isolationVerified ? undefined : 'isolation lost',
+      }),
+    },
+    sessionVerifier: {
+      verifyHumanSession: (sessionId, initiatorId) => ({
+        sessionId,
+        initiatorId,
+        principalType: 'human',
+        authenticatedAt: 1_699_999_000_000,
+      }),
+    },
+    promptChannel: { open() {}, update() {} },
+    transport: createGitHubUserTransportClient(async (req) => {
+      if (req.url === GITHUB_DEVICE_CODE_URL) {
+        return jsonResponse({
+          device_code: 'synth_dc_iso',
+          user_code: 'ISO1-0001',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 600,
+          interval: 5,
+        });
+      }
+      isolationVerified = false;
+      return jsonResponse({
+        access_token: 'ghu_syntheticIsoLostToken12345',
+        token_type: 'bearer',
+        scope: '',
+      });
+    }),
+    tokenStore,
+    clock: () => now,
+  });
+
+  const started = await manager.start({ sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  now += 5_000;
+  const polled = await manager.poll({ flowId: started.flowId, sessionId: 'sess-human-1', initiatorId: 'user-1' });
+  assert.equal(polled.state, 'failed');
+  assert.equal(tokenStore.listRefs().length, 0);
+});

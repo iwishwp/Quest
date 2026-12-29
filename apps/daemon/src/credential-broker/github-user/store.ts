@@ -34,6 +34,24 @@ export function createInMemoryProtectedTokenStore(): ProtectedTokenStore {
       }));
     },
 
+    replace(oldBindingId: string, nextRecord: StoredGitHubUserTokenRecord): boolean {
+      const existing = records.get(oldBindingId);
+      if (
+        !existing ||
+        existing.sessionId !== nextRecord.sessionId ||
+        existing.initiatorId !== nextRecord.initiatorId ||
+        existing.humanId !== nextRecord.humanId
+      ) {
+        return false;
+      }
+      records.delete(oldBindingId);
+      records.set(nextRecord.bindingId, Object.freeze({
+        ...nextRecord,
+        authorizedRepositories: Object.freeze([...nextRecord.authorizedRepositories]),
+      }));
+      return true;
+    },
+
     get(bindingId: string): StoredGitHubUserTokenRecord | undefined {
       return records.get(bindingId);
     },
@@ -67,6 +85,21 @@ export function createInMemoryProtectedTokenStore(): ProtectedTokenStore {
       const authorizedRepositories = hasRepo
         ? existing.authorizedRepositories
         : Object.freeze([...existing.authorizedRepositories, repository]);
+      const updated: StoredGitHubUserTokenRecord = Object.freeze({
+        ...existing,
+        authorizedRepositories,
+      });
+      records.set(bindingId, updated);
+      return toPublicBindingRef(updated);
+    },
+
+    removeAuthorizedRepository(bindingId: string, repository: string): GitHubUserBindingRef | undefined {
+      const existing = records.get(bindingId);
+      if (!existing) return undefined;
+      const normalized = repository.toLowerCase();
+      const authorizedRepositories = Object.freeze(
+        existing.authorizedRepositories.filter((repo) => repo.toLowerCase() !== normalized),
+      );
       const updated: StoredGitHubUserTokenRecord = Object.freeze({
         ...existing,
         authorizedRepositories,

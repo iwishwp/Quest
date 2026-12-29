@@ -25,6 +25,7 @@ interface InternalDeviceFlow {
   readonly flowId: string;
   readonly sessionId: string;
   readonly initiatorId: string;
+  readonly startEpoch: number;
   readonly purpose: 'bind' | 'reauth';
   readonly targetBindingId?: string;
   readonly expectedLogin?: string;
@@ -83,6 +84,17 @@ function toStatusView(flow: InternalDeviceFlow): DeviceFlowStatusView {
 export function createDeviceFlowManager(config: DeviceFlowManagerConfig): DeviceFlowManager {
   const clock: Clock = config.clock ?? (() => Date.now());
   const flows = new Map<string, InternalDeviceFlow>();
+  const sessionRevocationEpoch = new Map<string, number>();
+
+  function getSessionEpoch(sessionId: string): number {
+    return sessionRevocationEpoch.get(sessionId) ?? 0;
+  }
+
+  function bumpSessionEpoch(sessionId: string): number {
+    const next = getSessionEpoch(sessionId) + 1;
+    sessionRevocationEpoch.set(sessionId, next);
+    return next;
+  }
 
   function emitAudit(event: Parameters<AuditSink>[0]): void {
     try {
@@ -129,12 +141,110 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
     reason?: string,
     bindingRef?: GitHubUserBindingRef,
   ): Promise<DeviceFlowStatusView> {
+    // Terminal states are immutable: never let a late failure or race overwrite an existing terminal state.
+    if (flow.state !== 'pending') {
+      return toStatusView(flow);
+    }
     flow.state = state;
     flow.deviceCode = '';
     flow.reason = reason;
     flow.bindingRef = bindingRef;
     await notifyPromptUpdate(flow);
     return toStatusView(flow);
+  }
+
+  function isReauthTargetStillValid(flow: InternalDeviceFlow): boolean {
+    if (!flow.targetBindingId) return true;
+    const target = config.tokenStore.get(flow.targetBindingId);
+    return Boolean(
+      target &&
+      target.sessionId === flow.sessionId &&
+      target.initiatorId === flow.initiatorId &&
+      (!flow.expectedHumanId || target.humanId === flow.expectedHumanId),
+    );
+  }
+
+  // Re-checks terminal state, isolation, session epoch, live human session,
+  // flow deadline, and reauth target across every async boundary.
+  async function checkLivePollGuards(
+    flow: InternalDeviceFlow,
+    auditAction: 'device_flow.poll' | 'device_flow.complete',
+  ): Promise<DeviceFlowStatusView | undefined> {
+    if (flow.state !== 'pending') {
+      return toStatusView(flow);
+    }
+    if (!config.isolationGuard.evaluate().verified) {
+      emitAudit({
+        at: clock(),
+        action: auditAction,
+        outcome: 'denied',
+        sessionId: flow.sessionId,
+        initiatorId: flow.initiatorId,
+        flowId: flow.flowId,
+        reasonCode: 'isolation_disabled',
+      });
+      return finalizeFlow(flow, 'failed', '隔离边界已失效，授权结果已丢弃');
+    }
+    if (getSessionEpoch(flow.sessionId) !== flow.startEpoch) {
+      emitAudit({
+        at: clock(),
+        action: auditAction,
+        outcome: 'denied',
+        sessionId: flow.sessionId,
+        initiatorId: flow.initiatorId,
+        flowId: flow.flowId,
+        reasonCode: 'session_unbound',
+      });
+      return finalizeFlow(flow, 'cancelled', '原绑定已解绑，授权结果已丢弃');
+    }
+    try {
+      verifyLiveHumanSession(flow.sessionId, flow.initiatorId);
+    } catch {
+      emitAudit({
+        at: clock(),
+        action: auditAction,
+        outcome: 'denied',
+        sessionId: flow.sessionId,
+        initiatorId: flow.initiatorId,
+        flowId: flow.flowId,
+        reasonCode: 'session_revoked',
+      });
+      return finalizeFlow(flow, 'cancelled', '原人类会话已失效，授权结果已丢弃');
+    }
+    if (clock() >= flow.expiresAt) {
+      emitAudit({
+        at: clock(),
+        action: auditAction,
+        outcome: 'denied',
+        sessionId: flow.sessionId,
+        initiatorId: flow.initiatorId,
+        flowId: flow.flowId,
+        reasonCode: 'expired_token',
+      });
+      return finalizeFlow(flow, 'expired', '设备授权码已过期，请重新发起授权');
+    }
+    if (!isReauthTargetStillValid(flow)) {
+      emitAudit({
+        at: clock(),
+        action: auditAction,
+        outcome: 'denied',
+        sessionId: flow.sessionId,
+        initiatorId: flow.initiatorId,
+        flowId: flow.flowId,
+        bindingId: flow.targetBindingId,
+        reasonCode: 'reauth_target_consumed',
+      });
+      return finalizeFlow(flow, 'cancelled', '重认证目标绑定已失效或已被替换，授权结果已丢弃');
+    }
+    return undefined;
+  }
+
+  async function cancelSiblingReauthFlows(targetBindingId: string, winningFlowId: string): Promise<void> {
+    for (const other of flows.values()) {
+      if (other.flowId !== winningFlowId && other.targetBindingId === targetBindingId && other.state === 'pending') {
+        await finalizeFlow(other, 'cancelled', '目标绑定已由另一重认证流程完成替换');
+      }
+    }
   }
 
   return {
@@ -155,6 +265,7 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
         throw error;
       }
 
+      const startEpoch = getSessionEpoch(request.sessionId);
       let expectedHumanId = request.expectedAccount?.humanId?.trim() || undefined;
       const expectedLogin = request.expectedAccount?.login?.trim() || undefined;
       let purpose: 'bind' | 'reauth' = 'bind';
@@ -192,12 +303,50 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
       }
 
       const grant = await config.transport.requestDeviceCode(config.appClientId);
+
+      // Re-verify isolation, session, unbind epoch, and reauth target after awaiting requestDeviceCode.
+      assertIsolationVerified(config.isolationGuard);
+      verifyLiveHumanSession(request.sessionId, request.initiatorId);
+      if (getSessionEpoch(request.sessionId) !== startEpoch) {
+        emitAudit({
+          at: clock(),
+          action: 'device_flow.start',
+          outcome: 'denied',
+          sessionId: request.sessionId,
+          initiatorId: request.initiatorId,
+          bindingId: targetBindingId,
+          reasonCode: 'session_unbound',
+        });
+        throw new GitHubUserCredentialError('flow_cancelled_by_unbind', '会话绑定已解绑，本次授权已取消');
+      }
+      if (targetBindingId) {
+        const stillThere = config.tokenStore.get(targetBindingId);
+        if (
+          !stillThere ||
+          stillThere.sessionId !== request.sessionId ||
+          stillThere.initiatorId !== request.initiatorId ||
+          stillThere.humanId !== expectedHumanId
+        ) {
+          emitAudit({
+            at: clock(),
+            action: 'device_flow.start',
+            outcome: 'denied',
+            sessionId: request.sessionId,
+            initiatorId: request.initiatorId,
+            bindingId: targetBindingId,
+            reasonCode: 'reauth_target_consumed',
+          });
+          throw new GitHubUserCredentialError('reauth_binding_mismatch', '重认证目标绑定已失效或已解绑');
+        }
+      }
+
       const startedAt = clock();
       const flowId = `ghu_flow_${randomBytes(16).toString('hex')}`;
       const flow: InternalDeviceFlow = {
         flowId,
         sessionId: request.sessionId,
         initiatorId: request.initiatorId,
+        startEpoch,
         purpose,
         targetBindingId,
         expectedLogin,
@@ -230,9 +379,11 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
           targetBindingId: flow.targetBindingId,
         });
       } catch {
-        flow.state = 'failed';
-        flow.deviceCode = '';
-        flow.reason = '受保护提示通道不可用，已中止设备授权';
+        if (flow.state === 'pending') {
+          flow.state = 'failed';
+          flow.deviceCode = '';
+          flow.reason = '受保护提示通道不可用，已中止设备授权';
+        }
         emitAudit({
           at: clock(),
           action: 'device_flow.start',
@@ -242,7 +393,13 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
           flowId: flow.flowId,
           reasonCode: 'prompt_channel_failed',
         });
-        throw new GitHubUserCredentialError('prompt_channel_failed', flow.reason);
+        throw new GitHubUserCredentialError('prompt_channel_failed', '受保护提示通道不可用，已中止设备授权');
+      }
+
+      // If unbind/cancellation happened while promptChannel.open was awaiting, do not leave flow pending.
+      if (getSessionEpoch(request.sessionId) !== startEpoch || !isReauthTargetStillValid(flow)) {
+        await finalizeFlow(flow, 'cancelled', '会话绑定已解绑或变更，本次授权已取消');
+        throw new GitHubUserCredentialError('flow_cancelled_by_unbind', '会话绑定已解绑或变更，本次授权已取消');
       }
 
       emitAudit({
@@ -285,189 +442,113 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
         throw new GitHubUserCredentialError('poll_in_flight', '当前授权流程已有轮询在进行中');
       }
 
-      const now = clock();
-      if (now >= flow.expiresAt) {
-        emitAudit({
-          at: now,
-          action: 'device_flow.poll',
-          outcome: 'denied',
-          sessionId: flow.sessionId,
-          initiatorId: flow.initiatorId,
-          flowId: flow.flowId,
-          reasonCode: 'expired_token',
-        });
-        return finalizeFlow(flow, 'expired', '设备授权码已过期，请重新发起授权');
-      }
+      const preCheck = await checkLivePollGuards(flow, 'device_flow.poll');
+      if (preCheck) return preCheck;
 
-      if (now < flow.nextPollAt) {
+      if (clock() < flow.nextPollAt) {
         return toStatusView(flow);
       }
 
       flow.inFlight = true;
-      const deviceCode = flow.deviceCode;
-      let pollResult;
       try {
-        pollResult = await config.transport.pollDeviceToken(config.appClientId, deviceCode);
-      } finally {
-        flow.inFlight = false;
-      }
+        const deviceCode = flow.deviceCode;
+        const pollResult = await config.transport.pollDeviceToken(config.appClientId, deviceCode);
 
-      // Guard against concurrent cancellation while the poll request was in-flight.
-      if (flow.state !== 'pending') {
-        return toStatusView(flow);
-      }
+        const afterPollGuard = await checkLivePollGuards(flow, 'device_flow.poll');
+        if (afterPollGuard) return afterPollGuard;
 
-      // Re-verify human session before accepting any token.
-      try {
-        verifyLiveHumanSession(flow.sessionId, flow.initiatorId);
-      } catch {
-        emitAudit({
-          at: clock(),
-          action: 'device_flow.poll',
-          outcome: 'denied',
-          sessionId: flow.sessionId,
-          initiatorId: flow.initiatorId,
-          flowId: flow.flowId,
-          reasonCode: 'session_revoked',
-        });
-        return finalizeFlow(flow, 'cancelled', '原人类会话已失效，授权结果已丢弃');
-      }
-
-      const afterPoll = clock();
-      switch (pollResult.kind) {
-        case 'pending': {
-          flow.nextPollAt = afterPoll + flow.intervalSeconds * 1000;
-          emitAudit({
-            at: afterPoll,
-            action: 'device_flow.poll',
-            outcome: 'pending',
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            flowId: flow.flowId,
-            reasonCode: 'authorization_pending',
-          });
-          await notifyPromptUpdate(flow);
-          return toStatusView(flow);
-        }
-        case 'slow_down': {
-          const nextInterval = Math.max(flow.intervalSeconds + 5, pollResult.intervalSeconds ?? 0);
-          flow.intervalSeconds = nextInterval;
-          flow.nextPollAt = afterPoll + nextInterval * 1000;
-          emitAudit({
-            at: afterPoll,
-            action: 'device_flow.poll',
-            outcome: 'pending',
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            flowId: flow.flowId,
-            reasonCode: 'slow_down',
-          });
-          await notifyPromptUpdate(flow);
-          return toStatusView(flow);
-        }
-        case 'denied': {
-          emitAudit({
-            at: afterPoll,
-            action: 'device_flow.poll',
-            outcome: 'denied',
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            flowId: flow.flowId,
-            reasonCode: 'access_denied',
-          });
-          return finalizeFlow(flow, 'denied', '用户已拒绝本次 GitHub 授权');
-        }
-        case 'expired': {
-          emitAudit({
-            at: afterPoll,
-            action: 'device_flow.poll',
-            outcome: 'denied',
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            flowId: flow.flowId,
-            reasonCode: 'expired_token',
-          });
-          return finalizeFlow(flow, 'expired', '设备授权码已过期，请重新发起授权');
-        }
-        case 'error': {
-          emitAudit({
-            at: afterPoll,
-            action: 'device_flow.poll',
-            outcome: 'failed',
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            flowId: flow.flowId,
-            reasonCode: pollResult.errorCode,
-          });
-          return finalizeFlow(flow, 'failed', 'GitHub 设备授权失败，请检查应用配置后重试');
-        }
-        case 'token': {
-          let identity;
-          try {
-            identity = await config.transport.fetchAuthenticatedUser(pollResult.accessToken);
-          } catch (error) {
-            const reasonCode = error instanceof GitHubUserCredentialError ? error.code : 'identity_verification_failed';
+        const afterPoll = clock();
+        switch (pollResult.kind) {
+          case 'pending': {
+            flow.nextPollAt = afterPoll + flow.intervalSeconds * 1000;
             emitAudit({
-              at: clock(),
-              action: 'device_flow.complete',
+              at: afterPoll,
+              action: 'device_flow.poll',
+              outcome: 'pending',
+              sessionId: flow.sessionId,
+              initiatorId: flow.initiatorId,
+              flowId: flow.flowId,
+              reasonCode: 'authorization_pending',
+            });
+            await notifyPromptUpdate(flow);
+            return toStatusView(flow);
+          }
+          case 'slow_down': {
+            const nextInterval = Math.max(flow.intervalSeconds + 5, pollResult.intervalSeconds ?? 0);
+            flow.intervalSeconds = nextInterval;
+            flow.nextPollAt = afterPoll + nextInterval * 1000;
+            emitAudit({
+              at: afterPoll,
+              action: 'device_flow.poll',
+              outcome: 'pending',
+              sessionId: flow.sessionId,
+              initiatorId: flow.initiatorId,
+              flowId: flow.flowId,
+              reasonCode: 'slow_down',
+            });
+            await notifyPromptUpdate(flow);
+            return toStatusView(flow);
+          }
+          case 'denied': {
+            emitAudit({
+              at: afterPoll,
+              action: 'device_flow.poll',
+              outcome: 'denied',
+              sessionId: flow.sessionId,
+              initiatorId: flow.initiatorId,
+              flowId: flow.flowId,
+              reasonCode: 'access_denied',
+            });
+            return finalizeFlow(flow, 'denied', '用户已拒绝本次 GitHub 授权');
+          }
+          case 'expired': {
+            emitAudit({
+              at: afterPoll,
+              action: 'device_flow.poll',
+              outcome: 'denied',
+              sessionId: flow.sessionId,
+              initiatorId: flow.initiatorId,
+              flowId: flow.flowId,
+              reasonCode: 'expired_token',
+            });
+            return finalizeFlow(flow, 'expired', '设备授权码已过期，请重新发起授权');
+          }
+          case 'error': {
+            emitAudit({
+              at: afterPoll,
+              action: 'device_flow.poll',
               outcome: 'failed',
               sessionId: flow.sessionId,
               initiatorId: flow.initiatorId,
               flowId: flow.flowId,
-              reasonCode,
+              reasonCode: pollResult.errorCode,
             });
-            return finalizeFlow(flow, 'failed', '无法核验授权账号身份，已丢弃令牌');
+            return finalizeFlow(flow, 'failed', 'GitHub 设备授权失败，请检查应用配置后重试');
           }
-
-          if (flow.state !== 'pending') {
-            return toStatusView(flow);
-          }
-
-          if (flow.expectedHumanId && identity.humanId !== flow.expectedHumanId) {
-            emitAudit({
-              at: clock(),
-              action: 'device_flow.complete',
-              outcome: 'denied',
-              sessionId: flow.sessionId,
-              initiatorId: flow.initiatorId,
-              flowId: flow.flowId,
-              reasonCode: 'account_mismatch',
-            });
-            return finalizeFlow(flow, 'failed', '实际授权的 GitHub 账号与预期账号不符，已丢弃令牌');
-          }
-          if (flow.expectedLogin && identity.login.toLowerCase() !== flow.expectedLogin.toLowerCase()) {
-            emitAudit({
-              at: clock(),
-              action: 'device_flow.complete',
-              outcome: 'denied',
-              sessionId: flow.sessionId,
-              initiatorId: flow.initiatorId,
-              flowId: flow.flowId,
-              reasonCode: 'account_mismatch',
-            });
-            return finalizeFlow(flow, 'failed', '实际授权的 GitHub 登录名与预期账号不符，已丢弃令牌');
-          }
-
-          const authorizedRepositories: string[] = [];
-          if (flow.repository) {
-            let repoAccess;
+          case 'token': {
+            let identity;
             try {
-              repoAccess = await config.transport.fetchRepositoryAccess(pollResult.accessToken, flow.repository);
+              identity = await config.transport.fetchAuthenticatedUser(pollResult.accessToken);
             } catch (error) {
-              const reasonCode = error instanceof GitHubUserCredentialError ? error.code : 'repository_verification_failed';
+              const lateGuard = await checkLivePollGuards(flow, 'device_flow.complete');
+              if (lateGuard) return lateGuard;
+              const reasonCode = error instanceof GitHubUserCredentialError ? error.code : 'identity_verification_failed';
               emitAudit({
                 at: clock(),
                 action: 'device_flow.complete',
-                outcome: 'denied',
+                outcome: 'failed',
                 sessionId: flow.sessionId,
                 initiatorId: flow.initiatorId,
                 flowId: flow.flowId,
-                repository: flow.repository,
                 reasonCode,
               });
-              return finalizeFlow(flow, 'failed', '当前 GitHub 账号无权访问或审批目标仓库，已丢弃令牌');
+              return finalizeFlow(flow, 'failed', '无法核验授权账号身份，已丢弃令牌');
             }
-            if (!repoAccess.canApprove) {
+
+            const afterIdentityGuard = await checkLivePollGuards(flow, 'device_flow.complete');
+            if (afterIdentityGuard) return afterIdentityGuard;
+
+            if (flow.expectedHumanId && identity.humanId !== flow.expectedHumanId) {
               emitAudit({
                 at: clock(),
                 action: 'device_flow.complete',
@@ -475,63 +556,125 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
                 sessionId: flow.sessionId,
                 initiatorId: flow.initiatorId,
                 flowId: flow.flowId,
-                repository: repoAccess.repository,
-                reasonCode: 'repository_permission_insufficient',
+                reasonCode: 'account_mismatch',
               });
-              return finalizeFlow(flow, 'failed', '当前 GitHub 账号在目标仓库缺少 PR 审批权限，已丢弃令牌');
+              return finalizeFlow(flow, 'failed', '实际授权的 GitHub 账号与预期账号不符，已丢弃令牌');
             }
-            authorizedRepositories.push(repoAccess.repository);
-          }
+            if (flow.expectedLogin && identity.login.toLowerCase() !== flow.expectedLogin.toLowerCase()) {
+              emitAudit({
+                at: clock(),
+                action: 'device_flow.complete',
+                outcome: 'denied',
+                sessionId: flow.sessionId,
+                initiatorId: flow.initiatorId,
+                flowId: flow.flowId,
+                reasonCode: 'account_mismatch',
+              });
+              return finalizeFlow(flow, 'failed', '实际授权的 GitHub 登录名与预期账号不符，已丢弃令牌');
+            }
 
-          if (flow.state !== 'pending') {
-            return toStatusView(flow);
-          }
-          try {
-            verifyLiveHumanSession(flow.sessionId, flow.initiatorId);
-          } catch {
-            return finalizeFlow(flow, 'cancelled', '原人类会话已失效，授权结果已丢弃');
-          }
+            const authorizedRepositories: string[] = [];
+            if (flow.repository) {
+              let repoAccess;
+              try {
+                repoAccess = await config.transport.fetchRepositoryAccess(pollResult.accessToken, flow.repository);
+              } catch (error) {
+                const lateGuard = await checkLivePollGuards(flow, 'device_flow.complete');
+                if (lateGuard) return lateGuard;
+                const reasonCode = error instanceof GitHubUserCredentialError ? error.code : 'repository_verification_failed';
+                emitAudit({
+                  at: clock(),
+                  action: 'device_flow.complete',
+                  outcome: 'denied',
+                  sessionId: flow.sessionId,
+                  initiatorId: flow.initiatorId,
+                  flowId: flow.flowId,
+                  repository: flow.repository,
+                  reasonCode,
+                });
+                return finalizeFlow(flow, 'failed', '当前 GitHub 账号无权访问或审批目标仓库，已丢弃令牌');
+              }
 
-          const boundAt = clock();
-          const bindingId = `ghu_bind_${randomBytes(16).toString('hex')}`;
-          const record: StoredGitHubUserTokenRecord = {
-            bindingId,
-            appClientId: config.appClientId,
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            humanId: identity.humanId,
-            humanLogin: identity.login,
-            accessToken: pollResult.accessToken,
-            tokenType: pollResult.tokenType,
-            scope: pollResult.scope,
-            refreshToken: pollResult.refreshToken,
-            boundAt,
-            expiresAt: pollResult.expiresInSeconds !== undefined ? boundAt + pollResult.expiresInSeconds * 1000 : undefined,
-            refreshTokenExpiresAt: pollResult.refreshTokenExpiresInSeconds !== undefined
-              ? boundAt + pollResult.refreshTokenExpiresInSeconds * 1000
-              : undefined,
-            status: 'active',
-            authorizedRepositories,
-          };
+              const afterRepoGuard = await checkLivePollGuards(flow, 'device_flow.complete');
+              if (afterRepoGuard) return afterRepoGuard;
 
-          if (flow.targetBindingId) {
-            config.tokenStore.delete(flow.targetBindingId);
+              if (!repoAccess.canApprove) {
+                emitAudit({
+                  at: clock(),
+                  action: 'device_flow.complete',
+                  outcome: 'denied',
+                  sessionId: flow.sessionId,
+                  initiatorId: flow.initiatorId,
+                  flowId: flow.flowId,
+                  repository: repoAccess.repository,
+                  reasonCode: 'repository_permission_insufficient',
+                });
+                return finalizeFlow(flow, 'failed', '当前 GitHub 账号在目标仓库缺少 PR 审批权限，已丢弃令牌');
+              }
+              authorizedRepositories.push(repoAccess.repository);
+            }
+
+            const preCommitGuard = await checkLivePollGuards(flow, 'device_flow.complete');
+            if (preCommitGuard) return preCommitGuard;
+
+            const boundAt = clock();
+            const bindingId = `ghu_bind_${randomBytes(16).toString('hex')}`;
+            const record: StoredGitHubUserTokenRecord = {
+              bindingId,
+              appClientId: config.appClientId,
+              sessionId: flow.sessionId,
+              initiatorId: flow.initiatorId,
+              humanId: identity.humanId,
+              humanLogin: identity.login,
+              accessToken: pollResult.accessToken,
+              tokenType: pollResult.tokenType,
+              scope: pollResult.scope,
+              refreshToken: pollResult.refreshToken,
+              boundAt,
+              expiresAt: pollResult.expiresInSeconds !== undefined ? boundAt + pollResult.expiresInSeconds * 1000 : undefined,
+              refreshTokenExpiresAt: pollResult.refreshTokenExpiresInSeconds !== undefined
+                ? boundAt + pollResult.refreshTokenExpiresInSeconds * 1000
+                : undefined,
+              status: 'active',
+              authorizedRepositories,
+            };
+
+            if (flow.targetBindingId) {
+              const replaced = config.tokenStore.replace(flow.targetBindingId, record);
+              if (!replaced) {
+                emitAudit({
+                  at: boundAt,
+                  action: 'device_flow.complete',
+                  outcome: 'denied',
+                  sessionId: flow.sessionId,
+                  initiatorId: flow.initiatorId,
+                  flowId: flow.flowId,
+                  bindingId: flow.targetBindingId,
+                  reasonCode: 'reauth_target_consumed',
+                });
+                return finalizeFlow(flow, 'cancelled', '重认证目标绑定已失效或已被替换，授权结果已丢弃');
+              }
+              await cancelSiblingReauthFlows(flow.targetBindingId, flow.flowId);
+            } else {
+              config.tokenStore.put(record);
+            }
+
+            const bindingRef = toPublicBindingRef(record);
+            emitAudit({
+              at: boundAt,
+              action: 'device_flow.complete',
+              outcome: 'allowed',
+              sessionId: flow.sessionId,
+              initiatorId: flow.initiatorId,
+              flowId: flow.flowId,
+              bindingId,
+              repository: flow.repository,
+            });
+            return finalizeFlow(flow, 'completed', undefined, bindingRef);
           }
-          config.tokenStore.put(record);
-          const bindingRef = toPublicBindingRef(record);
-
-          emitAudit({
-            at: boundAt,
-            action: 'device_flow.complete',
-            outcome: 'allowed',
-            sessionId: flow.sessionId,
-            initiatorId: flow.initiatorId,
-            flowId: flow.flowId,
-            bindingId,
-            repository: flow.repository,
-          });
-          return finalizeFlow(flow, 'completed', undefined, bindingRef);
         }
+      } finally {
+        flow.inFlight = false;
       }
     },
 
@@ -586,6 +729,7 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
     },
 
     async cancelSessionFlows(sessionId: string, reason: string): Promise<number> {
+      bumpSessionEpoch(sessionId);
       let count = 0;
       for (const flow of flows.values()) {
         if (flow.sessionId === sessionId && flow.state === 'pending') {

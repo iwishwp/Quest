@@ -532,69 +532,86 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             return undefined;
           }
 
-          // Re-verify live context, bindings, and caller attestation at authorization time.
-          const currentLive = resolveLiveContext(scope, operation);
-          if (
-            !currentLive
-            || currentLive.humanBinding.bindingRefId !== humanBinding.bindingRefId
-            || currentLive.humanBinding.revision !== humanBinding.revision
-            || currentLive.executorBinding.bindingRefId !== executorBinding.bindingRefId
-            || currentLive.executorBinding.revision !== executorBinding.revision
-          ) {
-            audit({
-              action: 'authorize',
-              outcome: 'denied',
-              reasonCode: 'binding_or_session_drifted',
+          const reverifyLiveBoundarySync = (
+            action: 'authorize' | 'write_dispatch',
+            grantId?: string,
+          ): { readonly ok: true; readonly live: VerifiedLiveContext } | { readonly ok: false; readonly reasonCode: string; readonly message: string } => {
+            const iso = checkIsolation(action, {
               sessionId: scope.sessionId,
               projectId: scope.projectId,
               taskId: scope.taskId,
-              provider: scope.ref.provider,
-              repository: scope.ref.repository,
-              number: scope.ref.number,
+              provider: grant.provider,
+              repository: grant.repository,
+              number: grant.number,
               operation,
               executorProfileId: scope.executorProfileId,
+              grantId,
             });
-            return undefined;
-          }
+            if (!iso.allowed) {
+              return {
+                ok: false,
+                reasonCode: `isolation:${iso.code}`,
+                message: '隔离凭据边界已失效，已拒绝写入',
+              };
+            }
 
-          // For merge, require an active, unrevoked persisted human decision for this exact headSha.
-          if (
-            operation === 'merge'
-            && (currentLive.task.humanDecisionRevoked === true
-              || currentLive.task.humanDecisionApprovedHeadSha !== grant.headSha)
-          ) {
-            audit({
-              action: 'authorize',
-              outcome: 'denied',
-              reasonCode: 'missing_or_revoked_human_decision',
+            const liveNow = resolveLiveContext(scope, operation);
+            const bindingStillValid = liveNow !== undefined
+              && liveNow.session.humanId === session.humanId
+              && liveNow.task.repositoryId === task.repositoryId
+              && liveNow.humanBinding.bindingRefId === humanBinding.bindingRefId
+              && liveNow.humanBinding.revision === humanBinding.revision
+              && liveNow.executorBinding.bindingRefId === executorBinding.bindingRefId
+              && liveNow.executorBinding.revision === executorBinding.revision;
+            if (!bindingStillValid) {
+              return {
+                ok: false,
+                reasonCode: 'live_state_invalidated',
+                message: '会话、任务或授权状态已变更，请重新核实',
+              };
+            }
+
+            if (
+              operation === 'merge'
+              && (liveNow.task.humanDecisionRevoked === true
+                || liveNow.task.humanDecisionApprovedHeadSha !== grant.headSha)
+            ) {
+              return {
+                ok: false,
+                reasonCode: 'missing_or_revoked_human_decision',
+                message: '本人审批决定已撤销或版本不匹配，已拒绝合入',
+              };
+            }
+
+            const callerNow = options.callerVerifier.verifyCaller({
               sessionId: scope.sessionId,
-              projectId: scope.projectId,
               taskId: scope.taskId,
-              provider: scope.ref.provider,
-              repository: scope.ref.repository,
-              number: scope.ref.number,
               operation,
               executorProfileId: scope.executorProfileId,
             });
-            return undefined;
-          }
+            const callerStillOk = verifyCallerForOperation(callerNow, operation, {
+              sessionId: scope.sessionId,
+              humanId: liveNow.session.humanId,
+              executorProfileId: scope.executorProfileId,
+            });
+            if (!callerStillOk.ok) {
+              return {
+                ok: false,
+                reasonCode: callerStillOk.reasonCode,
+                message: '调用方身份核验未通过，已拒绝写入',
+              };
+            }
 
-          const callerAtAuth = options.callerVerifier.verifyCaller({
-            sessionId: scope.sessionId,
-            taskId: scope.taskId,
-            operation,
-            executorProfileId: scope.executorProfileId,
-          });
-          const callerOk = verifyCallerForOperation(callerAtAuth, operation, {
-            sessionId: scope.sessionId,
-            humanId: currentLive.session.humanId,
-            executorProfileId: scope.executorProfileId,
-          });
-          if (!callerOk.ok) {
+            return { ok: true, live: liveNow };
+          };
+
+          // Re-verify live context, bindings, human decision, and caller attestation before async review check.
+          const preAuthCheck = reverifyLiveBoundarySync('authorize');
+          if (!preAuthCheck.ok) {
             audit({
               action: 'authorize',
               outcome: 'denied',
-              reasonCode: callerOk.reasonCode,
+              reasonCode: preAuthCheck.reasonCode,
               sessionId: scope.sessionId,
               projectId: scope.projectId,
               taskId: scope.taskId,
@@ -641,6 +658,26 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             });
             return undefined;
           }
+
+          // Synchronously re-verify live boundary AFTER await verifyLiveReview before minting the grant.
+          const postAuthCheck = reverifyLiveBoundarySync('authorize');
+          if (!postAuthCheck.ok) {
+            audit({
+              action: 'authorize',
+              outcome: 'denied',
+              reasonCode: postAuthCheck.reasonCode,
+              sessionId: scope.sessionId,
+              projectId: scope.projectId,
+              taskId: scope.taskId,
+              provider: scope.ref.provider,
+              repository: scope.ref.repository,
+              number: scope.ref.number,
+              operation,
+              executorProfileId: scope.executorProfileId,
+            });
+            return undefined;
+          }
+          const currentLive = postAuthCheck.live;
 
           const targetBinding = operation === 'approve' ? currentLive.humanBinding : currentLive.executorBinding;
           const scopeKey = buildGrantScopeKey({
@@ -719,7 +756,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           });
 
           const scopedWriteTransport: Transport = async (request: Request) => {
-            const classified = classifyAndValidateRequest(request, {
+            const allowlistCtx = {
               provider: grant.provider,
               origin: grant.origin,
               repository: grant.repository,
@@ -727,54 +764,34 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               operation,
               headSha: grant.headSha,
               githubMergeMethod,
+            };
+            const classified = classifyAndValidateRequest(request, allowlistCtx);
+            const initialBodyJson = request.body !== undefined ? JSON.stringify(request.body) : undefined;
+            const snapshotRequest: Request = Object.freeze({
+              url: request.url,
+              method: request.method,
+              redirect: request.redirect,
+              cache: request.cache,
+              signal: request.signal,
+              body: request.body !== undefined ? Object.freeze({ ...request.body }) : undefined,
             });
 
-            if (request.signal.aborted) {
+            if (snapshotRequest.signal.aborted) {
               if (classified.isWriteDispatch) {
                 options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, 'deadline_aborted_before_dispatch', now());
               }
               throw new ChangeWriteRejected('写入准备超时，已取消发送');
             }
 
-            const execIso = checkIsolation('write_dispatch', {
-              sessionId: scope.sessionId,
-              projectId: scope.projectId,
-              taskId: scope.taskId,
-              provider: grant.provider,
-              repository: grant.repository,
-              number: grant.number,
-              operation,
-              principalKind: targetBinding.principalKind,
-              executorProfileId: scope.executorProfileId,
-              bindingRefId: targetBinding.bindingRefId,
-              grantId: oneTimeGrant.grantId,
-            });
-            if (!execIso.allowed) {
+            const preWriteCheck = reverifyLiveBoundarySync('write_dispatch', oneTimeGrant.grantId);
+            if (!preWriteCheck.ok) {
               if (classified.isWriteDispatch) {
-                options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, 'isolation_lost', now());
-              }
-              throw new ChangeWriteRejected('隔离凭据边界已失效，已拒绝写入');
-            }
-
-            // Re-verify live context, bindings, caller attestation, and independent review right before dispatch.
-            const liveNow = resolveLiveContext(scope, operation);
-            const bindingStillValid = liveNow !== undefined
-              && liveNow.humanBinding.bindingRefId === humanBinding.bindingRefId
-              && liveNow.humanBinding.revision === humanBinding.revision
-              && liveNow.executorBinding.bindingRefId === executorBinding.bindingRefId
-              && liveNow.executorBinding.revision === executorBinding.revision
-              && (operation === 'approve'
-                || (liveNow.task.humanDecisionRevoked !== true
-                  && liveNow.task.humanDecisionApprovedHeadSha === grant.headSha));
-
-            if (!bindingStillValid) {
-              if (classified.isWriteDispatch) {
-                options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, 'live_state_invalidated', now());
+                options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, preWriteCheck.reasonCode, now());
               }
               audit({
                 action: 'write_rejected',
                 outcome: 'denied',
-                reasonCode: 'live_state_invalidated',
+                reasonCode: preWriteCheck.reasonCode,
                 sessionId: scope.sessionId,
                 projectId: scope.projectId,
                 taskId: scope.taskId,
@@ -787,41 +804,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                 bindingRefId: targetBinding.bindingRefId,
                 grantId: oneTimeGrant.grantId,
               });
-              throw new ChangeWriteRejected('会话、任务或授权状态已变更，请重新核实');
-            }
-
-            const callerNow = options.callerVerifier.verifyCaller({
-              sessionId: scope.sessionId,
-              taskId: scope.taskId,
-              operation,
-              executorProfileId: scope.executorProfileId,
-            });
-            const callerStillOk = verifyCallerForOperation(callerNow, operation, {
-              sessionId: scope.sessionId,
-              humanId: liveNow.session.humanId,
-              executorProfileId: scope.executorProfileId,
-            });
-            if (!callerStillOk.ok) {
-              if (classified.isWriteDispatch) {
-                options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, callerStillOk.reasonCode, now());
-              }
-              audit({
-                action: 'write_rejected',
-                outcome: 'denied',
-                reasonCode: callerStillOk.reasonCode,
-                sessionId: scope.sessionId,
-                projectId: scope.projectId,
-                taskId: scope.taskId,
-                provider: grant.provider,
-                repository: grant.repository,
-                number: grant.number,
-                operation,
-                principalKind: targetBinding.principalKind,
-                executorProfileId: scope.executorProfileId,
-                bindingRefId: targetBinding.bindingRefId,
-                grantId: oneTimeGrant.grantId,
-              });
-              throw new ChangeWriteRejected('调用方身份核验未通过，已拒绝写入');
+              throw new ChangeWriteRejected(preWriteCheck.message);
             }
 
             // Identity-check GET (non-write) validates grant is still active & unexpired without consuming it.
@@ -840,7 +823,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                 bindingRevision: targetBinding.revision,
                 operation,
                 grantId: oneTimeGrant.grantId,
-                request,
+                request: snapshotRequest,
               });
             }
 
@@ -872,9 +855,62 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               throw new ChangeWriteRejected('独立审查已变更或失效，已拒绝写入');
             }
 
-            if (request.signal.aborted) {
+            // Synchronous post-await re-verification BEFORE consuming & dispatching:
+            // guards against revocation, drift, or request mutation during await verifyLiveReview().
+            const currentBodyJson = request.body !== undefined ? JSON.stringify(request.body) : undefined;
+            const requestMutated = request.url !== snapshotRequest.url
+              || request.method !== snapshotRequest.method
+              || request.redirect !== snapshotRequest.redirect
+              || request.cache !== snapshotRequest.cache
+              || request.signal !== snapshotRequest.signal
+              || currentBodyJson !== initialBodyJson;
+            if (requestMutated) {
+              options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, 'request_mutated_during_verify', now());
+              audit({
+                action: 'write_rejected',
+                outcome: 'denied',
+                reasonCode: 'request_mutated_during_verify',
+                sessionId: scope.sessionId,
+                projectId: scope.projectId,
+                taskId: scope.taskId,
+                provider: grant.provider,
+                repository: grant.repository,
+                number: grant.number,
+                operation,
+                principalKind: targetBinding.principalKind,
+                executorProfileId: scope.executorProfileId,
+                bindingRefId: targetBinding.bindingRefId,
+                grantId: oneTimeGrant.grantId,
+              });
+              throw new ChangeWriteRejected('写入请求在核验期间被篡改，已拒绝发送');
+            }
+            classifyAndValidateRequest(snapshotRequest, allowlistCtx);
+
+            if (snapshotRequest.signal.aborted) {
               options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, 'deadline_aborted_before_consume', now());
               throw new ChangeWriteRejected('写入准备超时，已取消发送');
+            }
+
+            const postWriteCheck = reverifyLiveBoundarySync('write_dispatch', oneTimeGrant.grantId);
+            if (!postWriteCheck.ok) {
+              options.grantJournal.markRejectedBeforeDispatch(oneTimeGrant.grantId, postWriteCheck.reasonCode, now());
+              audit({
+                action: 'write_rejected',
+                outcome: 'denied',
+                reasonCode: postWriteCheck.reasonCode,
+                sessionId: scope.sessionId,
+                projectId: scope.projectId,
+                taskId: scope.taskId,
+                provider: grant.provider,
+                repository: grant.repository,
+                number: grant.number,
+                operation,
+                principalKind: targetBinding.principalKind,
+                executorProfileId: scope.executorProfileId,
+                bindingRefId: targetBinding.bindingRefId,
+                grantId: oneTimeGrant.grantId,
+              });
+              throw new ChangeWriteRejected(postWriteCheck.message);
             }
 
             // Atomic one-time consumption BEFORE network dispatch leaves the broker.
@@ -902,7 +938,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                 bindingRevision: targetBinding.revision,
                 operation,
                 grantId: oneTimeGrant.grantId,
-                request,
+                request: snapshotRequest,
               });
               if (response.redirected === false && (response.status === 200 || response.status === 201)) {
                 options.grantJournal.markConfirmed(oneTimeGrant.grantId, now());

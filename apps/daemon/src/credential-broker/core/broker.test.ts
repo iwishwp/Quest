@@ -164,6 +164,7 @@ function createSyntheticTestHarness(options?: {
   };
 
   let callerOverride: ((op: 'read' | 'approve' | 'merge') => CallerAttestation | undefined) | undefined;
+  let onVerifyReviewHook: (() => void) | undefined;
 
   const stateProvider: LiveBrokerStateProvider = {
     getSession(id) {
@@ -181,6 +182,7 @@ function createSyntheticTestHarness(options?: {
       return { ...executorBinding } as CredentialBindingRef;
     },
     async verifyIndependentReview(version) {
+      onVerifyReviewHook?.();
       return {
         ...version,
         independentReview: reviewState.independentReview,
@@ -330,6 +332,7 @@ function createSyntheticTestHarness(options?: {
     setIsolationAllowed: (v: boolean) => { isolationAllowed = v; },
     setHighRiskOsAuth: (v: boolean) => { highRiskOsAuth = v; },
     setCallerOverride: (fn: typeof callerOverride) => { callerOverride = fn; },
+    setOnVerifyReviewHook: (fn: typeof onVerifyReviewHook) => { onVerifyReviewHook = fn; },
   };
 }
 
@@ -670,4 +673,169 @@ test('enforces live drift checks before write dispatch and OS auth for high-risk
     ChangeWriteRejected,
   );
   assert.equal(h.executions.length, 0);
+});
+
+test('synchronously re-verifies session, decision, task, binding, caller, isolation and request after await verifyIndependentReview', async () => {
+  const driftScenarios: Array<{
+    name: string;
+    operation: 'approve' | 'merge';
+    mutateDuringReview: (h: ReturnType<typeof createSyntheticTestHarness>, req: {
+      url: string;
+      method: 'POST' | 'PUT';
+      redirect: 'error';
+      cache: 'no-store';
+      signal: AbortSignal;
+      body: Record<string, unknown>;
+    }) => void;
+  }> = [
+    {
+      name: 'session deactivated during pre-write review check',
+      operation: 'approve',
+      mutateDuringReview: h => { h.session.active = false; },
+    },
+    {
+      name: 'human decision revoked during pre-merge review check',
+      operation: 'merge',
+      mutateDuringReview: h => { h.task.humanDecisionRevoked = true; },
+    },
+    {
+      name: 'task executor changed during pre-merge review check',
+      operation: 'merge',
+      mutateDuringReview: h => { h.task.pinnedExecutorProfileId = 'other-agent'; },
+    },
+    {
+      name: 'binding rotated during pre-write review check',
+      operation: 'approve',
+      mutateDuringReview: h => { h.humanBinding.revision = 'hrev-rotated'; },
+    },
+    {
+      name: 'caller downgraded to ordinary-process during pre-write review check',
+      operation: 'approve',
+      mutateDuringReview: h => {
+        h.setCallerOverride(() => ({
+          source: 'kernel-peer-cred',
+          actorKind: 'ordinary-process',
+          sessionId: 'sess-human-1',
+          humanId: 'U_human1',
+          verifiedAtMs: 10_000,
+        }));
+      },
+    },
+    {
+      name: 'isolation lost during pre-write review check',
+      operation: 'approve',
+      mutateDuringReview: h => { h.setIsolationAllowed(false); },
+    },
+    {
+      name: 'request payload mutated during pre-write review check',
+      operation: 'approve',
+      mutateDuringReview: (_h, req) => { req.body.commit_id = 'e'.repeat(40); },
+    },
+  ];
+
+  for (const scenario of driftScenarios) {
+    const h = createSyntheticTestHarness();
+    h.task.humanDecisionApprovedHeadSha = HEAD_SHA;
+    const resolved = h.core.changeBroker.resolve({ ...h.baseScope, action: scenario.operation });
+    assert.ok(resolved, scenario.name);
+
+    const send = await resolved.binding.authorize(
+      scenario.operation === 'approve'
+        ? {
+          provider: 'github',
+          origin: 'https://github.com',
+          repository: 'org/repo',
+          repositoryId: 'R_repo1',
+          number: 42,
+          baseRef: 'main',
+          baseSha: BASE_SHA,
+          headSha: HEAD_SHA,
+          title: 'Add credential broker core',
+          review: h.reviewState.review,
+          impact: h.reviewState.impact,
+          independentReview: 'passed',
+          githubMergeMethod: 'squash',
+          operation: 'approve',
+          humanId: 'U_human1',
+        }
+        : {
+          provider: 'github',
+          origin: 'https://github.com',
+          repository: 'org/repo',
+          repositoryId: 'R_repo1',
+          number: 42,
+          baseRef: 'main',
+          baseSha: BASE_SHA,
+          headSha: HEAD_SHA,
+          title: 'Add credential broker core',
+          review: h.reviewState.review,
+          impact: h.reviewState.impact,
+          independentReview: 'passed',
+          githubMergeMethod: 'squash',
+          operation: 'merge',
+          executorId: 'BOT_gongshu',
+          executorProfileId: 'gongshu',
+        },
+    );
+    assert.ok(send, scenario.name);
+
+    const mutableReq: {
+      url: string;
+      method: 'POST' | 'PUT';
+      redirect: 'error';
+      cache: 'no-store';
+      signal: AbortSignal;
+      body: Record<string, unknown>;
+    } = scenario.operation === 'approve'
+      ? {
+        url: 'https://api.github.com/repos/org/repo/pulls/42/reviews',
+        method: 'POST',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5_000),
+        body: { event: 'APPROVE', commit_id: HEAD_SHA },
+      }
+      : {
+        url: 'https://api.github.com/repos/org/repo/pulls/42/merge',
+        method: 'PUT',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5_000),
+        body: { sha: HEAD_SHA, merge_method: 'squash' },
+      };
+
+    h.setOnVerifyReviewHook(() => scenario.mutateDuringReview(h, mutableReq));
+
+    await assert.rejects(
+      () => send(mutableReq),
+      ChangeWriteRejected,
+      `expected ChangeWriteRejected for: ${scenario.name}`,
+    );
+    assert.equal(h.executions.length, 0, `expected zero executions for: ${scenario.name}`);
+  }
+
+  // Also verify authorize() itself rejects if session becomes inactive during await verifyIndependentReview.
+  const hAuth = createSyntheticTestHarness();
+  const resolvedAuth = hAuth.core.changeBroker.resolve({ ...hAuth.baseScope, action: 'approve' });
+  assert.ok(resolvedAuth);
+  hAuth.setOnVerifyReviewHook(() => { hAuth.session.active = false; });
+  const deniedSend = await resolvedAuth.binding.authorize({
+    provider: 'github',
+    origin: 'https://github.com',
+    repository: 'org/repo',
+    repositoryId: 'R_repo1',
+    number: 42,
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    title: 'Add credential broker core',
+    review: hAuth.reviewState.review,
+    impact: hAuth.reviewState.impact,
+    independentReview: 'passed',
+    githubMergeMethod: 'squash',
+    operation: 'approve',
+    humanId: 'U_human1',
+  });
+  assert.equal(deniedSend, undefined);
+  assert.equal(hAuth.journal.listAll().length, 0);
 });

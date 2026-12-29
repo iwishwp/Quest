@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createChangeProvider } from './index.js';
+import { ChangeWriteRejected, createChangeProvider } from './index.js';
 import type { Binding, ChangeRef, Request, Transport } from './index.js';
 
 const head = 'a'.repeat(40);
@@ -18,7 +18,7 @@ function fixture(provider: ChangeRef['provider']) {
     approved: false, merged: false, mergedBy: 3, head, base, target: 'main', reviewerHead: head,
     approvedHead: head, approvedAt: later, approvedId: '2', allow: true, clean: true,
     rules: true, checks: 'passed', retain: false, partial: false, redirect: false,
-    noEffect: false, disconnect: false, denied: false, review: true,
+    noEffect: false, disconnect: false, denied: false, review: true, title: 'Change', report: 'report', impact: 'unit', unreadable: false,
   };
   const writes: { role: string; url: string; method: string; body: Request['body'] }[] = [];
   const api = github ? 'https://api.github.com' : 'https://lab.example/api/v4';
@@ -38,7 +38,7 @@ function fixture(provider: ChangeRef['provider']) {
       assert.equal(req.method, 'POST');
       assert.deepEqual(req.body?.variables, { owner: 'org', name: 'app', number: 7 });
       const pr = {
-        title: 'Change', state: state.merged ? 'MERGED' : 'OPEN', number: 7,
+        title: state.title, state: state.merged ? 'MERGED' : 'OPEN', number: 7,
         isDraft: false, baseRefName: state.target, baseRef: { target: { oid: state.base } },
         headRefOid: state.head, author: { id: '4' }, mergedAt: state.merged ? later : null,
         mergedBy: { id: String(state.mergedBy), login: 'worker' }, mergeCommit: { oid: next },
@@ -54,7 +54,7 @@ function fixture(provider: ChangeRef['provider']) {
     }
     if (!github && url === path) return respond({
       iid: 7, project_id: 1, web_url: 'https://lab.example/org/team/app/-/merge_requests/7',
-      state: state.merged ? 'merged' : 'opened', title: 'Change', target_branch: state.target,
+      state: state.merged ? 'merged' : 'opened', title: state.title, target_branch: state.target,
       draft: false, merged_at: state.merged ? later : null, merge_user: { id: state.mergedBy, username: 'worker' },
       merge_commit_sha: next, author: { id: 4 }, sha: state.head, diff_refs: { head_sha: state.head },
       updated_at: later, detailed_merge_status: state.clean ? 'mergeable' : 'checking',
@@ -91,7 +91,8 @@ function fixture(provider: ChangeRef['provider']) {
         return transport('executor');
       }
     },
-    review: async version => ({ ...version, headSha: state.reviewerHead, review: 'report', impact: 'unit',
+    review: async version => state.unreadable ? undefined : ({ ...version, headSha: state.reviewerHead,
+      review: state.report, impact: state.impact,
       independentReview: state.review ? 'passed' : 'failed' }),
   };
   return { ref, config, provider: createChangeProvider(config), human, state, writes, path };
@@ -159,14 +160,16 @@ for (const kind of ['github', 'gitlab'] as const) {
   test(`${kind} recovers ambiguous writes by inspection without automatic replay`, async () => {
     const { provider, ref, state, writes } = fixture(kind);
     const change = await provider.inspect(ref);
+    const uncertain = (error: unknown) => error instanceof Error && !(error instanceof ChangeWriteRejected)
+      && !error.message.includes('synthetic-secret') && /尚未确认|平台结果未确认/.test(error.message);
     state.noEffect = true;
-    await assert.rejects(provider.approve(change), /尚未确认/);
+    await assert.rejects(provider.approve(change), uncertain);
     state.noEffect = false;
     state.disconnect = true;
-    await assert.rejects(provider.approve(change), /平台结果未确认/);
+    await assert.rejects(provider.approve(change), uncertain);
     const approved = await provider.inspect(ref);
     assert.equal(approved.approvedBy, 'person');
-    await assert.rejects(provider.merge(approved, 'worker'), /平台结果未确认/);
+    await assert.rejects(provider.merge(approved, 'worker'), uncertain);
     assert.equal((await provider.inspect(ref)).merged?.sha, next);
     assert.equal(writes.length, 3);
   });
@@ -196,4 +199,60 @@ for (const kind of ['github', 'gitlab'] as const) {
     await assert.rejects(provider.merge(change, 'worker'), /尚未确认/);
     assert.ok((await provider.inspect(ref)).merged);
   });
+
+  test(`${kind} sanitizes pre-dispatch failures and rejects an unreviewed input`, async () => {
+    const { config, ref, provider, writes } = fixture(kind);
+    const change = await provider.inspect(ref);
+    const denied = createChangeProvider({ ...config, authorize() { throw new Error('synthetic-secret'); } });
+    await assert.rejects(denied.approve(change), error =>
+      error instanceof ChangeWriteRejected && !error.message.includes('synthetic-secret') && !error.cause);
+    await assert.rejects(provider.approve({ ...change, independentReview: 'unknown' }), ChangeWriteRejected);
+    assert.deepEqual(writes, []);
+  });
+
+  test(`${kind} checks the report after identity lookup and distinguishes a failed readback`, async () => {
+    const { ref, config, state, writes } = fixture(kind);
+    let revokeDuringLookup = true;
+    const provider = createChangeProvider({ ...config, authorize: async grant => {
+      const send = await config.authorize(grant);
+      if (!send) return undefined;
+      return async request => {
+        const response = await send(request);
+        if (revokeDuringLookup && request.method === 'GET') state.review = false;
+        if (request.method === 'POST') state.unreadable = true;
+        return response;
+      };
+    } });
+    const change = await provider.inspect(ref);
+    await assert.rejects(provider.approve(change), ChangeWriteRejected);
+    assert.equal(writes.length, 0);
+    state.review = true;
+    revokeDuringLookup = false;
+    await assert.rejects(provider.approve(change), error =>
+      error instanceof Error && !(error instanceof ChangeWriteRejected));
+    assert.equal(writes.length, 1);
+  });
+
+  for (const operation of ['approve', 'merge'] as const) {
+    test(`${kind} ${operation} rejects changes to the reviewed facts before and during authorization`, async () => {
+      for (const during of [true, false]) {
+        for (const patch of [
+          { review: false }, { report: 'replacement' }, { impact: 'different' }, { title: 'renamed' },
+          { unreadable: true }, { reviewerHead: next }, { base: next }, { target: 'release' },
+        ]) {
+          const { ref, state, config, writes } = fixture(kind);
+          state.approved = operation === 'merge';
+          const provider = createChangeProvider({ ...config, authorize: grant => {
+            if (during) Object.assign(state, patch);
+            return config.authorize(grant);
+          } });
+          const change = await provider.inspect(ref);
+          if (!during) Object.assign(state, patch);
+          const result = operation === 'approve' ? provider.approve(change) : provider.merge(change, 'worker');
+          await assert.rejects(result, ChangeWriteRejected, JSON.stringify(patch));
+          assert.deepEqual(writes, []);
+        }
+      }
+    });
+  }
 }

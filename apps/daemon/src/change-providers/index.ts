@@ -1,9 +1,14 @@
-import { reference, requireFact, sameVersion, string } from './common.js';
+import { ProviderError, reference, requireFact, sameVersion, string } from './common.js';
 import { github } from './github.js';
 import { gitlab } from './gitlab.js';
-import type { Binding, ChangeFacts, ChangeProvider, ChangeRef, Version } from './types.js';
+import type { Binding, ChangeFacts, ChangeProvider, ChangeRef } from './types.js';
 
 export type { Binding, ChangeFacts, ChangeProvider, ChangeRef, Request, Scope, Transport, Version } from './types.js';
+
+// Only pre-dispatch failures carry this marker. Never retry an ambiguous write on its basis.
+export class ChangeWriteRejected extends Error {
+  override name = 'ChangeWriteRejected';
+}
 
 function validate(binding: Binding) {
   const parts = string(binding.repository).split('/');
@@ -57,48 +62,59 @@ export function createChangeProvider(config: Binding): ChangeProvider {
     const current = await inspect(expected);
     requireFact(sameVersion(current, expected) && expected.url === current.url && !current.merged && !expected.merged,
       '变更已更新或合入，请刷新核实');
-    requireFact(current.independentReview === 'passed', '当前版本尚未通过独立审查');
+    requireFact(expected.independentReview === 'passed' && current.independentReview === 'passed'
+      && current.title === expected.title && current.review === expected.review && current.impact === expected.impact,
+      '独立审查未通过或审批内容已变化，请重新审查');
+    requireFact(expected.approvedBy === undefined || expected.approvedBy === current.approvedBy,
+      '审批已撤回或变化，请重新确认');
     return current;
   }
 
-  async function authorize({ baseRef, baseSha, headSha }: Version, operation: 'approve' | 'merge') {
-    const version = { ...scope, baseRef, baseSha, headSha };
-    const { humanId, executorId, executorProfileId } = binding;
-    let send;
+  function checkMerge(facts: ChangeFacts) {
+    requireFact(facts.approvedBy && facts.checks === 'passed' && facts.mergeable,
+      '本人审批、检查或平台规则未通过');
+  }
+
+  async function prepare(input: ChangeFacts, operation: 'approve' | 'merge', profileId?: string) {
     try {
-      send = await binding.authorize(operation === 'approve'
-        ? { ...version, operation, humanId }
-        : { ...version, operation, executorId, executorProfileId });
-    } catch {
-      // Credential broker errors may contain secrets.
+      const expected = { ...input };
+      const { humanId, executorId, executorProfileId } = binding;
+      if (operation === 'merge') {
+        requireFact(profileId === executorProfileId && expected.approvedBy, '缺少执行器授权或本人审批');
+      }
+      const facts = await verify(expected);
+      if (operation === 'merge') checkMerge(facts);
+      const { baseRef, baseSha, headSha, title, review, impact, independentReview } = facts;
+      const decision = { ...scope, baseRef, baseSha, headSha, title, review, impact, independentReview };
+      let send;
+      try {
+        send = await binding.authorize(operation === 'approve'
+          ? { ...decision, operation, humanId }
+          : { ...decision, operation, executorId, executorProfileId });
+      } catch {
+        // Credential broker errors may contain secrets.
+      }
+      requireFact(typeof send === 'function' && send !== binding.read, '缺少有效操作授权，请重新认证');
+      await adapter.identify(send, operation);
+      const latest = await verify(facts);
+      if (operation === 'merge') checkMerge(latest);
+      return { send, facts: latest };
+    } catch (error) {
+      throw new ChangeWriteRejected(error instanceof ProviderError ? error.message : '无法核实写入条件，请刷新');
     }
-    requireFact(typeof send === 'function' && send !== binding.read, '缺少有效操作授权，请重新认证');
-    await adapter.identify(send, operation);
-    // Re-read after asynchronous review, grant resolution and identity checks.
-    const latest = await adapter.inspect();
-    requireFact(!latest.merged && sameVersion(latest, version), '变更已更新，请重新审查');
-    return { send, latest };
   }
 
   return {
     inspect,
     async approve(input) {
-      const facts = await verify(input);
-      const { send, latest } = await authorize(facts, 'approve');
-      if (latest.approvedBy) return;
-      requireFact(!facts.approvedBy, '审批已撤回，请重新确认');
+      const { send, facts } = await prepare(input, 'approve');
+      if (facts.approvedBy) return;
       await adapter.approve(send, facts);
-      const confirmed = await inspect(ref);
-      requireFact(sameVersion(facts, confirmed) && confirmed.approvedBy, '审批尚未确认，请刷新核实');
+      const confirmed = await verify(facts);
+      requireFact(confirmed.approvedBy, '审批尚未确认，请刷新核实');
     },
     async merge(input, executorProfileId) {
-      requireFact(executorProfileId === binding.executorProfileId, '执行器未授权');
-      const facts = await verify(input);
-      requireFact(facts.approvedBy && facts.approvedBy === input.approvedBy
-        && facts.checks === 'passed' && facts.mergeable, '本人审批、检查或平台规则未通过');
-      const { send, latest } = await authorize(facts, 'merge');
-      requireFact(latest.approvedBy === facts.approvedBy && latest.checks === 'passed' && latest.mergeable,
-        '审批或平台规则已变化，请刷新核实');
+      const { send, facts } = await prepare(input, 'merge', executorProfileId);
       await adapter.merge(send, facts);
       const confirmed = await adapter.inspect();
       requireFact(confirmed.merged && confirmed.mergedById === binding.executorId

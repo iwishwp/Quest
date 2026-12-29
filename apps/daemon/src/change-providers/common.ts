@@ -1,7 +1,9 @@
 import type { Binding, ChangeFacts, Request, Transport, Version } from './types.js';
 
+export class ProviderError extends Error {}
+
 export function requireFact(value: unknown, reason = '平台信息不完整，请刷新核实'): asserts value {
-  if (!value) throw new Error(reason);
+  if (!value) throw new ProviderError(reason);
 }
 
 export function record(value: unknown): Record<string, unknown> {
@@ -44,9 +46,9 @@ export async function request(send: Transport, url: string, method: Request['met
   } catch {
     // Neither transport errors nor platform error bodies are safe for display.
   }
-  if (status === 401 || status === 403) throw new Error('请在受信凭据服务重新认证并核对仓库权限');
-  if (status === 409) throw new Error('变更版本冲突，请刷新并重新审查');
-  throw new Error('平台结果未确认，请先刷新核实');
+  if (status === 401 || status === 403) throw new ProviderError('请在受信凭据服务重新认证并核对仓库权限');
+  if (status === 409) throw new ProviderError('变更版本冲突，请刷新并重新审查');
+  throw new ProviderError('平台结果未确认，请先刷新核实');
 }
 
 export type Snapshot = Omit<ChangeFacts, 'review' | 'impact' | 'independentReview'> & { mergedById?: string };

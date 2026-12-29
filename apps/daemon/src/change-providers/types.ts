@@ -41,7 +41,9 @@ export interface Request {
 
 // Credential service owns authentication, deadline, no redirects and no retries.
 // A write capability must atomically check/consume its live session + task grant
-// for this exact version and operation. Never expose these handles to an Agent.
+// for this exact version, operation and reviewed content. Reads and dispatch
+// are not atomic: enforce live review, approval and policy at the write boundary,
+// with no platform bypass. Never expose these handles to an Agent.
 export type Transport = (request: Request) => Promise<{
   status: number;
   redirected: boolean;
@@ -58,7 +60,7 @@ export interface Binding extends ChangeRef {
   read: Transport;
   // Return a scoped transport only after checking an explicit human decision
   // or its delegated merge grant, respectively. The broker verifies principal IDs.
-  authorize: (grant: Scope & (
+  authorize: (grant: Scope & Pick<ChangeFacts, 'title' | 'review' | 'impact' | 'independentReview'> & (
     | { operation: 'approve'; humanId: string }
     | { operation: 'merge'; executorId: string; executorProfileId: string }
   )) => Promise<Transport | undefined>;

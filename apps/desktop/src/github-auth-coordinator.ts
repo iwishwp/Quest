@@ -526,6 +526,7 @@ export class DesktopGitHubAuthCoordinator {
   private epoch = 0;
   private shuttingDown = false;
   private activeFlow: ActiveAuthorizationFlow | null = null;
+  private reconcilingUncertain = false;
   private uncertainFlow: {
     readonly requestId: string;
     readonly action: 'connect' | 'reauthenticate';
@@ -1026,8 +1027,8 @@ export class DesktopGitHubAuthCoordinator {
     }
 
     // Prevent duplicate concurrent or sequential start requests while a flow
-    // is starting OR already opened and awaiting completion/cancellation.
-    if (this.activeFlow !== null) {
+    // is starting, already opened, or reconciling a prior uncertain flow.
+    if (this.activeFlow !== null || this.reconcilingUncertain) {
       return { status: 'failed' };
     }
 
@@ -1043,7 +1044,8 @@ export class DesktopGitHubAuthCoordinator {
         this.epoch !== startEpoch ||
         controller.signal.aborted ||
         !this.safeIsWindowAlive() ||
-        this.activeFlow !== null
+        this.activeFlow !== null ||
+        this.reconcilingUncertain
       ) {
         if (
           this.lastCancelEventReason === 'service_disconnected' ||
@@ -1071,20 +1073,40 @@ export class DesktopGitHubAuthCoordinator {
         ? this.uncertainFlow
         : null;
     if (pendingUncertain) {
-      const outcome = await this.reconcilePriorUncertainBeforeStart(pendingUncertain);
+      if (this.reconcilingUncertain) {
+        return { status: 'failed' };
+      }
+      this.reconcilingUncertain = true;
+      let outcome: 'unreachable' | 'still_pending' | 'cleared';
+      try {
+        outcome = await this.reconcilePriorUncertainBeforeStart(pendingUncertain);
+      } finally {
+        this.reconcilingUncertain = false;
+      }
       if (outcome === 'unreachable') {
         return { status: 'unavailable' };
       }
       if (outcome === 'still_pending') {
         return { status: 'failed' };
       }
-      // outcome === 'cleared': service confirmed terminal or no active flow; re-verify invariants before starting.
+      // outcome === 'cleared': service confirmed terminal or no active flow.
+      // MUST re-verify live human session (detects A->B switch or revocation without epoch bump)
+      // and all invariants BEFORE issuing a new start request.
+      const sessionStillValidAfterReconcile = await this.confirmSessionStillMatches(
+        sessionId,
+        startEpoch,
+        controller.signal,
+      );
       if (
+        !sessionStillValidAfterReconcile ||
+        this.revokedSessionIds.has(sessionId) ||
         this.shuttingDown ||
         this.service !== service ||
         this.epoch !== startEpoch ||
+        controller.signal.aborted ||
         !this.safeIsWindowAlive() ||
-        this.activeFlow !== null
+        this.activeFlow !== null ||
+        this.reconcilingUncertain
       ) {
         return { status: 'failed' };
       }
@@ -1283,7 +1305,21 @@ export class DesktopGitHubAuthCoordinator {
         rawProbe.activeFlowRequestId === uncertain.requestId &&
         rawProbe.activeFlowState === 'pending';
       if (stillPending) {
-        if (!this.activeFlow) {
+        // Re-verify live session BEFORE adopting stale pending flow so a switched session B
+        // is never blocked by session A's orphaned flow.
+        const stillSameSession = await this.confirmSessionStillMatches(
+          uncertain.sessionId,
+          uncertain.epoch,
+          probeController.signal,
+        );
+        if (
+          stillSameSession &&
+          !this.revokedSessionIds.has(uncertain.sessionId) &&
+          !this.shuttingDown &&
+          this.service === uncertain.service &&
+          this.epoch === uncertain.epoch &&
+          !this.activeFlow
+        ) {
           const adopted: ActiveAuthorizationFlow = {
             requestId: uncertain.requestId,
             action: uncertain.action,

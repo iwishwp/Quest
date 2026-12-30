@@ -407,6 +407,234 @@ test('M1-consecutive-unreachable: preserves original requestId across multiple n
   assert.equal(connectCalls, 2);
 });
 
+test('Major: re-verifies live session & concurrency lock after reconcilePriorUncertainBeforeStart (zero stale start on A->B switch/invalidation, no stale pending adoption blocking B, positive same-user control)', async () => {
+  const UNREACHABLE = {
+    platform: 'linux',
+    state: 'unavailable',
+    reason: 'unreachable',
+    repositories: [],
+  } as const;
+
+  // --- Subcase 1: A->B switch without epoch bump while reconcile probe awaits (probe returns cancelled) -> ZERO 2nd connect! ---
+  {
+    let currentSession: string | undefined = 'sess_A';
+    let reachable = false;
+    let holdProbe = false;
+    let releaseProbe: (() => void) | undefined;
+    let origReqId: string | undefined;
+    const connectInvocations: Array<{ liveSession: string | undefined; passedSession: string }> = [];
+
+    const service: IsolatedGitHubAuthService = {
+      async getStatus(ctx) {
+        if (!reachable) return { ...UNREACHABLE, repositories: [] };
+        if (holdProbe) {
+          holdProbe = false;
+          await new Promise<void>((r) => {
+            releaseProbe = r;
+          });
+        }
+        if (ctx.activeRequestId && ctx.activeRequestId === origReqId) {
+          return {
+            platform: 'linux',
+            state: 'ready',
+            reason: 'ok',
+            repositories: [],
+            activeFlowRequestId: origReqId,
+            activeFlowState: 'cancelled',
+          };
+        }
+        return { platform: 'linux', state: 'ready', reason: 'ok', repositories: [] };
+      },
+      async requestAuthorization(action, ctx) {
+        if (action === 'connect') {
+          connectInvocations.push({ liveSession: currentSession, passedSession: ctx.sessionId });
+          if (!reachable) {
+            origReqId = ctx.requestId;
+            return { status: 'unavailable' };
+          }
+          return { status: 'opened' };
+        }
+        return { status: 'cancelled' };
+      },
+      async cancelActiveFlow() {},
+    };
+
+    const coordinator = new DesktopGitHubAuthCoordinator({
+      platform: 'linux',
+      service,
+      isWindowAlive: () => true,
+      getActiveSessionId: () => currentSession,
+      verifyActiveSession: async () =>
+        currentSession ? { valid: true, sessionId: currentSession } : { valid: false },
+    });
+
+    // 1. A's first connect fails while unreachable -> records uncertainFlow.
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+    assert.equal(connectInvocations.length, 1);
+
+    // 2. Service becomes reachable; A retries connect, probe pauses; concurrent connect is blocked; current switches A->B with NO epoch bump.
+    reachable = true;
+    holdProbe = true;
+    const retryPromise = coordinator.requestGitHubAuthorization('connect');
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Concurrent connect while reconciling MUST fail immediately without calling service.
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+
+    // Switch live session A -> B without calling handleSessionInvalidated / epoch bump.
+    currentSession = 'sess_B';
+    releaseProbe?.();
+
+    assert.deepEqual(await retryPromise, { status: 'failed' });
+    assert.equal(
+      connectInvocations.length,
+      1,
+      'must NOT invoke service.requestAuthorization(connect) after A->B switch during reconcile',
+    );
+
+    // B can immediately start its own clean connect!
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+    assert.equal(connectInvocations.length, 2);
+    assert.deepEqual(connectInvocations[1], { liveSession: 'sess_B', passedSession: 'sess_B' });
+  }
+
+  // --- Subcase 2: A->B switch while reconcile probe returns stale `pending` -> MUST NOT adopt A's flow or block B ---
+  {
+    let currentSession: string | undefined = 'sess_A';
+    let reachable = false;
+    let holdProbe = false;
+    let releaseProbe: (() => void) | undefined;
+    let origReqId: string | undefined;
+
+    const service: IsolatedGitHubAuthService = {
+      async getStatus(ctx) {
+        if (!reachable) return { ...UNREACHABLE, repositories: [] };
+        if (holdProbe) {
+          holdProbe = false;
+          await new Promise<void>((r) => {
+            releaseProbe = r;
+          });
+        }
+        if (ctx.activeRequestId && ctx.activeRequestId === origReqId) {
+          return {
+            platform: 'linux',
+            state: 'ready',
+            reason: 'ok',
+            repositories: [],
+            activeFlowRequestId: origReqId,
+            activeFlowState: 'pending',
+          };
+        }
+        return { platform: 'linux', state: 'ready', reason: 'ok', repositories: [] };
+      },
+      async requestAuthorization(action, ctx) {
+        if (action === 'connect') {
+          if (!reachable) {
+            origReqId = ctx.requestId;
+            return { status: 'unavailable' };
+          }
+          return { status: 'opened' };
+        }
+        return { status: 'cancelled' };
+      },
+      async cancelActiveFlow() {},
+    };
+
+    const coordinator = new DesktopGitHubAuthCoordinator({
+      platform: 'linux',
+      service,
+      isWindowAlive: () => true,
+      getActiveSessionId: () => currentSession,
+      verifyActiveSession: async () =>
+        currentSession ? { valid: true, sessionId: currentSession } : { valid: false },
+    });
+
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+    reachable = true;
+    holdProbe = true;
+    const retryA = coordinator.requestGitHubAuthorization('connect');
+    await new Promise((r) => setTimeout(r, 15));
+    currentSession = 'sess_B';
+    releaseProbe?.();
+    assert.deepEqual(await retryA, { status: 'failed' });
+
+    // B MUST NOT be blocked by A's stale pending flow.
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  }
+
+  // --- Subcase 3: A becomes invalid during reconcile -> ZERO 2nd connect; Positive same-user control -> succeeds ---
+  {
+    let sessionValid = true;
+    let reachable = false;
+    let holdProbe = false;
+    let releaseProbe: (() => void) | undefined;
+    let origReqId: string | undefined;
+    let connectCount = 0;
+
+    const service: IsolatedGitHubAuthService = {
+      async getStatus(ctx) {
+        if (!reachable) return { ...UNREACHABLE, repositories: [] };
+        if (holdProbe) {
+          holdProbe = false;
+          await new Promise<void>((r) => {
+            releaseProbe = r;
+          });
+        }
+        if (ctx.activeRequestId && ctx.activeRequestId === origReqId) {
+          return {
+            platform: 'linux',
+            state: 'ready',
+            reason: 'ok',
+            repositories: [],
+            activeFlowRequestId: origReqId,
+            activeFlowState: 'cancelled',
+          };
+        }
+        return { platform: 'linux', state: 'ready', reason: 'ok', repositories: [] };
+      },
+      async requestAuthorization(action, ctx) {
+        if (action === 'connect') {
+          connectCount += 1;
+          if (!reachable) {
+            origReqId = ctx.requestId;
+            return { status: 'unavailable' };
+          }
+          return { status: 'opened' };
+        }
+        return { status: 'cancelled' };
+      },
+      async cancelActiveFlow() {},
+    };
+
+    const coordinator = new DesktopGitHubAuthCoordinator({
+      platform: 'linux',
+      service,
+      isWindowAlive: () => true,
+      getActiveSessionId: () => 'sess_A',
+      verifyActiveSession: async () =>
+        sessionValid ? { valid: true, sessionId: 'sess_A' } : { valid: false },
+    });
+
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+    assert.equal(connectCount, 1);
+
+    // Invalidate session during reconcile -> zero 2nd connect!
+    reachable = true;
+    holdProbe = true;
+    const retryInvalid = coordinator.requestGitHubAuthorization('connect');
+    await new Promise((r) => setTimeout(r, 15));
+    sessionValid = false;
+    releaseProbe?.();
+    assert.deepEqual(await retryInvalid, { status: 'failed' });
+    assert.equal(connectCount, 1);
+
+    // Positive same-user control: re-enable live session A -> clean connect succeeds!
+    sessionValid = true;
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+    assert.equal(connectCount, 2);
+  }
+});
+
 test('loadDesktopIsolatedGitHubAuthService wires Track A desktop-client and fails closed by default across all three platforms', async () => {
   const resolved = resolveDesktopClientModulePath();
   assert.ok(resolved, 'compiled desktop-client.js should be resolvable after daemon build');

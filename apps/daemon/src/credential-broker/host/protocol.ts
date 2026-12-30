@@ -38,9 +38,21 @@ const VALID_FLOW_STATES = new Set<IsolatedFlowLifecycleState>([
   'failed',
 ]);
 
-const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+// Unified GitHub username/owner pattern (1-39 chars, alphanumeric or single hyphen, no leading/trailing/consecutive hyphens).
+const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const GITHUB_REPO_SEGMENT_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function isValidGitHubRepo(value: string): boolean {
+  if (!value || value.trim() !== value || value.includes(' ') || containsSecretMaterial(value)) {
+    return false;
+  }
+  const parts = value.split('/');
+  if (parts.length !== 2) return false;
+  const [owner, repo] = parts;
+  if (!owner || !repo || repo === '.' || repo === '..') return false;
+  return GITHUB_LOGIN_PATTERN.test(owner) && GITHUB_REPO_SEGMENT_PATTERN.test(repo);
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -214,12 +226,7 @@ export function sanitizeGitHubAuthFlowStatus(
   const repositories: string[] = [];
   if (Array.isArray(input.repositories)) {
     for (const entry of input.repositories) {
-      if (
-        typeof entry === 'string'
-        && GITHUB_REPO_PATTERN.test(entry)
-        && !entry.includes('..')
-        && !containsSecretMaterial(entry)
-      ) {
+      if (typeof entry === 'string' && isValidGitHubRepo(entry)) {
         repositories.push(entry);
       }
     }

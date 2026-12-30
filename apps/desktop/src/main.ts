@@ -16,6 +16,7 @@ import {
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
 import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
+import { loadDesktopIsolatedGitHubAuthService } from './isolated-github-auth-bridge.js';
 import { isTrustedMainWindowIpcEvent, parseGitHubAuthAction } from './ipc-guard.js';
 import { DesktopLifecycleController } from './lifecycle.js';
 import {
@@ -639,6 +640,15 @@ if (gotSingleInstanceLock) {
   void app
     .whenReady()
     .then(async () => {
+      // Wire Track A narrow desktop-client adapter with conservative fail-closed defaults
+      // (no env bypass flags, no auto-compile; stays disabled when no verified OS service is deployed).
+      const isolatedAuthService = await loadDesktopIsolatedGitHubAuthService({
+        platform: config.platform,
+      });
+      if (isolatedAuthService) {
+        githubAuthCoordinator.setService(isolatedAuthService);
+      }
+
       registerNarrowIpcHandlers();
 
       daemonManager = new DaemonManager({

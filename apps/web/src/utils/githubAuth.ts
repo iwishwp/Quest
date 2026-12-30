@@ -16,6 +16,7 @@ export interface GitHubAuthSnapshot {
   bridgeKind: GitHubBridgeKind;
   status: GitHubAuthStatus;
   readFailed: boolean;
+  verifiedAccountProvenance?: boolean;
 }
 
 export interface GitHubAuthPresentation {
@@ -106,12 +107,17 @@ export function hasSensitivePattern(value: string): boolean {
   );
 }
 
-export function isValidGitHubAccount(raw: unknown): raw is string {
+export function isValidGitHubAccount(
+  raw: unknown,
+  options?: { allowVerifiedShortCodeShape?: boolean },
+): raw is string {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (!trimmed || trimmed !== raw) return false;
   if (hasSensitivePattern(trimmed)) return false;
-  if (CONSERVATIVE_DEVICE_SHORT_CODE_RE.test(trimmed)) return false;
+  if (!options?.allowVerifiedShortCodeShape && CONSERVATIVE_DEVICE_SHORT_CODE_RE.test(trimmed)) {
+    return false;
+  }
   return GITHUB_LOGIN_RE.test(trimmed);
 }
 
@@ -160,6 +166,7 @@ function failClosedStatus(
 export function normalizeGitHubAuthStatus(
   raw: unknown,
   fallbackPlatform?: string,
+  options?: { allowVerifiedShortCodeShape?: boolean },
 ): { status: GitHubAuthStatus; valid: boolean } {
   const defaultPlatform = normalizePlatform(fallbackPlatform);
   if (!raw || typeof raw !== 'object') {
@@ -213,7 +220,7 @@ export function normalizeGitHubAuthStatus(
   // Validate optional account strictly (omitted/undefined = legal unbound; any invalid value fails closed).
   let account: string | undefined;
   if ('account' in candidate && candidate.account !== undefined) {
-    if (!isValidGitHubAccount(candidate.account)) {
+    if (!isValidGitHubAccount(candidate.account, options)) {
       return failClosedStatus(platform, 'unreachable');
     }
     account = candidate.account.trim();
@@ -238,6 +245,8 @@ export function normalizeGitHubAuthStatus(
     return failClosedStatus(platform, 'unreachable');
   }
 
+  const authorizationPending = candidate.authorizationPending === true ? true : undefined;
+
   return {
     valid: true,
     status: {
@@ -246,6 +255,7 @@ export function normalizeGitHubAuthStatus(
       reason: 'ok',
       ...(account ? { account } : {}),
       repositories,
+      ...(authorizationPending ? { authorizationPending: true } : {}),
     },
   };
 }
@@ -297,10 +307,15 @@ export async function readGitHubAuthStatus(
 
   try {
     const raw = await bridge!.getGitHubAuthStatus!();
-    const { status, valid } = normalizeGitHubAuthStatus(raw, bridge?.platform);
+    // Desktop main process (Track B) already enforces verified_binding provenance for 4-4 accounts
+    // before crossing preload, so desktop-bridge reads may accept verified 4-4 real GitHub logins.
+    const { status, valid } = normalizeGitHubAuthStatus(raw, bridge?.platform, {
+      allowVerifiedShortCodeShape: true,
+    });
     return {
       bridgeKind: 'desktop',
       readFailed: !valid,
+      verifiedAccountProvenance: true,
       status,
     };
   } catch {
@@ -332,8 +347,11 @@ export async function triggerGitHubAuthorization(
   }
 }
 
-export function isGitHubAuthBound(status: GitHubAuthStatus): boolean {
-  const normalized = normalizeGitHubAuthStatus(status);
+export function isGitHubAuthBound(
+  status: GitHubAuthStatus,
+  options?: { allowVerifiedShortCodeShape?: boolean },
+): boolean {
+  const normalized = normalizeGitHubAuthStatus(status, undefined, options);
   return (
     normalized.valid &&
     normalized.status.state === 'ready' &&
@@ -344,7 +362,9 @@ export function isGitHubAuthBound(status: GitHubAuthStatus): boolean {
 
 export function canStartGitHubAuthorization(snapshot: GitHubAuthSnapshot): boolean {
   if (snapshot.bridgeKind !== 'desktop' || snapshot.readFailed) return false;
-  const normalized = normalizeGitHubAuthStatus(snapshot.status);
+  const normalized = normalizeGitHubAuthStatus(snapshot.status, undefined, {
+    allowVerifiedShortCodeShape: snapshot.verifiedAccountProvenance === true,
+  });
   return (
     normalized.valid &&
     normalized.status.state === 'ready' &&
@@ -466,7 +486,9 @@ export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAu
   }
 
   // Re-validate defensively so direct callers cannot bypass fail-closed checks.
-  const normalized = normalizeGitHubAuthStatus(snapshot.status);
+  const normalized = normalizeGitHubAuthStatus(snapshot.status, undefined, {
+    allowVerifiedShortCodeShape: snapshot.verifiedAccountProvenance === true,
+  });
   const effectiveStatus = normalized.status;
   const effectiveReadFailed = snapshot.readFailed || !normalized.valid;
   const platform = normalizePlatform(effectiveStatus.platform);

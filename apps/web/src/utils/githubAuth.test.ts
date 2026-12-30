@@ -358,3 +358,53 @@ test('ready + ok distinguishes legal unbound vs bound and states approval-only s
   assert.match(openedFeedback.message, /短码/);
   assert.equal(normalizeGitHubAuthRequestResult({ status: 'weird' }).status, 'failed');
 });
+
+test('preserves authorizationPending boolean only on ready/ok and allows 4-4 real login only via trusted desktop bridge provenance', async () => {
+  // Untrusted direct normalize still rejects 4-4 short-code shape
+  assert.equal(
+    normalizeGitHubAuthStatus({
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'DEMO-2026',
+      repositories: ['acme/quest'],
+    }).valid,
+    false,
+  );
+
+  // Trusted desktop bridge (where Track B verified accountSource === 'verified_binding') accepts 4-4 login and authorizationPending
+  const trustedBridge: QuestDesktopBridge = {
+    isDesktop: true,
+    platform: 'linux',
+    getGitHubAuthStatus: async () => ({
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      account: 'DEMO-2026',
+      repositories: ['acme/quest'],
+      authorizationPending: true,
+    }),
+    requestGitHubAuthorization: async () => ({ status: 'opened' }),
+  };
+
+  const snap = await readGitHubAuthStatus(trustedBridge);
+  assert.equal(snap.readFailed, false);
+  assert.equal(snap.verifiedAccountProvenance, true);
+  assert.equal(snap.status.account, 'DEMO-2026');
+  assert.equal(snap.status.authorizationPending, true);
+  assert.equal(canStartGitHubAuthorization(snap), true);
+  const view = describeGitHubAuthStatus(snap);
+  assert.equal(view.bound, true);
+  assert.equal(view.canAuthorize, true);
+
+  // Non-ready states must never keep authorizationPending
+  const lockedPending = normalizeGitHubAuthStatus({
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    authorizationPending: true,
+  });
+  assert.equal(lockedPending.valid, true);
+  assert.equal('authorizationPending' in lockedPending.status, false);
+});

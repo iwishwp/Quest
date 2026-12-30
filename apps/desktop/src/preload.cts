@@ -34,6 +34,7 @@ export interface GitHubAuthStatus {
   reason: GitHubAuthReason;
   account?: string;
   repositories: string[];
+  authorizationPending?: boolean;
 }
 
 export type GitHubAuthAction = 'connect' | 'reauthenticate' | 'cancel';

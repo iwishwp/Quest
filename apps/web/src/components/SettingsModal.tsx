@@ -94,6 +94,10 @@ export function SettingsModal({
     setGithubLoading(false);
     if (!canStartGitHubAuthorization(next)) {
       setGithubAwaitingWindow(false);
+    } else if (next.status.authorizationPending === true) {
+      // Coordinator reports an active pending flow for this session: keep cancel controls visible
+      // across early manual refreshes and SettingsModal close/reopen without duplicate starts.
+      setGithubAwaitingWindow(true);
     } else if (options?.userInitiated) {
       setGithubAwaitingWindow(false);
       setGithubFeedback((prev) => (prev?.tone === 'info' ? null : prev));

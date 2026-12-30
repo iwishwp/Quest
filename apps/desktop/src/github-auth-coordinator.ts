@@ -21,6 +21,7 @@ export interface GitHubAuthStatus {
   reason: GitHubAuthReason;
   account?: string;
   repositories: string[];
+  authorizationPending?: boolean;
 }
 
 export type GitHubAuthActionStatus = 'opened' | 'cancelled' | 'unavailable' | 'failed';
@@ -125,10 +126,10 @@ const WEAK_ISOLATION_MODES = new Set<string>([
   'none',
 ]);
 
-// Standard GitHub username pattern (1..39 alphanumeric or single-hyphen characters).
-const SAFE_GITHUB_ACCOUNT_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/;
-// Standard owner/repo pattern, forbidding whitespace, URL schemes, and path traversal.
-const SAFE_GITHUB_REPO_RE = /^[a-zA-Z0-9._-]{1,100}\/[a-zA-Z0-9._-]{1,100}$/;
+// Standard GitHub username pattern (1..39 alphanumeric or single-hyphen characters, no leading/trailing/consecutive hyphens).
+const SAFE_GITHUB_ACCOUNT_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$/;
+// Standard repository name segment (1..100 chars of alphanumeric, dot, underscore, hyphen).
+const SAFE_GITHUB_REPO_SEGMENT_RE = /^[a-zA-Z0-9._-]{1,100}$/;
 // GitHub Device Flow user_code shape (e.g. ABCD-EFGH); requires verified_binding provenance to allow.
 const DEVICE_USER_CODE_SHAPE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 // Explicit secret/token patterns that must NEVER appear in account or repository names.
@@ -222,10 +223,19 @@ function sanitizeRepositories(rawRepos: unknown): string[] {
   for (const item of rawRepos) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
-    if (!SAFE_GITHUB_REPO_RE.test(trimmed)) continue;
+    if (!trimmed || trimmed !== item || trimmed.includes(' ')) continue;
     if (containsExplicitSecretPattern(trimmed)) continue;
-    const [owner, repo] = trimmed.split('/');
-    if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+    const parts = trimmed.split('/');
+    if (parts.length !== 2) continue;
+    const [owner, repo] = parts;
+    if (
+      !owner
+      || !repo
+      || !SAFE_GITHUB_ACCOUNT_RE.test(owner)
+      || repo === '.'
+      || repo === '..'
+      || !SAFE_GITHUB_REPO_SEGMENT_RE.test(repo)
+    ) {
       continue;
     }
     if (seen.has(trimmed)) continue;
@@ -893,7 +903,29 @@ export class DesktopGitHubAuthCoordinator {
         this.releaseActiveFlow(trackedFlow);
       }
 
-      return sanitizeGitHubAuthStatus(this.platform, raw, Boolean(startSessionId));
+      const sanitized = sanitizeGitHubAuthStatus(this.platform, raw, Boolean(startSessionId));
+      // Surface only a non-secret boolean when the isolated service explicitly confirms
+      // this session's owned flow is still `pending`, so renderer UI preserves the cancel
+      // control across early refreshes and SettingsModal reopen without leaking requestId/flowId/codes.
+      const serviceConfirmedPending =
+        isPlainRecord(raw)
+        && trackedFlow !== null
+        && raw.activeFlowRequestId === trackedFlow.requestId
+        && raw.activeFlowState === 'pending';
+      if (
+        sanitized.state === 'ready'
+        && sanitized.reason === 'ok'
+        && serviceConfirmedPending
+        && this.activeFlow === trackedFlow
+        && this.activeFlow.phase === 'opened'
+        && this.activeFlow.sessionId === startSessionId
+      ) {
+        return {
+          ...sanitized,
+          authorizationPending: true,
+        };
+      }
+      return sanitized;
     } catch {
       // Never propagate raw error text or stack traces.
       return {

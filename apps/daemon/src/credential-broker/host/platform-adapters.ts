@@ -5,13 +5,15 @@ import {
 } from './linux-peercred.js';
 import {
   isValidAuthorizationAction,
+  isValidCorrelationRequestId,
   parseBrokerIpcResponse,
   sanitizeAuthorizationResult,
-  sanitizeGitHubAuthStatus,
+  sanitizeGitHubAuthFlowStatus,
   serializeBrokerIpcMessage,
 } from './protocol.js';
 import type {
   BrokerIpcRequest,
+  GitHubAuthFlowStatus,
   GitHubAuthStatus,
   GitHubAuthorizationAction,
   GitHubAuthorizationRequestResult,
@@ -74,7 +76,10 @@ export function createLinuxUnixSocketHostAdapter(
   const send = options.transport ?? sendLinuxPeerCredRequest;
   const forbidSameUid = options.forbidSameUid ?? true;
 
-  async function invoke(request: BrokerIpcRequest): Promise<LinuxPeerCredClientResult> {
+  async function invoke(request: BrokerIpcRequest, signal?: AbortSignal): Promise<LinuxPeerCredClientResult> {
+    if (signal?.aborted) {
+      return { ok: false, code: 'unreachable' };
+    }
     if (!options.socketPath || options.socketPath.trim().length === 0) {
       return { ok: false, code: 'service_missing' };
     }
@@ -93,8 +98,19 @@ export function createLinuxUnixSocketHostAdapter(
     transportKind: 'linux-unix-peercred',
     deploymentRequirements: LINUX_DEPLOYMENT_REQUIREMENTS,
 
-    async getGitHubAuthStatus(): Promise<GitHubAuthStatus> {
-      const raw = await invoke({ version: 1, method: 'github_auth.get_status' });
+    async getGitHubAuthStatus(reqOptions?: {
+      readonly activeRequestId?: string;
+      readonly signal?: AbortSignal;
+    }): Promise<GitHubAuthFlowStatus> {
+      const request: BrokerIpcRequest =
+        reqOptions?.activeRequestId !== undefined && isValidCorrelationRequestId(reqOptions.activeRequestId)
+          ? {
+            version: 1,
+            method: 'github_auth.get_status',
+            activeRequestId: reqOptions.activeRequestId,
+          }
+          : { version: 1, method: 'github_auth.get_status' };
+      const raw = await invoke(request, reqOptions?.signal);
       if (!raw.ok || !raw.response) {
         return mapLinuxClientFailureToStatus(raw.code);
       }
@@ -121,21 +137,38 @@ export function createLinuxUnixSocketHostAdapter(
         return { platform: 'linux', state: 'unavailable', reason: 'unreachable', repositories: [] };
       }
 
-      return sanitizeGitHubAuthStatus(parsed.status, 'linux');
+      return sanitizeGitHubAuthFlowStatus(parsed.status, 'linux');
     },
 
     async requestGitHubAuthorization(
       action: GitHubAuthorizationAction,
+      reqOptions?: {
+        readonly requestId?: string;
+        readonly signal?: AbortSignal;
+      },
     ): Promise<GitHubAuthorizationRequestResult> {
       if (!isValidAuthorizationAction(action)) {
         return { status: 'failed' };
       }
+      if (reqOptions?.requestId !== undefined && !isValidCorrelationRequestId(reqOptions.requestId)) {
+        return { status: 'failed' };
+      }
 
-      const raw = await invoke({
-        version: 1,
-        method: 'github_auth.request_authorization',
-        action,
-      });
+      const request: BrokerIpcRequest =
+        reqOptions?.requestId !== undefined
+          ? {
+            version: 1,
+            method: 'github_auth.request_authorization',
+            action,
+            requestId: reqOptions.requestId,
+          }
+          : {
+            version: 1,
+            method: 'github_auth.request_authorization',
+            action,
+          };
+
+      const raw = await invoke(request, reqOptions?.signal);
       if (!raw.ok || !raw.response) {
         return { status: 'unavailable' };
       }

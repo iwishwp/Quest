@@ -2,12 +2,19 @@ export type {
   BrokerIpcMethod,
   BrokerIpcRequest,
   BrokerIpcResponse,
+  DesktopGitHubAuthActionContext,
+  DesktopGitHubAuthCancelContext,
+  DesktopGitHubAuthStatusContext,
+  DesktopIsolatedGitHubAuthService,
+  FlowCancelReason,
+  GitHubAuthFlowStatus,
   GitHubAuthReason,
   GitHubAuthState,
   GitHubAuthStatus,
   GitHubAuthorizationAction,
   GitHubAuthorizationRequestResult,
   GitHubAuthorizationResultStatus,
+  IsolatedFlowLifecycleState,
   KernelPeerCredentials,
   PeerIsolationDecision,
   PlatformHostAdapter,
@@ -17,13 +24,20 @@ export type {
 
 export {
   isValidAuthorizationAction,
+  isValidCorrelationRequestId,
   MAX_IPC_FRAME_BYTES,
   parseBrokerIpcRequest,
   parseBrokerIpcResponse,
   sanitizeAuthorizationResult,
+  sanitizeGitHubAuthFlowStatus,
   sanitizeGitHubAuthStatus,
   serializeBrokerIpcMessage,
 } from './protocol.js';
+
+export {
+  createDesktopGitHubAuthServiceAdapter,
+  type DesktopGitHubAuthServiceAdapterOptions,
+} from './desktop-client.js';
 
 export {
   cleanupCachedLinuxPeerCredHelper,

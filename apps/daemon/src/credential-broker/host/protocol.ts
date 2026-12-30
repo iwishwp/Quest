@@ -2,12 +2,14 @@ import { containsSecretMaterial } from '../core/sanitize.js';
 import type {
   BrokerIpcRequest,
   BrokerIpcResponse,
+  GitHubAuthFlowStatus,
   GitHubAuthReason,
   GitHubAuthState,
   GitHubAuthStatus,
   GitHubAuthorizationAction,
   GitHubAuthorizationRequestResult,
   GitHubAuthorizationResultStatus,
+  IsolatedFlowLifecycleState,
 } from './types.js';
 
 export const MAX_IPC_FRAME_BYTES = 8 * 1024;
@@ -28,12 +30,28 @@ const VALID_RESULT_STATUSES = new Set<GitHubAuthorizationResultStatus>([
   'unavailable',
   'failed',
 ]);
+const VALID_FLOW_STATES = new Set<IsolatedFlowLifecycleState>([
+  'pending',
+  'completed',
+  'cancelled',
+  'expired',
+  'failed',
+]);
 
 const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function isValidCorrelationRequestId(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && REQUEST_ID_PATTERN.test(value)
+    && !containsSecretMaterial(value)
+  );
 }
 
 /**
@@ -41,7 +59,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Rejects:
  * - oversized frames
  * - unknown methods (no generic command/secret/token/key IPC)
- * - unexpected or identity-spoofing fields (uid/pid/trustedHost/humanVerified/etc.)
+ * - unexpected or identity-spoofing fields (uid/pid/sessionId/trustedHost/humanVerified/etc.)
+ *
+ * `requestId` / `activeRequestId` are strictly optional correlation tokens and
+ * NEVER carry or override trusted identity.
  */
 export function parseBrokerIpcRequest(
   rawLine: string,
@@ -65,30 +86,54 @@ export function parseBrokerIpcRequest(
   const keys = Object.keys(parsed);
 
   if (parsed.method === 'github_auth.get_status') {
-    // Reject any extra keys (including forged uid/pid/actorKind/humanVerified/env claims).
-    if (keys.length !== 2) {
+    const allowedKeys = new Set(['version', 'method', 'activeRequestId']);
+    if (!keys.every((k) => allowedKeys.has(k))) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    if (parsed.activeRequestId !== undefined && !isValidCorrelationRequestId(parsed.activeRequestId)) {
       return { ok: false, code: 'invalid_request' };
     }
     return {
       ok: true,
-      request: {
-        version: 1,
-        method: 'github_auth.get_status',
-      },
+      request: parsed.activeRequestId !== undefined
+        ? {
+          version: 1,
+          method: 'github_auth.get_status',
+          activeRequestId: parsed.activeRequestId,
+        }
+        : {
+          version: 1,
+          method: 'github_auth.get_status',
+        },
     };
   }
 
   if (parsed.method === 'github_auth.request_authorization') {
-    if (keys.length !== 3 || typeof parsed.action !== 'string' || !VALID_ACTIONS.has(parsed.action as GitHubAuthorizationAction)) {
+    const allowedKeys = new Set(['version', 'method', 'action', 'requestId']);
+    if (
+      !keys.every((k) => allowedKeys.has(k))
+      || typeof parsed.action !== 'string'
+      || !VALID_ACTIONS.has(parsed.action as GitHubAuthorizationAction)
+    ) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    if (parsed.requestId !== undefined && !isValidCorrelationRequestId(parsed.requestId)) {
       return { ok: false, code: 'invalid_request' };
     }
     return {
       ok: true,
-      request: {
-        version: 1,
-        method: 'github_auth.request_authorization',
-        action: parsed.action as GitHubAuthorizationAction,
-      },
+      request: parsed.requestId !== undefined
+        ? {
+          version: 1,
+          method: 'github_auth.request_authorization',
+          action: parsed.action as GitHubAuthorizationAction,
+          requestId: parsed.requestId,
+        }
+        : {
+          version: 1,
+          method: 'github_auth.request_authorization',
+          action: parsed.action as GitHubAuthorizationAction,
+        },
     };
   }
 
@@ -103,7 +148,28 @@ export function sanitizeGitHubAuthStatus(
   input: unknown,
   fallbackPlatform: string = process.platform,
 ): GitHubAuthStatus {
-  const safeFallback: GitHubAuthStatus = {
+  const flowStatus = sanitizeGitHubAuthFlowStatus(input, fallbackPlatform);
+  return flowStatus.account !== undefined
+    ? {
+      platform: flowStatus.platform,
+      state: flowStatus.state,
+      reason: flowStatus.reason,
+      account: flowStatus.account,
+      repositories: flowStatus.repositories,
+    }
+    : {
+      platform: flowStatus.platform,
+      state: flowStatus.state,
+      reason: flowStatus.reason,
+      repositories: flowStatus.repositories,
+    };
+}
+
+export function sanitizeGitHubAuthFlowStatus(
+  input: unknown,
+  fallbackPlatform: string = process.platform,
+): GitHubAuthFlowStatus {
+  const safeFallback: GitHubAuthFlowStatus = {
     platform: fallbackPlatform,
     state: 'unavailable',
     reason: 'unreachable',
@@ -126,7 +192,7 @@ export function sanitizeGitHubAuthStatus(
     ? (input.reason as GitHubAuthReason)
     : 'unreachable';
 
-  // Enforce consistency: only `ready` + `ok` may surface account and authorized repositories.
+  // Enforce consistency: only `ready` + `ok` may surface account, repositories, and flow correlation.
   if (state !== 'ready' || reason !== 'ok') {
     return {
       platform,
@@ -159,9 +225,48 @@ export function sanitizeGitHubAuthStatus(
     }
   }
 
-  return account !== undefined
-    ? { platform, state: 'ready', reason: 'ok', account, repositories }
-    : { platform, state: 'ready', reason: 'ok', repositories };
+  let activeFlowRequestId: string | null | undefined;
+  if (input.activeFlowRequestId === null) {
+    activeFlowRequestId = null;
+  } else if (isValidCorrelationRequestId(input.activeFlowRequestId)) {
+    activeFlowRequestId = input.activeFlowRequestId;
+  }
+
+  const activeFlowState =
+    typeof input.activeFlowState === 'string'
+    && VALID_FLOW_STATES.has(input.activeFlowState as IsolatedFlowLifecycleState)
+      ? (input.activeFlowState as IsolatedFlowLifecycleState)
+      : undefined;
+
+  const sanitized: {
+    platform: string;
+    state: 'ready';
+    reason: 'ok';
+    account?: string;
+    accountSource?: 'verified_binding';
+    repositories: string[];
+    activeFlowRequestId?: string | null;
+    activeFlowState?: IsolatedFlowLifecycleState;
+  } = {
+    platform,
+    state: 'ready',
+    reason: 'ok',
+    repositories,
+  };
+
+  if (account !== undefined) {
+    sanitized.account = account;
+    if (input.accountSource === 'verified_binding') {
+      sanitized.accountSource = 'verified_binding';
+    }
+  }
+  if (activeFlowRequestId !== undefined) {
+    sanitized.activeFlowRequestId = activeFlowRequestId;
+  }
+  if (activeFlowState !== undefined) {
+    sanitized.activeFlowState = activeFlowState;
+  }
+  return sanitized;
 }
 
 export function sanitizeAuthorizationResult(input: unknown): GitHubAuthorizationRequestResult {
@@ -210,7 +315,7 @@ export function parseBrokerIpcResponse(rawLine: string): BrokerIpcResponse | und
       version: 1,
       ok: true,
       method: 'github_auth.get_status',
-      status: sanitizeGitHubAuthStatus(parsed.status),
+      status: sanitizeGitHubAuthFlowStatus(parsed.status),
     };
   }
 

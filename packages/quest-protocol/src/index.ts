@@ -957,6 +957,20 @@ export interface AssistantConversation {
   updatedAt: number;
 }
 
+export type DispatchWorkspaceMode = 'worktree' | 'shared';
+
+export interface AssistantDispatchWorkspace {
+  version: 2;
+  mode: DispatchWorkspaceMode;
+  targetPath: string;
+  sourcePath: string;
+  repoRoot?: string;
+  branch?: string;
+  baseRef?: string;
+  baseCommit?: string;
+  riskSummary: string;
+}
+
 export interface AssistantDispatchInput {
   clientMsgId: string;
   sourceMessageId: string;
@@ -965,6 +979,7 @@ export interface AssistantDispatchInput {
   projectId: string;
   members: AgentGroupMember[];
   targetRoleId: string;
+  workspaceMode?: DispatchWorkspaceMode;
 }
 
 export interface AssistantDispatch {
@@ -973,6 +988,8 @@ export interface AssistantDispatch {
   id: string;
   conversationId: string;
   input: AssistantDispatchInput;
+  /** Resolved workspace binding (v2). Absent on legacy v1 shared-directory dispatches. */
+  workspace?: AssistantDispatchWorkspace;
   status: 'pending_approval' | 'dispatching' | 'dispatched' | 'failed' | 'rejected' | 'expired' | 'revoked' | 'interrupted';
   approvalId: string;
   taskId?: string;

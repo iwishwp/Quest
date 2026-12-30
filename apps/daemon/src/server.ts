@@ -129,9 +129,11 @@ import {
   createTaskWorktree,
   getWorkspaceDiff,
   hasSetupScriptInDir,
+  inspectGitWorktreeBase,
   inspectWorktreeDirtyState,
   listWorkspaceFiles,
   readWorkspaceFile,
+  resolveGitRepoRoot,
   resolveWorktreeCreateTarget,
   validateGitRefInput,
   WorktreeError,
@@ -1792,6 +1794,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (completedUpdate) publishDelivery(completedUpdate);
           } catch (err) {
+            if (serverClosed) return;
             const safeReason = err instanceof OperationError && delivery.id.startsWith('delegate-')
               ? `${err.code}: 派发条件已变化，未向成员发送消息`
               : formatExecutionError(err, 'turn');
@@ -2386,6 +2389,97 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     directoryBusy: (path, exceptTaskId) => store.getTasks().some(task =>
       task.id !== exceptTaskId && hasActiveOrStartingSession(task.id) &&
       (activeTaskRun.get(task.id)?.directoryKey ?? canonicalPathKey(resolveTaskRoot(task.id)!)) === canonicalPathKey(path)),
+    detectGitRepo: detectGitRepository,
+    resolveGitRepoRoot,
+    resolveWorktreeTarget: async ({ worktreeKey, title, repoPath }) => {
+      try {
+        const base = await inspectGitWorktreeBase(repoPath);
+        const target = await resolveWorktreeCreateTarget({
+          taskId: worktreeKey,
+          code: worktreeKey,
+          title,
+          repoPath: base.repoRoot,
+          baseRef: base.baseCommit,
+          worktreesRoot: opts.worktreesRoot,
+        });
+        return {
+          repoRoot: base.repoRoot,
+          wtPath: target.wtPath,
+          branch: target.branch,
+          baseRef: base.baseRef,
+          baseCommit: base.baseCommit,
+        };
+      } catch (err) {
+        if (err instanceof WorktreeError) {
+          throw new OperationError(
+            err.code === 'worktree_invalid_ref' ? 400 : 422,
+            err.code,
+            err.message,
+          );
+        }
+        throw err;
+      }
+    },
+    createWorktree: async ({ worktreeKey, title, repoPath, branch, baseRef }) => {
+      const lockKey = `dispatch-wt:${worktreeKey}`;
+      if (pendingWorktreeOps.has(lockKey)) {
+        throw new OperationError(
+          409,
+          'worktree_operation_in_progress',
+          'worktree_operation_in_progress: 当前委派正在创建独立 Worktree，请稍候完成后再操作。',
+        );
+      }
+      pendingWorktreeOps.add(lockKey);
+      try {
+        const gitInfo = await detectGitRepository(repoPath);
+        if (!gitInfo.isGitRepo) {
+          throw new OperationError(
+            400,
+            'not_a_git_repository',
+            'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+          );
+        }
+        if (hasSetupScriptInDir(repoPath)) {
+          throw new OperationError(
+            403,
+            'worktree_setup_script_requires_human',
+            'worktree_setup_script_requires_human: 仓库包含初始化脚本（.quest/setup.sh），委派不会自动执行未经审批的脚本；请由人类核查脚本后通过人类入口创建 Worktree。',
+          );
+        }
+        const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+        let createdWt: { worktree: NonNullable<Task['worktree']>; setupRan: boolean };
+        try {
+          createdWt = await createWorktreeFn({
+            taskId: worktreeKey,
+            code: worktreeKey,
+            title,
+            repoPath,
+            branch,
+            baseRef,
+            worktreesRoot: opts.worktreesRoot,
+            setupScriptPolicy: 'reject',
+          });
+        } catch (err) {
+          if (err instanceof WorktreeError && err.code === 'worktree_setup_script_requires_human') {
+            throw new OperationError(403, err.code, err.message);
+          }
+          if (err instanceof WorktreeError && err.code === 'worktree_invalid_ref') {
+            throw new OperationError(400, err.code, err.message);
+          }
+          const safe = formatSafeWorktreeError(err, 'create');
+          throw new OperationError(422, safe.code, safe.message);
+        }
+        return {
+          worktree: {
+            ...createdWt.worktree,
+            instanceId: createdWt.worktree.instanceId ?? `wt-${randomUUID().slice(0, 12)}`,
+          },
+          setupRan: createdWt.setupRan,
+        };
+      } finally {
+        pendingWorktreeOps.delete(lockKey);
+      }
+    },
   });
 
   operationEngine.registerHandler('task.create', ({ caller, params, idempotencyKey }) => {

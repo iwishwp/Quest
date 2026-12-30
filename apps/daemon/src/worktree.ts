@@ -141,6 +141,48 @@ function sanitizeDirtyPathForDisplay(relPath: string): string {
   return relPath;
 }
 
+export async function resolveGitRepoRoot(repoPath: string): Promise<string | undefined> {
+  try {
+    const out = (await runGit(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function inspectGitWorktreeBase(repoPath: string): Promise<{
+  repoRoot: string;
+  baseRef: string;
+  baseCommit: string;
+}> {
+  let repoRoot: string;
+  try {
+    repoRoot = (await runGit(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  } catch {
+    throw new WorktreeError(
+      'worktree_git_failed',
+      '无法识别有效的 Git 仓库根目录，请确认项目目录后重试。',
+    );
+  }
+  let baseCommit: string;
+  try {
+    baseCommit = (await runGit(repoRoot, ['rev-parse', '--verify', 'HEAD'])).trim();
+  } catch {
+    throw new WorktreeError(
+      'worktree_git_failed',
+      '当前 Git 仓库尚无可用提交（HEAD 无效），无法创建独立 Worktree，请先提交初始版本或改选共享项目原目录。',
+    );
+  }
+  let baseRef = 'HEAD';
+  try {
+    const sym = (await runGit(repoRoot, ['symbolic-ref', '-q', 'HEAD'])).trim();
+    if (sym) baseRef = sym;
+  } catch {
+    // Detached HEAD keeps 'HEAD'
+  }
+  return { repoRoot, baseRef, baseCommit };
+}
+
 export async function resolveWorktreeCreateTarget(opts: {
   taskId: string;
   code: string;

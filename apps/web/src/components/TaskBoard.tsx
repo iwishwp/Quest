@@ -1,9 +1,12 @@
 import type {
   AgentAvailability,
+  AgentProfile,
   AgentRole,
   AgentSession,
+  GitHubMergeIdentityMode,
   LegacyDemoDataSummary,
   Project,
+  ProjectGitHubMergePolicy,
   Task,
   TaskLink,
   TaskStatus,
@@ -27,6 +30,16 @@ import {
   resolveTaskMemberName,
 } from '../utils/agentProfiles';
 import { AgentIcon } from './AgentIcon';
+import { CompactSelect } from './CompactSelect';
+
+function isGitHubProjectRemote(remoteUrl?: string): boolean {
+  const normalized = (remoteUrl ?? '').trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  return (
+    /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/i.test(normalized) ||
+    /^ssh:\/\/git@github\.com\/[\w.-]+\/[\w.-]+$/i.test(normalized) ||
+    /^git@github\.com:[\w.-]+\/[\w.-]+$/i.test(normalized)
+  );
+}
 
 interface TaskBoardProps {
   projects: Project[];
@@ -36,6 +49,7 @@ interface TaskBoardProps {
   allTasksCount: number;
   links: TaskLink[];
   roles: AgentRole[];
+  profiles: AgentProfile[];
   agentAvailability: AgentAvailability[];
   recheckingAvailability: boolean;
   onRecheckAvailability: () => Promise<void>;
@@ -48,6 +62,7 @@ interface TaskBoardProps {
   onOpenNewTask: () => void;
   onOpenAddProject: () => void;
   onRenameProject: (projectId: string, name: string) => Promise<void>;
+  onUpdateProjectMergePolicy: (projectId: string, policy: ProjectGitHubMergePolicy) => Promise<void>;
   onRemoveProject: (projectId: string) => Promise<void>;
 }
 
@@ -66,6 +81,7 @@ export function TaskBoard({
   allTasksCount,
   links,
   roles,
+  profiles,
   agentAvailability,
   recheckingAvailability,
   onRecheckAvailability,
@@ -78,21 +94,30 @@ export function TaskBoard({
   onOpenNewTask,
   onOpenAddProject,
   onRenameProject,
+  onUpdateProjectMergePolicy,
   onRemoveProject,
 }: TaskBoardProps) {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
+  const [editingMergePolicy, setEditingMergePolicy] = useState(false);
+  const [mergeModeDraft, setMergeModeDraft] = useState<GitHubMergeIdentityMode>('agent_profile');
+  const [mergeExecutorDraft, setMergeExecutorDraft] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [projectActionBusy, setProjectActionBusy] = useState(false);
   const [projectActionError, setProjectActionError] = useState<string | null>(null);
 
   useEffect(() => {
     setEditingName(false);
+    setEditingMergePolicy(false);
     setConfirmRemove(false);
     setProjectActionError(null);
     setNameDraft(activeProject?.name ?? '');
-  }, [activeProject?.id, activeProject?.name]);
+    setMergeModeDraft(activeProject?.githubMergePolicy?.mode ?? 'agent_profile');
+    setMergeExecutorDraft(
+      activeProject?.githubMergePolicy?.executorProfileId ?? profiles[0]?.id ?? '',
+    );
+  }, [activeProject?.id, activeProject?.name, activeProject?.githubMergePolicy, profiles]);
 
   const allAgentsUnavailable =
     agentAvailability.length > 0 &&
@@ -116,6 +141,29 @@ export function TaskBoard({
     try {
       await onRenameProject(activeProject.id, nameDraft.trim());
       setEditingName(false);
+    } catch (err) {
+      setProjectActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectActionBusy(false);
+    }
+  };
+
+  const handleSaveMergePolicy = async () => {
+    if (!activeProject || projectActionBusy) return;
+    if (mergeModeDraft === 'agent_profile' && !mergeExecutorDraft.trim()) {
+      setProjectActionError('选择指定智能体合入时必须先选择一个智能体身份。');
+      return;
+    }
+    setProjectActionBusy(true);
+    setProjectActionError(null);
+    try {
+      await onUpdateProjectMergePolicy(
+        activeProject.id,
+        mergeModeDraft === 'human'
+          ? { mode: 'human' }
+          : { mode: 'agent_profile', executorProfileId: mergeExecutorDraft.trim() },
+      );
+      setEditingMergePolicy(false);
     } catch (err) {
       setProjectActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -305,6 +353,124 @@ export function TaskBoard({
             {activeProject.remoteUrl ? (
               <div className="text-xs font-mono text-content-tertiary truncate" title={activeProject.remoteUrl}>
                 远端：{activeProject.remoteUrl}
+              </div>
+            ) : null}
+            {activeProject.isGitRepo && isGitHubProjectRemote(activeProject.remoteUrl) ? (
+              <div className="rounded-md border border-divider bg-surface-bg px-3 py-2 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-xs text-content-secondary min-w-0">
+                    <span className="font-medium text-content-primary">GitHub 合入身份：</span>
+                    {activeProject.githubMergePolicy?.mode === 'human' ? (
+                      <span>本人合入（仅明确点击「批准并合入」时由本人授权执行）</span>
+                    ) : activeProject.githubMergePolicy?.mode === 'agent_profile' ? (
+                      <span>
+                        指定智能体合入 ·{' '}
+                        {profiles.find((p) => p.id === activeProject.githubMergePolicy?.executorProfileId)?.name ??
+                          activeProject.githubMergePolicy.executorProfileId}
+                      </span>
+                    ) : (
+                      <span>未配置（兼容旧流程：按任务指定智能体合入，不静默提权）</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={projectActionBusy}
+                    onClick={() => {
+                      setEditingMergePolicy((prev) => !prev);
+                      setConfirmRemove(false);
+                      setProjectActionError(null);
+                    }}
+                    className="shrink-0 rounded-btn border border-divider bg-surface-panel px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle disabled:opacity-40"
+                  >
+                    {editingMergePolicy ? '收起配置' : '配置合入身份'}
+                  </button>
+                </div>
+                {editingMergePolicy ? (
+                  <div className="flex flex-col gap-2 pt-1 border-t border-divider">
+                    <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="GitHub 合入身份模式">
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={mergeModeDraft === 'human'}
+                        disabled={projectActionBusy}
+                        onClick={() => setMergeModeDraft('human')}
+                        className={`rounded-btn border border-divider px-2.5 py-1 text-xs ${
+                          mergeModeDraft === 'human'
+                            ? 'bg-brand-subtle text-content-primary font-medium'
+                            : 'bg-surface-subtle text-content-secondary hover:text-content-primary'
+                        }`}
+                      >
+                        本人合入
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={mergeModeDraft === 'agent_profile'}
+                        disabled={projectActionBusy}
+                        onClick={() => setMergeModeDraft('agent_profile')}
+                        className={`rounded-btn border border-divider px-2.5 py-1 text-xs ${
+                          mergeModeDraft === 'agent_profile'
+                            ? 'bg-brand-subtle text-content-primary font-medium'
+                            : 'bg-surface-subtle text-content-secondary hover:text-content-primary'
+                        }`}
+                      >
+                        指定智能体合入
+                      </button>
+                    </div>
+                    {mergeModeDraft === 'agent_profile' ? (
+                      <div className="max-w-xs">
+                        <CompactSelect
+                          variant="field"
+                          placement="bottom"
+                          ariaLabel="指定合入智能体"
+                          displayLabel={
+                            profiles.find((p) => p.id === mergeExecutorDraft)?.name ?? '选择合入智能体'
+                          }
+                          value={mergeExecutorDraft}
+                          options={profiles.map((p) => ({
+                            value: p.id,
+                            label: p.name,
+                            description: p.id,
+                          }))}
+                          disabled={projectActionBusy || profiles.length === 0}
+                          onChange={(val) => setMergeExecutorDraft(val)}
+                        />
+                      </div>
+                    ) : null}
+                    <p className="text-xs text-content-tertiary leading-relaxed">
+                      {mergeModeDraft === 'human'
+                        ? '公输提交代码并创建 PR，明鉴独立审查；仅在批准卡片明确点击「批准并合入」后，才由隔离服务使用本人授权自动合入。普通批准不扩大权限。'
+                        : '公输提交代码并创建 PR，明鉴独立审查；本人批准后，由所选智能体使用独立安装授权自动合入，失效时不回退本人令牌。'}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={
+                          projectActionBusy ||
+                          (mergeModeDraft === 'agent_profile' && !mergeExecutorDraft.trim())
+                        }
+                        onClick={() => void handleSaveMergePolicy()}
+                        className="rounded-btn bg-content-primary text-surface-bg px-3 py-1 text-xs font-medium hover:opacity-90 disabled:opacity-40"
+                      >
+                        {projectActionBusy ? '保存中…' : '保存策略'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={projectActionBusy}
+                        onClick={() => {
+                          setEditingMergePolicy(false);
+                          setMergeModeDraft(activeProject.githubMergePolicy?.mode ?? 'agent_profile');
+                          setMergeExecutorDraft(
+                            activeProject.githubMergePolicy?.executorProfileId ?? profiles[0]?.id ?? '',
+                          );
+                        }}
+                        className="rounded-btn border border-divider bg-surface-bg px-2.5 py-1 text-xs text-content-secondary hover:text-content-primary"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
             {!activeProject.isGitRepo ? (

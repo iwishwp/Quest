@@ -140,3 +140,24 @@ for (const item of pending) {
     }
   });
 }
+
+test('项目合入身份策略字段校验、策略变更冲突阻断与仅批准响应核对', () => {
+  const humanCard: ChangeApproval = {
+    ...change,
+    mergeIdentityMode: 'human',
+    mergeActorLabel: 'owner-login',
+  };
+  assert.ok(displayableChange(humanCard));
+  assert.ok(canApprove(humanCard, task));
+  assert.equal(displayableChange({ ...humanCard, mergeActorLabel: '[已脱敏]' }), false);
+
+  // Switching mergeIdentityMode on same card ID blocks reconciliation instead of silently merging.
+  const first = upsertChange(empty, humanCard);
+  const switched = upsertChange(first, { ...humanCard, revision: 2, mergeIdentityMode: 'agent_profile' });
+  assert.equal(changesOf(switched)?.[0].status, 'blocked');
+
+  // approve_only response returning pending with approvedBy is accepted; approve_and_merge still rejects pending.
+  const approvedOnlyReply: ChangeApproval = { ...humanCard, revision: 2, status: 'pending', approvedBy: 'owner-login' };
+  assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_only'), true);
+  assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_and_merge'), false);
+});

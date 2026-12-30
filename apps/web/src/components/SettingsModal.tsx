@@ -1,3 +1,4 @@
+import type { ConnectionState } from '@quest/client';
 import type {
   AgentAvailability,
   ChannelBridgeInfo,
@@ -6,12 +7,23 @@ import type {
   LegacyDemoDataSummary,
   SaveGitLabConfigInput,
 } from '@quest/protocol';
-import { RefreshCw, ShieldCheck, Trash2, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Lock, RefreshCw, ShieldAlert, ShieldCheck, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAvailabilityMeta } from '../utils/agentDisplay';
+import type { GitHubAuthAction } from '../utils/desktopBridge';
+import {
+  canStartGitHubAuthorization,
+  describeGitHubAuthStatus,
+  getGitHubAuthActionFeedback,
+  readGitHubAuthStatus,
+  triggerGitHubAuthorization,
+  type GitHubAuthSnapshot,
+} from '../utils/githubAuth';
 import { AgentIcon } from './AgentIcon';
 
 interface SettingsModalProps {
+  sessionEpoch: number;
+  connectionState: ConnectionState;
   agentAvailability: AgentAvailability[];
   recheckingAvailability: boolean;
   onRecheckAvailability: () => Promise<void>;
@@ -25,6 +37,8 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({
+  sessionEpoch,
+  connectionState,
   agentAvailability,
   recheckingAvailability,
   onRecheckAvailability,
@@ -44,6 +58,100 @@ export function SettingsModal({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
+
+  const [githubSnapshot, setGithubSnapshot] = useState<GitHubAuthSnapshot | null>(null);
+  const [githubLoading, setGithubLoading] = useState(true);
+  const [githubSubmittingAction, setGithubSubmittingAction] = useState<GitHubAuthAction | null>(null);
+  const [githubAwaitingWindow, setGithubAwaitingWindow] = useState(false);
+  const [githubFeedback, setGithubFeedback] = useState<{
+    tone: 'info' | 'neutral' | 'danger';
+    message: string;
+  } | null>(null);
+
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(sessionEpoch);
+  const githubStatusSeqRef = useRef(0);
+  const githubActionSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      githubStatusSeqRef.current += 1;
+      githubActionSeqRef.current += 1;
+    };
+  }, []);
+
+  const refreshGitHubStatus = useCallback(async (options?: { userInitiated?: boolean }) => {
+    const epoch = sessionEpochRef.current;
+    const seq = ++githubStatusSeqRef.current;
+    setGithubLoading(true);
+    const next = await readGitHubAuthStatus();
+    if (!mountedRef.current || sessionEpochRef.current !== epoch || githubStatusSeqRef.current !== seq) {
+      return;
+    }
+    setGithubSnapshot(next);
+    setGithubLoading(false);
+    if (!canStartGitHubAuthorization(next)) {
+      setGithubAwaitingWindow(false);
+    } else if (options?.userInitiated) {
+      setGithubAwaitingWindow(false);
+      setGithubFeedback((prev) => (prev?.tone === 'info' ? null : prev));
+    }
+  }, []);
+
+  useEffect(() => {
+    sessionEpochRef.current = sessionEpoch;
+    githubStatusSeqRef.current += 1;
+    githubActionSeqRef.current += 1;
+    setGithubSnapshot(null);
+    setGithubSubmittingAction(null);
+    setGithubAwaitingWindow(false);
+    setGithubFeedback(null);
+    void refreshGitHubStatus();
+  }, [sessionEpoch, refreshGitHubStatus]);
+
+  const handleGitHubAction = async (action: GitHubAuthAction) => {
+    const epoch = sessionEpochRef.current;
+    const actionSeq = ++githubActionSeqRef.current;
+    setGithubSubmittingAction(action);
+    setGithubFeedback(null);
+
+    const result = await triggerGitHubAuthorization(action);
+    if (!mountedRef.current || sessionEpochRef.current !== epoch || githubActionSeqRef.current !== actionSeq) {
+      return;
+    }
+    setGithubSubmittingAction(null);
+
+    const feedback = getGitHubAuthActionFeedback(action, result.status);
+    setGithubFeedback({ tone: feedback.tone, message: feedback.message });
+    setGithubAwaitingWindow(feedback.awaitingWindow);
+
+    // Always re-read from the isolated service so displayed status reflects real service state.
+    await refreshGitHubStatus();
+  };
+
+  const githubPresentation = githubSnapshot ? describeGitHubAuthStatus(githubSnapshot) : null;
+  const githubBadgeDotClass =
+    githubPresentation?.badgeTone === 'success'
+      ? 'bg-success'
+      : githubPresentation?.badgeTone === 'info'
+        ? 'bg-info'
+        : githubPresentation?.badgeTone === 'accent'
+          ? 'bg-accent'
+          : githubPresentation?.badgeTone === 'danger'
+            ? 'bg-danger'
+            : 'bg-content-tertiary';
+  const githubBadgeTextClass =
+    githubPresentation?.badgeTone === 'success'
+      ? 'text-success'
+      : githubPresentation?.badgeTone === 'info'
+        ? 'text-info'
+        : githubPresentation?.badgeTone === 'accent'
+          ? 'text-accent'
+          : githubPresentation?.badgeTone === 'danger'
+            ? 'text-danger'
+            : 'text-content-secondary';
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -102,14 +210,21 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-xl max-h-[88vh] overflow-y-auto bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-5">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        className="w-full max-w-xl max-h-[88vh] overflow-y-auto bg-surface-card border border-divider rounded-card shadow-lg p-5 flex flex-col gap-5"
+      >
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-base font-medium text-content-primary">本机 Agent、通道与 GitLab 设置</h3>
+          <h3 id="settings-modal-title" className="text-base font-medium text-content-primary">
+            本机 Agent、通道与凭据设置
+          </h3>
           <button
             type="button"
             aria-label="关闭设置"
             onClick={onClose}
-            className="text-content-secondary hover:text-content-primary p-1"
+            className="text-content-secondary hover:text-content-primary p-1 rounded-btn focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
           >
             <X className="w-4 h-4" />
           </button>
@@ -241,8 +356,197 @@ export function SettingsModal({
           </div>
         </div>
 
-        {/* Section 2: Self-hosted GitLab & Per-Role Bot Identities */}
-        <div className="border-t border-divider pt-4 flex flex-col gap-3">
+        {/* Section 2: GitHub Personal Authorization (OS-Isolated Credentials) */}
+        <section
+          aria-label="GitHub 本人授权"
+          className="border-t border-divider pt-4 flex flex-col gap-2.5"
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="text-xs font-medium text-content-tertiary">GITHUB 本人授权</div>
+              {githubPresentation ? (
+                <span className="text-[11px] font-mono text-content-secondary px-1.5 py-0.5 rounded-md bg-surface-subtle border border-divider shrink-0">
+                  {githubPresentation.platformLabel}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {githubPresentation ? (
+                <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${githubBadgeTextClass}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${githubBadgeDotClass}`} />
+                  <span>{githubPresentation.badgeLabel}</span>
+                </span>
+              ) : (
+                <span className="text-[11px] text-content-tertiary">读取中…</span>
+              )}
+              <button
+                type="button"
+                disabled={githubLoading || githubSubmittingAction !== null}
+                onClick={() => void refreshGitHubStatus({ userInitiated: true })}
+                className="inline-flex items-center gap-1 rounded-btn border border-divider bg-surface-bg px-2 py-0.5 text-[11px] text-content-secondary hover:text-content-primary hover:bg-surface-subtle disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+              >
+                <RefreshCw className={`w-3 h-3 ${githubLoading ? 'animate-spin' : ''}`} />
+                <span>{githubLoading ? '刷新中…' : '刷新状态'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-btn bg-surface-panel border border-divider p-3 flex flex-col gap-2.5 text-xs">
+            <div className="flex items-start gap-2 text-[11px] text-content-secondary">
+              {githubPresentation?.bound ? (
+                <ShieldCheck className="w-3.5 h-3.5 text-success shrink-0 mt-0.5" />
+              ) : githubPresentation?.badgeTone === 'accent' ? (
+                <Lock className="w-3.5 h-3.5 text-accent shrink-0 mt-0.5" />
+              ) : (
+                <ShieldAlert className="w-3.5 h-3.5 text-content-secondary shrink-0 mt-0.5" />
+              )}
+              <div className="flex flex-col gap-1 min-w-0">
+                <div>
+                  用途：仅用于你本人批准 GitHub PR；合入由独立执行者（公输）在门禁通过后完成。仅处理本人授权，智能体 Bot 导入暂未开放。
+                </div>
+                <div className="text-content-tertiary">
+                  一次性验证地址与短码只会在受保护窗口中出现，不会出现在当前界面、日志或聊天中；本区不接受手动输入密钥或令牌。
+                </div>
+              </div>
+            </div>
+
+            {connectionState !== 'connected' ? (
+              <div className="rounded-md bg-surface-bg border border-divider px-2.5 py-1.5 text-[11px] text-content-secondary">
+                当前与本地 Daemon 连接已中断（已保留表单草稿），网络恢复后可继续核对设置。
+              </div>
+            ) : null}
+
+            {githubPresentation ? (
+              githubPresentation.bound && githubSnapshot ? (
+                <div className="rounded-md bg-surface-bg border border-divider p-2.5 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11px] text-content-secondary">当前绑定账号</span>
+                    <span className="font-mono text-xs font-medium text-content-primary break-all">
+                      {githubSnapshot.status.account}
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[11px] text-content-secondary">已授权仓库范围</span>
+                    {githubSnapshot.status.repositories.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {githubSnapshot.status.repositories.map((repo) => (
+                          <span
+                            key={repo}
+                            title={repo}
+                            className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-surface-panel border border-divider text-content-primary max-w-full truncate"
+                          >
+                            {repo}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-content-tertiary">
+                        暂未返回仓库清单；绑定账号不代表对特定仓库拥有批准权限，请在受保护授权窗口或 GitHub 设置中确认范围。
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-content-secondary">{githubPresentation.reasonSummary}</div>
+                </div>
+              ) : githubPresentation.canAuthorize ? (
+                <div className="rounded-md bg-surface-bg border border-divider p-2.5 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-content-secondary">当前绑定账号</span>
+                    <span className="text-[11px] font-mono text-content-tertiary">尚未绑定</span>
+                  </div>
+                  <div className="text-[11px] text-content-secondary">{githubPresentation.reasonSummary}</div>
+                </div>
+              ) : (
+                <div
+                  role={githubSnapshot?.readFailed || githubPresentation.badgeTone === 'danger' ? 'alert' : undefined}
+                  className="rounded-md bg-surface-bg border border-divider p-2.5 flex flex-col gap-1.5"
+                >
+                  {githubPresentation.reasonTitle ? (
+                    <div className="text-xs font-medium text-content-primary">
+                      {githubPresentation.reasonTitle}
+                    </div>
+                  ) : null}
+                  <div className="text-[11px] text-content-secondary">{githubPresentation.reasonSummary}</div>
+                  {githubPresentation.nextSteps.length > 0 ? (
+                    <div className="flex flex-col gap-1 pt-0.5">
+                      <div className="text-[11px] font-medium text-content-primary">可执行下一步</div>
+                      <ol className="list-decimal list-inside flex flex-col gap-0.5 text-[11px] text-content-secondary">
+                        {githubPresentation.nextSteps.map((step) => (
+                          <li key={step}>{step}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            ) : (
+              <div className="rounded-md bg-surface-bg border border-divider p-2.5 text-[11px] text-content-secondary">
+                正在读取桌面受保护授权状态…
+              </div>
+            )}
+
+            {githubFeedback ? (
+              <div
+                role={githubFeedback.tone === 'danger' ? 'alert' : 'status'}
+                className={
+                  githubFeedback.tone === 'danger'
+                    ? 'rounded-md bg-danger-light border border-danger/30 px-2.5 py-2 text-[11px] text-danger'
+                    : githubFeedback.tone === 'info'
+                      ? 'rounded-md bg-surface-bg border border-info/40 px-2.5 py-2 text-[11px] text-content-primary'
+                      : 'rounded-md bg-surface-bg border border-divider px-2.5 py-2 text-[11px] text-content-secondary'
+                }
+              >
+                {githubFeedback.message}
+              </div>
+            ) : null}
+
+            <div className="flex items-center justify-end gap-2 flex-wrap">
+              {githubAwaitingWindow ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={githubSubmittingAction !== null}
+                    onClick={() => void handleGitHubAction('cancel')}
+                    className="border border-divider rounded-btn bg-surface-bg px-3 py-1 text-xs text-content-secondary hover:text-content-primary hover:bg-surface-subtle disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+                  >
+                    {githubSubmittingAction === 'cancel' ? '正在取消…' : '取消授权'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={githubLoading || githubSubmittingAction !== null}
+                    onClick={() => void refreshGitHubStatus({ userInitiated: true })}
+                    className="bg-content-primary text-surface-bg rounded-btn px-3 py-1 text-xs font-medium hover:opacity-90 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+                  >
+                    {githubLoading ? '正在核对…' : '已完成，刷新状态'}
+                  </button>
+                </>
+              ) : githubPresentation?.bound ? (
+                <button
+                  type="button"
+                  disabled={!githubPresentation.canAuthorize || githubLoading || githubSubmittingAction !== null}
+                  onClick={() => void handleGitHubAction('reauthenticate')}
+                  className="border border-divider rounded-btn bg-surface-bg px-3 py-1 text-xs font-medium text-content-primary hover:bg-surface-subtle disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+                >
+                  {githubSubmittingAction === 'reauthenticate' ? '正在启动受保护窗口…' : '重新认证'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!githubPresentation?.canAuthorize || githubLoading || githubSubmittingAction !== null}
+                  onClick={() => void handleGitHubAction('connect')}
+                  className="bg-content-primary text-surface-bg rounded-btn px-3 py-1 text-xs font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
+                >
+                  {githubSubmittingAction === 'connect' ? '正在启动受保护窗口…' : '发起本人授权'}
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Section 3: Self-hosted GitLab & Per-Role Bot Identities */}
+        <section
+          aria-label="自建 GitLab 与角色 Bot 凭据"
+          className="border-t border-divider pt-4 flex flex-col gap-3"
+        >
           <div className="flex items-center justify-between">
             <div className="text-xs font-medium text-content-tertiary">自建 GITLAB 与角色 BOT 凭据</div>
             <span className="flex items-center gap-1 text-[11px] text-content-secondary">
@@ -335,7 +639,7 @@ export function SettingsModal({
               保存凭据
             </button>
           </div>
-        </div>
+        </section>
       </div>
     </div>
   );

@@ -64,6 +64,7 @@ import type {
   TaskStep,
   TaskWorktreeInfo,
   UpdateAgentGroupInput,
+  UpdateProjectMergePolicyInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
@@ -98,8 +99,10 @@ import {
   cloneGitRepository,
   detectGitRepository,
   inspectBindDirectory,
+  normalizeProjectGitHubMergePolicy,
   normalizeProjectName,
   normalizeProjectPath,
+  resolveDefaultProjectGitHubMergePolicy,
   type GitCommandRunner,
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
@@ -167,6 +170,8 @@ export interface DaemonServerOptions {
   changeBroker?: ChangeBroker;
   /** Direct flow injection for isolated tests. */
   changeAccess?: ChangeAccess;
+  /** Enables Quest self-repo default human merge policy when isolated human auth is ready. */
+  githubHumanMergeDefaultReady?: boolean;
   host?: string;
   port?: number;
   store: QuestStore;
@@ -2166,7 +2171,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return project;
   });
 
-  operationEngine.registerHandler('project.bind', async ({ params }) => {
+  operationEngine.registerHandler('project.bind', async ({ caller, params }) => {
     const rawPath = typeof params.rootPath === 'string' ? params.rootPath : '';
     const normalizedPath = normalizeProjectPath(rawPath);
     const name = normalizeProjectName(
@@ -2184,17 +2189,34 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         `该目录已绑定为项目「${duplicate.name}」，请直接使用现有项目或选择其他目录。`,
       );
     }
+    let githubMergePolicy: Project['githubMergePolicy'];
+    if (params.githubMergePolicy !== undefined) {
+      if (caller.kind !== 'human') {
+        throw new OperationError(403, 'human_only_operation', '仅人类会话可配置项目 GitHub 合入身份策略。');
+      }
+      githubMergePolicy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+        isGitRepo: inspected.isGitRepo,
+        remoteUrl: inspected.remoteUrl,
+        hasProfile: (id) => Boolean(store.getProfile(id)),
+      });
+    } else if (caller.kind === 'human') {
+      githubMergePolicy = resolveDefaultProjectGitHubMergePolicy(inspected.remoteUrl, {
+        isGitRepo: inspected.isGitRepo,
+        isolatedHumanMergeReady: Boolean(opts.githubHumanMergeDefaultReady),
+      });
+    }
     const { project, event } = store.createProject({
       name,
       rootPath: inspected.rootPath,
       isGitRepo: inspected.isGitRepo,
       ...(inspected.remoteUrl ? { remoteUrl: inspected.remoteUrl } : {}),
+      ...(githubMergePolicy ? { githubMergePolicy } : {}),
     });
     broadcast(event);
     return project;
   });
 
-  operationEngine.registerHandler('project.clone', async ({ params }) => {
+  operationEngine.registerHandler('project.clone', async ({ caller, params }) => {
     const rawUrl = typeof params.remoteUrl === 'string' ? params.remoteUrl : '';
     const rawTarget = typeof params.targetPath === 'string' ? params.targetPath : '';
     const normalizedTarget = normalizeProjectPath(rawTarget);
@@ -2219,11 +2241,28 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       targetPath: normalizedTarget,
       gitRunner: opts.gitCloneRunner,
     });
+    let githubMergePolicy: Project['githubMergePolicy'];
+    if (params.githubMergePolicy !== undefined) {
+      if (caller.kind !== 'human') {
+        throw new OperationError(403, 'human_only_operation', '仅人类会话可配置项目 GitHub 合入身份策略。');
+      }
+      githubMergePolicy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+        isGitRepo: cloned.isGitRepo,
+        remoteUrl: cloned.remoteUrl,
+        hasProfile: (id) => Boolean(store.getProfile(id)),
+      });
+    } else if (caller.kind === 'human') {
+      githubMergePolicy = resolveDefaultProjectGitHubMergePolicy(cloned.remoteUrl, {
+        isGitRepo: cloned.isGitRepo,
+        isolatedHumanMergeReady: Boolean(opts.githubHumanMergeDefaultReady),
+      });
+    }
     const { project, event } = store.createProject({
       name,
       rootPath: cloned.rootPath,
       isGitRepo: cloned.isGitRepo,
       ...(cloned.remoteUrl ? { remoteUrl: cloned.remoteUrl } : {}),
+      ...(githubMergePolicy ? { githubMergePolicy } : {}),
     });
     broadcast(event);
     return project;
@@ -2233,6 +2272,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
     const name = normalizeProjectName(typeof params.name === 'string' ? params.name : undefined);
     const updated = store.renameProject(targetId, name);
+    if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    broadcast(updated.event);
+    return updated.project;
+  });
+
+  operationEngine.registerHandler('project.update_merge_policy', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
+    const project = store.getProject(targetId);
+    if (!project) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    const policy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+      isGitRepo: project.isGitRepo,
+      remoteUrl: project.remoteUrl,
+      hasProfile: (id) => Boolean(store.getProfile(id)),
+    });
+    const updated = store.updateProjectMergePolicy(targetId, policy);
     if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
     broadcast(updated.event);
     return updated.project;
@@ -4349,6 +4403,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           secretsToRedact: [token, initialBootstrapCode],
         });
         sendJson(res, opRes.deduplicated ? 200 : 201, opRes.result);
+        return;
+      }
+
+      const projectMergePolicyMatch = pathname.match(/^\/api\/projects\/([^/]+)\/merge-policy$/);
+      if (req.method === 'PATCH' && projectMergePolicyMatch) {
+        const projectId = decodeURIComponent(projectMergePolicyMatch[1]);
+        const body = await readJsonBody<UpdateProjectMergePolicyInput>(req);
+        const opRes = await operationEngine.execute<Project>({
+          caller: humanCaller!,
+          operationId: 'project.update_merge_policy',
+          targetId: projectId,
+          params: { githubMergePolicy: body.githubMergePolicy },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
         return;
       }
 

@@ -2634,6 +2634,7 @@ export class QuestStore {
     rootPath: string;
     isGitRepo: boolean;
     remoteUrl?: string;
+    githubMergePolicy?: Project['githubMergePolicy'];
   }): { project: Project; event: QuestEvent } {
     const now = Date.now();
     const project: Project = {
@@ -2642,6 +2643,7 @@ export class QuestStore {
       rootPath: input.rootPath,
       isGitRepo: input.isGitRepo,
       ...(input.remoteUrl ? { remoteUrl: input.remoteUrl } : {}),
+      ...(input.githubMergePolicy ? { githubMergePolicy: input.githubMergePolicy } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -2653,6 +2655,22 @@ export class QuestStore {
     const project = this.getProject(projectId);
     if (!project) return null;
     project.name = name;
+    const event = this.upsertProject(project);
+    return { project, event };
+  }
+
+  updateProjectMergePolicy(
+    projectId: string,
+    githubMergePolicy: NonNullable<Project['githubMergePolicy']>,
+  ): { project: Project; event: QuestEvent } | null {
+    const project = this.getProject(projectId);
+    if (!project) return null;
+    project.githubMergePolicy = {
+      mode: githubMergePolicy.mode,
+      ...(githubMergePolicy.mode === 'agent_profile' && githubMergePolicy.executorProfileId
+        ? { executorProfileId: githubMergePolicy.executorProfileId }
+        : {}),
+    };
     const event = this.upsertProject(project);
     return { project, event };
   }

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { ProjectGitHubMergePolicy } from '@quest/protocol';
 import { OperationError } from './operations/engine.js';
 import { buildSanitizedRuntimeEnv } from './runtime/env.js';
 
@@ -23,6 +24,104 @@ export interface InspectedProjectDirectory {
   defaultName: string;
   isGitRepo: boolean;
   remoteUrl?: string;
+}
+
+export function parseGitHubRepositoryFromRemote(remoteUrl?: string): string | undefined {
+  const trimmed = typeof remoteUrl === 'string' ? remoteUrl.trim() : '';
+  if (!trimmed) return undefined;
+  const normalized = trimmed.replace(/\/+$/, '').replace(/\.git$/i, '');
+  const match =
+    /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)$/i.exec(normalized) ??
+    /^ssh:\/\/git@github\.com\/([\w.-]+\/[\w.-]+)$/i.exec(normalized) ??
+    /^git@github\.com:([\w.-]+\/[\w.-]+)$/i.exec(normalized);
+  if (!match) return undefined;
+  const parts = match[1].split('/');
+  if (parts.length !== 2 || parts.some((p) => /^\.+$/.test(p))) return undefined;
+  return `${parts[0]}/${parts[1]}`;
+}
+
+export function isGitHubRemoteUrl(remoteUrl?: string): boolean {
+  return Boolean(parseGitHubRepositoryFromRemote(remoteUrl));
+}
+
+export function isQuestSelfRepository(remoteUrl?: string): boolean {
+  return parseGitHubRepositoryFromRemote(remoteUrl)?.toLowerCase() === 'iwishwp/quest';
+}
+
+export function normalizeProjectGitHubMergePolicy(
+  raw: unknown,
+  opts: {
+    isGitRepo: boolean;
+    remoteUrl?: string;
+    hasProfile: (profileId: string) => boolean;
+  },
+): ProjectGitHubMergePolicy {
+  if (!opts.isGitRepo || !isGitHubRemoteUrl(opts.remoteUrl)) {
+    throw new OperationError(
+      400,
+      'github_project_required',
+      '仅支持为已绑定 github.com 远端的 Git 项目配置 GitHub 合入身份策略。',
+    );
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new OperationError(
+      400,
+      'invalid_merge_policy',
+      '请提供有效的 GitHub 合入身份策略（本人合入或指定智能体合入）。',
+    );
+  }
+  const record = raw as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.some((k) => k !== 'mode' && k !== 'executorProfileId')) {
+    throw new OperationError(400, 'invalid_merge_policy', 'GitHub 合入身份策略包含不支持的字段。');
+  }
+  const mode = record.mode;
+  if (mode !== 'human' && mode !== 'agent_profile') {
+    throw new OperationError(
+      400,
+      'invalid_merge_policy',
+      '合入身份模式仅支持 human（本人合入）或 agent_profile（指定智能体合入）。',
+    );
+  }
+  if (mode === 'human') {
+    if (record.executorProfileId !== undefined && record.executorProfileId !== '') {
+      throw new OperationError(
+        400,
+        'invalid_merge_policy',
+        '选择本人合入模式时不得同时指定合入智能体。',
+      );
+    }
+    return { mode: 'human' };
+  }
+  const executorProfileId =
+    typeof record.executorProfileId === 'string' ? record.executorProfileId.trim() : '';
+  if (!executorProfileId) {
+    throw new OperationError(
+      400,
+      'invalid_merge_policy',
+      '选择指定智能体合入模式时必须明确选择目标智能体身份。',
+    );
+  }
+  if (!opts.hasProfile(executorProfileId)) {
+    throw new OperationError(
+      400,
+      'executor_profile_not_found',
+      `指定的合入智能体身份不存在：${executorProfileId}`,
+    );
+  }
+  return { mode: 'agent_profile', executorProfileId };
+}
+
+export function resolveDefaultProjectGitHubMergePolicy(
+  remoteUrl: string | undefined,
+  opts: {
+    isGitRepo: boolean;
+    isolatedHumanMergeReady: boolean;
+  },
+): ProjectGitHubMergePolicy | undefined {
+  if (!opts.isGitRepo || !opts.isolatedHumanMergeReady) return undefined;
+  if (!isQuestSelfRepository(remoteUrl)) return undefined;
+  return { mode: 'human' };
 }
 
 export function normalizeProjectPath(rawPath: string): string {

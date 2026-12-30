@@ -76,6 +76,18 @@ export const OPERATION_DEFINITIONS: Record<OperationId, OperationDefinition> = {
       agent: 'POST /api/operations/execute',
     },
   },
+  'project.update_merge_policy': {
+    id: 'project.update_merge_policy',
+    description: '更新项目级 GitHub 合入身份策略（仅人类会话可配置）',
+    scopeKind: 'project',
+    mutatesState: true,
+    requiresIdempotency: false,
+    humanOnly: true,
+    agentPolicy: 'deny',
+    entries: {
+      human: 'PATCH /api/projects/:projectId/merge-policy | POST /api/operations/execute',
+    },
+  },
   'project.remove': {
     id: 'project.remove',
     description: '移除项目关联（保留本地文件与任务历史；Agent 调用须经人类批准）',

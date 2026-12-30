@@ -68,6 +68,7 @@ import type {
   UpdateAssistantConversationInput,
   UpdateAssistantProfileInput,
   UpdateAssistantSessionConfigInput,
+  UpdateProjectMergePolicyInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
@@ -330,6 +331,17 @@ export class QuestClient {
 
   async renameProject(projectId: string, input: RenameProjectInput): Promise<Project> {
     return this.request<Project>('PATCH', `/api/projects/${encodeURIComponent(projectId)}`, input);
+  }
+
+  async updateProjectMergePolicy(
+    projectId: string,
+    input: UpdateProjectMergePolicyInput,
+  ): Promise<Project> {
+    return this.request<Project>(
+      'PATCH',
+      `/api/projects/${encodeURIComponent(projectId)}/merge-policy`,
+      input,
+    );
   }
 
   async removeProject(projectId: string, clientMsgId?: string): Promise<{ removed: boolean; projectId: string; detachedTaskIds: string[] }> {

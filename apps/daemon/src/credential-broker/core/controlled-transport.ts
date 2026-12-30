@@ -3,6 +3,7 @@ import { QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import type {
   BrokerOperation,
   ChangeRef,
+  GitHubMergeIdentityMode,
   GitHubMergeMethod,
   Request,
 } from './types.js';
@@ -15,6 +16,7 @@ export interface AllowlistContext {
   readonly operation: BrokerOperation;
   readonly headSha?: string;
   readonly githubMergeMethod?: GitHubMergeMethod;
+  readonly mergeIdentityMode?: GitHubMergeIdentityMode;
 }
 
 export interface ClassifiedRequest {
@@ -122,6 +124,10 @@ function validateGitHubRequest(
   }
 
   if (ctx.operation === 'merge') {
+    if (ctx.mergeIdentityMode === 'human' && request.method === 'GET' && parsed.pathname === '/user') {
+      if (request.body !== undefined) reject('身份核对请求不允许请求体');
+      return { isWriteDispatch: false, normalizedUrl: parsed.toString() };
+    }
     if (request.method === 'PUT' && parsed.pathname === `${pullBase}/merge`) {
       const expectedMethod = ctx.githubMergeMethod ?? 'squash';
       const body = request.body;

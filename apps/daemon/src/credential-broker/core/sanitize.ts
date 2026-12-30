@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { BrokerAuditEvent, ChangeFacts, ChangeRef, WriteOperation } from './types.js';
+import type {
+  BrokerAuditEvent,
+  ChangeFacts,
+  ChangeRef,
+  GitHubMergeIdentityMode,
+  WriteOperation,
+} from './types.js';
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -65,6 +71,7 @@ export function buildGrantScopeKey(input: {
   readonly baseSha: string;
   readonly headSha: string;
   readonly operation: WriteOperation;
+  readonly mergeIdentityMode?: GitHubMergeIdentityMode;
 }): string {
   return createHash('sha256')
     .update(JSON.stringify([
@@ -77,6 +84,7 @@ export function buildGrantScopeKey(input: {
       input.baseSha,
       input.headSha,
       input.operation,
+      input.mergeIdentityMode ?? 'agent_profile',
     ]))
     .digest('hex');
 }

@@ -1,6 +1,6 @@
-import type { ChangeFacts, ChangeRef } from '@quest/protocol';
+import type { ChangeFacts, ChangeRef, GitHubMergeIdentityMode } from '@quest/protocol';
 
-export type { ChangeFacts, ChangeRef } from '@quest/protocol';
+export type { ChangeFacts, ChangeRef, GitHubMergeIdentityMode } from '@quest/protocol';
 export type { ChangeProvider } from '../change-flow/contracts.js';
 
 export type Version = ChangeRef & Pick<ChangeFacts, 'baseRef' | 'baseSha' | 'headSha'>;
@@ -31,6 +31,8 @@ export type GitHubMergeMethod = 'squash' | 'merge' | 'rebase';
 
 export interface Binding extends ChangeRef {
   githubMergeMethod?: GitHubMergeMethod;
+  /** Project-level GitHub merge identity mode. Missing defaults to agent_profile (no silent escalation). */
+  mergeIdentityMode?: GitHubMergeIdentityMode;
   // Immutable platform IDs (GitHub GraphQL node IDs or decimal GitLab IDs).
   repositoryId: string;
   gitlabOrigin?: string;
@@ -40,7 +42,10 @@ export interface Binding extends ChangeRef {
   read: Transport;
   // Return a scoped transport only after checking an explicit human decision
   // or its delegated merge grant, respectively. The broker verifies principal IDs.
-  authorize: (grant: Scope & { githubMergeMethod?: GitHubMergeMethod } & Pick<ChangeFacts, 'title' | 'review' | 'impact' | 'independentReview'> & (
+  authorize: (grant: Scope & {
+    githubMergeMethod?: GitHubMergeMethod;
+    mergeIdentityMode?: GitHubMergeIdentityMode;
+  } & Pick<ChangeFacts, 'title' | 'review' | 'impact' | 'independentReview'> & (
     | { operation: 'approve'; humanId: string }
     | { operation: 'merge'; executorId: string; executorProfileId: string }
   )) => Promise<Transport | undefined>;

@@ -3,6 +3,7 @@ import type {
   Binding,
   ChangeFacts,
   ChangeRef,
+  GitHubMergeIdentityMode,
   GitHubMergeMethod,
   Request,
   Scope,
@@ -15,6 +16,7 @@ export type {
   ChangeBroker,
   ChangeFacts,
   ChangeRef,
+  GitHubMergeIdentityMode,
   GitHubMergeMethod,
   Request,
   Scope,
@@ -84,6 +86,7 @@ export interface CallerAttestationVerifier {
     readonly taskId: string;
     readonly operation: BrokerOperation;
     readonly executorProfileId: string;
+    readonly mergeIdentityMode?: GitHubMergeIdentityMode;
   }): CallerAttestation | undefined;
 }
 
@@ -102,8 +105,15 @@ export interface LiveTaskRecord {
   readonly repository: string;
   readonly repositoryId: string;
   readonly pinnedExecutorProfileId: string;
+  /** Project-level GitHub merge identity policy. Missing defaults to agent_profile (no silent escalation). */
+  readonly mergeIdentityMode?: GitHubMergeIdentityMode;
   readonly active: boolean;
   readonly humanDecisionApprovedHeadSha?: string;
+  /**
+   * Explicit "approve and merge" authorization headSha for human-merge policy.
+   * Ordinary approval alone (humanDecisionApprovedHeadSha) never authorizes user-credential merge.
+   */
+  readonly humanMergeAuthorizedHeadSha?: string;
   readonly humanDecisionRevoked?: boolean;
 }
 
@@ -165,6 +175,7 @@ export interface OneTimeGrantRecord {
   readonly humanBindingRevision?: string;
   readonly executorId: string;
   readonly executorProfileId: string;
+  readonly mergeIdentityMode?: GitHubMergeIdentityMode;
   readonly bindingRefId: string;
   readonly bindingRevision: string;
   readonly decisionTier: 'routine_one_click' | 'high_risk_os_verified';
@@ -190,6 +201,7 @@ export interface IsolatedExecutionGrantContext {
   readonly humanBindingRevision?: string;
   readonly executorId: string;
   readonly executorProfileId: string;
+  readonly mergeIdentityMode?: GitHubMergeIdentityMode;
   readonly githubMergeMethod?: GitHubMergeMethod;
   readonly baseRef?: string;
   readonly baseSha?: string;

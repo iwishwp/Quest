@@ -119,6 +119,7 @@ export interface ExistingAppImportInput {
     readonly nodeId?: string;
   }[];
   readonly userConfirmedReplace?: boolean;
+  readonly assertBeforeCommit?: () => void;
 }
 
 export type ExistingAppImportOutcome =
@@ -143,6 +144,7 @@ export interface RotateBotKeyInput {
     readonly nodeId?: string;
   }[];
   readonly userConfirmedReplace: boolean;
+  readonly assertBeforeCommit?: () => void;
 }
 
 export interface RotateBotKeyOutcome {
@@ -402,8 +404,11 @@ export class GitHubBotSetupService {
       );
     }
 
+    input.assertBeforeCommit?.();
+
     const rawBytes = await input.pemSource.readBytes();
     try {
+      input.assertBeforeCommit?.();
       const probeSource = createTrustedPemImportFromBytes(rawBytes, {
         sourceKind: input.pemSource.sourceKind,
         fileNameHint: input.pemSource.fileNameHint,
@@ -542,6 +547,7 @@ export class GitHubBotSetupService {
         pemSource: bindSource,
         target,
         userConfirmedReplace: input.userConfirmedReplace,
+        assertBeforeCommit: input.assertBeforeCommit,
       });
 
       return {
@@ -557,6 +563,7 @@ export class GitHubBotSetupService {
 
   async rotateBindingKey(input: RotateBotKeyInput): Promise<RotateBotKeyOutcome> {
     assertIsolationBoundary(this.#appsService.getIsolationContext());
+    input.assertBeforeCommit?.();
     const existing = this.#appsService.getBinding(input.bindingId);
     if (!existing || existing.status !== 'active') {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '仅可轮换处于活跃状态的绑定密钥');
@@ -582,6 +589,7 @@ export class GitHubBotSetupService {
       pemSource: input.pemSource,
       target,
       userConfirmedReplace: input.userConfirmedReplace,
+      assertBeforeCommit: input.assertBeforeCommit,
     });
 
     return {
@@ -592,9 +600,12 @@ export class GitHubBotSetupService {
     };
   }
 
-  unbindBinding(bindingId: string): UnbindBotOutcome {
+  unbindBinding(
+    bindingId: string,
+    options?: { readonly assertBeforeCommit?: () => void },
+  ): UnbindBotOutcome {
     assertIsolationBoundary(this.#appsService.getIsolationContext());
-    const result = this.#appsService.unbindBinding(bindingId);
+    const result = this.#appsService.unbindBinding(bindingId, options);
     return {
       status: 'unbound',
       binding: toGitHubBotBindingRef(result.binding),

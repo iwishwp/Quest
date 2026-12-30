@@ -87,6 +87,8 @@ export {
 
 export {
   startIsolatedGitHubBotHost,
+  type HighRiskBotOperation,
+  type HighRiskVerificationContext,
   type IsolatedGitHubBotHostHandle,
   type IsolatedGitHubBotHostOptions,
   type TrustedBotPeerSession,

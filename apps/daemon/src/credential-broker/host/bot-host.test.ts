@@ -331,3 +331,297 @@ test('real Unix socket SO_PEERCRED bot host supports bind, rotate, unbind, rejec
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('B1 regression: omitting isHighRiskHumanVerified fails closed for import/replace/rotate/unbind even when routine humanVerified is true', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true, compiled.ok ? '' : compiled.reason);
+  const helperBinaryPath = compiled.binaryPath;
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-bot-b1-'));
+  const socketPath = path.join(dir, 'bot.sock');
+  const pemPath = path.join(dir, 'gongshu.pem');
+
+  const api = createSyntheticBotPlatform();
+  const gongshuApp = api.registerApp({
+    appId: 7101,
+    appNodeId: 'APP_7101',
+    clientId: 'Iv1.gongshu7101',
+    slug: 'quest-gongshu-b1',
+    name: 'Quest Gongshu B1',
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    botId: 77101,
+    botNodeId: 'BOT_77101',
+  });
+  writeFileSync(pemPath, gongshuApp.pem, { mode: 0o600 });
+
+  // Intentionally omit `isHighRiskHumanVerified`, while routine `humanVerified: true` and live session are active.
+  const host = await startIsolatedGitHubBotHost({
+    socketPath,
+    helperBinaryPath,
+    http: api.http,
+    evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+    resolvePeerSession: () => ({ sessionId: 'sess-routine', initiatorId: 'human-1' }),
+    isSessionLive: () => true,
+  });
+
+  try {
+    const client = createDesktopGitHubBotServiceAdapter({
+      platform: 'linux',
+      linux: { socketPath, helperBinaryPath, forbidSameUid: false },
+    });
+
+    // Routine status read is allowed
+    const status = await client.getStatus({ platform: 'linux' });
+    assert.equal(status.state, 'ready');
+    assert.equal(status.reason, 'ok');
+
+    // High-risk import/replace MUST be denied even with userConfirmedReplace: true
+    const importRes = await client.importAndBind(
+      {
+        profileId: 'gongshu',
+        role: 'executor',
+        appId: 7101,
+        repositories: ['acme/quest'],
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pemPath,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(importRes.status, 'locked');
+    assert.equal(importRes.code, 'human_verification_required');
+    assert.equal(host.getBindingRefForProfile('gongshu'), undefined);
+
+    // High-risk rotate and unbind MUST also fail closed
+    const rotateRes = await client.rotateKey(
+      {
+        bindingId: 'ghapp_nonexistent',
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pemPath,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(rotateRes.status, 'locked');
+
+    const unbindRes = await client.unbind(
+      {
+        bindingId: 'ghapp_nonexistent',
+        profileId: 'gongshu',
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(unbindRes.status, 'locked');
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B2 regression: mid-flight session revoke, initiator switch, isolation loss, and host close block commit and preserve old binding', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true, compiled.ok ? '' : compiled.reason);
+  const helperBinaryPath = compiled.binaryPath;
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-bot-b2-'));
+  const socketPath = path.join(dir, 'bot.sock');
+  const pem1Path = path.join(dir, 'gongshu-v1.pem');
+  const pem2Path = path.join(dir, 'gongshu-v2.pem');
+
+  const api = createSyntheticBotPlatform();
+  const gongshuApp = api.registerApp({
+    appId: 7201,
+    appNodeId: 'APP_7201',
+    clientId: 'Iv1.gongshu7201',
+    slug: 'quest-gongshu-b2',
+    name: 'Quest Gongshu B2',
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    botId: 77201,
+    botNodeId: 'BOT_77201',
+  });
+  writeFileSync(pem1Path, gongshuApp.pem, { mode: 0o600 });
+
+  let pauseOnTokenExchange: (() => Promise<void>) | null = null;
+  const gatedHttp: GitHubHttpClient = async (req) => {
+    if (req.method === 'POST' && req.url.includes('/access_tokens') && pauseOnTokenExchange) {
+      const hook = pauseOnTokenExchange;
+      pauseOnTokenExchange = null;
+      await hook();
+    }
+    return api.http(req);
+  };
+
+  let isolationAllowed = true;
+  let currentSession = { sessionId: 'sess-A', initiatorId: 'human-A' };
+  let sessionLive = true;
+  let highRiskAllowed = true;
+
+  const host = await startIsolatedGitHubBotHost({
+    socketPath,
+    helperBinaryPath,
+    http: gatedHttp,
+    evaluatePeerPolicy: () =>
+      isolationAllowed
+        ? { allowed: true, reason: 'ok', humanVerified: true }
+        : { allowed: false, reason: 'isolation_unverified', humanVerified: false },
+    isHighRiskHumanVerified: () => highRiskAllowed,
+    resolvePeerSession: () => currentSession,
+    isSessionLive: () => sessionLive,
+  });
+
+  const client = createDesktopGitHubBotServiceAdapter({
+    platform: 'linux',
+    linux: { socketPath, helperBinaryPath, forbidSameUid: false },
+  });
+
+  try {
+    // 1. Mid-flight session revoke during initial import_bind -> MUST NOT create binding
+    let releaseRevoke!: () => void;
+    const hitRevoke = new Promise<void>((resolve) => {
+      pauseOnTokenExchange = () => {
+        resolve();
+        return new Promise<void>((r) => {
+          releaseRevoke = r;
+        });
+      };
+    });
+    const pendingImport = client.importAndBind(
+      {
+        profileId: 'gongshu',
+        role: 'executor',
+        appId: 7201,
+        repositories: ['acme/quest'],
+        hostSelectedPemPath: pem1Path,
+      },
+      { platform: 'linux' },
+    );
+    await hitRevoke;
+    host.revokeSession('sess-A');
+    releaseRevoke();
+    const revokedImportRes = await pendingImport;
+    assert.equal(revokedImportRes.status, 'locked');
+    assert.equal(host.getBindingRefForProfile('gongshu'), undefined);
+
+    // 2. Positive control: fresh session binds cleanly
+    currentSession = { sessionId: 'sess-B', initiatorId: 'human-A' };
+    const boundRes = await client.importAndBind(
+      {
+        profileId: 'gongshu',
+        role: 'executor',
+        appId: 7201,
+        repositories: ['acme/quest'],
+        hostSelectedPemPath: pem1Path,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(boundRes.status, 'bound');
+    const originalBindingId = boundRes.binding.bindingId;
+    const originalFingerprint = boundRes.binding.publicKeyFingerprint;
+
+    // Prepare v2 PEM for rotation tests
+    const pem2 = gongshuApp.rotatePem();
+    writeFileSync(pem2Path, pem2, { mode: 0o600 });
+
+    // 3. Mid-flight initiator switch (human-A -> human-B) during rotate_key -> old binding stays intact
+    let releaseSwitch!: () => void;
+    const hitSwitch = new Promise<void>((resolve) => {
+      pauseOnTokenExchange = () => {
+        resolve();
+        return new Promise<void>((r) => {
+          releaseSwitch = r;
+        });
+      };
+    });
+    const pendingRotateSwitch = client.rotateKey(
+      {
+        bindingId: originalBindingId,
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pem2Path,
+      },
+      { platform: 'linux' },
+    );
+    await hitSwitch;
+    currentSession = { sessionId: 'sess-B', initiatorId: 'human-B' };
+    releaseSwitch();
+    const switchRes = await pendingRotateSwitch;
+    assert.equal(switchRes.status, 'locked');
+    const afterSwitch = host.getBindingRefForProfile('gongshu');
+    assert.equal(afterSwitch?.version, 1);
+    assert.equal(afterSwitch?.publicKeyFingerprint, originalFingerprint);
+
+    // 4. Mid-flight isolation loss during rotate_key -> old binding stays intact
+    currentSession = { sessionId: 'sess-B', initiatorId: 'human-A' };
+    let releaseIso!: () => void;
+    const hitIso = new Promise<void>((resolve) => {
+      pauseOnTokenExchange = () => {
+        resolve();
+        return new Promise<void>((r) => {
+          releaseIso = r;
+        });
+      };
+    });
+    const pendingRotateIso = client.rotateKey(
+      {
+        bindingId: originalBindingId,
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pem2Path,
+      },
+      { platform: 'linux' },
+    );
+    await hitIso;
+    isolationAllowed = false;
+    releaseIso();
+    const isoRes = await pendingRotateIso;
+    assert.equal(isoRes.status, 'unavailable');
+    const afterIso = host.getBindingRefForProfile('gongshu');
+    assert.equal(afterIso?.version, 1);
+    assert.equal(afterIso?.publicKeyFingerprint, originalFingerprint);
+
+    // 5. Positive control: restore isolation and rotate succeeds cleanly
+    isolationAllowed = true;
+    const rotatedOk = await client.rotateKey(
+      {
+        bindingId: originalBindingId,
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pem2Path,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(rotatedOk.status, 'rotated');
+    assert.equal(rotatedOk.binding.version, 2);
+    assert.notEqual(rotatedOk.binding.publicKeyFingerprint, originalFingerprint);
+
+    // 6. Mid-flight host.close() during rotate_key -> MUST NOT mutate binding
+    const pem3 = gongshuApp.rotatePem();
+    const pem3Path = path.join(dir, 'gongshu-v3.pem');
+    writeFileSync(pem3Path, pem3, { mode: 0o600 });
+    let releaseClose!: () => void;
+    const hitClose = new Promise<void>((resolve) => {
+      pauseOnTokenExchange = () => {
+        resolve();
+        return new Promise<void>((r) => {
+          releaseClose = r;
+        });
+      };
+    });
+    const pendingRotateClose = client.rotateKey(
+      {
+        bindingId: originalBindingId,
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pem3Path,
+      },
+      { platform: 'linux' },
+    );
+    await hitClose;
+    const closePromise = host.close();
+    releaseClose();
+    await Promise.allSettled([pendingRotateClose, closePromise]);
+    const afterClose = host.getBindingRefForProfile('gongshu');
+    assert.equal(afterClose?.version, 2);
+    assert.equal(afterClose?.publicKeyFingerprint, rotatedOk.binding.publicKeyFingerprint);
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

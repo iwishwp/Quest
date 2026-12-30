@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AssistantDispatch, AssistantState } from '@quest/protocol';
-import { upsertDispatch } from './assistantDispatch';
+import type { AssistantConversation, AssistantDispatch, AssistantState, Project } from '@quest/protocol';
+import {
+  defaultWorkspaceModeForProject,
+  resolveTopicDefaultProject,
+  upsertDispatch,
+} from './assistantDispatch';
 
 const state: AssistantState = {
   config: null, conversations: [], capabilities: [], sessions: [], messagesByConversation: {},
@@ -35,4 +39,51 @@ test('manual decisions survive late interrupted responses at the same timestamp'
     assert.equal(resolved.dispatches?.[0].reconciliation, reconciliation);
     assert.equal(upsertDispatch(resolved, interrupted), resolved);
   }
+});
+
+
+const gitProject: Project = {
+  id: 'proj-git', name: 'Git项目', rootPath: '/repo/git', isGitRepo: true, createdAt: 1, updatedAt: 1,
+};
+const plainProject: Project = {
+  id: 'proj-plain', name: '非Git项目', rootPath: '/repo/plain', isGitRepo: false, createdAt: 1, updatedAt: 1,
+};
+
+function makeConv(kind: 'default' | 'topic', projectIds: string[]): AssistantConversation {
+  return {
+    id: kind === 'default' ? 'assistant-default' : 'topic-1',
+    kind, title: '测试', projectIds, status: 'active', createdAt: 1, updatedAt: 1,
+  };
+}
+
+test('topic with exactly one valid linked project preselects it; multiple or zero projects do not guess', () => {
+  const single = resolveTopicDefaultProject(makeConv('topic', ['proj-git']), [gitProject, plainProject]);
+  assert.equal(single.preselectedProjectId, 'proj-git');
+  assert.equal(single.validLinkedProjects.length, 1);
+
+  const oneValidOneRemoved = resolveTopicDefaultProject(
+    makeConv('topic', ['removed-id', 'proj-plain', 'proj-plain']),
+    [gitProject, plainProject],
+  );
+  assert.equal(oneValidOneRemoved.preselectedProjectId, 'proj-plain');
+  assert.equal(oneValidOneRemoved.validLinkedProjects.length, 1);
+
+  const multi = resolveTopicDefaultProject(
+    makeConv('topic', ['proj-git', 'proj-plain']),
+    [gitProject, plainProject],
+  );
+  assert.equal(multi.preselectedProjectId, '');
+  assert.equal(multi.validLinkedProjects.length, 2);
+
+  const none = resolveTopicDefaultProject(makeConv('topic', []), [gitProject, plainProject]);
+  assert.equal(none.preselectedProjectId, '');
+
+  const defConv = resolveTopicDefaultProject(makeConv('default', ['proj-git']), [gitProject]);
+  assert.equal(defConv.preselectedProjectId, '');
+});
+
+test('Git project defaults to worktree mode and non-Git project defaults to shared mode', () => {
+  assert.equal(defaultWorkspaceModeForProject(gitProject), 'worktree');
+  assert.equal(defaultWorkspaceModeForProject(plainProject), 'shared');
+  assert.equal(defaultWorkspaceModeForProject(undefined), undefined);
 });

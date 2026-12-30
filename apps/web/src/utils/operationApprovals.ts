@@ -341,9 +341,18 @@ function matchesSummary(full: unknown, summary: unknown): boolean {
   return summary === (full.length > 240 ? full.slice(0, 240) + '…' : full);
 }
 
+const LEGACY_SHARED_IMPACT =
+  '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。';
+const WORKTREE_IMPACT =
+  '在独立 Git Worktree 创建任务并唤醒指定成员，隔离项目主目录写入；创建失败不会回落主目录。';
+const SHARED_GIT_IMPACT =
+  '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能直接写入共享主目录（已显式选择共享目录，不使用独立 Worktree）。';
+const SHARED_NONGIT_IMPACT =
+  '非 Git 项目，将在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。';
+
 function matchesDispatch(ticket: OperationApprovalTicket, review: DispatchReview): boolean {
   const { dispatch, project, roles } = review;
-  const { input, conversationId } = dispatch;
+  const { input, conversationId, workspace } = dispatch;
   const summary = ticket.paramsSummary;
   if (!summary || !project || !ticket.id || ticket.id !== dispatch.approvalId ||
     ticket.operationId !== 'task.create' || ticket.requesterKind !== 'agent_session' ||
@@ -354,8 +363,52 @@ function matchesDispatch(ticket: OperationApprovalTicket, review: DispatchReview
   if (!matchesSummary(conversationId, summary.conversationId) ||
     !matchesSummary(input.title, summary.title) || !matchesSummary(input.description, summary.description) ||
     !matchesSummary(input.projectId, summary.projectId) || !matchesSummary(project.name, summary.projectName) ||
-    !matchesSummary(project.rootPath, summary.cwd) || !matchesSummary(input.targetRoleId, summary.targetRoleId) ||
+    !matchesSummary(input.targetRoleId, summary.targetRoleId) ||
     !matchesSummary(recipient?.name, summary.recipient)) return false;
+
+  if (workspace) {
+    if (workspace.version !== 2 ||
+      (workspace.mode !== 'worktree' && workspace.mode !== 'shared') ||
+      summary.workspaceVersion !== 2 ||
+      summary.workspaceMode !== workspace.mode ||
+      workspace.sourcePath !== project.rootPath ||
+      !matchesSummary(workspace.sourcePath, summary.sourcePath) ||
+      !matchesSummary(workspace.targetPath, summary.cwd) ||
+      !matchesSummary(workspace.riskSummary, summary.impact)) return false;
+
+    if (workspace.mode === 'worktree') {
+      if (workspace.riskSummary !== WORKTREE_IMPACT ||
+        !workspace.repoRoot || !workspace.branch || !workspace.baseRef || !workspace.baseCommit ||
+        !/^[a-f0-9]{40}$/i.test(workspace.baseCommit) ||
+        !matchesSummary(workspace.repoRoot, summary.repoRoot) ||
+        !matchesSummary(workspace.branch, summary.branch) ||
+        !matchesSummary(workspace.baseRef, summary.baseRef) ||
+        !matchesSummary(workspace.baseCommit, summary.baseCommit)) return false;
+    } else {
+      const expectedImpact = workspace.repoRoot ? SHARED_GIT_IMPACT : SHARED_NONGIT_IMPACT;
+      if (workspace.targetPath !== project.rootPath ||
+        workspace.riskSummary !== expectedImpact ||
+        workspace.branch !== undefined || workspace.baseRef !== undefined || workspace.baseCommit !== undefined ||
+        summary.branch !== undefined || summary.baseRef !== undefined || summary.baseCommit !== undefined) return false;
+      if (workspace.repoRoot) {
+        if (!matchesSummary(workspace.repoRoot, summary.repoRoot)) return false;
+      } else if (summary.repoRoot !== undefined) {
+        return false;
+      }
+    }
+  } else {
+    // Legacy v1 approval: must remain shared-directory semantics without v2 fields.
+    if (input.workspaceMode !== undefined ||
+      summary.workspaceVersion !== undefined ||
+      summary.workspaceMode !== undefined ||
+      summary.sourcePath !== undefined ||
+      summary.repoRoot !== undefined ||
+      summary.branch !== undefined ||
+      summary.baseRef !== undefined ||
+      summary.baseCommit !== undefined ||
+      summary.impact !== LEGACY_SHARED_IMPACT ||
+      !matchesSummary(project.rootPath, summary.cwd)) return false;
+  }
 
   const members = summary.members;
   if (!Array.isArray(members) || !Array.isArray(input.members) || members.length !== input.members.length ||
@@ -376,23 +429,45 @@ function matchesDispatch(ticket: OperationApprovalTicket, review: DispatchReview
 // The daemon owns the opaque binding (including filesystem identity). Rebuild every
 // visible parameter from the full plan instead of hashing the clipped audit summary.
 function dispatchPayload(ticket: OperationApprovalTicket, review: DispatchReview): string | undefined {
-  const { project, roles, dispatch: { conversationId, input } } = review;
+  const { project, roles, dispatch: { conversationId, input, workspace } } = review;
   const { binding, impact } = ticket.paramsSummary ?? {};
   if (!project || typeof binding !== 'string' || !/^[a-f0-9]{64}$/.test(binding) ||
-    impact !== '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。' ||
     !matchesDispatch(ticket, review)) return undefined;
+
+  const params = workspace
+    ? {
+        binding,
+        workspaceVersion: workspace.version,
+        workspaceMode: workspace.mode,
+        conversationId,
+        title: input.title,
+        description: input.description,
+        projectId: project.id,
+        projectName: project.name,
+        cwd: workspace.targetPath,
+        sourcePath: workspace.sourcePath,
+        ...(workspace.repoRoot ? { repoRoot: workspace.repoRoot } : {}),
+        ...(workspace.branch ? { branch: workspace.branch } : {}),
+        ...(workspace.baseRef ? { baseRef: workspace.baseRef } : {}),
+        ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+        members: input.members,
+        targetRoleId: input.targetRoleId,
+        recipient: roles.find((role) => role.id === input.targetRoleId)?.name,
+        impact: workspace.riskSummary,
+      }
+    : {
+        binding, conversationId, title: input.title, description: input.description,
+        projectId: project.id, projectName: project.name, cwd: project.rootPath,
+        members: input.members, targetRoleId: input.targetRoleId,
+        recipient: roles.find((role) => role.id === input.targetRoleId)?.name,
+        impact,
+      };
 
   const operation = {
     actorId: ticket.requesterId,
     operationId: ticket.operationId,
     targetId: ticket.targetId ?? null,
-    params: {
-      binding, conversationId, title: input.title, description: input.description,
-      projectId: project.id, projectName: project.name, cwd: project.rootPath,
-      members: input.members, targetRoleId: input.targetRoleId,
-      recipient: roles.find((role) => role.id === input.targetRoleId)?.name,
-      impact,
-    },
+    params,
   };
   return JSON.stringify(operation, (_key, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;

@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { QuestClient } from '@quest/client';
 import type { AssistantDispatchInput, QuestEvent } from '@quest/protocol';
-import { LEGACY_SHARED_IMPACT } from './assistant/dispatch.js';
+import { AssistantDispatchService, LEGACY_SHARED_IMPACT } from './assistant/dispatch.js';
 import { canonicalizeForHash, computeOperationFingerprint, hashSecret, redactParamsForAudit } from './operations/registry.js';
 import { canonicalPathKey } from './projects.js';
 import type { AgentRuntime } from './runtime/types.js';
@@ -800,4 +800,101 @@ test('Post-creation verification rejects forged declared worktree metadata and s
   assert.equal(turns.length, 0, 'first turn must NOT execute after worktree branch/HEAD drifted');
   // User file in worktree is preserved untouched
   assert.equal(fs.readFileSync(path.join(disp.workspace!.targetPath, 'hijack.txt'), 'utf8'), 'mutated during startup\n');
+});
+
+
+test('Interrupt during post-handle async beforeTurn aborts undelivered turn, releases lock for follow-up, and normal control still delivers', async (t) => {
+  const fx = await createFixture(t);
+  const origBeforeTurn = AssistantDispatchService.prototype.beforeTurn;
+  t.after(() => {
+    AssistantDispatchService.prototype.beforeTurn = origBeforeTurn;
+  });
+
+  // Case 1: Interrupt arrives during the 2nd async beforeTurn (after ensureAgentHandle, before sendTurn)
+  let callCount = 0;
+  let interruptResult: { accepted: boolean } | undefined;
+  AssistantDispatchService.prototype.beforeTurn = async function (delivery) {
+    callCount += 1;
+    if (callCount === 2) {
+      const sess = fx.store.getTaskSessions(delivery.taskId).find((s) => s.roleId === delivery.roleId);
+      assert.ok(sess?.activeTurnId, 'expected startup activeTurnId before 2nd beforeTurn');
+      interruptResult = await fx.client.interrupt(delivery.taskId, delivery.roleId, sess.activeTurnId);
+    }
+    return origBeforeTurn.call(this, delivery);
+  };
+
+  const interrupted = await fx.client.requestAssistantDispatch(fx.conv, {
+    clientMsgId: 'wt-interrupt-before-turn',
+    sourceMessageId: fx.source.id,
+    projectId: fx.gitProject.id,
+    title: '二次校验期间中断',
+    description: '中断后不得发送首轮且应释放队列锁',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await fx.client.resolveOperationApproval(interrupted.approvalId, { approved: true });
+  const resumed = await fx.client.resumeAssistantDispatch(interrupted.id);
+  assert.ok(resumed.taskId);
+
+  await waitFor(
+    () => fx.store.getAssistantDispatch(interrupted.id)?.status === 'failed',
+    'dispatch aborted as failed on startup interrupt',
+  );
+  assert.equal(interruptResult?.accepted, true);
+  assert.equal(fx.turns.length, 0, 'cancelled startup must not sendTurn');
+  const delivery = fx.store.getDelivery(interrupted.id);
+  assert.equal(delivery?.status, 'failed');
+  assert.equal(delivery?.statusDetail, '启动时已中断（未送达）');
+  const sessAfter = fx.store.getTaskSessions(resumed.taskId!).find((s) => s.roleId === 'role-codex');
+  assert.equal(sessAfter?.status, 'idle');
+  assert.equal(sessAfter?.activeTurnId, undefined);
+  assert.equal(sessAfter?.statusDetail, '已中断');
+
+  // Lock is released: follow-up message on the same task executes normally in the isolated worktree
+  AssistantDispatchService.prototype.beforeTurn = origBeforeTurn;
+  await fx.client.sendMessage(resumed.taskId!, {
+    content: 'follow-up after startup interrupt',
+    targetRoleIds: ['role-codex'],
+  });
+  await waitFor(() => fx.turns.some((turn) => turn.taskId === resumed.taskId), 'follow-up turn executed');
+  const followUpTurn = fx.turns.find((turn) => turn.taskId === resumed.taskId)!;
+  assert.match(followUpTurn.prompt, /follow-up after startup interrupt/);
+  assert.equal(
+    canonicalPathKey(followUpTurn.effectiveCwd),
+    canonicalPathKey(interrupted.workspace!.targetPath),
+  );
+
+  // Case 2: Normal control with the same async pause on 2nd beforeTurn (no interrupt) delivers cleanly
+  let controlCalls = 0;
+  AssistantDispatchService.prototype.beforeTurn = async function (delivery) {
+    controlCalls += 1;
+    if (controlCalls === 2) {
+      await delay(20);
+    }
+    return origBeforeTurn.call(this, delivery);
+  };
+  const control = await fx.client.requestAssistantDispatch(fx.conv, {
+    clientMsgId: 'wt-control-before-turn',
+    sourceMessageId: fx.source.id,
+    projectId: fx.gitProject.id,
+    title: '二次校验正常对照',
+    description: '未中断时正常完成首轮投递',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await fx.client.resolveOperationApproval(control.approvalId, { approved: true });
+  const controlResumed = await fx.client.resumeAssistantDispatch(control.id);
+  assert.ok(controlResumed.taskId);
+  await waitFor(
+    () => fx.store.getAssistantDispatch(control.id)?.status === 'dispatched',
+    'control dispatch completed',
+  );
+  const controlTurn = fx.turns.find((turn) => turn.taskId === controlResumed.taskId);
+  assert.ok(controlTurn);
+  assert.equal(
+    canonicalPathKey(controlTurn.effectiveCwd),
+    canonicalPathKey(control.workspace!.targetPath),
+  );
 });

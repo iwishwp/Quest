@@ -1708,6 +1708,38 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
 
           let turnAttempted = false;
+          const isStartupCancelled = (): boolean => {
+            const run = activeTaskRun.get(taskId);
+            return Boolean(run && run.startupId === startupId && run.cancelled);
+          };
+          const abortCancelledStartup = (role: AgentRole, session?: AgentSession): void => {
+            const latest = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session;
+            if (latest) {
+              latest.status = 'idle';
+              latest.activeTurnId = undefined;
+              latest.statusDetail = '已中断';
+              broadcast(store.upsertSession(latest));
+            }
+
+            const cancelAgentMsg: ChannelMessage = {
+              id: `msg-${randomUUID().slice(0, 8)}`,
+              taskId,
+              channelId: `ch-${taskId}`,
+              authorId: role.id,
+              authorName: role.name,
+              kind: 'agent',
+              content: '[已中断]',
+              createdAt: Date.now(),
+            };
+            broadcast(store.appendMessage(cancelAgentMsg));
+
+            const cancelDelivery = store.updateDelivery(delivery.id, (d) => {
+              d.status = 'failed';
+              d.statusDetail = '启动时已中断（未送达）';
+              d.responseMessageId = cancelAgentMsg.id;
+            });
+            if (cancelDelivery) publishDelivery(cancelDelivery);
+          };
           try {
             const deliveringUpdate = store.updateDelivery(delivery.id, (d) => {
               d.status = 'delivering';
@@ -1718,40 +1750,24 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
             await dispatchService.beforeTurn(delivery);
             if (serverClosed) return;
+            if (isStartupCancelled()) {
+              abortCancelledStartup(targetRole);
+              continue;
+            }
             const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
+            if (serverClosed) return;
             const role = resolveTaskMemberRole(task, session.roleId) ?? targetRole;
-            const run = activeTaskRun.get(taskId);
-            const cancelled = Boolean(run && run.startupId === startupId && run.cancelled);
-            if (cancelled) {
-              const latest = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? session;
-              latest.status = 'idle';
-              latest.activeTurnId = undefined;
-              latest.statusDetail = '已中断';
-              broadcast(store.upsertSession(latest));
-
-              const cancelAgentMsg: ChannelMessage = {
-                id: `msg-${randomUUID().slice(0, 8)}`,
-                taskId,
-                channelId: `ch-${taskId}`,
-                authorId: session.roleId,
-                authorName: role.name,
-                kind: 'agent',
-                content: '[已中断]',
-                createdAt: Date.now(),
-              };
-              broadcast(store.appendMessage(cancelAgentMsg));
-
-              const cancelDelivery = store.updateDelivery(delivery.id, (d) => {
-                d.status = 'failed';
-                d.statusDetail = '启动时已中断（未送达）';
-                d.responseMessageId = cancelAgentMsg.id;
-              });
-              if (cancelDelivery) publishDelivery(cancelDelivery);
+            if (isStartupCancelled()) {
+              abortCancelledStartup(role, session);
               continue;
             }
 
             await dispatchService.beforeTurn(delivery);
             if (serverClosed) return;
+            if (isStartupCancelled()) {
+              abortCancelledStartup(role, session);
+              continue;
+            }
             reports.beforeTurn(delivery);
             const context = dispatchContext ?? {
               task: store.getTask(taskId) ?? task,

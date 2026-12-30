@@ -526,6 +526,13 @@ export class DesktopGitHubAuthCoordinator {
   private epoch = 0;
   private shuttingDown = false;
   private activeFlow: ActiveAuthorizationFlow | null = null;
+  private uncertainFlow: {
+    readonly requestId: string;
+    readonly action: 'connect' | 'reauthenticate';
+    readonly sessionId: string;
+    readonly service: IsolatedGitHubAuthService;
+    readonly epoch: number;
+  } | null = null;
   private readonly inFlightStatusCalls = new Set<{
     controller: AbortController;
     sessionId?: string;
@@ -704,6 +711,7 @@ export class DesktopGitHubAuthCoordinator {
   private abortAllInFlight(reason: FlowCancelReason): void {
     this.epoch += 1;
     this.lastCancelEventReason = reason;
+    this.uncertainFlow = null;
 
     for (const entry of this.inFlightStatusCalls) {
       entry.controller.abort();
@@ -750,6 +758,9 @@ export class DesktopGitHubAuthCoordinator {
       if (this.activeFlow && this.activeFlow.sessionId === explicitId) {
         this.lastCancelEventReason = 'session_invalidated';
         this.cancelFlowRecord(this.activeFlow, 'session_invalidated');
+      }
+      if (this.uncertainFlow && this.uncertainFlow.sessionId === explicitId) {
+        this.uncertainFlow = null;
       }
       if (this.getRawSessionId() === explicitId) {
         this.epoch += 1;
@@ -851,11 +862,22 @@ export class DesktopGitHubAuthCoordinator {
           ? this.activeFlow
           : null;
 
+      const trackedUncertain =
+        !trackedFlow &&
+        this.uncertainFlow &&
+        this.uncertainFlow.service === service &&
+        this.uncertainFlow.sessionId === startSessionId &&
+        this.uncertainFlow.epoch === startEpoch
+          ? this.uncertainFlow
+          : null;
+
+      const queriedRequestId = trackedFlow?.requestId ?? trackedUncertain?.requestId;
+
       const raw = await runWithTimeout(
         service.getStatus({
           platform: this.platform,
           sessionId: startSessionId,
-          activeRequestId: trackedFlow?.requestId,
+          activeRequestId: queriedRequestId,
           signal: controller.signal,
         }),
         this.requestTimeoutMs,
@@ -903,22 +925,53 @@ export class DesktopGitHubAuthCoordinator {
         this.releaseActiveFlow(trackedFlow);
       }
 
+      // Reconcile any previously uncertain start/cancel (e.g., late open or lost cancel receipt):
+      // if the isolated service reports that exact requestId is still `pending`, adopt it back
+      // as the owned active flow so the UI restores Cancel and blocks blind retries; if terminal
+      // or absent, clear the uncertain marker.
+      let effectiveTrackedFlow = trackedFlow;
+      if (trackedUncertain && this.uncertainFlow === trackedUncertain) {
+        const uncertainStillPending =
+          isPlainRecord(raw) &&
+          raw.activeFlowRequestId === trackedUncertain.requestId &&
+          raw.activeFlowState === 'pending';
+        if (uncertainStillPending && !this.activeFlow) {
+          const adopted: ActiveAuthorizationFlow = {
+            requestId: trackedUncertain.requestId,
+            action: trackedUncertain.action,
+            epoch: startEpoch,
+            sessionId: trackedUncertain.sessionId,
+            service,
+            phase: 'opened',
+          };
+          this.activeFlow = adopted;
+          this.armFlowTimeout(adopted);
+          this.uncertainFlow = null;
+          effectiveTrackedFlow = adopted;
+        } else if (isTerminalFlowReported(raw, trackedUncertain.requestId)) {
+          this.uncertainFlow = null;
+        } else if (!uncertainStillPending) {
+          this.uncertainFlow = null;
+        }
+      }
+
       const sanitized = sanitizeGitHubAuthStatus(this.platform, raw, Boolean(startSessionId));
       // Surface only a non-secret boolean when the isolated service explicitly confirms
       // this session's owned flow is still `pending`, so renderer UI preserves the cancel
       // control across early refreshes and SettingsModal reopen without leaking requestId/flowId/codes.
       const serviceConfirmedPending =
         isPlainRecord(raw)
-        && trackedFlow !== null
-        && raw.activeFlowRequestId === trackedFlow.requestId
+        && effectiveTrackedFlow !== null
+        && raw.activeFlowRequestId === effectiveTrackedFlow.requestId
         && raw.activeFlowState === 'pending';
       if (
         sanitized.state === 'ready'
         && sanitized.reason === 'ok'
         && serviceConfirmedPending
-        && this.activeFlow === trackedFlow
-        && this.activeFlow.phase === 'opened'
-        && this.activeFlow.sessionId === startSessionId
+        && effectiveTrackedFlow !== null
+        && this.activeFlow === effectiveTrackedFlow
+        && effectiveTrackedFlow.phase === 'opened'
+        && effectiveTrackedFlow.sessionId === startSessionId
       ) {
         return {
           ...sanitized,
@@ -1068,8 +1121,18 @@ export class DesktopGitHubAuthCoordinator {
       if (result.status === 'opened' && this.activeFlow === flow) {
         flow.phase = 'opened';
         flow.controller = undefined;
+        this.uncertainFlow = null;
         this.armFlowTimeout(flow);
         keepOpenedFlow = true;
+      } else if (
+        (result.status === 'unavailable' || result.status === 'failed') &&
+        this.activeFlow === flow &&
+        !flow.cancelReason
+      ) {
+        // Uncertain start outcome (e.g. host opened flow before IPC reply was lost or timed out):
+        // perform bounded exact cancel + terminal-state verification for ONLY this flow's
+        // sessionId+requestId so an orphaned broker flow is either cancelled or surfaced as pending.
+        keepOpenedFlow = await this.reconcileUncertainStart(flow, startEpoch);
       }
       return result;
     } catch (err) {
@@ -1092,17 +1155,148 @@ export class DesktopGitHubAuthCoordinator {
       ) {
         // Bounded exact cleanup for timed-out start request (e.g. service ignored AbortSignal):
         // cancel ONLY the original flow's sessionId+requestId without misreporting 'cancelled'.
-        this.cancelFlowRecord(flow, 'flow_timeout');
+        keepOpenedFlow = await this.reconcileUncertainStart(flow, startEpoch);
         return { status: 'unavailable' };
       }
       if (isServiceUnreachableError(err)) {
+        keepOpenedFlow = await this.reconcileUncertainStart(flow, startEpoch);
         return { status: 'unavailable' };
       }
+      keepOpenedFlow = await this.reconcileUncertainStart(flow, startEpoch);
       return { status: 'failed' };
     } finally {
       if (!keepOpenedFlow && this.activeFlow === flow) {
         this.releaseActiveFlow(flow);
       }
+    }
+  }
+
+  /**
+   * Bounded exact cleanup and status reconciliation when a start request ends with an
+   * uncertain outcome (lost reply, IPC timeout, or adapter-level unavailable/failed).
+   *
+   * Returns `true` ONLY when the isolated service still confirms this exact requestId is
+   * `pending` after the bounded cancel attempt (so the coordinator retains ownership and
+   * surfaces `authorizationPending: true` rather than losing the cancel control).
+   * Never falsely reports `opened` and never touches any other session or requestId.
+   */
+  private async reconcileUncertainStart(
+    flow: ActiveAuthorizationFlow,
+    startEpoch: number,
+  ): Promise<boolean> {
+    if (
+      this.shuttingDown ||
+      this.service !== flow.service ||
+      this.epoch !== startEpoch ||
+      this.activeFlow !== flow
+    ) {
+      return false;
+    }
+
+    const reconcileTimeoutMs = Math.min(this.requestTimeoutMs, 1500);
+    // 1. Bounded exact cancel for ONLY flow.sessionId + flow.requestId.
+    if (flow.service.cancelActiveFlow) {
+      const cancelController = new AbortController();
+      try {
+        await runWithTimeout(
+          Promise.resolve(
+            flow.service.cancelActiveFlow({
+              requestId: flow.requestId,
+              sessionId: flow.sessionId,
+              reason: 'flow_timeout',
+            }),
+          ),
+          reconcileTimeoutMs,
+          cancelController,
+        );
+      } catch {
+        // Proceed to bounded status verification below.
+      }
+    }
+
+    if (
+      this.shuttingDown ||
+      this.service !== flow.service ||
+      this.epoch !== startEpoch ||
+      this.activeFlow !== flow
+    ) {
+      return false;
+    }
+
+    // 2. Bounded status probe for this exact requestId to confirm terminal state vs still-pending.
+    const probeController = new AbortController();
+    try {
+      const rawProbe = await runWithTimeout(
+        flow.service.getStatus({
+          platform: this.platform,
+          sessionId: flow.sessionId,
+          activeRequestId: flow.requestId,
+          signal: probeController.signal,
+        }),
+        reconcileTimeoutMs,
+        probeController,
+      );
+
+      if (
+        this.shuttingDown ||
+        this.service !== flow.service ||
+        this.epoch !== startEpoch ||
+        this.activeFlow !== flow
+      ) {
+        return false;
+      }
+
+      const stillPending =
+        isPlainRecord(rawProbe) &&
+        rawProbe.activeFlowRequestId === flow.requestId &&
+        rawProbe.activeFlowState === 'pending';
+
+      if (stillPending) {
+        // Cancel did not terminate the flow on the isolated host (e.g. lost cancel receipt):
+        // retain ownership so UI exposes Cancel and blocks blind retries.
+        flow.phase = 'opened';
+        flow.controller = undefined;
+        this.uncertainFlow = null;
+        this.armFlowTimeout(flow);
+        return true;
+      }
+
+      if (isTerminalFlowReported(rawProbe, flow.requestId)) {
+        this.uncertainFlow = null;
+        return false;
+      }
+
+      // Broker did not report pending or terminal (never opened, or not yet opened).
+      // Record bounded uncertain marker so a late open is caught on the next getStatus().
+      const probeSanitized = sanitizeGitHubAuthStatus(this.platform, rawProbe, true);
+      if (probeSanitized.state === 'unavailable' && probeSanitized.reason === 'unreachable') {
+        this.uncertainFlow = {
+          requestId: flow.requestId,
+          action: flow.action,
+          sessionId: flow.sessionId,
+          service: flow.service,
+          epoch: startEpoch,
+        };
+      } else {
+        this.uncertainFlow = null;
+      }
+      return false;
+    } catch {
+      // Probe failed/unreachable: remember this exact requestId so next getStatus() can catch a late open.
+      if (
+        !this.shuttingDown &&
+        this.service === flow.service &&
+        this.epoch === startEpoch
+      ) {
+        this.uncertainFlow = {
+          requestId: flow.requestId,
+          action: flow.action,
+          sessionId: flow.sessionId,
+          service: flow.service,
+          epoch: startEpoch,
+        };
+      }
+      return false;
     }
   }
 
@@ -1116,6 +1310,7 @@ export class DesktopGitHubAuthCoordinator {
       this.activeFlow && this.activeFlow.service === service ? this.activeFlow : null;
     const controller = new AbortController();
     this.inFlightCancelControllers.add(controller);
+    let cancelledFlow: ActiveAuthorizationFlow | null = null;
 
     try {
       const currentSessionId = this.verifyActiveSession
@@ -1143,7 +1338,6 @@ export class DesktopGitHubAuthCoordinator {
         return { status: 'failed' };
       }
 
-      let cancelledFlow: ActiveAuthorizationFlow | null = null;
       if (pinnedFlow !== null) {
         // Ensure the pinned flow is still the live uncancelled flow for this exact session.
         if (
@@ -1218,8 +1412,42 @@ export class DesktopGitHubAuthCoordinator {
         return cancelledFlow ? { status: 'cancelled' } : { status: 'failed' };
       }
 
-      return sanitizeGitHubAuthActionResult(raw, 'cancel');
+      const cancelResult = sanitizeGitHubAuthActionResult(raw, 'cancel');
+      if (
+        cancelledFlow &&
+        cancelResult.status !== 'cancelled' &&
+        !this.shuttingDown &&
+        this.service === service &&
+        this.epoch === startEpoch &&
+        !this.revokedSessionIds.has(cancelledFlow.sessionId)
+      ) {
+        // Cancel receipt was lost or failed: track exact requestId so next getStatus()
+        // verifies whether the broker still has it pending and restores Cancel if needed.
+        this.uncertainFlow = {
+          requestId: cancelledFlow.requestId,
+          action: cancelledFlow.action,
+          sessionId: cancelledFlow.sessionId,
+          service,
+          epoch: startEpoch,
+        };
+      }
+      return cancelResult;
     } catch (err) {
+      if (
+        cancelledFlow &&
+        !this.shuttingDown &&
+        this.service === service &&
+        this.epoch === startEpoch &&
+        !this.revokedSessionIds.has(cancelledFlow.sessionId)
+      ) {
+        this.uncertainFlow = {
+          requestId: cancelledFlow.requestId,
+          action: cancelledFlow.action,
+          sessionId: cancelledFlow.sessionId,
+          service,
+          epoch: startEpoch,
+        };
+      }
       if (isServiceUnreachableError(err)) {
         return { status: 'unavailable' };
       }

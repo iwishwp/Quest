@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   DesktopGitHubAuthCoordinator,
@@ -8,6 +11,245 @@ import {
   loadDesktopIsolatedGitHubAuthService,
   resolveDesktopClientModulePath,
 } from './isolated-github-auth-bridge.js';
+
+test('B1: resolveDesktopClientModulePath and loader never fall back to process.cwd() and reject symlinks', async () => {
+  const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-b1-empty-install-'));
+  const emptyDesktopDist = path.join(emptyRoot, 'apps', 'desktop', 'dist');
+  fs.mkdirSync(emptyDesktopDist, { recursive: true });
+
+  try {
+    // Even though process.cwd() is the repo root containing apps/daemon/dist/.../desktop-client.js,
+    // an empty installation root MUST return undefined / null (fail closed).
+    assert.equal(resolveDesktopClientModulePath(emptyDesktopDist), undefined);
+    assert.equal(await loadDesktopIsolatedGitHubAuthService({ baseDir: emptyDesktopDist }), null);
+
+    // Symlink at the expected installation path MUST also be rejected.
+    const builtClient = resolveDesktopClientModulePath();
+    assert.ok(builtClient);
+    const symlinkDir = path.join(emptyRoot, 'apps', 'daemon', 'dist', 'credential-broker', 'host');
+    fs.mkdirSync(symlinkDir, { recursive: true });
+    fs.symlinkSync(builtClient, path.join(symlinkDir, 'desktop-client.js'));
+    assert.equal(resolveDesktopClientModulePath(emptyDesktopDist), undefined);
+    assert.equal(await loadDesktopIsolatedGitHubAuthService({ baseDir: emptyDesktopDist }), null);
+  } finally {
+    fs.rmSync(emptyRoot, { recursive: true, force: true });
+  }
+});
+
+test('M1: uncertain start (lost reply returning unavailable) triggers exact cancel so retry succeeds cleanly', async () => {
+  let pendingReqId: string | null = null;
+  const terminalStates = new Map<string, 'cancelled' | 'completed'>();
+  const cancelCalls: Array<{ requestId: string; sessionId: string }> = [];
+  let dropFirstStartReply = true;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus(ctx) {
+      const id = ctx.activeRequestId;
+      if (id && pendingReqId === id) {
+        return {
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+          activeFlowRequestId: id,
+          activeFlowState: 'pending',
+        };
+      }
+      if (id && terminalStates.has(id)) {
+        return {
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+          activeFlowRequestId: id,
+          activeFlowState: terminalStates.get(id),
+        };
+      }
+      return { platform: 'linux', state: 'ready', reason: 'ok', repositories: [] };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') {
+        if (pendingReqId !== null) return { status: 'failed' };
+        pendingReqId = ctx.requestId;
+        if (dropFirstStartReply) {
+          dropFirstStartReply = false;
+          // Simulates IPC reply lost / adapter returning unavailable after host already opened flow.
+          return { status: 'unavailable' };
+        }
+        return { status: 'opened' };
+      }
+      if (action === 'cancel') {
+        if (pendingReqId === ctx.requestId) {
+          terminalStates.set(pendingReqId, 'cancelled');
+          pendingReqId = null;
+          return { status: 'cancelled' };
+        }
+        return { status: 'failed' };
+      }
+      return { status: 'failed' };
+    },
+    async cancelActiveFlow(ctx) {
+      cancelCalls.push({ requestId: ctx.requestId, sessionId: ctx.sessionId });
+      if (pendingReqId === ctx.requestId) {
+        terminalStates.set(pendingReqId, 'cancelled');
+        pendingReqId = null;
+      }
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_m1_a',
+  });
+
+  // 1. Start returns unavailable (never falsely reports opened), exact cancel cleans up orphaned broker flow.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+  assert.equal(cancelCalls.length, 1);
+  assert.equal(cancelCalls[0]?.sessionId, 'sess_m1_a');
+  assert.equal(pendingReqId, null, 'orphaned flow must be cancelled by exact requestId');
+
+  // 2. Subsequent retry connect succeeds cleanly with a new requestId.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  assert.ok(pendingReqId);
+  assert.notEqual(pendingReqId, cancelCalls[0]?.requestId);
+});
+
+test('M1: uncertain start with lost cancel receipt retains pending ownership (authorizationPending) and blocks blind retry until cancelled', async () => {
+  let pendingReqId: string | null = null;
+  let dropCancel = true;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus(ctx) {
+      if (ctx.activeRequestId && pendingReqId === ctx.activeRequestId) {
+        return {
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+          activeFlowRequestId: pendingReqId,
+          activeFlowState: 'pending',
+        };
+      }
+      return { platform: 'linux', state: 'ready', reason: 'ok', repositories: [] };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') {
+        if (pendingReqId !== null) return { status: 'failed' };
+        pendingReqId = ctx.requestId;
+        return { status: 'unavailable' };
+      }
+      if (action === 'cancel') {
+        if (!dropCancel) {
+          if (pendingReqId === ctx.requestId) {
+            pendingReqId = null;
+          }
+          return { status: 'cancelled' };
+        }
+        return { status: 'unavailable' };
+      }
+      return { status: 'failed' };
+    },
+    async cancelActiveFlow(ctx) {
+      if (!dropCancel && pendingReqId === ctx.requestId) {
+        pendingReqId = null;
+      }
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_m1_b',
+  });
+
+  // 1. Start returns unavailable (never opened), reconcile cancel is dropped, probe sees still pending -> retains ownership.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+  assert.ok(pendingReqId);
+
+  // 2. Next getGitHubAuthStatus surfaces authorizationPending: true so UI restores Cancel button.
+  const status = await coordinator.getGitHubAuthStatus();
+  assert.equal(status.state, 'ready');
+  assert.equal(status.authorizationPending, true);
+  assert.equal('activeFlowRequestId' in status, false);
+
+  // 3. Blind duplicate connect is blocked while still pending.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+
+  // 4. User cancels while cancel receipt is STILL lost -> returns unavailable, next getStatus re-adopts pending!
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('cancel'), { status: 'unavailable' });
+  const stillPendingAfterLostCancel = await coordinator.getGitHubAuthStatus();
+  assert.equal(stillPendingAfterLostCancel.authorizationPending, true);
+
+  // 5. Once cancel transport recovers, explicit cancel succeeds and clears pending state.
+  dropCancel = false;
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('cancel'), { status: 'cancelled' });
+  assert.equal(pendingReqId, null);
+  const afterCancel = await coordinator.getGitHubAuthStatus();
+  assert.equal('authorizationPending' in afterCancel, false);
+});
+
+test('M1: late open after unreachable reconcile probe is adopted on next getStatus', async () => {
+  let pendingReqId: string | null = null;
+  let probeReachable = false;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus(ctx) {
+      if (!probeReachable) {
+        const err = new Error('temporary disconnect') as Error & { code?: string };
+        err.code = 'ECONNRESET';
+        throw err;
+      }
+      if (ctx.activeRequestId && pendingReqId === ctx.activeRequestId) {
+        return {
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+          activeFlowRequestId: pendingReqId,
+          activeFlowState: 'pending',
+        };
+      }
+      return { platform: 'linux', state: 'ready', reason: 'ok', repositories: [] };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') {
+        pendingReqId = ctx.requestId;
+        return { status: 'unavailable' };
+      }
+      if (action === 'cancel' && pendingReqId === ctx.requestId) {
+        pendingReqId = null;
+        return { status: 'cancelled' };
+      }
+      return { status: 'failed' };
+    },
+    async cancelActiveFlow() {
+      if (!probeReachable) throw new Error('unreachable');
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_m1_c',
+  });
+
+  // 1. Start returns unavailable and reconcile probe is unreachable -> records uncertainFlow.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+
+  // 2. Host comes back reachable with that exact requestId pending (late open) -> next getStatus adopts it!
+  probeReachable = true;
+  const recovered = await coordinator.getGitHubAuthStatus();
+  assert.equal(recovered.state, 'ready');
+  assert.equal(recovered.authorizationPending, true);
+
+  // 3. User can now cancel the adopted late-opened flow cleanly.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('cancel'), { status: 'cancelled' });
+  assert.equal(pendingReqId, null);
+});
 
 test('loadDesktopIsolatedGitHubAuthService wires Track A desktop-client and fails closed by default across all three platforms', async () => {
   const resolved = resolveDesktopClientModulePath();

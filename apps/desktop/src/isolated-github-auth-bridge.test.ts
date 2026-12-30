@@ -251,6 +251,162 @@ test('M1: late open after unreachable reconcile probe is adopted on next getStat
   assert.equal(pendingReqId, null);
 });
 
+test('M1-consecutive-unreachable: preserves original requestId across multiple non-throwing unreachable status reads, blocks blind retry, recovers pending or terminal cleanly, and isolates session switches', async () => {
+  const UNREACHABLE_STATUS = {
+    platform: 'linux',
+    state: 'unavailable',
+    reason: 'unreachable',
+    repositories: [],
+  } as const;
+
+  let reachable = false;
+  let pendingReqId: string | null = null;
+  let pendingOwnerSession: string | null = null;
+  const terminalStates = new Map<string, 'cancelled' | 'completed'>();
+  let connectCalls = 0;
+  let activeSessionId = 'sess_A';
+  const queriedIdsBySession: Array<{ sessionId?: string; activeRequestId?: string }> = [];
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus(ctx) {
+      queriedIdsBySession.push({ sessionId: ctx.sessionId, activeRequestId: ctx.activeRequestId });
+      if (!reachable) {
+        // Real desktop-client.ts format on disconnect: returns object, does NOT throw.
+        return { ...UNREACHABLE_STATUS, repositories: [] };
+      }
+      if (ctx.activeRequestId && pendingReqId === ctx.activeRequestId && pendingOwnerSession === ctx.sessionId) {
+        return {
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+          activeFlowRequestId: pendingReqId,
+          activeFlowState: 'pending',
+        };
+      }
+      if (ctx.activeRequestId && terminalStates.has(ctx.activeRequestId)) {
+        return {
+          platform: 'linux',
+          state: 'ready',
+          reason: 'ok',
+          repositories: [],
+          activeFlowRequestId: ctx.activeRequestId,
+          activeFlowState: terminalStates.get(ctx.activeRequestId),
+        };
+      }
+      return {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        repositories: [],
+      };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') {
+        connectCalls += 1;
+        if (!reachable) {
+          // Host recorded flow under original requestId before reply was lost.
+          pendingReqId = ctx.requestId;
+          pendingOwnerSession = ctx.sessionId;
+          return { status: 'unavailable' };
+        }
+        if (pendingReqId !== null && pendingOwnerSession === ctx.sessionId) {
+          return { status: 'failed' };
+        }
+        pendingReqId = ctx.requestId;
+        pendingOwnerSession = ctx.sessionId;
+        return { status: 'opened' };
+      }
+      if (action === 'cancel') {
+        if (!reachable) {
+          return { status: 'unavailable' };
+        }
+        if (pendingReqId === ctx.requestId && pendingOwnerSession === ctx.sessionId) {
+          terminalStates.set(pendingReqId, 'cancelled');
+          pendingReqId = null;
+          pendingOwnerSession = null;
+        }
+        return { status: 'cancelled' };
+      }
+      return { status: 'failed' };
+    },
+    async cancelActiveFlow(ctx) {
+      if (!reachable) {
+        return; // Exact cancel lost while unreachable
+      }
+      if (pendingReqId === ctx.requestId && pendingOwnerSession === ctx.sessionId) {
+        terminalStates.set(pendingReqId, 'cancelled');
+        pendingReqId = null;
+        pendingOwnerSession = null;
+      }
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSessionId,
+  });
+
+  // 1. Start connect while unreachable -> host records original ID, returns unavailable (connectCalls = 1).
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+  assert.equal(connectCalls, 1);
+  const originalReqId = pendingReqId;
+  assert.ok(originalReqId);
+
+  // 2. Two consecutive getGitHubAuthStatus reads return real non-throwing unreachable object -> MUST retain originalReqId!
+  for (let i = 0; i < 2; i += 1) {
+    const s = await coordinator.getGitHubAuthStatus();
+    assert.deepEqual(s, UNREACHABLE_STATUS);
+    assert.equal(queriedIdsBySession.at(-1)?.activeRequestId, originalReqId);
+  }
+
+  // 3. Direct retry connect while STILL unreachable -> MUST NOT send a 2nd connect or overwrite originalReqId!
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'unavailable' });
+  assert.equal(connectCalls, 1, 'direct retry while unreachable must not invoke service.requestAuthorization(connect)');
+  assert.equal(pendingReqId, originalReqId);
+
+  // 4. Session switch to sess_B while sess_A has uncertainFlow -> sess_B is isolated and does NOT query sess_A's ID.
+  activeSessionId = 'sess_B';
+  reachable = true;
+  const statusB = await coordinator.getGitHubAuthStatus();
+  assert.equal(statusB.state, 'ready');
+  assert.equal('authorizationPending' in statusB, false);
+  assert.equal(queriedIdsBySession.at(-1)?.activeRequestId, undefined);
+
+  // 5. Switch back to sess_A (now reachable, originalReqId still pending) -> queries originalReqId & restores authorizationPending: true!
+  activeSessionId = 'sess_A';
+  const recoveredA = await coordinator.getGitHubAuthStatus();
+  assert.equal(recoveredA.state, 'ready');
+  assert.equal(recoveredA.authorizationPending, true);
+  assert.equal(queriedIdsBySession.at(-1)?.activeRequestId, originalReqId);
+  assert.equal(connectCalls, 1);
+
+  // 6. Direct retry while adopted pending -> blocked (connectCalls still 1).
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+  assert.equal(connectCalls, 1);
+
+  // 7. Cancel receipt lost + consecutive unreachable read -> recovers pending again, then clean cancel allows new connect!
+  reachable = false;
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('cancel'), { status: 'unavailable' });
+  assert.deepEqual(await coordinator.getGitHubAuthStatus(), UNREACHABLE_STATUS);
+  assert.equal(queriedIdsBySession.at(-1)?.activeRequestId, originalReqId);
+
+  reachable = true;
+  const recoveredAfterLostCancel = await coordinator.getGitHubAuthStatus();
+  assert.equal(recoveredAfterLostCancel.authorizationPending, true);
+
+  // Now host cancels cleanly -> matching terminal state clears flow, subsequent connect succeeds cleanly (connectCalls = 2)!
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('cancel'), { status: 'cancelled' });
+  assert.equal(pendingReqId, null);
+  const cleanAfterCancel = await coordinator.getGitHubAuthStatus();
+  assert.equal('authorizationPending' in cleanAfterCancel, false);
+
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  assert.equal(connectCalls, 2);
+});
+
 test('loadDesktopIsolatedGitHubAuthService wires Track A desktop-client and fails closed by default across all three platforms', async () => {
   const resolved = resolveDesktopClientModulePath();
   assert.ok(resolved, 'compiled desktop-client.js should be resolvable after daemon build');

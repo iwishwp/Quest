@@ -925,12 +925,21 @@ export class DesktopGitHubAuthCoordinator {
         this.releaseActiveFlow(trackedFlow);
       }
 
+      const sanitized = sanitizeGitHubAuthStatus(this.platform, raw, Boolean(startSessionId));
+
       // Reconcile any previously uncertain start/cancel (e.g., late open or lost cancel receipt):
-      // if the isolated service reports that exact requestId is still `pending`, adopt it back
-      // as the owned active flow so the UI restores Cancel and blocks blind retries; if terminal
-      // or absent, clear the uncertain marker.
+      // - If the service returns `{ state: 'unavailable', reason: 'unreachable' }` (real adapter
+      //   format on disconnect, without throwing), RETAIN `uncertainFlow` across consecutive
+      //   unreachable reads until the service gives a definitive reachable answer.
+      // - If the service confirms that exact requestId is still `pending`, adopt it back as the
+      //   owned active flow so the UI restores Cancel and blocks blind retries.
+      // - Clear `uncertainFlow` ONLY when the service is reachable and confirms either a matching
+      //   terminal state, no active flow (`ready/ok` without pending), or a definitive non-unreachable
+      //   disabled state (`service_missing` / `isolation_unverified` / `unsupported`).
       let effectiveTrackedFlow = trackedFlow;
       if (trackedUncertain && this.uncertainFlow === trackedUncertain) {
+        const isUnreachableResponse =
+          sanitized.state === 'unavailable' && sanitized.reason === 'unreachable';
         const uncertainStillPending =
           isPlainRecord(raw) &&
           raw.activeFlowRequestId === trackedUncertain.requestId &&
@@ -950,12 +959,13 @@ export class DesktopGitHubAuthCoordinator {
           effectiveTrackedFlow = adopted;
         } else if (isTerminalFlowReported(raw, trackedUncertain.requestId)) {
           this.uncertainFlow = null;
-        } else if (!uncertainStillPending) {
+        } else if (!isUnreachableResponse && !uncertainStillPending) {
+          // Definitive reachable non-pending answer (e.g., ready/ok with no in-flight flow,
+          // or non-unreachable unavailable/locked): safe to clear uncertain marker.
           this.uncertainFlow = null;
         }
       }
 
-      const sanitized = sanitizeGitHubAuthStatus(this.platform, raw, Boolean(startSessionId));
       // Surface only a non-secret boolean when the isolated service explicitly confirms
       // this session's owned flow is still `pending`, so renderer UI preserves the cancel
       // control across early refreshes and SettingsModal reopen without leaking requestId/flowId/codes.
@@ -1050,6 +1060,36 @@ export class DesktopGitHubAuthCoordinator {
       }
     }
 
+    // If this session has an unverified uncertain start/cancel from a prior disconnect,
+    // NEVER issue a new start or overwrite the old requestId until the old requestId is
+    // reconciled (cancelled + confirmed terminal, or service definitively reports no active flow).
+    const pendingUncertain =
+      this.uncertainFlow &&
+      this.uncertainFlow.service === service &&
+      this.uncertainFlow.sessionId === sessionId &&
+      this.uncertainFlow.epoch === startEpoch
+        ? this.uncertainFlow
+        : null;
+    if (pendingUncertain) {
+      const outcome = await this.reconcilePriorUncertainBeforeStart(pendingUncertain);
+      if (outcome === 'unreachable') {
+        return { status: 'unavailable' };
+      }
+      if (outcome === 'still_pending') {
+        return { status: 'failed' };
+      }
+      // outcome === 'cleared': service confirmed terminal or no active flow; re-verify invariants before starting.
+      if (
+        this.shuttingDown ||
+        this.service !== service ||
+        this.epoch !== startEpoch ||
+        !this.safeIsWindowAlive() ||
+        this.activeFlow !== null
+      ) {
+        return { status: 'failed' };
+      }
+    }
+
     const requestId = crypto.randomUUID();
     const flow: ActiveAuthorizationFlow = {
       requestId,
@@ -1121,7 +1161,9 @@ export class DesktopGitHubAuthCoordinator {
       if (result.status === 'opened' && this.activeFlow === flow) {
         flow.phase = 'opened';
         flow.controller = undefined;
-        this.uncertainFlow = null;
+        if (this.uncertainFlow?.sessionId === flow.sessionId) {
+          this.uncertainFlow = null;
+        }
         this.armFlowTimeout(flow);
         keepOpenedFlow = true;
       } else if (
@@ -1168,6 +1210,110 @@ export class DesktopGitHubAuthCoordinator {
       if (!keepOpenedFlow && this.activeFlow === flow) {
         this.releaseActiveFlow(flow);
       }
+    }
+  }
+
+  /**
+   * Reconciles a previously recorded `uncertainFlow` before allowing a direct retry
+   * `connect` / `reauthenticate` for the same session.
+   *
+   * - Never issues a new start request or overwrites the old requestId while unreachable.
+   * - Attempts bounded exact cancel + status verification for ONLY the old requestId.
+   * - Returns:
+   *   - `'unreachable'`: service still unreachable -> keeps `uncertainFlow` intact.
+   *   - `'still_pending'`: old flow is still active on service -> adopts as `activeFlow`.
+   *   - `'cleared'`: service confirmed terminal state or cleanly reported no active flow -> clears `uncertainFlow`.
+   */
+  private async reconcilePriorUncertainBeforeStart(
+    uncertain: NonNullable<DesktopGitHubAuthCoordinator['uncertainFlow']>,
+  ): Promise<'unreachable' | 'still_pending' | 'cleared'> {
+    const reconcileTimeoutMs = Math.min(this.requestTimeoutMs, 1500);
+    if (uncertain.service.cancelActiveFlow) {
+      const cancelController = new AbortController();
+      try {
+        await runWithTimeout(
+          Promise.resolve(
+            uncertain.service.cancelActiveFlow({
+              requestId: uncertain.requestId,
+              sessionId: uncertain.sessionId,
+              reason: 'flow_timeout',
+            }),
+          ),
+          reconcileTimeoutMs,
+          cancelController,
+        );
+      } catch {
+        // Proceed to bounded status verification below.
+      }
+    }
+
+    if (
+      this.shuttingDown ||
+      this.service !== uncertain.service ||
+      this.epoch !== uncertain.epoch ||
+      this.uncertainFlow !== uncertain
+    ) {
+      return 'still_pending';
+    }
+
+    const probeController = new AbortController();
+    try {
+      const rawProbe = await runWithTimeout(
+        uncertain.service.getStatus({
+          platform: this.platform,
+          sessionId: uncertain.sessionId,
+          activeRequestId: uncertain.requestId,
+          signal: probeController.signal,
+        }),
+        reconcileTimeoutMs,
+        probeController,
+      );
+
+      if (
+        this.shuttingDown ||
+        this.service !== uncertain.service ||
+        this.epoch !== uncertain.epoch ||
+        this.uncertainFlow !== uncertain
+      ) {
+        return 'still_pending';
+      }
+
+      const stillPending =
+        isPlainRecord(rawProbe) &&
+        rawProbe.activeFlowRequestId === uncertain.requestId &&
+        rawProbe.activeFlowState === 'pending';
+      if (stillPending) {
+        if (!this.activeFlow) {
+          const adopted: ActiveAuthorizationFlow = {
+            requestId: uncertain.requestId,
+            action: uncertain.action,
+            epoch: uncertain.epoch,
+            sessionId: uncertain.sessionId,
+            service: uncertain.service,
+            phase: 'opened',
+          };
+          this.activeFlow = adopted;
+          this.armFlowTimeout(adopted);
+        }
+        this.uncertainFlow = null;
+        return 'still_pending';
+      }
+
+      if (isTerminalFlowReported(rawProbe, uncertain.requestId)) {
+        this.uncertainFlow = null;
+        return 'cleared';
+      }
+
+      const sanitized = sanitizeGitHubAuthStatus(this.platform, rawProbe, true);
+      if (sanitized.state === 'unavailable' && sanitized.reason === 'unreachable') {
+        // Still unreachable: keep uncertainFlow intact so no new start overwrites it.
+        return 'unreachable';
+      }
+
+      this.uncertainFlow = null;
+      return 'cleared';
+    } catch {
+      return 'unreachable';
     }
   }
 

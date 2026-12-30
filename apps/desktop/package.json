@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "start": "electron .",
+    "start": "node scripts/start.mjs",
     "dev": "node scripts/dev.mjs",
     "test": "node --test --import tsx 'src/**/*.test.ts'"
   }

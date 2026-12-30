@@ -18,6 +18,7 @@ Quest 桌面端采用 Electron 外壳复用现有 Web UI（`apps/web`）并托�
 - **关闭窗口后台继续**：关闭主窗口默认隐藏到后台，Daemon 与会话继续运行；可通过托盘、应用菜单、macOS Dock 或再次启动恢复窗口。
 - **退出提醒与取消**：明确退出时主进程查询托管 Daemon 中的活跃会话与排队投递；存在运行中任务（或状态无法确认）时弹窗提醒，默认选项为「取消（保持后台运行）」。确认退出后按平台回收 Daemon 进程树。
 - **开发实例隔离**：开发模式（`npm run dev:desktop` 或 `QUEST_DESKTOP_MODE=dev`）通过跨平台启动器 `apps/desktop/scripts/dev.mjs` 启动，按工作树路径哈希生成独立 `profile`，使用独立的 `userData`、单实例锁、SQLite 数据库、独立凭据文件（经 `QUEST_CREDENTIALS_PATH` 传入 Daemon）和动态空闲端口（`0`），并拒绝指向稳定版默认数据库或凭据路径；重启开发实例不会打断稳定版任务。
+- **Linux Wayland 显示兼容与可回退启动**：`apps/desktop/scripts/dev.mjs` 与 `apps/desktop/scripts/start.mjs` 共用 `apps/desktop/scripts/launch-utils.mjs`。在 Linux Wayland 会话（检测到 `WAYLAND_DISPLAY` 或 `XDG_SESSION_TYPE=wayland`，且非 `XDG_SESSION_TYPE=x11`）下默认追加 `--ozone-platform-hint=auto`，避免 Electron 在 XWayland GLX 路径触发 `GetVSyncParametersIfAvailable` 与黑屏，同时保留硬件 GPU 加速与渲染沙箱；纯 X11 会话、Windows 与 macOS 不注入该参数。若用户显式传入 `--ozone-platform` / `--ozone-platform-hint` 或设置 `ELECTRON_OZONE_PLATFORM_HINT`，启动器完全尊重用户配置；需要软件渲染回退时可显式传入 `--disable-gpu` 或设置 `QUEST_DESKTOP_DISABLE_GPU=1`（绝不默认全平台关闭 GPU，绝不关闭沙箱）。
 
 ## 常用命令
 
@@ -39,12 +40,14 @@ npm run test:desktop    # 运行桌面端单元与集成测试（仅用临时 HO
 - `QUEST_DESKTOP_DAEMON_URL`：连接外部已有 Daemon（不托管子进程，也不绕过 UI 配对流程）。
 - `QUEST_DESKTOP_WEB_URL`：开发时将前端静态请求代理到指定 Vite 地址。
 - `QUEST_NODE_BIN`：指定独立 Node.js 可执行文件路径。
+- `ELECTRON_OZONE_PLATFORM_HINT`：覆盖 Linux Electron Ozone 后端提示（如 `x11`、`wayland`、`auto`）；命令行显式传入 `--ozone-platform=...` 或 `--ozone-platform-hint=...` 同样优先生效。
+- `QUEST_DESKTOP_DISABLE_GPU=1`：显式回退为软件渲染（等效于追加 `--disable-gpu` 并调用 `app.disableHardwareAcceleration()`）；默认不关闭 GPU 加速。
 
 ## 三平台支持与当前验证状态
 
 - **路径策略**：Linux 使用 `${XDG_CONFIG_HOME:-~/.config}`，macOS 使用 `~/Library/Application Support`，Windows 使用 `%APPDATA%`；全程使用跨平台 `node:path`，支持含空格与中文路径。
 - **进程回收**：Linux/macOS 通过独立进程组 `SIGTERM` 优雅退出并持续检查整个进程组（含父进程先退出后的后代），超时升级 `SIGKILL`；Windows 通过 `taskkill /pid <pid> /T` 优雅终止整棵树并在超时后升级 `taskkill /pid <pid> /T /F`；仅回收自身托管的进程树，保留外部非托管 Daemon。
-- **验证覆盖**：已在 Linux 完成桌面端 42 项单元与集成测试（覆盖三平台路径与隔离策略、A 线 `desktop-client` 窄桥接加载与三平台保守禁用、主窗口 IPC 来源校验、异步 `verifyActiveSession` 与按目标 ID 撤销隔离、非空服务替换防迟到回写、`opened` 流程归属、`authorizationPending` 非秘密布尔态与匹配终态释放同账号重认证、4-4 `verified_binding` 来源与统一账号/仓库清洗）以及临时 `HOME`/DB/凭据/动态端口下的真实 Electron + `preload.cjs` + Linux Unix socket 合成三线联合验收（覆盖默认禁用、首次 `connect`、提前刷新与重开设置保留取消控件、取消重试、4-4 账号 `DEMO-2026` 绑定、同账号重认证、会话撤销与跨会话隔离、普通 Web 禁用及明暗双主题验证）；Linux 独立系统服务账号部署与 Polkit/PAM、Windows 实机与 Windows Hello、macOS 签名 XPC 与 Touch ID 及真实 GitHub 账号尚未验证。
+- **验证覆盖**：已在 Linux 完成桌面端 49 项单元与集成测试（覆盖三平台路径与隔离策略、Linux Wayland/X11 与用户参数/GPU 回退启动策略、A 线 `desktop-client` 窄桥接加载与三平台保守禁用、主窗口 IPC 来源校验、异步 `verifyActiveSession` 与按目标 ID 撤销隔离、非空服务替换防迟到回写、`opened` 流程归属、`authorizationPending` 非秘密布尔态与匹配终态释放同账号重认证、4-4 `verified_binding` 来源与统一账号/仓库清洗），并在 Linux niri Wayland 会话（临时 `HOME`/DB/凭据/动态端口）完成真实可见窗口渲染、明暗双主题切换、`QUEST_DESKTOP_DISABLE_GPU=1` 回退及 `--ozone-platform=x11` 对照验证（原生 Wayland 下保留硬件 GPU 合成且消除 `GetVSyncParametersIfAvailable`）以及三线联合验收；Linux 纯 X11 会话、独立系统服务账号部署与 Polkit/PAM、Windows 实机与 Windows Hello、macOS 签名 XPC 与 Touch ID 及真实 GitHub 账号尚未验证。
 
 ## 依赖与后续缺口（待后续里程碑与跨工作区协调）
 

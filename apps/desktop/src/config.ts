@@ -22,6 +22,7 @@ export interface DesktopConfig {
   webDevUrl?: string;
   nodeBinary?: string;
   headless: boolean;
+  disableGpu: boolean;
 }
 
 export interface ResolveDesktopConfigOptions {
@@ -185,6 +186,7 @@ export function resolveDesktopConfig(opts: ResolveDesktopConfigOptions = {}): De
       : path.join(repoRoot, 'apps', 'web', 'dist');
 
   const headless = env.QUEST_DESKTOP_HEADLESS === '1' || argv.includes('--headless');
+  const disableGpu = env.QUEST_DESKTOP_DISABLE_GPU?.trim() === '1' || argv.includes('--disable-gpu');
 
   return {
     mode,
@@ -203,5 +205,6 @@ export function resolveDesktopConfig(opts: ResolveDesktopConfigOptions = {}): De
     webDevUrl,
     nodeBinary,
     headless,
+    disableGpu,
   };
 }

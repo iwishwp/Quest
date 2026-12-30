@@ -45,7 +45,7 @@ const config: DesktopConfig = resolveDesktopConfig({
 fs.mkdirSync(config.userDataDir, { recursive: true });
 app.setPath('userData', config.userDataDir);
 
-if (config.headless) {
+if (config.headless || config.disableGpu) {
   app.disableHardwareAcceleration();
 }
 
@@ -196,12 +196,16 @@ function ensureMainWindow(): BrowserWindow {
     throw new Error('Desktop services are not initialized');
   }
 
+  const smokeBackgroundShow =
+    Boolean(process.env.QUEST_DESKTOP_SMOKE_FILE?.trim()) && !config.headless;
+
   const win = new BrowserWindow({
     width: 1320,
     height: 860,
     minWidth: 960,
     minHeight: 640,
-    show: !config.headless,
+    show: !config.headless && !smokeBackgroundShow,
+    focusable: !smokeBackgroundShow,
     title: config.mode === 'dev' ? `Quest (Dev · ${config.profile})` : 'Quest',
     webPreferences: {
       preload: PRELOAD_PATH,
@@ -265,6 +269,9 @@ function ensureMainWindow(): BrowserWindow {
 
   const initialUrl = buildInitialWindowUrl(uiBridge.baseUrl, daemonManager.getSessionToken());
   void win.loadURL(initialUrl);
+  if (smokeBackgroundShow) {
+    win.showInactive();
+  }
 
   mainWindow = win;
   return win;
@@ -487,6 +494,30 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
     }
 
     if (evaluation.passed) {
+      const sampleWindowPixels = async () => {
+        const image = await win.webContents.capturePage();
+        const size = image.getSize();
+        const bitmap = image.toBitmap();
+        let totalPixels = 0;
+        let blackPixels = 0;
+        let sumLuma = 0;
+        for (let i = 0; i < bitmap.length; i += 4) {
+          const b = bitmap[i];
+          const g = bitmap[i + 1];
+          const r = bitmap[i + 2];
+          totalPixels += 1;
+          sumLuma += 0.299 * r + 0.587 * g + 0.114 * b;
+          if (r < 8 && g < 8 && b < 8) blackPixels += 1;
+        }
+        return {
+          width: size.width,
+          height: size.height,
+          blackRatio: totalPixels ? Number((blackPixels / totalPixels).toFixed(4)) : 1,
+          meanLuma: totalPixels ? Number((sumLuma / totalPixels).toFixed(1)) : 0,
+        };
+      };
+
+      const lightRender = !config.headless ? await sampleWindowPixels() : null;
       const themeCheck = (await win.webContents.executeJavaScript(`(async () => {
         const root = document.documentElement;
         const btn = document.querySelector('button[title="切换明暗主题"]');
@@ -496,26 +527,61 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
           return { themeToggleVerified: false, initialTheme, toggledTheme: null, restoredTheme: null, lightBg, darkBg: null };
         }
         btn.click();
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 150));
         const toggledTheme = root.getAttribute('data-theme');
         const darkBg = getComputedStyle(document.body).backgroundColor;
-        btn.click();
-        await new Promise((r) => setTimeout(r, 100));
-        const restoredTheme = root.getAttribute('data-theme');
         return {
-          themeToggleVerified: initialTheme === 'light' && toggledTheme === 'dark' && restoredTheme === 'light' && lightBg !== darkBg,
           initialTheme,
           toggledTheme,
-          restoredTheme,
           lightBg,
           darkBg,
+          switchedToDark: initialTheme === 'light' && toggledTheme === 'dark' && lightBg !== darkBg,
         };
       })()`)) as Record<string, unknown>;
-      Object.assign(report, themeCheck);
-      if (themeCheck.themeToggleVerified !== true) {
+      const darkRender = !config.headless ? await sampleWindowPixels() : null;
+      const themeRestore = (await win.webContents.executeJavaScript(`(async () => {
+        const root = document.documentElement;
+        const btn = document.querySelector('button[title="切换明暗主题"]');
+        if (!btn) {
+          return { restoredTheme: null };
+        }
+        btn.click();
+        await new Promise((r) => setTimeout(r, 150));
+        return { restoredTheme: root.getAttribute('data-theme') };
+      })()`)) as Record<string, unknown>;
+
+      const themeToggleVerified =
+        themeCheck.switchedToDark === true && themeRestore.restoredTheme === 'light';
+      const visibleRenderVerified = config.headless
+        ? true
+        : Boolean(
+            lightRender &&
+              darkRender &&
+              lightRender.width > 0 &&
+              lightRender.height > 0 &&
+              lightRender.blackRatio < 0.9 &&
+              darkRender.blackRatio < 0.9 &&
+              lightRender.meanLuma > darkRender.meanLuma + 40,
+          );
+      Object.assign(report, {
+        ...themeCheck,
+        ...themeRestore,
+        themeToggleVerified,
+        visibleRenderVerified,
+        lightRender,
+        darkRender,
+        gpuFeatureStatus: app.getGPUFeatureStatus(),
+      });
+      if (!themeToggleVerified) {
         evaluation = {
           passed: false,
           failureReasons: [...evaluation.failureReasons, 'theme_toggle_failed'],
+        };
+      }
+      if (!visibleRenderVerified) {
+        evaluation = {
+          passed: false,
+          failureReasons: [...evaluation.failureReasons, 'visible_render_black_or_unchanged'],
         };
       }
 

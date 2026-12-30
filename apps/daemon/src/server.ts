@@ -772,6 +772,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   store.reconcileInFlightOnStartup();
   const liveHandles = new Map<string, LiveAgentHandle>();
   const liveHandleCwds = new Map<string, string>();
+  const liveHandleGitIdentityFingerprints = new Map<string, string>();
   const startingHandles = new Set<string>();
   const pendingWorktreeOps = new Set<string>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
@@ -1079,6 +1080,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         handle.stop();
         liveHandles.delete(handleKey);
         liveHandleCwds.delete(handleKey);
+        liveHandleGitIdentityFingerprints.delete(handleKey);
         evicted += 1;
       }
     }
@@ -1378,13 +1380,33 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       session.statusDetail = '正在启动 Codex';
       broadcast(store.upsertSession(session));
     }
+    // Re-verify the task's actual effective repository and trusted Bot binding BEFORE reusing any live handle.
+    const taskProject = task.projectId ? store.getProject(task.projectId) : undefined;
+    const actualGitRepo = opts.trustedBotIdentitySource
+      ? await detectGitRepository(desiredCwd)
+      : undefined;
+    const resolvedGitIdentity = resolveTaskGitCommitIdentity({
+      profileId: role.id,
+      project: taskProject,
+      actualRepo: actualGitRepo,
+      trustedBotIdentitySource: opts.trustedBotIdentitySource,
+    });
+    const runtimeStartOptions = resolvedGitIdentity.env
+      ? { gitCommitIdentityEnv: resolvedGitIdentity.env }
+      : undefined;
+
     const existingHandle = liveHandles.get(key);
     const existingCwd = liveHandleCwds.get(key);
+    const existingGitFp = liveHandleGitIdentityFingerprints.get(key);
     if (existingHandle && (existingHandle.isAlive?.() ?? true)) {
-      if (existingCwd && existingCwd !== desiredCwd) {
+      if (
+        (existingCwd && existingCwd !== desiredCwd)
+        || existingGitFp !== resolvedGitIdentity.fingerprint
+      ) {
         existingHandle.stop();
         liveHandles.delete(key);
         liveHandleCwds.delete(key);
+        liveHandleGitIdentityFingerprints.delete(key);
       } else {
         await existingHandle.setModelConfig?.({
           model: session.model,
@@ -1392,11 +1414,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         });
         return { session, handle: existingHandle };
       }
-    }
-    if (existingHandle) {
+    } else if (existingHandle) {
       existingHandle.stop();
       liveHandles.delete(key);
       liveHandleCwds.delete(key);
+      liveHandleGitIdentityFingerprints.delete(key);
     }
 
     if (session.runtimeKind !== role.runtimeKind && session.externalSessionId) {
@@ -1442,15 +1464,6 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     let handleStarted = false;
     let handle: LiveAgentHandle;
     const taskForRuntime: Task = { ...task, cwd: resolveTaskBaseCwd(task) };
-    const taskProject = task.projectId ? store.getProject(task.projectId) : undefined;
-    const resolvedGitIdentity = resolveTaskGitCommitIdentity({
-      profileId: role.id,
-      project: taskProject,
-      trustedBotIdentitySource: opts.trustedBotIdentitySource,
-    });
-    const runtimeStartOptions = resolvedGitIdentity.env
-      ? { gitCommitIdentityEnv: resolvedGitIdentity.env }
-      : undefined;
     startingHandles.add(key);
     try {
       handle = await runtime.start(taskForRuntime, role, {
@@ -1614,6 +1627,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
     liveHandles.set(key, wrappedHandle);
     liveHandleCwds.set(key, desiredCwd);
+    liveHandleGitIdentityFingerprints.set(key, resolvedGitIdentity.fingerprint);
     return { session, handle: wrappedHandle };
   };
 
@@ -1823,6 +1837,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
               liveHandleCwds.delete(key);
+              liveHandleGitIdentityFingerprints.delete(key);
               const failed = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
               if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
                 failed.activeTurnId = undefined;
@@ -4941,6 +4956,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         liveHandles.get(key)?.stop();
         liveHandles.delete(key);
         liveHandleCwds.delete(key);
+        liveHandleGitIdentityFingerprints.delete(key);
         revokeAgentToolToken(taskId, role.id);
 
         session.externalSessionId = undefined;
@@ -6274,6 +6290,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
       liveHandleCwds.clear();
+      liveHandleGitIdentityFingerprints.clear();
       assistantService.stopAll();
       for (const ws of sockets) ws.close();
       wss.close();

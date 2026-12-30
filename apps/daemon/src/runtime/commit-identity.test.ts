@@ -4,7 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { QuestClient } from '@quest/client';
+
+async function waitUntil(check: () => boolean, label = 'condition'): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    if (check()) return;
+    await delay(15);
+  }
+  assert.fail(`Timed out waiting for ${label}`);
+}
 import {
   buildGitIdentityEnvOverrides,
   resolveTaskGitCommitIdentity,
@@ -241,10 +250,12 @@ test('daemon wires trustedBotIdentitySource into runtime.start for GitHub projec
     content: `@${codexProfile.name} check commit identity`,
     targetRoleIds: [codexProfile.id],
   });
+  await waitUntil(() => capturedStarts.some((c) => c.roleId === codexProfile.id), 'codex start');
   await client.sendMessage(task.id, {
     content: `@${unboundProfile.name} check blocked fallback`,
     targetRoleIds: [unboundProfile.id],
   });
+  await waitUntil(() => capturedStarts.some((c) => c.roleId === unboundProfile.id), 'acp start');
 
   const boundCall = capturedStarts.find((c) => c.roleId === codexProfile.id);
   assert.ok(boundCall);
@@ -263,4 +274,169 @@ test('daemon wires trustedBotIdentitySource into runtime.start for GitHub projec
     GIT_COMMITTER_NAME: '',
     GIT_COMMITTER_EMAIL: '',
   });
+});
+
+test('liveHandle re-verifies binding on reuse: reuses when unchanged, rebuilds on unbind/rebind, and blocks reassigned project cwd mismatch', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-daemon-git-ident-reuse-'));
+  const repoADir = path.join(dir, 'RepoA');
+  const repoBDir = path.join(dir, 'RepoB');
+  initTempGitRepo(repoADir, 'https://github.com/iwishwp/RepoA.git');
+  initTempGitRepo(repoBDir, 'https://github.com/iwishwp/RepoB.git');
+  const store = new QuestStore({ dbPath: path.join(dir, 'quest.db') });
+
+  const turnRecords: Array<{
+    roleId: string;
+    authorName?: string;
+    authorEmail?: string;
+    resumedThreadId?: string;
+  }> = [];
+  let startCount = 0;
+  let stopCount = 0;
+
+  const stubCodex: AgentRuntime = {
+    kind: 'codex',
+    async start(_task, role, callbacks, threadId, _modelConfig, _channelTools, options) {
+      startCount += 1;
+      const capturedEnv = options?.gitCommitIdentityEnv;
+      const extId = threadId ?? `ext-session-${startCount}`;
+      callbacks.onExternalSessionId(extId);
+      callbacks.onStatus('idle', 'stub ready');
+      return {
+        isAlive: () => true,
+        async sendTurn() {
+          turnRecords.push({
+            roleId: role.id,
+            authorName: capturedEnv?.GIT_AUTHOR_NAME,
+            authorEmail: capturedEnv?.GIT_AUTHOR_EMAIL,
+            resumedThreadId: threadId,
+          });
+          return `turn-${turnRecords.length}`;
+        },
+        stop() {
+          stopCount += 1;
+        },
+      };
+    },
+  };
+
+  let currentBinding: TrustedGitHubBotBindingRef | undefined;
+  let currentIdentity: TrustedBotCommitIdentity | undefined;
+
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    credentialsPath: path.join(dir, 'synthetic-creds.json'),
+    runtimes: { codex: stubCodex },
+    trustedBotIdentitySource: {
+      getBindingRefForProfile: (profileId) =>
+        currentBinding && currentBinding.profileId === profileId ? currentBinding : undefined,
+      getCommitIdentityForProfile: (profileId) =>
+        currentBinding && currentBinding.profileId === profileId ? currentIdentity : undefined,
+    },
+  });
+  const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+  t.after(async () => {
+    client.disconnect();
+    await daemon.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const projectA = await client.bindProject({ rootPath: repoADir, name: 'RepoA' });
+  const projectB = await client.bindProject({ rootPath: repoBDir, name: 'RepoB' });
+  const gongshu = await client.createProfile({ name: '公输', runtimeKind: 'codex' });
+
+  const bindingA: TrustedGitHubBotBindingRef = {
+    ...ACTIVE_BINDING,
+    profileId: gongshu.id,
+    repositories: ['iwishwp/RepoA'],
+  };
+  currentBinding = bindingA;
+  currentIdentity = GONGSHU_IDENTITY;
+
+  const task = await client.createTask({
+    projectId: projectA.id,
+    title: 'Reuse and live re-verification task',
+    description: 'Verify liveHandle reuse, unbind, rebind, and actual cwd repo mismatch',
+    members: [{ roleId: gongshu.id }],
+  });
+
+  // Turn 1: initial start with RepoA binding.
+  await client.sendMessage(task.id, {
+    content: `@${gongshu.name} turn 1`,
+    targetRoleIds: [gongshu.id],
+  });
+  await waitUntil(() => turnRecords.length === 1, 'turn 1');
+  assert.equal(startCount, 1);
+  assert.equal(turnRecords.at(-1)?.authorName, GONGSHU_IDENTITY.name);
+
+  // Turn 2: binding unchanged -> reuses liveHandle (no extra start or stop!).
+  await client.sendMessage(task.id, {
+    content: `@${gongshu.name} turn 2 unchanged`,
+    targetRoleIds: [gongshu.id],
+  });
+  await waitUntil(() => turnRecords.length === 2, 'turn 2');
+  assert.equal(startCount, 1);
+  assert.equal(stopCount, 0);
+  assert.equal(turnRecords.at(-1)?.authorName, GONGSHU_IDENTITY.name);
+
+  // Turn 3: unbind mid-task -> MUST NOT reuse old handle; stops old process & starts fail-closed with empty author env while resuming session.
+  currentBinding = undefined;
+  currentIdentity = undefined;
+  await client.sendMessage(task.id, {
+    content: `@${gongshu.name} turn 3 unbound`,
+    targetRoleIds: [gongshu.id],
+  });
+  await waitUntil(() => turnRecords.length === 3, 'turn 3');
+  assert.equal(startCount, 2);
+  assert.equal(stopCount, 1);
+  assert.equal(turnRecords.at(-1)?.authorName, '');
+  assert.equal(turnRecords.at(-1)?.authorEmail, '');
+  assert.equal(turnRecords.at(-1)?.resumedThreadId, 'ext-session-1');
+
+  // Turn 4: rebind with rotated version & new Bot identity -> stops fail-closed process & starts with new Bot identity.
+  const rotatedIdentity: TrustedBotCommitIdentity = {
+    name: 'quest-gongshu-v2[bot]',
+    email: '80102+quest-gongshu-v2[bot]@users.noreply.github.com',
+    botId: 80102,
+    botNodeId: 'BOT_gongshu_02',
+    botLogin: 'quest-gongshu-v2[bot]',
+  };
+  currentBinding = {
+    ...bindingA,
+    bindingId: 'ghapp_bind_02',
+    version: 3,
+    commitIdentity: rotatedIdentity,
+  };
+  currentIdentity = rotatedIdentity;
+  await client.sendMessage(task.id, {
+    content: `@${gongshu.name} turn 4 rebound`,
+    targetRoleIds: [gongshu.id],
+  });
+  await waitUntil(() => turnRecords.length === 4, 'turn 4');
+  assert.equal(startCount, 3);
+  assert.equal(stopCount, 2);
+  assert.equal(turnRecords.at(-1)?.authorName, rotatedIdentity.name);
+  assert.equal(turnRecords.at(-1)?.authorEmail, rotatedIdentity.email);
+
+  // Turn 5: reassign task to Project B (task.cwd stays in RepoA!) and authorize Bot ONLY for RepoB ->
+  // MUST NOT apply Project B's Bot identity to RepoA's actual directory; fails closed!
+  await client.assignTaskProject(task.id, { projectId: projectB.id });
+  currentBinding = {
+    ...bindingA,
+    bindingId: 'ghapp_bind_repoB',
+    version: 4,
+    repositories: ['iwishwp/RepoB'],
+    commitIdentity: rotatedIdentity,
+  };
+  currentIdentity = rotatedIdentity;
+  await client.sendMessage(task.id, {
+    content: `@${gongshu.name} turn 5 reassigned project mismatch`,
+    targetRoleIds: [gongshu.id],
+  });
+  await waitUntil(() => turnRecords.length === 5, 'turn 5');
+  assert.equal(startCount, 4);
+  assert.equal(stopCount, 3);
+  assert.equal(turnRecords.at(-1)?.authorName, '');
+  assert.equal(turnRecords.at(-1)?.authorEmail, '');
 });

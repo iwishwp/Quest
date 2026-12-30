@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { AgentRole, Project } from '@quest/protocol';
 import { parseGitHubRepositoryFromRemote } from '../projects.js';
 
@@ -53,15 +54,18 @@ export type TaskGitCommitIdentityEnv = Readonly<
 export type ResolvedTaskGitCommitIdentity =
   | {
       readonly mode: 'unconfigured';
+      readonly fingerprint: string;
       readonly env?: undefined;
     }
   | {
       readonly mode: 'trusted_bot';
+      readonly fingerprint: string;
       readonly identity: TrustedBotCommitIdentity;
       readonly env: TaskGitCommitIdentityEnv;
     }
   | {
       readonly mode: 'blocked_no_fallback';
+      readonly fingerprint: string;
       readonly reason: string;
       readonly env: TaskGitCommitIdentityEnv;
     };
@@ -72,6 +76,10 @@ const BLOCKED_GIT_IDENTITY_ENV: TaskGitCommitIdentityEnv = Object.freeze({
   GIT_COMMITTER_NAME: '',
   GIT_COMMITTER_EMAIL: '',
 });
+
+function computeIdentityFingerprint(parts: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
 
 function isSafeGitIdentValue(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -130,44 +138,76 @@ function bindingCoversRepository(
 export function resolveTaskGitCommitIdentity(input: {
   readonly profileId: string;
   readonly project?: Pick<Project, 'isGitRepo' | 'remoteUrl'>;
+  /** Live Git inspection of the task's actual effective working directory (cwd/worktree). */
+  readonly actualRepo?: Pick<Project, 'isGitRepo' | 'remoteUrl'>;
   readonly trustedBotIdentitySource?: TrustedBotIdentitySource;
 }): ResolvedTaskGitCommitIdentity {
-  const { profileId, project, trustedBotIdentitySource } = input;
+  const { profileId, project, actualRepo, trustedBotIdentitySource } = input;
+  const blocked = (reason: string, repoKey?: string): ResolvedTaskGitCommitIdentity => ({
+    mode: 'blocked_no_fallback',
+    reason,
+    fingerprint: computeIdentityFingerprint(['blocked_no_fallback', reason, repoKey ?? '']),
+    env: BLOCKED_GIT_IDENTITY_ENV,
+  });
+
   if (!trustedBotIdentitySource) {
-    return { mode: 'unconfigured' };
-  }
-  if (!project?.isGitRepo) {
-    return { mode: 'unconfigured' };
-  }
-  const repoFullName = parseGitHubRepositoryFromRemote(project.remoteUrl);
-  if (!repoFullName) {
-    return { mode: 'unconfigured' };
+    return { mode: 'unconfigured', fingerprint: 'unconfigured' };
   }
 
+  const projectGitHubRepo = project?.isGitRepo
+    ? parseGitHubRepositoryFromRemote(project.remoteUrl)
+    : undefined;
+  let repoFullName: string | undefined;
+
+  if (actualRepo !== undefined) {
+    const actualGitHubRepo = actualRepo.isGitRepo
+      ? parseGitHubRepositoryFromRemote(actualRepo.remoteUrl)
+      : undefined;
+    if (
+      projectGitHubRepo
+      && (!actualGitHubRepo || actualGitHubRepo.toLowerCase() !== projectGitHubRepo.toLowerCase())
+    ) {
+      // Never apply reassigned Project B's Bot identity to an actual working directory belonging to Repo A or non-GitHub.
+      return blocked('actual_repo_mismatch', `${projectGitHubRepo.toLowerCase()}=>${actualGitHubRepo?.toLowerCase() ?? 'none'}`);
+    }
+    repoFullName = actualGitHubRepo;
+  } else {
+    repoFullName = projectGitHubRepo;
+  }
+
+  if (!repoFullName) {
+    return { mode: 'unconfigured', fingerprint: 'unconfigured' };
+  }
+  const repoKey = repoFullName.toLowerCase();
+
   let bindingIdentity: TrustedBotCommitIdentity | undefined;
+  let bindingId: string | undefined;
+  let bindingVersion: number | string | undefined;
   if (typeof trustedBotIdentitySource.getBindingRefForProfile === 'function') {
     let ref: TrustedGitHubBotBindingRef | undefined;
     try {
       ref = trustedBotIdentitySource.getBindingRefForProfile(profileId);
     } catch {
-      return { mode: 'blocked_no_fallback', reason: 'trusted_binding_lookup_failed', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('trusted_binding_lookup_failed', repoKey);
     }
     if (!ref) {
-      return { mode: 'blocked_no_fallback', reason: 'binding_not_found', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('binding_not_found', repoKey);
     }
     if (ref.profileId !== profileId) {
-      return { mode: 'blocked_no_fallback', reason: 'binding_profile_mismatch', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('binding_profile_mismatch', repoKey);
     }
     if (ref.status !== 'active') {
-      return { mode: 'blocked_no_fallback', reason: 'binding_not_active', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('binding_not_active', repoKey);
     }
     if (!bindingCoversRepository(ref.repositories, repoFullName)) {
-      return { mode: 'blocked_no_fallback', reason: 'binding_repository_not_authorized', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('binding_repository_not_authorized', repoKey);
     }
     if (!isValidCommitIdentity(ref.commitIdentity)) {
-      return { mode: 'blocked_no_fallback', reason: 'binding_commit_identity_invalid', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('binding_commit_identity_invalid', repoKey);
     }
     bindingIdentity = ref.commitIdentity;
+    bindingId = ref.bindingId;
+    bindingVersion = ref.version;
   }
 
   let directIdentity: TrustedBotCommitIdentity | undefined;
@@ -176,32 +216,45 @@ export function resolveTaskGitCommitIdentity(input: {
     try {
       candidate = trustedBotIdentitySource.getCommitIdentityForProfile(profileId);
     } catch {
-      return { mode: 'blocked_no_fallback', reason: 'commit_identity_lookup_failed', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('commit_identity_lookup_failed', repoKey);
     }
     if (!isValidCommitIdentity(candidate)) {
-      return { mode: 'blocked_no_fallback', reason: 'commit_identity_missing_or_invalid', env: BLOCKED_GIT_IDENTITY_ENV };
+      return blocked('commit_identity_missing_or_invalid', repoKey);
     }
     directIdentity = candidate;
   }
 
   if (bindingIdentity && directIdentity && !sameCommitIdentity(bindingIdentity, directIdentity)) {
-    return { mode: 'blocked_no_fallback', reason: 'commit_identity_mismatch', env: BLOCKED_GIT_IDENTITY_ENV };
+    return blocked('commit_identity_mismatch', repoKey);
   }
 
   const resolved = bindingIdentity ?? directIdentity;
   if (!resolved) {
-    return { mode: 'blocked_no_fallback', reason: 'no_trusted_commit_identity', env: BLOCKED_GIT_IDENTITY_ENV };
+    return blocked('no_trusted_commit_identity', repoKey);
   }
+
+  const env: TaskGitCommitIdentityEnv = Object.freeze({
+    GIT_AUTHOR_NAME: resolved.name,
+    GIT_AUTHOR_EMAIL: resolved.email,
+    GIT_COMMITTER_NAME: resolved.name,
+    GIT_COMMITTER_EMAIL: resolved.email,
+  });
 
   return {
     mode: 'trusted_bot',
+    fingerprint: computeIdentityFingerprint([
+      'trusted_bot',
+      repoKey,
+      bindingId ?? '',
+      bindingVersion ?? '',
+      resolved.name,
+      resolved.email,
+      resolved.botId,
+      resolved.botNodeId,
+      resolved.botLogin,
+    ]),
     identity: Object.freeze({ ...resolved }),
-    env: Object.freeze({
-      GIT_AUTHOR_NAME: resolved.name,
-      GIT_AUTHOR_EMAIL: resolved.email,
-      GIT_COMMITTER_NAME: resolved.name,
-      GIT_COMMITTER_EMAIL: resolved.email,
-    }),
+    env,
   };
 }
 

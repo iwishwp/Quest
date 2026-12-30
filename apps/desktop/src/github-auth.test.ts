@@ -1291,3 +1291,139 @@ test('B2-async: concurrent duplicate cancels for the same flow send cancel only 
   assert.equal(cancelActiveFlowCalls.length, 1);
   assert.equal(cancelActionCalls.length, 1);
 });
+
+test('M1-flow: getStatus with activeFlowRequestId=other and pending/mismatched terminal state does NOT release active flow', async () => {
+  let connectCalls = 0;
+  let statusPayload: Record<string, unknown> = {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    activeFlowRequestId: 'other-request-id',
+    activeFlowState: 'pending',
+  };
+  let capturedReqId = '';
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return statusPayload;
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect' || action === 'reauthenticate') {
+        connectCalls += 1;
+        capturedReqId = ctx.requestId;
+        return { status: 'opened' };
+      }
+      return { status: 'cancelled' };
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_m1',
+    verifyActiveSession: async () => ({ valid: true, sessionId: 'sess_m1' }),
+  });
+
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  assert.equal(connectCalls, 1);
+
+  // Mismatched requestId + pending MUST NOT release our active flow.
+  await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+  assert.equal(connectCalls, 1);
+
+  // Mismatched requestId + terminal state MUST ALSO NOT release our active flow.
+  statusPayload = {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    activeFlowRequestId: 'other-request-id',
+    activeFlowState: 'completed',
+  };
+  await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+  assert.equal(connectCalls, 1);
+
+  // Only an explicit matching terminal state releases our flow.
+  statusPayload = {
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'synthetic-user',
+    repositories: ['acme/quest'],
+    activeFlowRequestId: capturedReqId,
+    activeFlowState: 'completed',
+  };
+  await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('reauthenticate'), {
+    status: 'opened',
+  });
+});
+
+test('M2-timeout: start request timeout cancels original flow exactly once without misreporting cancelled or affecting new flow', async () => {
+  const startedRequestIds: string[] = [];
+  const cancelCalls: Array<{ requestId: string; sessionId: string; reason: string }> = [];
+  let slowFirstCall = true;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return {
+        platform: 'linux',
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+      };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') {
+        startedRequestIds.push(ctx.requestId);
+        if (slowFirstCall) {
+          slowFirstCall = false;
+          // Ignore ctx.signal and resolve late after requestTimeoutMs (25ms).
+          await new Promise((r) => setTimeout(r, 60));
+          return { status: 'opened' };
+        }
+        return { status: 'opened' };
+      }
+      return { status: 'cancelled' };
+    },
+    cancelActiveFlow(ctx) {
+      cancelCalls.push(ctx);
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_timeout',
+    verifyActiveSession: async () => ({ valid: true, sessionId: 'sess_timeout' }),
+    requestTimeoutMs: 25,
+  });
+
+  // First connect times out at 25ms -> returns 'unavailable' (NOT 'cancelled') and cancels exact req1.
+  const firstResult = await coordinator.requestGitHubAuthorization('connect');
+  assert.deepEqual(firstResult, { status: 'unavailable' });
+  const req1 = startedRequestIds[0];
+  assert.deepEqual(cancelCalls, [
+    {
+      requestId: req1,
+      sessionId: 'sess_timeout',
+      reason: 'flow_timeout',
+    },
+  ]);
+
+  // A new connect succeeds immediately and is NOT disturbed when req1's ignored promise resolves at 60ms.
+  const secondResult = await coordinator.requestGitHubAuthorization('connect');
+  assert.deepEqual(secondResult, { status: 'opened' });
+  const req2 = startedRequestIds[1];
+  assert.notEqual(req2, req1);
+
+  await new Promise((r) => setTimeout(r, 60));
+  // Still only the single timeout cancel for req1; req2 remains active (duplicate connect rejected).
+  assert.equal(cancelCalls.length, 1);
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+});

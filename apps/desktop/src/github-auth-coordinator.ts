@@ -431,19 +431,30 @@ function isTerminalFlowReported(raw: unknown, activeRequestId: string): boolean 
   if (!isPlainRecord(raw)) {
     return false;
   }
+  const hasState = typeof raw.activeFlowState === 'string';
+  const isTerminalState = hasState && TERMINAL_FLOW_STATES.has(raw.activeFlowState as string);
+
+  // Never release if the service explicitly reports a non-terminal state (e.g. 'pending').
+  if (hasState && !isTerminalState) {
+    return false;
+  }
+
+  // Explicit `activeFlowRequestId: null` confirms no flow is active (unless a non-terminal state was given above).
   if (raw.activeFlowRequestId === null) {
     return true;
   }
-  if (
-    typeof raw.activeFlowRequestId === 'string' &&
-    raw.activeFlowRequestId.trim().length > 0 &&
-    raw.activeFlowRequestId.trim() !== activeRequestId
-  ) {
-    return true;
+
+  // Only release on an explicit terminal state whose requestId matches (or is omitted for the queried activeRequestId).
+  if (isTerminalState) {
+    if (raw.activeFlowRequestId === undefined) {
+      return true;
+    }
+    return (
+      typeof raw.activeFlowRequestId === 'string' &&
+      raw.activeFlowRequestId.trim() === activeRequestId
+    );
   }
-  if (typeof raw.activeFlowState === 'string' && TERMINAL_FLOW_STATES.has(raw.activeFlowState)) {
-    return true;
-  }
+
   return false;
 }
 
@@ -1053,6 +1064,16 @@ export class DesktopGitHubAuthCoordinator {
       }
       if (flow.cancelReason !== undefined) {
         return { status: 'failed' };
+      }
+      if (
+        err &&
+        typeof err === 'object' &&
+        (err as { code?: unknown }).code === 'ETIMEDOUT'
+      ) {
+        // Bounded exact cleanup for timed-out start request (e.g. service ignored AbortSignal):
+        // cancel ONLY the original flow's sessionId+requestId without misreporting 'cancelled'.
+        this.cancelFlowRecord(flow, 'flow_timeout');
+        return { status: 'unavailable' };
       }
       if (isServiceUnreachableError(err)) {
         return { status: 'unavailable' };

@@ -21,6 +21,7 @@ export interface ChangeAccess {
     ref: ChangeRef;
     action: 'inspect' | 'approve' | 'merge';
     mergeIdentityMode?: GitHubMergeIdentityMode;
+    mergePolicyRevision?: number;
     humanMergeAuthorized?: boolean;
     assertCurrent: () => void;
   }): { provider: ChangeProvider; humanLogin: string; bindingId: string } | undefined;
@@ -36,6 +37,8 @@ export interface StoredChange {
   bindingId: string;
   /** Pinned project merge identity policy. Missing on legacy rows defaults to agent_profile (no silent escalation). */
   mergeIdentityMode?: GitHubMergeIdentityMode;
+  /** Pinned monotonic project merge policy revision (0 for legacy unconfigured rows). */
+  mergePolicyRevision?: number;
   // Private journal. Public approval facts alone never authorize execution.
   intent: 'none' | 'approve_only_submitted' | 'submitted' | 'confirmed' | 'merge_sent';
 }

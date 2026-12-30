@@ -72,6 +72,7 @@ export function buildGrantScopeKey(input: {
   readonly headSha: string;
   readonly operation: WriteOperation;
   readonly mergeIdentityMode?: GitHubMergeIdentityMode;
+  readonly mergePolicyRevision?: number;
 }): string {
   return createHash('sha256')
     .update(JSON.stringify([
@@ -85,6 +86,7 @@ export function buildGrantScopeKey(input: {
       input.headSha,
       input.operation,
       input.mergeIdentityMode ?? 'agent_profile',
+      input.mergePolicyRevision ?? 0,
     ]))
     .digest('hex');
 }

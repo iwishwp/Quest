@@ -8,14 +8,24 @@ export function changesOf(state: AssistantState) {
 
 export function sameTarget(a: ChangeApproval, b: ChangeApproval) {
   return a.id === b.id && a.taskId === b.taskId && a.url === b.url && a.provider === b.provider &&
-    a.repository === b.repository && a.number === b.number && a.executorProfileId === b.executorProfileId &&
-    (a.mergeIdentityMode ?? 'agent_profile') === (b.mergeIdentityMode ?? 'agent_profile');
+    a.repository === b.repository && a.number === b.number && a.executorProfileId === b.executorProfileId;
+}
+
+function samePolicy(a: ChangeApproval, b: ChangeApproval) {
+  return (a.mergeIdentityMode ?? 'agent_profile') === (b.mergeIdentityMode ?? 'agent_profile') &&
+    (a.mergePolicyRevision ?? 0) === (b.mergePolicyRevision ?? 0);
 }
 
 function reconcile(old: ChangeApproval | undefined, next: ChangeApproval) {
   if (!old) return next;
   if (old.revision > next.revision && sameTarget(old, next)) return old;
-  const conflict = !sameTarget(old, next) || (old.revision === next.revision &&
+  const policyChanged = !samePolicy(old, next);
+  const validPolicyRetrack =
+    policyChanged &&
+    next.revision > old.revision &&
+    (old.status === 'blocked' || old.status === 'stale') &&
+    (next.status === 'pending' || next.status === 'merged');
+  const conflict = !sameTarget(old, next) || (policyChanged && !validPolicyRetrack) || (old.revision === next.revision &&
     (old.headSha !== next.headSha || old.baseSha !== next.baseSha || old.baseRef !== next.baseRef ||
       old.status !== next.status || old.checks !== next.checks || old.independentReview !== next.independentReview ||
       old.mergeable !== next.mergeable || old.approvedBy !== next.approvedBy ||
@@ -92,6 +102,7 @@ export function displayableChange(c: ChangeApproval) {
     (c.reason === undefined || typeof c.reason === 'string') &&
     (c.approvedBy === undefined || complete(c.approvedBy)) &&
     (c.mergeIdentityMode === undefined || c.mergeIdentityMode === 'human' || c.mergeIdentityMode === 'agent_profile') &&
+    (c.mergePolicyRevision === undefined || (Number.isSafeInteger(c.mergePolicyRevision) && c.mergePolicyRevision >= 0)) &&
     (c.mergeActorLabel === undefined || complete(c.mergeActorLabel)) &&
     sha(c.headSha) && sha(c.baseSha) && typeof c.mergeable === 'boolean' &&
     ['pending', 'passed', 'failed', 'unknown'].includes(c.checks) &&
@@ -121,7 +132,7 @@ export function matchesResponse(
   approving: boolean,
   approveAction?: 'approve_and_merge' | 'approve_only',
 ) {
-  if (!sameTarget(input, reply) || reply.revision < input.revision) return false;
+  if (!sameTarget(input, reply) || !samePolicy(input, reply) || reply.revision < input.revision) return false;
   if (!approving) return true;
   if (reply.revision === input.revision ||
       reply.headSha !== input.headSha || reply.baseRef !== input.baseRef) return false;

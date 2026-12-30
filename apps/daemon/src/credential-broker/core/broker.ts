@@ -47,6 +47,7 @@ interface VerifiedLiveContext {
   readonly humanBinding: CredentialBindingRef;
   readonly executorBinding?: CredentialBindingRef;
   readonly mergeIdentityMode: GitHubMergeIdentityMode;
+  readonly mergePolicyRevision: number;
   readonly effectiveExecutorId: string;
   readonly origin: string;
 }
@@ -198,7 +199,11 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
     const origin = scope.ref.provider === 'github' ? 'https://github.com' : 'https://gitlab.com';
     const mergeIdentityMode: GitHubMergeIdentityMode =
       scope.ref.provider === 'github' ? (task.mergeIdentityMode ?? 'agent_profile') : 'agent_profile';
+    const mergePolicyRevision = scope.ref.provider === 'github' ? (task.mergePolicyRevision ?? 0) : 0;
     if (scope.mergeIdentityMode !== undefined && scope.mergeIdentityMode !== mergeIdentityMode) {
+      return undefined;
+    }
+    if (scope.mergePolicyRevision !== undefined && scope.mergePolicyRevision !== mergePolicyRevision) {
       return undefined;
     }
 
@@ -230,6 +235,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         humanBinding,
         executorBinding: undefined,
         mergeIdentityMode: 'human',
+        mergePolicyRevision,
         effectiveExecutorId: session.humanId,
         origin,
       };
@@ -284,6 +290,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
       humanBinding,
       executorBinding,
       mergeIdentityMode: 'agent_profile',
+      mergePolicyRevision,
       effectiveExecutorId: executorBinding.principalId,
       origin,
     };
@@ -409,6 +416,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           executorId: live.effectiveExecutorId,
           executorProfileId: scope.executorProfileId,
           mergeIdentityMode: live.mergeIdentityMode,
+          mergePolicyRevision: live.mergePolicyRevision,
           githubMergeMethod: live.executorBinding?.githubMergeMethod ?? live.humanBinding.githubMergeMethod,
         },
         request,
@@ -480,7 +488,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
       }
 
       const {
-        session, task, humanBinding, executorBinding, mergeIdentityMode, effectiveExecutorId, origin,
+        session, task, humanBinding, executorBinding, mergeIdentityMode, mergePolicyRevision, effectiveExecutorId, origin,
       } = live;
       const githubMergeMethod = scope.ref.provider === 'github'
         ? (executorBinding?.githubMergeMethod ?? humanBinding.githubMergeMethod ?? 'squash')
@@ -498,6 +506,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           effectiveExecutorId,
           githubMergeMethod,
           mergeIdentityMode,
+          mergePolicyRevision,
         ]))
         .digest('hex');
 
@@ -640,6 +649,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             const bindingStillValid = liveNow !== undefined
               && liveNow.session.humanId === session.humanId
               && liveNow.task.repositoryId === task.repositoryId
+              && liveNow.mergePolicyRevision === mergePolicyRevision
               && liveNow.humanBinding.bindingRefId === humanBinding.bindingRefId
               && liveNow.humanBinding.revision === humanBinding.revision
               && executorStillValid;
@@ -795,6 +805,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             headSha: grant.headSha,
             operation,
             mergeIdentityMode,
+            mergePolicyRevision,
           });
 
           const createdAt = now();
@@ -820,6 +831,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               executorId: currentLive.effectiveExecutorId,
               executorProfileId: scope.executorProfileId,
               mergeIdentityMode,
+              mergePolicyRevision,
               bindingRefId: targetBinding.bindingRefId,
               bindingRevision: targetBinding.revision,
               decisionTier: 'routine_one_click',
@@ -938,6 +950,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                 executorId: currentLive.effectiveExecutorId,
                 executorProfileId: scope.executorProfileId,
                 mergeIdentityMode,
+                mergePolicyRevision,
                 githubMergeMethod,
                 baseRef: grant.baseRef,
                 baseSha: grant.baseSha,
@@ -1108,6 +1121,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                   executorId: currentLive.effectiveExecutorId,
                   executorProfileId: scope.executorProfileId,
                   mergeIdentityMode,
+                  mergePolicyRevision,
                   githubMergeMethod,
                   baseRef: grant.baseRef,
                   baseSha: grant.baseSha,

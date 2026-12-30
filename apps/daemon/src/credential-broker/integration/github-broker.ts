@@ -415,6 +415,7 @@ export function createGitHubIntegratedBroker(
           }
           const liveTask = options.taskProvider.getTask(ctx.projectId, ctx.taskId);
           const liveTaskMergeMode = liveTask?.mergeIdentityMode ?? 'agent_profile';
+          const liveTaskPolicyRevision = liveTask?.mergePolicyRevision ?? 0;
           if (
             !liveTask
             || !liveTask.active
@@ -422,6 +423,7 @@ export function createGitHubIntegratedBroker(
             || liveTask.repositoryId !== ctx.repositoryId
             || liveTask.pinnedExecutorProfileId !== ctx.executorProfileId
             || liveTaskMergeMode !== mergeMode
+            || liveTaskPolicyRevision !== (ctx.mergePolicyRevision ?? 0)
             || liveTask.humanDecisionRevoked === true
             || liveTask.humanDecisionApprovedHeadSha !== ctx.headSha
             || (mergeMode === 'human' && liveTask.humanMergeAuthorizedHeadSha !== ctx.headSha)

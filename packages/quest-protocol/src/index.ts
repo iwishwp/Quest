@@ -223,6 +223,8 @@ export interface Project {
   isGitRepo: boolean;
   remoteUrl?: string;
   githubMergePolicy?: ProjectGitHubMergePolicy;
+  /** Monotonic revision incremented only on substantive githubMergePolicy changes. */
+  githubMergePolicyRevision?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -1047,6 +1049,7 @@ export interface ChangeApproval extends ChangeFacts {
   executorProfileId: string;
   executorName: string;
   mergeIdentityMode?: GitHubMergeIdentityMode;
+  mergePolicyRevision?: number;
   mergeActorLabel?: string;
   status: 'pending' | 'confirming' | 'waiting_checks' | 'blocked' | 'merging' | 'merged' | 'stale';
   revision: number;
@@ -1066,6 +1069,7 @@ export interface ApproveChangeInput {
   clientMsgId: string;
   action?: ChangeApprovalAction;
   expectedMergeIdentityMode?: GitHubMergeIdentityMode;
+  expectedMergePolicyRevision?: number;
 }
 
 export interface AssistantState {

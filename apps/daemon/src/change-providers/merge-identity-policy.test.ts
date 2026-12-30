@@ -462,6 +462,7 @@ async function setupRealStack(
           repositoryId: REPO_NODE_ID,
           pinnedExecutorProfileId: stored?.change.executorProfileId ?? task.memberProfiles?.[0]?.id ?? '',
           mergeIdentityMode,
+          mergePolicyRevision: project.githubMergePolicyRevision ?? 0,
           active: true,
           humanDecisionApprovedHeadSha: stored?.change.headSha,
           humanMergeAuthorizedHeadSha: explicitHumanMergeAuthorized ? stored?.change.headSha : undefined,
@@ -817,6 +818,190 @@ test('switching project merge policy mid-flow or version drift blocks merge with
   });
   assert.equal(stale.status, 'stale');
   assert.equal(ctx.ghState.mergeWrites.length, 0);
+});
+
+test('B1: ABA policy switch (human -> bot -> human) before refresh invalidates authorization and allows re-track', async (t) => {
+  const ctx = await setupRealStack(t, {
+    withBotBinding: true,
+    initialProjectPolicy: 'human',
+    checks: 'PENDING',
+  });
+
+  const tracked = await ctx.client.trackChange({
+    taskId: ctx.task.id,
+    url: `https://github.com/${REPO}/pull/42`,
+    executorProfileId: ctx.gongshuProfile.id,
+    clientMsgId: 'track-aba-1',
+  });
+  const initialPolicyRev = tracked.mergePolicyRevision ?? 0;
+  assert.ok(initialPolicyRev >= 1);
+
+  const waiting = await ctx.client.approveChange(tracked.id, {
+    expectedRevision: tracked.revision,
+    expectedHeadSha: tracked.headSha,
+    clientMsgId: 'approve-aba-1',
+    action: 'approve_and_merge',
+    expectedMergeIdentityMode: 'human',
+    expectedMergePolicyRevision: initialPolicyRev,
+  });
+  assert.equal(waiting.status, 'waiting_checks');
+
+  // Switch human -> agent_profile -> human BEFORE refresh (ABA).
+  const switchedToBot = await ctx.client.updateProjectMergePolicy(ctx.project.id, {
+    githubMergePolicy: { mode: 'agent_profile', executorProfileId: ctx.gongshuProfile.id },
+  });
+  assert.equal(switchedToBot.githubMergePolicyRevision, initialPolicyRev + 1);
+  const switchedBackHuman = await ctx.client.updateProjectMergePolicy(ctx.project.id, {
+    githubMergePolicy: { mode: 'human' },
+  });
+  assert.equal(switchedBackHuman.githubMergePolicyRevision, initialPolicyRev + 2);
+
+  // Checks pass and refresh runs -> MUST block with zero merge writes!
+  ctx.ghState.checks = 'SUCCESS';
+  const blocked = await ctx.client.refreshChange(tracked.id);
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.reason ?? '', /策略已变更/);
+  assert.equal(ctx.ghState.mergeWrites.length, 0);
+
+  // Deliberate re-track under the new policy revision succeeds and can be authorized again.
+  const retracked = await ctx.client.trackChange({
+    taskId: ctx.task.id,
+    url: `https://github.com/${REPO}/pull/42`,
+    executorProfileId: ctx.gongshuProfile.id,
+    clientMsgId: 'retrack-aba-1',
+  });
+  assert.equal(retracked.status, 'pending');
+  assert.equal(retracked.mergePolicyRevision, initialPolicyRev + 2);
+  await ctx.client.approveChange(retracked.id, {
+    expectedRevision: retracked.revision,
+    expectedHeadSha: retracked.headSha,
+    clientMsgId: 'reapprove-aba-1',
+    action: 'approve_and_merge',
+    expectedMergeIdentityMode: 'human',
+    expectedMergePolicyRevision: initialPolicyRev + 2,
+  });
+  await until(() => ctx.store.getChange(retracked.id)?.change.status === 'merged', 'retracked ABA merge');
+  assert.equal(ctx.ghState.mergeWrites.length, 1);
+  assert.equal(ctx.ghState.mergeWrites[0]!.actor, HUMAN_LOGIN);
+});
+
+test('B1: same-mode executor swap ABA invalidates authorization, while same-value save does not', async (t) => {
+  // Part 1: same-mode executor swap (gongshu -> other -> gongshu) invalidates authorization.
+  const ctxSwap = await setupRealStack(t, {
+    withBotBinding: true,
+    initialProjectPolicy: 'agent_profile',
+    checks: 'PENDING',
+  });
+  const trackedSwap = await ctxSwap.client.trackChange({
+    taskId: ctxSwap.task.id,
+    url: `https://github.com/${REPO}/pull/42`,
+    executorProfileId: ctxSwap.gongshuProfile.id,
+    clientMsgId: 'track-swap-1',
+  });
+  const swapWaiting = await ctxSwap.client.approveChange(trackedSwap.id, {
+    expectedRevision: trackedSwap.revision,
+    expectedHeadSha: trackedSwap.headSha,
+    clientMsgId: 'approve-swap-1',
+    action: 'approve_and_merge',
+  });
+  assert.equal(swapWaiting.status, 'waiting_checks');
+
+  await ctxSwap.client.updateProjectMergePolicy(ctxSwap.project.id, {
+    githubMergePolicy: { mode: 'agent_profile', executorProfileId: ctxSwap.otherProfile.id },
+  });
+  await ctxSwap.client.updateProjectMergePolicy(ctxSwap.project.id, {
+    githubMergePolicy: { mode: 'agent_profile', executorProfileId: ctxSwap.gongshuProfile.id },
+  });
+  ctxSwap.ghState.checks = 'SUCCESS';
+  const swapBlocked = await ctxSwap.client.refreshChange(trackedSwap.id);
+  assert.equal(swapBlocked.status, 'blocked');
+  assert.equal(ctxSwap.ghState.mergeWrites.length, 0);
+
+  // Part 2: same-value save (human -> human) keeps policy revision stable and does NOT break active approval.
+  const ctxSame = await setupRealStack(t, {
+    withBotBinding: false,
+    initialProjectPolicy: 'human',
+    checks: 'PENDING',
+  });
+  const trackedSame = await ctxSame.client.trackChange({
+    taskId: ctxSame.task.id,
+    url: `https://github.com/${REPO}/pull/42`,
+    executorProfileId: ctxSame.gongshuProfile.id,
+    clientMsgId: 'track-same-1',
+  });
+  const revBefore = trackedSame.mergePolicyRevision;
+  const sameWaiting = await ctxSame.client.approveChange(trackedSame.id, {
+    expectedRevision: trackedSame.revision,
+    expectedHeadSha: trackedSame.headSha,
+    clientMsgId: 'approve-same-1',
+    action: 'approve_and_merge',
+    expectedMergeIdentityMode: 'human',
+    expectedMergePolicyRevision: revBefore,
+  });
+  assert.equal(sameWaiting.status, 'waiting_checks');
+
+  const savedSame = await ctxSame.client.updateProjectMergePolicy(ctxSame.project.id, {
+    githubMergePolicy: { mode: 'human' },
+  });
+  assert.equal(savedSame.githubMergePolicyRevision, revBefore);
+
+  ctxSame.ghState.checks = 'SUCCESS';
+  await ctxSame.client.refreshChange(trackedSame.id);
+  await until(() => ctxSame.store.getChange(trackedSame.id)?.change.status === 'merged', 'same-value save merge');
+  assert.equal(ctxSame.ghState.mergeWrites.length, 1);
+});
+
+test('B1: policy revision persists across restart and merge_sent keeps read-only receipt recovery', async (t) => {
+  const ctx = await setupRealStack(t, {
+    withBotBinding: true,
+    initialProjectPolicy: 'human',
+    checks: 'PENDING',
+  });
+
+  const tracked = await ctx.client.trackChange({
+    taskId: ctx.task.id,
+    url: `https://github.com/${REPO}/pull/42`,
+    executorProfileId: ctx.gongshuProfile.id,
+    clientMsgId: 'track-receipt-1',
+  });
+  await ctx.client.approveChange(tracked.id, {
+    expectedRevision: tracked.revision,
+    expectedHeadSha: tracked.headSha,
+    clientMsgId: 'approve-receipt-1',
+    action: 'approve_and_merge',
+    expectedMergeIdentityMode: 'human',
+  });
+
+  // Simulate already-dispatched unknown-outcome merge (intent: merge_sent) while platform merged.
+  const stored = ctx.store.getChange(tracked.id)!;
+  ctx.store.saveChange({
+    ...stored,
+    intent: 'merge_sent',
+    change: { ...stored.change, status: 'merging', revision: stored.change.revision + 1 },
+  });
+  ctx.ghState.merged = true;
+  ctx.ghState.mergedByLogin = HUMAN_LOGIN;
+  ctx.ghState.mergedById = HUMAN_ID;
+
+  // Even if project policy changes AFTER merge was already sent, read-only receipt recovery still works without replaying merge!
+  await ctx.client.updateProjectMergePolicy(ctx.project.id, {
+    githubMergePolicy: { mode: 'agent_profile', executorProfileId: ctx.gongshuProfile.id },
+  });
+  const recovered = await ctx.client.refreshChange(tracked.id);
+  assert.equal(recovered.status, 'merged');
+  assert.equal(recovered.merged?.by, HUMAN_LOGIN);
+  assert.equal(ctx.ghState.mergeWrites.length, 0);
+
+  // Verify persisted monotonic githubMergePolicyRevision survives SQLite store reopen.
+  const dbPath = (ctx.store as unknown as { dbPath?: string }).dbPath;
+  const projectBefore = ctx.store.getProject(ctx.project.id);
+  assert.equal(projectBefore?.githubMergePolicyRevision, 2);
+  if (dbPath) {
+    const reopened = new QuestStore({ dbPath });
+    t.after(() => reopened.close());
+    assert.equal(reopened.getProject(ctx.project.id)?.githubMergePolicyRevision, 2);
+    assert.equal(reopened.getChange(tracked.id)?.mergePolicyRevision, 1);
+  }
 });
 
 test('legacy project without githubMergePolicy keeps Bot compatibility and never escalates to human', async (t) => {

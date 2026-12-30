@@ -72,6 +72,7 @@ export function useChangeApprovals(
           clientMsgId: messageId(),
           action: wireAction,
           expectedMergeIdentityMode: input.mergeIdentityMode ?? 'agent_profile',
+          expectedMergePolicyRevision: input.mergePolicyRevision ?? 0,
         }) : api.refreshChange(input.id)]);
         if (!reply || !matchesResponse(input, reply, approve, approve ? wireAction : undefined)) throw Error();
       } else {

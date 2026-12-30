@@ -107,6 +107,8 @@ export interface LiveTaskRecord {
   readonly pinnedExecutorProfileId: string;
   /** Project-level GitHub merge identity policy. Missing defaults to agent_profile (no silent escalation). */
   readonly mergeIdentityMode?: GitHubMergeIdentityMode;
+  /** Monotonic project merge policy revision (0 for legacy unconfigured projects). */
+  readonly mergePolicyRevision?: number;
   readonly active: boolean;
   readonly humanDecisionApprovedHeadSha?: string;
   /**
@@ -176,6 +178,7 @@ export interface OneTimeGrantRecord {
   readonly executorId: string;
   readonly executorProfileId: string;
   readonly mergeIdentityMode?: GitHubMergeIdentityMode;
+  readonly mergePolicyRevision?: number;
   readonly bindingRefId: string;
   readonly bindingRevision: string;
   readonly decisionTier: 'routine_one_click' | 'high_risk_os_verified';
@@ -202,6 +205,7 @@ export interface IsolatedExecutionGrantContext {
   readonly executorId: string;
   readonly executorProfileId: string;
   readonly mergeIdentityMode?: GitHubMergeIdentityMode;
+  readonly mergePolicyRevision?: number;
   readonly githubMergeMethod?: GitHubMergeMethod;
   readonly baseRef?: string;
   readonly baseSha?: string;

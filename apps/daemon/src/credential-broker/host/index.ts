@@ -77,3 +77,68 @@ export {
   createRestrictedGitHubAuthClient,
   type RestrictedGitHubAuthClientOptions,
 } from './restricted-client.js';
+
+export {
+  assessSameUidSpoofingRisk,
+  createLinuxDesktopSessionAttestor,
+  defaultCommandRunner,
+  extractLogindSessionIdFromCgroup,
+  inspectLinuxProcessSnapshot,
+  isTrustedSystemBinaryPath,
+  parseLoginctlShowOutput,
+  parseProcStat,
+  parseProcStatus,
+  queryLinuxLogindSession,
+  type CommandRunner,
+  type LinuxDesktopSessionAttestationResult,
+  type LinuxDesktopSessionAttestor,
+  type LinuxDesktopSessionAttestorOptions,
+  type LinuxDesktopSessionInfo,
+  type LinuxProcessSnapshot,
+  type ProcFileReader,
+  type SameUidSpoofingAssessment,
+  type SameUidSpoofingFinding,
+  type SameUidSpoofingPolicyInput,
+  type SameUidSpoofingRiskLevel,
+} from './linux-session-attestation.js';
+
+export {
+  createLinuxHumanVerificationProvider,
+  type HumanVerificationTier,
+  type LinuxHumanVerificationBackend,
+  type LinuxHumanVerificationOptions,
+  type LinuxHumanVerificationProvider,
+  type LinuxHumanVerificationRequest,
+  type LinuxHumanVerificationResult,
+} from './linux-human-verification.js';
+
+export {
+  createFileProtectedTokenStore,
+  loadProtectedMasterKeyFromFile,
+  type FileProtectedTokenStoreOptions,
+} from './protected-token-store.js';
+
+export {
+  createStdinHelperProtectedPromptChannel,
+  type StdinHelperProtectedPromptOptions,
+} from './protected-prompt.js';
+
+export {
+  createControlledGitHubDeviceTransport,
+  isAllowedGitHubDeviceFlowRequest,
+  type ControlledGitHubDeviceTransportOptions,
+  type FetchLike,
+} from './github-device-transport.js';
+
+export {
+  buildLinuxBrokerHostRuntime,
+  createBotIsolationGate,
+  parseLinuxBrokerHostCliArgs,
+  type BotIsolationGate,
+  type BotIsolationGateOptions,
+  type BotOperationGateDecision,
+  type BotOperationGateRequest,
+  type LinuxBrokerHostCliConfig,
+  type LinuxBrokerHostReadinessSummary,
+  type LinuxBrokerHostRuntimeOverrides,
+} from './linux-deploy-runtime.js';

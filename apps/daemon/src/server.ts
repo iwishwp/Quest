@@ -103,6 +103,7 @@ import {
   normalizeProjectName,
   normalizeProjectPath,
   resolveDefaultProjectGitHubMergePolicy,
+  validateCloneUrl,
   type GitCommandRunner,
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
@@ -2238,11 +2239,23 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const rawUrl = typeof params.remoteUrl === 'string' ? params.remoteUrl : '';
     const rawTarget = typeof params.targetPath === 'string' ? params.targetPath : '';
     const normalizedTarget = normalizeProjectPath(rawTarget);
-    // Validate project name BEFORE any Git or filesystem side effects
+    // Validate project name, clone URL, caller privilege, and merge policy BEFORE any Git or filesystem side effects.
     const name = normalizeProjectName(
       typeof params.name === 'string' ? params.name : undefined,
       normalizedTarget,
     );
+    const { sanitizedUrl } = validateCloneUrl(rawUrl);
+    let prevalidatedMergePolicy: Project['githubMergePolicy'];
+    if (params.githubMergePolicy !== undefined) {
+      if (caller.kind !== 'human') {
+        throw new OperationError(403, 'human_only_operation', '仅人类会话可配置项目 GitHub 合入身份策略。');
+      }
+      prevalidatedMergePolicy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+        isGitRepo: true,
+        remoteUrl: sanitizedUrl,
+        hasProfile: (id) => Boolean(store.getProfile(id)),
+      });
+    }
     const targetCanonical = canonicalPathKey(normalizedTarget);
     const duplicate = store
       .getProjects()
@@ -2259,22 +2272,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       targetPath: normalizedTarget,
       gitRunner: opts.gitCloneRunner,
     });
-    let githubMergePolicy: Project['githubMergePolicy'];
-    if (params.githubMergePolicy !== undefined) {
-      if (caller.kind !== 'human') {
-        throw new OperationError(403, 'human_only_operation', '仅人类会话可配置项目 GitHub 合入身份策略。');
-      }
-      githubMergePolicy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
-        isGitRepo: cloned.isGitRepo,
-        remoteUrl: cloned.remoteUrl,
-        hasProfile: (id) => Boolean(store.getProfile(id)),
-      });
-    } else if (caller.kind === 'human') {
-      githubMergePolicy = resolveDefaultProjectGitHubMergePolicy(cloned.remoteUrl, {
-        isGitRepo: cloned.isGitRepo,
-        isolatedHumanMergeReady: Boolean(opts.githubHumanMergeDefaultReady),
-      });
-    }
+    const githubMergePolicy =
+      prevalidatedMergePolicy !== undefined
+        ? prevalidatedMergePolicy
+        : caller.kind === 'human'
+          ? resolveDefaultProjectGitHubMergePolicy(cloned.remoteUrl, {
+              isGitRepo: cloned.isGitRepo,
+              isolatedHumanMergeReady: Boolean(opts.githubHumanMergeDefaultReady),
+            })
+          : undefined;
     const { project, event } = store.createProject({
       name,
       rootPath: cloned.rootPath,
@@ -2306,7 +2312,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     });
     const updated = store.updateProjectMergePolicy(targetId, policy);
     if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
-    broadcast(updated.event);
+    if (updated.event) broadcast(updated.event);
     return updated.project;
   });
 

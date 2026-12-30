@@ -228,3 +228,102 @@ test('agent grants cannot modify project GitHub merge policy', async (t) => {
   assert.equal(res.status, 403);
   assert.equal((await client.getProject(project.id)).githubMergePolicy, undefined);
 });
+
+test('M1: project.clone pre-validates githubMergePolicy and human-only before running git clone (zero Git/FS side effects)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-clone-precheck-'));
+  const store = new QuestStore({ dbPath: path.join(dir, 'quest.db') });
+  let cloneCalls = 0;
+  const daemon = await startTestDaemonServer({
+    store,
+    port: 0,
+    credentialsPath: path.join(dir, 'synthetic-creds.json'),
+    gitCloneRunner: async (_args) => {
+      cloneCalls += 1;
+      return { stdout: '', stderr: '' };
+    },
+  });
+  const client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+  t.after(async () => {
+    client.disconnect();
+    await daemon.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const targetInvalidProfile = path.join(dir, 'clone-invalid-profile');
+  const targetNonGitHub = path.join(dir, 'clone-gitlab-with-gh-policy');
+  const targetAgentDenied = path.join(dir, 'clone-agent-denied');
+
+  // 1. Unknown executorProfileId fails before git clone; target path is untouched.
+  await assert.rejects(
+    client.cloneProject({
+      remoteUrl: 'https://github.com/acme/demo.git',
+      targetPath: targetInvalidProfile,
+      githubMergePolicy: { mode: 'agent_profile', executorProfileId: 'missing-profile' },
+    }),
+    /400/,
+  );
+  assert.equal(cloneCalls, 0);
+  assert.equal(fs.existsSync(targetInvalidProfile), false);
+
+  // 2. Non-GitHub URL with githubMergePolicy fails before git clone; target path is untouched.
+  await assert.rejects(
+    client.cloneProject({
+      remoteUrl: 'https://gitlab.com/acme/demo.git',
+      targetPath: targetNonGitHub,
+      githubMergePolicy: { mode: 'human' },
+    }),
+    /400/,
+  );
+  assert.equal(cloneCalls, 0);
+  assert.equal(fs.existsSync(targetNonGitHub), false);
+
+  // 3. Agent calling project.clone with githubMergePolicy (even after approval ticket) fails with 403 BEFORE git clone!
+  const { token: agentToken } = await client.createAgentGrant({
+    label: 'clone-agent',
+    scopeKind: 'quest',
+    allowedOperations: ['project.clone'],
+  });
+  const firstRes = await fetch(`${daemon.baseUrl}/api/operations/execute`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${agentToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      operationId: 'project.clone',
+      idempotencyKey: 'agent-clone-policy-1',
+      params: {
+        remoteUrl: 'https://github.com/acme/demo.git',
+        targetPath: targetAgentDenied,
+        githubMergePolicy: { mode: 'human' },
+      },
+    }),
+  });
+  assert.equal(firstRes.status, 202);
+  const ticketPayload = (await firstRes.json()) as { approval?: { id: string } };
+  const approvalId = ticketPayload.approval?.id;
+  assert.ok(approvalId);
+  await client.resolveOperationApproval(approvalId, { approved: true });
+
+  const resumeRes = await fetch(`${daemon.baseUrl}/api/operations/execute`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${agentToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      operationId: 'project.clone',
+      idempotencyKey: 'agent-clone-policy-1',
+      approvalId,
+      params: {
+        remoteUrl: 'https://github.com/acme/demo.git',
+        targetPath: targetAgentDenied,
+        githubMergePolicy: { mode: 'human' },
+      },
+    }),
+  });
+  assert.equal(resumeRes.status, 403);
+  assert.equal(cloneCalls, 0);
+  assert.equal(fs.existsSync(targetAgentDenied), false);
+});

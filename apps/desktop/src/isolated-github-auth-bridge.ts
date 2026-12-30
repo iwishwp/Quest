@@ -5,6 +5,7 @@ import type { IsolatedGitHubAuthService } from './github-auth-coordinator.js';
 
 export interface DesktopIsolatedGitHubAuthClientOptions {
   readonly platform?: string;
+  readonly baseDir?: string;
   readonly linux?: {
     readonly socketPath?: string;
     readonly expectServerUid?: number;
@@ -21,51 +22,48 @@ export interface DesktopIsolatedGitHubAuthClientOptions {
 
 interface DesktopClientModuleExports {
   createDesktopGitHubAuthServiceAdapter?: (
-    options?: DesktopIsolatedGitHubAuthClientOptions,
+    options?: Omit<DesktopIsolatedGitHubAuthClientOptions, 'baseDir'>,
   ) => IsolatedGitHubAuthService;
 }
 
 /**
- * Resolves the compiled narrow client-only entrypoint from Track A
- * (`apps/daemon/dist/credential-broker/host/desktop-client.js`).
+ * Resolves the compiled narrow client-only entrypoint from Track A strictly
+ * relative to the trusted Desktop installation directory (`baseDir`).
  *
- * Intentionally does NOT import `@quest/daemon`, broker-host server code,
- * `github-user`, `github-apps`, `ws`, or daemon internals so Desktop main
- * process and independent workspace builds stay strictly decoupled.
+ * Security invariants:
+ * - NEVER falls back to `process.cwd()` or environment variables.
+ * - Rejects symlinks and non-regular files.
+ * - Returns `undefined` when the built-in client is absent so Desktop fails closed.
  */
 export function resolveDesktopClientModulePath(
   baseDir: string = path.dirname(fileURLToPath(import.meta.url)),
 ): string | undefined {
-  const candidates = [
-    // Compiled apps/desktop/dist -> apps/daemon/dist/credential-broker/host/desktop-client.js
-    path.resolve(baseDir, '../../daemon/dist/credential-broker/host/desktop-client.js'),
-    // Source apps/desktop/src -> apps/daemon/dist/credential-broker/host/desktop-client.js
-    path.resolve(baseDir, '../../daemon/dist/credential-broker/host/desktop-client.js'),
-    // Repo-root cwd fallback
-    path.resolve(process.cwd(), 'apps/daemon/dist/credential-broker/host/desktop-client.js'),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
+  const candidate = path.resolve(baseDir, '../../daemon/dist/credential-broker/host/desktop-client.js');
+  try {
+    const stat = fs.lstatSync(candidate);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      return undefined;
     }
+    return candidate;
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
 /**
  * Dynamically loads Track A's narrow `createDesktopGitHubAuthServiceAdapter`
- * client for Desktop main process.
+ * client from the trusted installation location for Desktop main process.
  *
  * Fail-closed guarantees:
- * - Never reads environment variables or frontend flags to bypass isolation.
+ * - Never searches `process.cwd()` or honors environment/frontend overrides.
  * - Never auto-compiles native helpers.
- * - Returns `null` when the compiled client module is absent or invalid,
+ * - Returns `null` when the trusted built-in client module is absent or invalid,
  *   keeping DesktopGitHubAuthCoordinator safely disabled (`service_missing`).
  */
 export async function loadDesktopIsolatedGitHubAuthService(
   options: DesktopIsolatedGitHubAuthClientOptions = {},
 ): Promise<IsolatedGitHubAuthService | null> {
-  const modulePath = resolveDesktopClientModulePath();
+  const modulePath = resolveDesktopClientModulePath(options.baseDir);
   if (!modulePath) {
     return null;
   }

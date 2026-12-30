@@ -1016,3 +1016,149 @@ test('M1: sanitizeGitHubAuthStatus blocks explicit token patterns, platform mism
     });
   }
 });
+
+test('B1-async: session switch A->B while getStatus/connect are pending with verifyActiveSession blocks stale ready/opened and cancels old flow', async () => {
+  let currentSession = 'sess_A';
+  const pendingStatusA = createDeferred<unknown>();
+  const pendingConnectA = createDeferred<unknown>();
+  const cancelCalls: Array<{ requestId: string; sessionId: string; reason: string }> = [];
+  let reqA = '';
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus(ctx) {
+      if (ctx.sessionId === 'sess_A') {
+        return pendingStatusA.promise;
+      }
+      return {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        account: 'user-b',
+        repositories: ['acme/b'],
+      };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect' && ctx.sessionId === 'sess_A') {
+        reqA = ctx.requestId;
+        return pendingConnectA.promise;
+      }
+      return { status: 'opened' };
+    },
+    cancelActiveFlow(ctx) {
+      cancelCalls.push(ctx);
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => currentSession,
+    verifyActiveSession: async () => ({ valid: true, sessionId: currentSession }),
+  });
+
+  // Start both status and connect under sess_A (both enter service and suspend).
+  const statusPromiseA = coordinator.getGitHubAuthStatus();
+  const connectPromiseA = coordinator.requestGitHubAuthorization('connect');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(reqA.length > 0);
+
+  // Switch active session A -> B without calling handleSessionInvalidated.
+  currentSession = 'sess_B';
+
+  // Release service promises for A.
+  pendingStatusA.resolve({
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'user-a',
+    repositories: ['acme/a'],
+  });
+  pendingConnectA.resolve({ status: 'opened' });
+
+  const statusA = await statusPromiseA;
+  assert.notEqual(statusA.state, 'ready');
+  assert.equal(statusA.account, undefined);
+
+  const connectA = await connectPromiseA;
+  assert.deepEqual(connectA, { status: 'failed' });
+  assert.deepEqual(cancelCalls, [
+    {
+      requestId: reqA,
+      sessionId: 'sess_A',
+      reason: 'session_invalidated',
+    },
+  ]);
+
+  // Session B works cleanly immediately after.
+  assert.deepEqual(await coordinator.getGitHubAuthStatus(), {
+    platform: 'linux',
+    state: 'ready',
+    reason: 'ok',
+    account: 'user-b',
+    repositories: ['acme/b'],
+  });
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+});
+
+test('B1-async: late handleSessionInvalidated("A") and expired verification never revoke or cancel session B', async () => {
+  let currentSession = 'sess_A';
+  const slowVerifyA = createDeferred<{ valid: boolean; sessionId?: string; revoked?: boolean }>();
+  let useSlowVerify = false;
+  const cancelCalls: Array<{ requestId: string; sessionId: string; reason: string }> = [];
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus(ctx) {
+      return {
+        platform: 'darwin',
+        state: 'ready',
+        reason: 'ok',
+        account: ctx.sessionId === 'sess_B' ? 'user-b' : 'user-a',
+        repositories: ['acme/quest'],
+      };
+    },
+    async requestAuthorization() {
+      return { status: 'opened' };
+    },
+    cancelActiveFlow(ctx) {
+      cancelCalls.push(ctx);
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'darwin',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => currentSession,
+    verifyActiveSession: async () => {
+      if (useSlowVerify) {
+        useSlowVerify = false;
+        return slowVerifyA.promise;
+      }
+      return { valid: true, sessionId: currentSession };
+    },
+  });
+
+  // 1. Read status once under sess_A, then start a slow verification that will expire.
+  assert.equal((await coordinator.getGitHubAuthStatus()).account, 'user-a');
+  useSlowVerify = true;
+  const staleVerifyStatusPromise = coordinator.getGitHubAuthStatus();
+
+  // 2. Switch to sess_B and start B's flow.
+  currentSession = 'sess_B';
+  coordinator.handleMainDocumentReloaded();
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+
+  // 3. Late targeted invalidation for "sess_A" MUST NOT revoke or cancel sess_B!
+  coordinator.handleSessionInvalidated('sess_A');
+  assert.equal(cancelCalls.length, 0);
+
+  // 4. Expired verification from old epoch resolving { valid: false, revoked: true } MUST NOT affect sess_B!
+  slowVerifyA.resolve({ valid: false, revoked: true, sessionId: 'sess_A' });
+  await staleVerifyStatusPromise;
+  assert.equal(cancelCalls.length, 0);
+
+  // Session B remains ready and its active flow is still intact (duplicate connect still blocked).
+  assert.equal((await coordinator.getGitHubAuthStatus()).account, 'user-b');
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+});

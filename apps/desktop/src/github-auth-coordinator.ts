@@ -431,31 +431,19 @@ function isTerminalFlowReported(raw: unknown, activeRequestId: string): boolean 
   if (!isPlainRecord(raw)) {
     return false;
   }
-  const hasState = typeof raw.activeFlowState === 'string';
-  const isTerminalState = hasState && TERMINAL_FLOW_STATES.has(raw.activeFlowState as string);
-
-  // Never release if the service explicitly reports a non-terminal state (e.g. 'pending').
-  if (hasState && !isTerminalState) {
+  // Strict A/B contract: release ONLY when BOTH activeFlowRequestId matches
+  // the exact activeRequestId AND activeFlowState is an explicit terminal state.
+  // null, missing, mismatched ID, or standalone state must NEVER release the flow.
+  if (
+    typeof raw.activeFlowRequestId !== 'string' ||
+    raw.activeFlowRequestId.trim() !== activeRequestId
+  ) {
     return false;
   }
-
-  // Explicit `activeFlowRequestId: null` confirms no flow is active (unless a non-terminal state was given above).
-  if (raw.activeFlowRequestId === null) {
-    return true;
-  }
-
-  // Only release on an explicit terminal state whose requestId matches (or is omitted for the queried activeRequestId).
-  if (isTerminalState) {
-    if (raw.activeFlowRequestId === undefined) {
-      return true;
-    }
-    return (
-      typeof raw.activeFlowRequestId === 'string' &&
-      raw.activeFlowRequestId.trim() === activeRequestId
-    );
-  }
-
-  return false;
+  return (
+    typeof raw.activeFlowState === 'string' &&
+    TERMINAL_FLOW_STATES.has(raw.activeFlowState)
+  );
 }
 
 interface ActiveAuthorizationFlow {

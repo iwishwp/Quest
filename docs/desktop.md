@@ -10,7 +10,7 @@ Quest 桌面端采用 Electron 外壳复用现有 Web UI（`apps/web`）并托�
 - **主窗口来源校验与 GitHub 本人授权协调器**：`src/ipc-guard.ts` 校验所有桌面 IPC 必须来自当前存活主窗口的顶层 frame 且同源于本地 UI 网关，拒绝子框架（含同源 `<iframe>`）、外部或已销毁窗口、跨源导航与未知动作。`src/github-auth-coordinator.ts` 通过可注入的窄服务接口（`IsolatedGitHubAuthService`，待真实 OS 隔离服务合入接线）提供 `window.questDesktop.getGitHubAuthStatus()` 与 `window.questDesktop.requestGitHubAuthorization('connect' | 'reauthenticate' | 'cancel')`：
   - **默认关闭（fail-closed）**：未接入经核验的 OS 隔离服务时返回 `state: 'unavailable'` / `reason: 'service_missing'` 与 `{ status: 'unavailable' }`；不信任环境开关、前端标记、同用户文件权限或单独 `safeStorage`，不把普通弹窗当作系统级验证。
   - **实时会话校验与隔离端持有秘密**：主进程通过 `DaemonManager.verifyHumanSession()` 实时向受信任 Daemon 校验人类会话（不信任启动缓存或渲染层，撤销或进程退出后锁定旧会话直至出现可信新会话）；主进程不接触任何令牌、短码、PEM 或路径；返回结果按严格白名单清洗，拦截明确令牌模式（`ghu_`/`ghp_`/`qhs_`/`qboot_` 等）、平台错配、异常结构及未经 `verified_binding` 来源核验的短码形态账号，失败不透传原始错误文本；状态以服务实时重读为准，`opened` 仅表示隔离端受保护引导已启动；仅处理人类本人授权（Bot 导入暂不经此接口）。
-  - **流程归属、并发与防迟到回写**：`opened` 后继续保留活跃流程归属直至隔离服务回报终态（通过 `activeRequestId` + 非秘密 `activeFlowState` / `activeFlowRequestId` 窄接口增量支持同账号重认证完成判定）或被取消/超时，同时拒绝并发及顺序重复启动；在取消、窗口销毁、主文档重载、会话失效、流程超时、服务断连或非空服务替换时递增代际并按原 `sessionId + requestId` 精确取消旧流程，确保旧取消不作用新会话、旧服务迟到响应不回写。
+  - **流程归属、并发与防迟到回写**：`opened` 后继续保留活跃流程归属直至隔离服务回报终态（通过 `activeRequestId` 严格要求 `activeFlowRequestId === 原请求ID` 且 `activeFlowState` 为明确终态才释放，`null`/缺失/错 ID/单独状态均不释放，避免旧结果误清同账号重认证或新流程）或被取消/超时，同时拒绝并发及顺序重复启动；在取消、窗口销毁、主文档重载、会话失效、流程超时、服务断连或非空服务替换时递增代际并按原 `sessionId + requestId` 精确取消旧流程，确保旧取消不作用新会话、旧服务迟到响应不回写。
 
 ## 生命周期与实例隔离
 

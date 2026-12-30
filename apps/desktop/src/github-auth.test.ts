@@ -768,6 +768,7 @@ test('B2: same-account reauthentication completes via terminal activeFlowState w
         reason: 'ok',
         account: 'same-human-account',
         repositories: ['acme/quest'],
+        activeFlowRequestId: ctx.activeRequestId,
         activeFlowState,
       };
     },
@@ -1292,7 +1293,7 @@ test('B2-async: concurrent duplicate cancels for the same flow send cancel only 
   assert.equal(cancelActionCalls.length, 1);
 });
 
-test('M1-flow: getStatus with activeFlowRequestId=other and pending/mismatched terminal state does NOT release active flow', async () => {
+test('M1-flow: isTerminalFlowReported releases ONLY when both activeFlowRequestId and terminal activeFlowState strictly match', async () => {
   let connectCalls = 0;
   let statusPayload: Record<string, unknown> = {
     platform: 'linux',
@@ -1329,25 +1330,31 @@ test('M1-flow: getStatus with activeFlowRequestId=other and pending/mismatched t
   assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
   assert.equal(connectCalls, 1);
 
-  // Mismatched requestId + pending MUST NOT release our active flow.
-  await coordinator.getGitHubAuthStatus();
-  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
-  assert.equal(connectCalls, 1);
+  // None of these partial/mismatched/null payloads may release our active flow:
+  const nonReleasingPayloads: Array<Record<string, unknown>> = [
+    { activeFlowRequestId: 'other-request-id', activeFlowState: 'pending' },
+    { activeFlowRequestId: 'other-request-id', activeFlowState: 'completed' },
+    { activeFlowRequestId: null },
+    { activeFlowRequestId: null, activeFlowState: 'completed' },
+    { activeFlowState: 'completed' }, // standalone state without matching activeFlowRequestId
+    { activeFlowRequestId: capturedReqId, activeFlowState: 'pending' },
+    { activeFlowRequestId: capturedReqId }, // matching ID without terminal state
+  ];
 
-  // Mismatched requestId + terminal state MUST ALSO NOT release our active flow.
-  statusPayload = {
-    platform: 'linux',
-    state: 'locked',
-    reason: 'human_verification_required',
-    repositories: [],
-    activeFlowRequestId: 'other-request-id',
-    activeFlowState: 'completed',
-  };
-  await coordinator.getGitHubAuthStatus();
-  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
-  assert.equal(connectCalls, 1);
+  for (const extra of nonReleasingPayloads) {
+    statusPayload = {
+      platform: 'linux',
+      state: 'locked',
+      reason: 'human_verification_required',
+      repositories: [],
+      ...extra,
+    };
+    await coordinator.getGitHubAuthStatus();
+    assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+    assert.equal(connectCalls, 1);
+  }
 
-  // Only an explicit matching terminal state releases our flow.
+  // Only when BOTH activeFlowRequestId === capturedReqId AND activeFlowState is terminal does it release.
   statusPayload = {
     platform: 'linux',
     state: 'ready',
@@ -1361,6 +1368,7 @@ test('M1-flow: getStatus with activeFlowRequestId=other and pending/mismatched t
   assert.deepEqual(await coordinator.requestGitHubAuthorization('reauthenticate'), {
     status: 'opened',
   });
+  assert.equal(connectCalls, 2);
 });
 
 test('M2-timeout: start request timeout cancels original flow exactly once without misreporting cancelled or affecting new flow', async () => {

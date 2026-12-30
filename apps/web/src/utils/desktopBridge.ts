@@ -5,11 +5,40 @@ export interface DesktopSystemAuthStatus {
   detail: string;
 }
 
+export type GitHubAuthState = 'unavailable' | 'locked' | 'ready';
+
+export type GitHubAuthReason =
+  | 'unsupported'
+  | 'service_missing'
+  | 'isolation_unverified'
+  | 'human_verification_required'
+  | 'unreachable'
+  | 'ok';
+
+export interface GitHubAuthStatus {
+  platform: string;
+  state: GitHubAuthState;
+  reason: GitHubAuthReason;
+  account?: string;
+  repositories: string[];
+  authorizationPending?: boolean;
+}
+
+export type GitHubAuthAction = 'connect' | 'reauthenticate' | 'cancel';
+
+export type GitHubAuthRequestStatus = 'opened' | 'cancelled' | 'unavailable' | 'failed';
+
+export interface GitHubAuthRequestResult {
+  status: GitHubAuthRequestStatus;
+}
+
 export interface QuestDesktopBridge {
   readonly isDesktop?: true;
   readonly platform?: string;
   selectDirectory?: (options?: { title?: string; defaultPath?: string }) => Promise<string | null>;
   getSystemAuthStatus?: () => Promise<DesktopSystemAuthStatus>;
+  getGitHubAuthStatus?: () => Promise<GitHubAuthStatus>;
+  requestGitHubAuthorization?: (action: GitHubAuthAction) => Promise<GitHubAuthRequestResult>;
 }
 
 declare global {

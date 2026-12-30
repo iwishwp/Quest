@@ -1,6 +1,6 @@
 # AgentProfile 凭据托管
 
-M3.6.6 已完成 GitHub 隔离凭据服务三线核心组件（Broker Core、人类 Device Flow 用户凭据服务、公输/明鉴独立 GitHub App 服务）的本地联合整合与合成夹具验证，**生产环境默认关闭**；真实 OS 级隔离服务、主进程整合、桌面 UI、真实平台账号与三平台实机验收仍待后续实施。首期优先覆盖 **GitHub**，**GitLab** 隔离凭据托管将在 Quest 具备可用流程后于 Quest 内开发。身份模型见 [ADR 0006](../adr/0006-agent-profile.md)，统一操作边界见 [ADR 0007](../adr/0007-quest-operations.md)。
+M3.6.6 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`main` `799af4a`）合入 GitHub 隔离凭据服务三线核心组件（Broker Core、人类 Device Flow 用户凭据服务、公输/明鉴独立 GitHub App 服务）的本地整合与合成夹具验证，**生产环境默认关闭**。M3.6.6 第二批聚焦**真实 OS 隔离宿主与桌面本人授权交互**：隔离服务线提供独立 broker 宿主进程、最小受控本地 IPC（优先 Linux 独立进程 + Unix socket 双向内核 `SO_PEERCRED` 校验及专属服务身份/可信宿主核验，Windows 命名管道与 macOS XPC 先保留平台适配边界并保守禁用）与脱敏受限客户端；桌面主进程与前端经受限窄桥接（`window.questDesktop.getGitHubAuthStatus` / `requestGitHubAuthorization`）展示真实状态并触发本人授权引导（Bot 导入暂不做）。真实平台账号、系统服务部署与实机提权/账号配置、Windows/macOS 实机验证及系统级生物识别/锁屏核验仍为当前缺口，未验证隔离或缺少真人核验时一律保持禁用。首期优先覆盖 **GitHub**，**GitLab** 隔离凭据托管将在 Quest 具备可用流程后于 Quest 内开发。身份模型见 [ADR 0006](../adr/0006-agent-profile.md)，统一操作边界见 [ADR 0007](../adr/0007-quest-operations.md)，桌面端边界见 [ADR 0008](../adr/0008-desktop.md)。
 
 ## 身份分离与交互边界
 
@@ -35,6 +35,20 @@ Quest 负责安全保存和使用私钥与令牌。AgentProfile 只保存绑定�
 - 写入授权必须与具体版本、操作类型和已审内容绑定并一次性原子消费；遇失效、撤销、重启或不确定网络结果时不得自动重放，须先回读核实或重新授权。
 - 每个 Profile 只能使用明确绑定给自己的凭据。首期公输、明鉴使用独立凭据。切换 BaseAgent 不扩大权限。Agent、子进程和普通工具不能通过 Shell、文件路径或继承环境绕过服务。Linux、macOS、Windows 均须验证这一点；无法提供隔离时禁用该托管能力并指导配置。
 - 私钥、令牌、授权码及其他秘密不得进入仓库、普通数据库字段、提示词、聊天、日志、错误信息或导出文件。工具自动记录脱敏身份、目标、动作与结果，供审计。会话结束或解绑时拒绝后续请求并清理相关授权缓存。
+
+## 独立隔离宿主与受限桌面桥接（M3.6.6 第二批）
+
+- **三线整合范围（A 隔离服务 + B 桌面主进程 + C 前端设置界面）**：
+  - **A 隔离服务线**（`apps/daemon/src/credential-broker/host/`）：提供独立 broker 宿主（`broker-host.ts` / `broker-host-entry.ts`）、Linux 原生双向内核 `SO_PEERCRED` helper（`native/linux-peercred-helper.c` + `linux-peercred.ts`，禁止无条件 `unlink` 与生产自动编译）、三平台适配边界（`platform-adapters.ts`）以及零宿主依赖的专用桌面客户端入口（`desktop-client.ts` / `dist/credential-broker/host/desktop-client.js`，导出 `createDesktopGitHubAuthServiceAdapter`）。最小受控本地 IPC 仅开放 `github_auth.get_status` 与 `github_auth.request_authorization`（`connect` / `reauthenticate` / `cancel`），支持按 `(sessionId, initiatorId, requestId)` 精确关联 `activeFlowRequestId` / `activeFlowState` 与一次性 `requestId` 防复用；`requestId` 仅作关联与精确取消，绝不作为可信身份来源。
+  - **B 桌面主进程线**（`apps/desktop/src/isolated-github-auth-bridge.ts`、`github-auth-coordinator.ts`、`ipc-guard.ts`、`preload.cts`）：主进程动态加载 A 线 `desktop-client.js`（不引入 Daemon 宿主或私有依赖），默认保守关闭（`service_missing` / `isolation_unverified`）。通过 `window.questDesktop.getGitHubAuthStatus()` 与 `window.questDesktop.requestGitHubAuthorization(action)` 仅向顶层主窗口暴露脱敏状态；流程在途且服务确认 `pending` 时仅透传非秘密布尔字段 `authorizationPending: true`，绝不向渲染层传递 `requestId`、`flowId`、短码、令牌或原始错误。
+  - **C 前端设置界面线**（`apps/web/src/components/SettingsModal.tsx`、`utils/githubAuth.ts`）：统一 GitHub 账号与仓库校验（仅在受保护来源经 `verified_binding` 核验后放行 4-4 形态真实账号）；支持提前手动刷新或关闭/重开设置弹窗时保留 `pending` 取消控件并阻止重复启动，待终态匹配释放；普通 Web 浏览器与三平台无服务均安全禁用（Bot 导入暂不做）。
+- **验证步骤（临时非特权进程，不安装系统组件、不触碰真实凭据）**：
+  1. 运行全量校验：`npm run build && npm run typecheck && npm run check:ui && npm test && npm run test:guards && npm run test:ci && npm run test:ui-check`。
+  2. 在 Linux 临时 HOME/DB/动态端口与合成 GitHub 平台夹具下运行真实 Electron 主窗口 + `preload.cjs` + 真实协调器 + `desktop-client.js` + 真实 Unix socket 联合验收，验证生产默认禁用、首次 `connect`、提前刷新与重开设置保留取消控件、取消重试、4-4 真实账号（`DEMO-2026`）绑定、同账号重认证、会话撤销与跨会话隔离、普通 Web 禁用及明暗双主题无控制台错误与零秘密/短码/路径泄漏（脱敏截图存仓库外）。
+- **部署条件与三系统缺口**：
+  - **Linux**：已通过临时非特权真进程、Unix socket 双向内核 `SO_PEERCRED` 与真实 Electron 联合合成验收；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、配置 `0700` 凭据目录、预置受信任原生 helper、补齐 Electron 独立宿主证明（非单靠 helper `SO_PEERCRED`）并接入 Polkit/PAM 系统级真人核验。生产默认保持禁用。
+  - **Windows**：已定义独立 Windows Service 命名管道 + 显式 DACL / `GetNamedPipeClientProcessId` / 客户端令牌 SID 与 Windows Hello 适配边界，尚未在真实 Windows 实机部署与核验，保守禁用（`service_missing` / `isolation_unverified`）。
+  - **macOS**：已定义签名 XPC Service / LaunchAgent Mach Service + 内核 `audit_token_t` / Team ID / 独立 Keychain Access Group 与 LocalAuthentication 适配边界，尚未在真实 macOS 签名与实机核验，保守禁用（`service_missing` / `isolation_unverified`）。
 
 ## 验收场景
 

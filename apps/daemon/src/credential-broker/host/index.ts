@@ -68,6 +68,15 @@ export {
 } from './platform-adapters.js';
 
 export {
+  describePlatformIsolationBoundaries,
+  getPlatformIsolationBoundary,
+  type BoundaryComponent,
+  type BoundaryComponentStatus,
+  type PlatformBoundaryKey,
+  type PlatformIsolationBoundary,
+} from './platform-boundaries.js';
+
+export {
   startIsolatedBrokerHost,
   type IsolatedBrokerHostHandle,
   type IsolatedBrokerHostOptions,

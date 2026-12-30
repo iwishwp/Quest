@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import type { AgentModelOption, AgentReasoningEffortOption, AgentRole, Task } from '@quest/protocol';
 import { spawnCli } from './availability.js';
+import { buildGitIdentityEnvOverrides } from './commit-identity.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
 import type {
   AgentCallbacks,
@@ -157,14 +158,9 @@ export class AcpAgentRuntime implements AgentRuntime {
     const child = spawnCli(role.command, role.args, {
       cwd,
       env: buildSanitizedRuntimeEnv(
-        role.providerBot
-          ? {
-              GIT_AUTHOR_NAME: role.providerBot.gitName,
-              GIT_AUTHOR_EMAIL: role.providerBot.gitEmail,
-              GIT_COMMITTER_NAME: role.providerBot.gitName,
-              GIT_COMMITTER_EMAIL: role.providerBot.gitEmail,
-            }
-          : undefined,
+        buildGitIdentityEnvOverrides(role, options?.gitCommitIdentityEnv, {
+          allowLegacyProviderBot: true,
+        }),
       ),
     });
 

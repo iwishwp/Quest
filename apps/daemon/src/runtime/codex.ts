@@ -11,6 +11,7 @@ import type {
   LiveAgentHandle,
 } from './types.js';
 import { spawnCli } from './availability.js';
+import { buildGitIdentityEnvOverrides } from './commit-identity.js';
 import { buildSanitizedRuntimeEnv } from './env.js';
 import { SteerNotDispatchedError } from './types.js';
 
@@ -133,7 +134,11 @@ export class CodexRuntime implements AgentRuntime {
     // register the local MCP server via thread/start and thread/resume config instead.
     const child = spawnCli(role.command, launchArgs, {
       cwd,
-      env: buildSanitizedRuntimeEnv(),
+      env: buildSanitizedRuntimeEnv(
+        buildGitIdentityEnvOverrides(role, options?.gitCommitIdentityEnv, {
+          allowLegacyProviderBot: false,
+        }),
+      ),
     });
     const handle = new CodexHandle(child, callbacks, modelConfig, channelTools?.mcpServer, restricted);
     try {

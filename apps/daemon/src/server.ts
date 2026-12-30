@@ -112,6 +112,10 @@ import { ChangeError, ChangeFlow, type ChangeAccess } from './change-flow/index.
 import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
+import {
+  resolveTaskGitCommitIdentity,
+  type TrustedBotIdentitySource,
+} from './runtime/commit-identity.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
 import {
@@ -172,6 +176,11 @@ export interface DaemonServerOptions {
   changeAccess?: ChangeAccess;
   /** Enables Quest self-repo default human merge policy when isolated human auth is ready. */
   githubHumanMergeDefaultReady?: boolean;
+  /**
+   * Trusted host Bot binding/commit identity source (aligned with B-line `bot-host.ts`).
+   * Never populated from ordinary client input; missing/inactive bindings fail closed.
+   */
+  trustedBotIdentitySource?: TrustedBotIdentitySource;
   host?: string;
   port?: number;
   store: QuestStore;
@@ -1432,6 +1441,15 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     let handleStarted = false;
     let handle: LiveAgentHandle;
     const taskForRuntime: Task = { ...task, cwd: resolveTaskBaseCwd(task) };
+    const taskProject = task.projectId ? store.getProject(task.projectId) : undefined;
+    const resolvedGitIdentity = resolveTaskGitCommitIdentity({
+      profileId: role.id,
+      project: taskProject,
+      trustedBotIdentitySource: opts.trustedBotIdentitySource,
+    });
+    const runtimeStartOptions = resolvedGitIdentity.env
+      ? { gitCommitIdentityEnv: resolvedGitIdentity.env }
+      : undefined;
     startingHandles.add(key);
     try {
       handle = await runtime.start(taskForRuntime, role, {
@@ -1537,7 +1555,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }, session.externalSessionId, {
         model: session.model,
         reasoningEffort: session.reasoningEffort,
-      }, channelTools);
+      }, channelTools, runtimeStartOptions);
       handleStarted = true;
     } catch (err) {
       exited = true;

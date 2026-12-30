@@ -36,7 +36,7 @@
 | M3.6.4 后台回报与侧栏队列 | 已合入 | [PR #14](https://github.com/iwishwp/Quest/pull/14)（`d2fc2eb`）已合入 `main`。[回报与待办](../specs/personal-assistant.md)已接入共享协议。Linux Chrome 双窗口使用真实 Daemon 与模拟 Runtime 验证原处续办、重连和任务完成后的验收。Windows、macOS 待实测。 |
 | M3.6.5 PR/MR 站内批准与合入 | 已合入，默认关闭 | [PR #15](https://github.com/iwishwp/Quest/pull/15)（`136f97f`）已合入 `main`。[本人批准，Agent 合入](../specs/change-approval.md)已接通 Web、Client、Daemon、SQLite 和两种适配器。Linux Chrome 明暗双窗验证审批与合入、撤销和重启防重。平台传输与受信服务使用夹具。真实授权、平台与 Windows、macOS 未验证。 |
 | M3.6.6 凭据隔离与身份托管 | 第一批、第二批均已合入，默认关闭 | 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`799af4a`）合入 `main`，落地 GitHub 三线核心组件与合成整合验证。第二批已通过 [PR #17](https://github.com/iwishwp/Quest/pull/17)（`b9d4423`）合入 `main`，完成独立 broker 宿主（Linux 原生双向 `SO_PEERCRED`、三平台保守适配边界与零宿主依赖 `desktop-client`）、Electron 主进程窄桥接与设置页本人授权交互，并通过全量工作区构建/测试及 Linux 真实 Electron 主窗口 + Unix socket 合成验收。生产保持默认禁用；Windows/macOS 实机及真实 GitHub/GitLab 账号均待后续验证。 |
-| M3.6.7 项目级 GitHub 合入身份策略与并行项 | 在研 | C 线（[项目级 GitHub 合入身份策略](../specs/change-approval.md)）在开发分支实现项目配置与审批卡片前后端、`change-flow`、`change-providers` 及 `credential-broker` 本人/指定 Bot 合入路由与写前复验（旧配置不静默提权，明确「批准并合入」才授予本人合入权，已完成合成真实模块联合测试，待独立审查与与 B 线 Bot 绑定整合）；其余并行项（真实 OS 隔离服务部署与系统级核验、Bot 导入绑定界面、展示与派发链路等）均在研。 |
+| M3.6.7 项目级 GitHub 合入身份策略与并行项 | 在研（B+C 开发分支本地整合，默认关闭） | B 线（[GitHub Bot 独立 App 配置与绑定](../github-bot-setup.md)）与 C 线（[项目级 GitHub 合入身份策略](../specs/change-approval.md)）已在开发分支完成本地整合：跨隔离边界只读投影 `createTrustedBotIdentitySourceFromHost` 将受信 Bot 绑定与任务级 Git 提交身份接入 Daemon（复用 `liveHandle` 前按实际目录仓库与绑定指纹复验，不改全局配置、不回退个人身份），并打通导入绑定 → 公输任务提交 → 明鉴独立审查 → 仅批准/按策略合入与回执 → 轮换/解绑/ABA/错库阻断全链路合成验收及 Linux 隔离真实浏览器明暗态复验；D 线真实 OS 隔离服务部署与系统级核验、展示与派发等并行项仍在研，真实 GitHub 账号与 Windows/macOS 实机待后续验证。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

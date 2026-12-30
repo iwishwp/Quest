@@ -131,6 +131,7 @@ import {
   hasSetupScriptInDir,
   inspectGitWorktreeBase,
   inspectWorktreeDirtyState,
+  inspectWorktreeRuntimeState,
   listWorkspaceFiles,
   readWorkspaceFile,
   resolveGitRepoRoot,
@@ -1715,6 +1716,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (deliveringUpdate) broadcast(deliveringUpdate.event);
 
+            await dispatchService.beforeTurn(delivery);
+            if (serverClosed) return;
             const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
             const role = resolveTaskMemberRole(task, session.roleId) ?? targetRole;
             const run = activeTaskRun.get(taskId);
@@ -1747,7 +1750,8 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               continue;
             }
 
-            dispatchService.beforeTurn(delivery);
+            await dispatchService.beforeTurn(delivery);
+            if (serverClosed) return;
             reports.beforeTurn(delivery);
             const context = dispatchContext ?? {
               task: store.getTask(taskId) ?? task,
@@ -2458,6 +2462,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             baseRef,
             worktreesRoot: opts.worktreesRoot,
             setupScriptPolicy: 'reject',
+            createPolicy: 'strict_new',
           });
         } catch (err) {
           if (err instanceof WorktreeError && err.code === 'worktree_setup_script_requires_human') {
@@ -2480,6 +2485,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         pendingWorktreeOps.delete(lockKey);
       }
     },
+    inspectWorktreeState: inspectWorktreeRuntimeState,
   });
 
   operationEngine.registerHandler('task.create', ({ caller, params, idempotencyKey }) => {

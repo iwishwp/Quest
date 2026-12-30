@@ -586,3 +586,218 @@ test('Legacy v1 approval on a Git project preserves shared-directory meaning wit
   assert.equal(wtInfo.worktree, null);
   assert.equal(wtInfo.worktreeRequired, false);
 });
+
+
+test('B1: pre-existing branch with same name as approved branch is rejected, preserved, and never wakes agent', async (t) => {
+  const fx = await createFixture(t);
+  const pending = await fx.client.requestAssistantDispatch(fx.conv, {
+    clientMsgId: 'wt-b1-branch-conflict',
+    sourceMessageId: fx.source.id,
+    projectId: fx.gitProject.id,
+    title: 'B1 同名分支冲突',
+    description: '批准后外部先创建同名分支并提交',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await fx.client.resolveOperationApproval(pending.approvalId, { approved: true });
+
+  const approvedBranch = pending.workspace!.branch!;
+  const approvedPath = pending.workspace!.targetPath;
+  fs.mkdirSync(path.dirname(approvedPath), { recursive: true });
+  execFileSync('git', ['worktree', 'add', '-b', approvedBranch, approvedPath, 'HEAD'], {
+    cwd: fx.gitRepoPath,
+    stdio: 'pipe',
+  });
+  const otherCommit = commitFile(approvedPath, 'b1-extra.txt', 'external branch content\n', 'external branch commit');
+  assert.notEqual(otherCommit, fx.initialCommit);
+  execFileSync('git', ['worktree', 'remove', approvedPath], { cwd: fx.gitRepoPath, stdio: 'pipe' });
+  assert.equal(fs.existsSync(approvedPath), false);
+  // main is untouched
+  assert.equal(
+    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fx.gitRepoPath, encoding: 'utf8' }).trim(),
+    fx.initialCommit,
+  );
+
+  const res = await fx.client.resumeAssistantDispatch(pending.id);
+  assert.equal(res.status, 'failed');
+  assert.equal(res.errorCode, 'worktree_branch_conflict');
+  assert.equal(res.taskId, undefined);
+  assert.equal(fx.starts.length, 0);
+  assert.equal(fx.turns.length, 0);
+  assert.equal(fs.existsSync(approvedPath), false);
+  // Existing user branch and commit are completely preserved
+  assert.equal(
+    execFileSync('git', ['rev-parse', `refs/heads/${approvedBranch}`], { cwd: fx.gitRepoPath, encoding: 'utf8' }).trim(),
+    otherCommit,
+  );
+});
+
+test('B2: pre-existing registered worktree at approved path on unrelated branch is rejected, preserved, and never wakes agent', async (t) => {
+  const fx = await createFixture(t);
+  const pending = await fx.client.requestAssistantDispatch(fx.conv, {
+    clientMsgId: 'wt-b2-registered-path-conflict',
+    sourceMessageId: fx.source.id,
+    projectId: fx.gitProject.id,
+    title: 'B2 已被同仓库其他分支占用路径',
+    description: '批准后外部在同一路径创建无关分支工作树',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await fx.client.resolveOperationApproval(pending.approvalId, { approved: true });
+
+  const approvedPath = pending.workspace!.targetPath;
+  fs.mkdirSync(path.dirname(approvedPath), { recursive: true });
+  execFileSync('git', ['worktree', 'add', '-b', 'unrelated', approvedPath, 'HEAD'], {
+    cwd: fx.gitRepoPath,
+    stdio: 'pipe',
+  });
+  const unrelatedCommit = commitFile(approvedPath, 'b2-extra.txt', 'keep my unrelated worktree\n', 'unrelated commit');
+
+  const res = await fx.client.resumeAssistantDispatch(pending.id);
+  assert.equal(res.status, 'failed');
+  assert.equal(res.errorCode, 'worktree_path_conflict');
+  assert.equal(res.taskId, undefined);
+  assert.equal(fx.starts.length, 0);
+  assert.equal(fx.turns.length, 0);
+
+  // User's unrelated worktree, branch, commit, and files are 100% preserved
+  assert.equal(fs.readFileSync(path.join(approvedPath, 'b2-extra.txt'), 'utf8'), 'keep my unrelated worktree\n');
+  assert.equal(
+    execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: approvedPath, encoding: 'utf8' }).trim(),
+    'unrelated',
+  );
+  assert.equal(
+    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: approvedPath, encoding: 'utf8' }).trim(),
+    unrelatedCommit,
+  );
+});
+
+test('Post-creation verification rejects forged declared worktree metadata and startup-queue mutation blocks first turn', async (t) => {
+  // Part 1: Forged declared worktree metadata (actual git state has wrong branch/HEAD)
+  const fx1 = await createFixture(t, {
+    createWorktreeWrapper: () => async (opts) => {
+      const targetDir = path.join(opts.worktreesRoot!, path.basename(opts.repoPath), opts.taskId);
+      fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+      execFileSync('git', ['worktree', 'add', '-b', 'wrong-branch', targetDir, 'HEAD'], {
+        cwd: opts.repoPath,
+        stdio: 'pipe',
+      });
+      commitFile(targetDir, 'mutated.txt', 'wrong head\n', 'wrong head commit');
+      // Return forged declared metadata claiming approved branch
+      return {
+        worktree: {
+          instanceId: 'wt-forged',
+          path: targetDir,
+          branch: opts.branch!,
+          repoPath: opts.repoPath,
+          archived: false,
+        },
+        setupRan: false,
+      };
+    },
+  });
+  const forged = await fx1.client.requestAssistantDispatch(fx1.conv, {
+    clientMsgId: 'wt-forged-meta',
+    sourceMessageId: fx1.source.id,
+    projectId: fx1.gitProject.id,
+    title: '伪造声明值测试',
+    description: '实际分支与 HEAD 不符必须拒绝',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await fx1.client.resolveOperationApproval(forged.approvalId, { approved: true });
+  const forgedRes = await fx1.client.resumeAssistantDispatch(forged.id);
+  assert.equal(forgedRes.status, 'failed');
+  assert.equal(forgedRes.errorCode, 'dispatch_binding_changed');
+  assert.equal(forgedRes.taskId, undefined);
+  assert.equal(fx1.starts.length, 0);
+  assert.equal(fx1.turns.length, 0);
+
+  // Part 2: Worktree mutated during runtime startup (after create(), before sendTurn()) -> beforeTurn blocks turn
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m367-queue-drift-'));
+  const repoPath = path.join(dir, 'repo');
+  const worktreesRoot = path.join(dir, 'worktrees');
+  initGitRepo(repoPath);
+  const turns: string[] = [];
+  let releaseStart!: () => void;
+  const startGate = new Promise<void>((resolve) => { releaseStart = resolve; });
+  let runtimeStarted!: () => void;
+  const startedSignal = new Promise<void>((resolve) => { runtimeStarted = resolve; });
+  const store = new QuestStore({ dbPath: path.join(dir, 'quest.db') });
+  const server = await startDaemonServer({
+    store,
+    port: 0,
+    credentialsPath: path.join(dir, 'credentials.json'),
+    worktreesRoot,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start(task, _role, _cb, _thread, _model, _tools, options) {
+          if (options?.executionPolicy === 'assistant_restricted') {
+            return { async sendTurn() { return 'ok'; }, stop() {} };
+          }
+          runtimeStarted();
+          await startGate;
+          return {
+            async sendTurn(prompt) {
+              turns.push(prompt);
+              return 'should not run';
+            },
+            stop() {},
+          };
+        },
+      },
+    },
+    probeAvailability: async (role) => ({
+      roleId: role.id, roleName: role.name, runtimeKind: role.runtimeKind,
+      command: 'fake', status: 'available', checkedAt: Date.now(), detail: 'synthetic',
+    }),
+  });
+  const client = new QuestClient({ baseUrl: server.baseUrl, token: server.token });
+  t.after(async () => {
+    releaseStart();
+    client.disconnect();
+    await server.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const { conversation } = await client.setupAssistant({ name: '助理', runtimeKind: 'codex' });
+  const project = await client.bindProject({ name: '仓库', rootPath: repoPath });
+  const src = await client.sendAssistantMessage(conversation.id, { content: '排队期变更测试' });
+  const disp = await client.requestAssistantDispatch(conversation.id, {
+    clientMsgId: 'wt-queue-drift',
+    sourceMessageId: src.id,
+    projectId: project.id,
+    title: '排队期间工作树分支变更',
+    description: '启动前切换分支应阻止首轮执行',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await client.resolveOperationApproval(disp.approvalId, { approved: true });
+  const resumed = await client.resumeAssistantDispatch(disp.id);
+  assert.ok(resumed.taskId);
+
+  await startedSignal;
+  // Mutate the worktree's checked-out branch & HEAD while runtime.start is in flight
+  execFileSync('git', ['checkout', '-b', 'hijacked-during-startup'], {
+    cwd: disp.workspace!.targetPath,
+    stdio: 'pipe',
+  });
+  commitFile(disp.workspace!.targetPath, 'hijack.txt', 'mutated during startup\n', 'hijack');
+  releaseStart();
+
+  await waitFor(
+    () => store.getAssistantDispatch(disp.id)?.status === 'failed',
+    'dispatch failed on beforeTurn drift',
+  );
+  const finalDisp = store.getAssistantDispatch(disp.id)!;
+  assert.equal(finalDisp.errorCode, 'dispatch_binding_changed');
+  assert.equal(turns.length, 0, 'first turn must NOT execute after worktree branch/HEAD drifted');
+  // User file in worktree is preserved untouched
+  assert.equal(fs.readFileSync(path.join(disp.workspace!.targetPath, 'hijack.txt'), 'utf8'), 'mutated during startup\n');
+});

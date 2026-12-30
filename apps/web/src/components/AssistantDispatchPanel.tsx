@@ -66,7 +66,8 @@ function dispatchError(code: string) {
     case 'approval_interrupted': return '审批执行中断，请先核实原任务。';
     case 'not_a_git_repository': return '目标项目不是有效的 Git 仓库，无法创建独立 Worktree；未唤醒收件人且未回落主目录。';
     case 'worktree_git_failed': return '创建独立 Worktree 失败，未唤醒收件人且未回落主目录，请检查仓库状态后重新申请。';
-    case 'worktree_path_conflict': return '目标 Worktree 路径已存在非受管文件，已保留原文件且未唤醒收件人、未回落主目录。';
+    case 'worktree_path_conflict': return '目标 Worktree 路径已被占用，已保留原有文件与目录且未唤醒收件人、未回落主目录。';
+    case 'worktree_branch_conflict': return '目标 Git 分支已存在，已保留原有分支且未唤醒收件人、未回落主目录。';
     case 'worktree_setup_script_requires_human': return '仓库包含 .quest/setup.sh 初始化脚本，委派不会自动执行未审批脚本；未唤醒收件人且未回落主目录。';
     case 'worktree_create_failed': return '创建独立 Worktree 失败，未唤醒收件人且未回落主目录。';
     case 'project_directory_unavailable': return '项目目录不可用或已移动，未继续派发。';

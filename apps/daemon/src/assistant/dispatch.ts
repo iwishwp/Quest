@@ -8,6 +8,7 @@ import { OperationError, type QuestOperationEngine } from '../operations/engine.
 import { canonicalizeForHash, computeOperationFingerprint, hashSecret } from '../operations/registry.js';
 import { canonicalPathKey } from '../projects.js';
 import type { QuestStore } from '../store.js';
+import type { WorktreeRuntimeState } from '../worktree.js';
 import { PERSONAL_ASSISTANT_PROFILE_ID } from './runtime-policy.js';
 
 export const LEGACY_SHARED_IMPACT =
@@ -50,6 +51,10 @@ interface Dependencies {
     branch: string;
     baseRef: string;
   }): Promise<{ worktree: WorktreeRef; setupRan: boolean }>;
+  inspectWorktreeState(opts: {
+    repoRoot: string;
+    wtPath: string;
+  }): Promise<WorktreeRuntimeState>;
 }
 
 function reject(code: string, status = 409): never {
@@ -339,6 +344,27 @@ export class AssistantDispatchService {
     }
   }
 
+  private async assertWorktreeRuntimeMatches(workspace: AssistantDispatchWorkspace): Promise<void> {
+    if (!workspace.repoRoot || !workspace.branch || !workspace.baseCommit) {
+      reject('dispatch_binding_changed');
+    }
+    const state = await this.deps.inspectWorktreeState({
+      repoRoot: workspace.repoRoot,
+      wtPath: workspace.targetPath,
+    });
+    if (
+      !state.registered ||
+      !state.wtPath ||
+      !state.repoRoot ||
+      canonicalPathKey(state.wtPath) !== canonicalPathKey(workspace.targetPath) ||
+      canonicalPathKey(state.repoRoot) !== canonicalPathKey(workspace.repoRoot) ||
+      state.branch !== workspace.branch ||
+      state.headCommit !== workspace.baseCommit
+    ) {
+      reject('dispatch_binding_changed');
+    }
+  }
+
   // Called by task.create after the engine atomically claims the approval ticket.
   async create(id: string): Promise<Task> {
     const { store, now, createTask, broadcast, drain } = this.deps;
@@ -369,6 +395,9 @@ export class AssistantDispatchService {
       ) {
         reject('dispatch_binding_changed');
       }
+      // Verify actual on-disk Git worktree ownership, path, branch, and HEAD === baseCommit
+      // instead of trusting declared return values.
+      await this.assertWorktreeRuntimeMatches(workspace);
       // Re-check dispatch & conversation state after async worktree creation.
       const freshDispatch = store.getAssistantDispatch(id);
       const freshConversation = store.getAssistantConversation(dispatch.conversationId);
@@ -421,7 +450,7 @@ export class AssistantDispatchService {
     return task;
   }
 
-  beforeTurn(delivery: ChannelMessageDelivery): void {
+  async beforeTurn(delivery: ChannelMessageDelivery): Promise<void> {
     if (!delivery.id.startsWith('delegate-')) return;
     const dispatch = this.deps.store.getAssistantDispatch(delivery.id);
     if (!dispatch || dispatch.status !== 'dispatching' || dispatch.taskId !== delivery.taskId ||
@@ -452,12 +481,6 @@ export class AssistantDispatchService {
       if (canonicalPathKey(project.rootPath) !== canonicalPathKey(workspace.sourcePath)) {
         reject('dispatch_binding_changed');
       }
-      let wtExists = false;
-      try {
-        wtExists = Boolean(task?.worktree && fs.statSync(task.worktree.path).isDirectory());
-      } catch {
-        wtExists = false;
-      }
       if (
         membersChanged ||
         !task ||
@@ -467,7 +490,6 @@ export class AssistantDispatchService {
         !task.worktreeRequired ||
         !task.worktree ||
         task.worktree.archived ||
-        !wtExists ||
         canonicalPathKey(task.worktree.path) !== canonicalPathKey(workspace.targetPath) ||
         task.worktree.branch !== workspace.branch ||
         !workspace.repoRoot ||
@@ -476,6 +498,9 @@ export class AssistantDispatchService {
       ) {
         reject('dispatch_binding_changed');
       }
+      // Re-verify actual on-disk Git repo ownership, path, branch, and HEAD === baseCommit
+      // right before the first turn starts, catching any mutation while queued.
+      await this.assertWorktreeRuntimeMatches(workspace);
       return;
     }
 

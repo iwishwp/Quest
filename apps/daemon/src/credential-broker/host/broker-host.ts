@@ -112,7 +112,10 @@ export async function startIsolatedBrokerHost(
   const sessionContextStorage = new AsyncLocalStorage<BoundPeerContext>();
   const boundSessions = new Map<string, BoundPeerContext>();
   const revokedSessions = new Set<string>();
-  const terminalFlowStates = new Map<string, Map<string, IsolatedFlowLifecycleState>>();
+  // Keyed by `${sessionId}\0${initiatorId}` -> requestId -> terminal state.
+  const terminalFlowStates = new Map<string, Map<string, Exclude<IsolatedFlowLifecycleState, 'pending'>>>();
+  // Keyed by `${sessionId}\0${initiatorId}` -> set of one-shot requestIds already used (forbids reuse).
+  const usedRequestIds = new Map<string, Set<string>>();
 
   let serverSelfCred: KernelPeerCredentials | undefined;
   let activeFlow: ActiveFlowBinding | undefined;
@@ -121,24 +124,48 @@ export async function startIsolatedBrokerHost(
   let closePromise: Promise<void> | undefined;
   let autoPollTimer: ReturnType<typeof setInterval> | undefined;
 
+  function toFlowOwnerKey(sessionId: string, initiatorId: string): string {
+    return `${sessionId}\0${initiatorId}`;
+  }
+
+  function hasUsedRequestId(sessionId: string, initiatorId: string, requestId: string): boolean {
+    const ownerKey = toFlowOwnerKey(sessionId, initiatorId);
+    return usedRequestIds.get(ownerKey)?.has(requestId) === true
+      || terminalFlowStates.get(ownerKey)?.has(requestId) === true;
+  }
+
+  function markRequestIdUsed(sessionId: string, initiatorId: string, requestId: string | undefined): void {
+    if (!requestId) return;
+    const ownerKey = toFlowOwnerKey(sessionId, initiatorId);
+    let set = usedRequestIds.get(ownerKey);
+    if (!set) {
+      set = new Set<string>();
+      usedRequestIds.set(ownerKey, set);
+    }
+    set.add(requestId);
+  }
+
   function recordTerminalFlowState(
     sessionId: string,
+    initiatorId: string,
     requestId: string | undefined,
     state: Exclude<IsolatedFlowLifecycleState, 'pending'>,
   ): void {
     if (!requestId) return;
-    let perSession = terminalFlowStates.get(sessionId);
-    if (!perSession) {
-      perSession = new Map<string, IsolatedFlowLifecycleState>();
-      terminalFlowStates.set(sessionId, perSession);
+    markRequestIdUsed(sessionId, initiatorId, requestId);
+    const ownerKey = toFlowOwnerKey(sessionId, initiatorId);
+    let perOwner = terminalFlowStates.get(ownerKey);
+    if (!perOwner) {
+      perOwner = new Map<string, Exclude<IsolatedFlowLifecycleState, 'pending'>>();
+      terminalFlowStates.set(ownerKey, perOwner);
     }
-    if (perSession.size >= MAX_TERMINAL_FLOWS_PER_SESSION && !perSession.has(requestId)) {
-      const oldestKey = perSession.keys().next().value;
+    if (perOwner.size >= MAX_TERMINAL_FLOWS_PER_SESSION && !perOwner.has(requestId)) {
+      const oldestKey = perOwner.keys().next().value;
       if (oldestKey !== undefined) {
-        perSession.delete(oldestKey);
+        perOwner.delete(oldestKey);
       }
     }
-    perSession.set(requestId, state);
+    perOwner.set(requestId, state);
   }
 
   function evaluatePeer(
@@ -282,7 +309,7 @@ export async function startIsolatedBrokerHost(
       // Re-verify live session, isolation, and human verification before polling.
       if (!isLiveBoundContext(target)) {
         if (activeFlow?.flowId === target.flowId) {
-          recordTerminalFlowState(target.sessionId, target.requestId, 'failed');
+          recordTerminalFlowState(target.sessionId, target.initiatorId, target.requestId, 'failed');
           activeFlow = undefined;
           stopAutoPoll();
         }
@@ -299,7 +326,7 @@ export async function startIsolatedBrokerHost(
         if (view.state !== 'pending') {
           const terminalState = mapDeviceFlowStateToLifecycle(view.state);
           if (terminalState !== 'pending') {
-            recordTerminalFlowState(target.sessionId, target.requestId, terminalState);
+            recordTerminalFlowState(target.sessionId, target.initiatorId, target.requestId, terminalState);
           }
           if (activeFlow?.flowId === target.flowId) {
             activeFlow = undefined;
@@ -309,7 +336,7 @@ export async function startIsolatedBrokerHost(
       } catch {
         // If isolation/session was revoked mid-await, drop only this exact flowId.
         if (!isLiveBoundContext(target) && activeFlow?.flowId === target.flowId) {
-          recordTerminalFlowState(target.sessionId, target.requestId, 'failed');
+          recordTerminalFlowState(target.sessionId, target.initiatorId, target.requestId, 'failed');
           activeFlow = undefined;
           stopAutoPoll();
         }
@@ -344,45 +371,42 @@ export async function startIsolatedBrokerHost(
 
     const activeBinding = refs.find((ref) => ref.status === 'active');
 
-    // Compute per-session flow correlation state (never leaks another session's flow or internal flowId).
+    // Compute per-(sessionId, initiatorId) flow correlation state:
+    // - When activeRequestId is explicitly queried: ONLY report the state bound to that exact ID
+    //   (pending if currently active, or original ID + terminal state if finished). Unknown IDs
+    //   return neither activeFlowRequestId nor activeFlowState (never leak another active ID or null).
+    // - When activeRequestId is omitted: report the calling session's real active flow if any.
     const ownedActiveFlow =
       activeFlow && activeFlow.sessionId === ctx.sessionId && activeFlow.initiatorId === ctx.initiatorId
         ? activeFlow
         : undefined;
+    const ownerKey = toFlowOwnerKey(ctx.sessionId, ctx.initiatorId);
 
     let flowCorrelation: {
-      activeFlowRequestId?: string | null;
+      activeFlowRequestId?: string;
       activeFlowState?: IsolatedFlowLifecycleState;
     } = {};
 
-    if (ownedActiveFlow?.requestId !== undefined) {
-      if (activeRequestId === undefined || ownedActiveFlow.requestId === activeRequestId) {
+    if (activeRequestId !== undefined) {
+      if (ownedActiveFlow?.requestId === activeRequestId) {
         flowCorrelation = {
-          activeFlowRequestId: ownedActiveFlow.requestId,
+          activeFlowRequestId: activeRequestId,
           activeFlowState: 'pending',
         };
       } else {
-        const queriedTerminal = terminalFlowStates.get(ctx.sessionId)?.get(activeRequestId);
-        flowCorrelation = queriedTerminal
-          ? {
-            activeFlowRequestId: ownedActiveFlow.requestId,
+        const queriedTerminal = terminalFlowStates.get(ownerKey)?.get(activeRequestId);
+        if (queriedTerminal) {
+          flowCorrelation = {
+            activeFlowRequestId: activeRequestId,
             activeFlowState: queriedTerminal,
-          }
-          : {
-            activeFlowRequestId: ownedActiveFlow.requestId,
-            activeFlowState: 'pending',
           };
-      }
-    } else if (activeRequestId !== undefined) {
-      const queriedTerminal = terminalFlowStates.get(ctx.sessionId)?.get(activeRequestId);
-      flowCorrelation = queriedTerminal
-        ? {
-          activeFlowRequestId: null,
-          activeFlowState: queriedTerminal,
         }
-        : {
-          activeFlowRequestId: null,
-        };
+      }
+    } else if (ownedActiveFlow?.requestId !== undefined) {
+      flowCorrelation = {
+        activeFlowRequestId: ownedActiveFlow.requestId,
+        activeFlowState: 'pending',
+      };
     }
 
     if (!activeBinding) {
@@ -437,12 +461,11 @@ export async function startIsolatedBrokerHost(
           result: { status: 'failed' },
         };
       }
-      // Exact requestId correlation guard: a late cancel for an older requestId MUST NOT cancel a newer flow.
-      if (
-        requestId !== undefined
-        && activeFlow.requestId !== undefined
-        && activeFlow.requestId !== requestId
-      ) {
+      // Strict requestId correlation guard:
+      // - Both undefined -> legacy-to-legacy cancel allowed.
+      // - Both defined and equal -> exact requestId cancel allowed.
+      // - One missing ID or IDs unequal -> MUST NOT cancel the active flow.
+      if (activeFlow.requestId !== requestId) {
         return {
           version: 1,
           ok: true,
@@ -453,7 +476,7 @@ export async function startIsolatedBrokerHost(
       const flowToCancel = activeFlow;
       activeFlow = undefined;
       stopAutoPoll();
-      recordTerminalFlowState(ctx.sessionId, flowToCancel.requestId, 'cancelled');
+      recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, flowToCancel.requestId, 'cancelled');
       try {
         await userService.cancelAuthorization({
           flowId: flowToCancel.flowId,
@@ -491,6 +514,17 @@ export async function startIsolatedBrokerHost(
       };
     }
 
+    // One-shot requestId semantics: forbid reusing any previously used/terminal requestId.
+    if (requestId !== undefined && hasUsedRequestId(ctx.sessionId, ctx.initiatorId, requestId)) {
+      return {
+        version: 1,
+        ok: true,
+        method: 'github_auth.request_authorization',
+        result: { status: 'failed' },
+      };
+    }
+
+    markRequestIdUsed(ctx.sessionId, ctx.initiatorId, requestId);
     startingFlow = true;
     try {
       let flow;
@@ -518,7 +552,7 @@ export async function startIsolatedBrokerHost(
 
       // Re-check live session & isolation after await before activating flow.
       if (!isLiveBoundContext(ctx)) {
-        recordTerminalFlowState(ctx.sessionId, requestId, 'failed');
+        recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, requestId, 'failed');
         try {
           await userService.cancelAuthorization({
             flowId: flow.flowId,
@@ -551,7 +585,7 @@ export async function startIsolatedBrokerHost(
         result: { status: 'opened' },
       };
     } catch {
-      recordTerminalFlowState(ctx.sessionId, requestId, 'failed');
+      recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, requestId, 'failed');
       return {
         version: 1,
         ok: true,
@@ -690,7 +724,7 @@ export async function startIsolatedBrokerHost(
       revokedSessions.add(sessionId);
       boundSessions.delete(sessionId);
       if (activeFlow?.sessionId === sessionId) {
-        recordTerminalFlowState(sessionId, activeFlow.requestId, 'cancelled');
+        recordTerminalFlowState(sessionId, activeFlow.initiatorId, activeFlow.requestId, 'cancelled');
         activeFlow = undefined;
         stopAutoPoll();
       }
@@ -702,7 +736,7 @@ export async function startIsolatedBrokerHost(
         closed = true;
         stopAutoPoll();
         if (activeFlow) {
-          recordTerminalFlowState(activeFlow.sessionId, activeFlow.requestId, 'cancelled');
+          recordTerminalFlowState(activeFlow.sessionId, activeFlow.initiatorId, activeFlow.requestId, 'cancelled');
           activeFlow = undefined;
         }
         for (const sessionId of boundSessions.keys()) {

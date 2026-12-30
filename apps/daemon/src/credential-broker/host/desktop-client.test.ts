@@ -15,6 +15,7 @@ import {
   compileLinuxPeerCredHelperForTest,
 } from './linux-peercred.js';
 import { createLinuxUnixSocketHostAdapter } from './platform-adapters.js';
+import { createRestrictedGitHubAuthClient } from './restricted-client.js';
 
 const HOST_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -212,7 +213,7 @@ test('desktop client adapter supports requestId correlation, same-account reauth
       account: 'alice-synth',
       accountSource: 'verified_binding',
       repositories: ['acme/quest-demo'],
-      activeFlowRequestId: null,
+      activeFlowRequestId: 'req-connect-1',
       activeFlowState: 'completed',
     });
 
@@ -261,7 +262,7 @@ test('desktop client adapter supports requestId correlation, same-account reauth
     observedOutputs.push(reauthCompleted);
     assert.equal(reauthCompleted.state, 'ready');
     assert.equal(reauthCompleted.account, 'alice-synth');
-    assert.equal(reauthCompleted.activeFlowRequestId, null);
+    assert.equal(reauthCompleted.activeFlowRequestId, 'req-reauth-1');
     assert.equal(reauthCompleted.activeFlowState, 'completed');
 
     // 6. Late old cancel MUST NOT cancel a newer active flow
@@ -309,9 +310,10 @@ test('desktop client adapter supports requestId correlation, same-account reauth
       state: 'ready',
       reason: 'ok',
       repositories: [],
-      activeFlowRequestId: null,
     });
     assert.equal('account' in crossSessionStatus, false);
+    assert.equal('activeFlowRequestId' in crossSessionStatus, false);
+    assert.equal('activeFlowState' in crossSessionStatus, false);
 
     await service.cancelActiveFlow({
       requestId: 'req-reauth-new',
@@ -320,7 +322,7 @@ test('desktop client adapter supports requestId correlation, same-account reauth
     });
     assert.equal(host.activeFlowId(), flowIdNew, 'Session B must not cancel Session A flow');
 
-    // 8. Session A cancels its own req-reauth-new cleanly -> terminal cancelled state reported
+    // 8. Session A cancels its own req-reauth-new cleanly -> original ID + terminal cancelled state reported
     resolvedSession = { sessionId: 'session-A', initiatorId: 'human-A' };
     await service.cancelActiveFlow({
       requestId: 'req-reauth-new',
@@ -336,7 +338,7 @@ test('desktop client adapter supports requestId correlation, same-account reauth
       signal: controller.signal,
     });
     observedOutputs.push(cancelledStatus);
-    assert.equal(cancelledStatus.activeFlowRequestId, null);
+    assert.equal(cancelledStatus.activeFlowRequestId, 'req-reauth-new');
     assert.equal(cancelledStatus.activeFlowState, 'cancelled');
 
     // 9. Zero leakage of tokens, device codes, user codes, internal flowIds, PEMs, or socket paths
@@ -349,6 +351,194 @@ test('desktop client adapter supports requestId correlation, same-account reauth
     for (const flowId of internalFlowIds) {
       assert.equal(serialized.includes(flowId), false, 'internal flowId must never leak');
     }
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('exact requestId correlation: legacy/ID cancel isolation, one-shot requestId reuse rejection, and exact per-(session,initiator,requestId) status scoping', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-exact-correlation-'));
+  chmodSync(dir, 0o700);
+  const socketPath = path.join(dir, 'broker.sock');
+
+  const approvedRef = { approved: false };
+  let resolvedSession = { sessionId: 'session-A', initiatorId: 'human-A' };
+
+  const host = await startIsolatedBrokerHost({
+    socketPath,
+    helperBinaryPath: compiled.binaryPath,
+    appClientId: 'Iv1.synthetic000003',
+    httpTransport: createSyntheticTransport({
+      accessToken: 'ghu_synthetic_corr_token_123456',
+      deviceCode: 'dev_synthetic_corr_code_987654',
+      userCode: 'CORR-1122',
+      login: 'alice-synth',
+      repository: 'acme/quest-demo',
+      approvedRef,
+    }),
+    promptChannel: { open() {}, update() {} },
+    resolvePeerSession: () => resolvedSession,
+    isSessionLive: () => true,
+    evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+  });
+
+  const linuxAdapter = createLinuxUnixSocketHostAdapter({
+    socketPath,
+    helperBinaryPath: compiled.binaryPath,
+    forbidSameUid: false,
+  });
+  const desktopService = createDesktopGitHubAuthServiceAdapter({
+    platform: 'linux',
+    adapter: linuxAdapter,
+  });
+  const legacyClient = createRestrictedGitHubAuthClient({
+    platform: 'linux',
+    adapter: linuxAdapter,
+  });
+
+  const controller = new AbortController();
+
+  try {
+    // 1a. Desktop starts flow with req-unique-001; legacy cancel (no requestId) MUST NOT cancel it.
+    assert.deepEqual(
+      await desktopService.requestAuthorization('connect', {
+        platform: 'linux',
+        requestId: 'req-unique-001',
+        sessionId: 'session-A',
+        signal: controller.signal,
+      }),
+      { status: 'opened' },
+    );
+    const desktopFlowId = host.activeFlowId();
+    assert.ok(desktopFlowId);
+
+    assert.deepEqual(await legacyClient.requestGitHubAuthorization('cancel'), { status: 'failed' });
+    assert.equal(host.activeFlowId(), desktopFlowId, 'legacy cancel without requestId must not cancel ID-bearing flow');
+
+    // Cancel req-unique-001 with its exact requestId -> succeeds.
+    assert.deepEqual(
+      await desktopService.requestAuthorization('cancel', {
+        platform: 'linux',
+        requestId: 'req-unique-001',
+        sessionId: 'session-A',
+        signal: controller.signal,
+      }),
+      { status: 'cancelled' },
+    );
+    assert.equal(host.activeFlowId(), undefined);
+
+    // 2. One-shot requestId semantics: reusing req-unique-001 for a new connect MUST fail.
+    assert.deepEqual(
+      await desktopService.requestAuthorization('connect', {
+        platform: 'linux',
+        requestId: 'req-unique-001',
+        sessionId: 'session-A',
+        signal: controller.signal,
+      }),
+      { status: 'failed' },
+    );
+    assert.equal(host.activeFlowId(), undefined);
+
+    // 1b. Legacy client starts flow without requestId; desktop cancel with arbitrary requestId MUST NOT cancel it.
+    assert.deepEqual(await legacyClient.requestGitHubAuthorization('connect'), { status: 'opened' });
+    const legacyFlowId = host.activeFlowId();
+    assert.ok(legacyFlowId);
+
+    await desktopService.cancelActiveFlow({
+      requestId: 'req-unrelated-999',
+      sessionId: 'session-A',
+      reason: 'user_cancelled',
+    });
+    assert.equal(host.activeFlowId(), legacyFlowId, 'desktop cancel with ID must not cancel legacy flow');
+
+    assert.deepEqual(
+      await desktopService.requestAuthorization('cancel', {
+        platform: 'linux',
+        requestId: 'req-unrelated-999',
+        sessionId: 'session-A',
+        signal: controller.signal,
+      }),
+      { status: 'failed' },
+    );
+    assert.equal(host.activeFlowId(), legacyFlowId);
+
+    // Legacy-to-legacy cancel (both without requestId) -> succeeds.
+    assert.deepEqual(await legacyClient.requestGitHubAuthorization('cancel'), { status: 'cancelled' });
+    assert.equal(host.activeFlowId(), undefined);
+
+    // 3. A (req-unique-001) is cancelled, B (req-active-002) is active:
+    assert.deepEqual(
+      await desktopService.requestAuthorization('connect', {
+        platform: 'linux',
+        requestId: 'req-active-002',
+        sessionId: 'session-A',
+        signal: controller.signal,
+      }),
+      { status: 'opened' },
+    );
+
+    // Querying cancelled A returns ORIGINAL ID A + cancelled (never B + cancelled!)
+    const statusA = await desktopService.getStatus({
+      platform: 'linux',
+      sessionId: 'session-A',
+      activeRequestId: 'req-unique-001',
+      signal: controller.signal,
+    });
+    assert.equal(statusA.activeFlowRequestId, 'req-unique-001');
+    assert.equal(statusA.activeFlowState, 'cancelled');
+
+    // Querying active B returns B + pending
+    const statusB = await desktopService.getStatus({
+      platform: 'linux',
+      sessionId: 'session-A',
+      activeRequestId: 'req-active-002',
+      signal: controller.signal,
+    });
+    assert.equal(statusB.activeFlowRequestId, 'req-active-002');
+    assert.equal(statusB.activeFlowState, 'pending');
+
+    // Querying unknown ID returns NEITHER activeFlowRequestId NOR activeFlowState (no other active ID, no null)
+    const statusUnknown = await desktopService.getStatus({
+      platform: 'linux',
+      sessionId: 'session-A',
+      activeRequestId: 'req-unknown-404',
+      signal: controller.signal,
+    });
+    assert.equal('activeFlowRequestId' in statusUnknown, false);
+    assert.equal('activeFlowState' in statusUnknown, false);
+
+    // Querying WITHOUT activeRequestId reports current session's real active flow (B + pending)
+    const statusNoId = await desktopService.getStatus({
+      platform: 'linux',
+      sessionId: 'session-A',
+      signal: controller.signal,
+    });
+    assert.equal(statusNoId.activeFlowRequestId, 'req-active-002');
+    assert.equal(statusNoId.activeFlowState, 'pending');
+
+    // Same sessionId with DIFFERENT initiatorId MUST NOT see human-A's terminal A or active B
+    resolvedSession = { sessionId: 'session-A', initiatorId: 'human-A2' };
+    const statusOtherInitiatorA = await desktopService.getStatus({
+      platform: 'linux',
+      sessionId: 'session-A',
+      activeRequestId: 'req-unique-001',
+      signal: controller.signal,
+    });
+    assert.equal('activeFlowRequestId' in statusOtherInitiatorA, false);
+    assert.equal('activeFlowState' in statusOtherInitiatorA, false);
+
+    const statusOtherInitiatorB = await desktopService.getStatus({
+      platform: 'linux',
+      sessionId: 'session-A',
+      activeRequestId: 'req-active-002',
+      signal: controller.signal,
+    });
+    assert.equal('activeFlowRequestId' in statusOtherInitiatorB, false);
+    assert.equal('activeFlowState' in statusOtherInitiatorB, false);
   } finally {
     await host.close();
     rmSync(dir, { recursive: true, force: true });

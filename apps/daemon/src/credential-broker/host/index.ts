@@ -77,3 +77,41 @@ export {
   createRestrictedGitHubAuthClient,
   type RestrictedGitHubAuthClientOptions,
 } from './restricted-client.js';
+
+export {
+  createDesktopGitHubBotServiceAdapter,
+  type DesktopGitHubBotCallContext,
+  type DesktopGitHubBotServiceAdapterOptions,
+  type DesktopIsolatedGitHubBotService,
+} from './bot-desktop-client.js';
+
+export {
+  startIsolatedGitHubBotHost,
+  type HighRiskBotOperation,
+  type HighRiskVerificationContext,
+  type IsolatedGitHubBotHostHandle,
+  type IsolatedGitHubBotHostOptions,
+  type TrustedBotPeerSession,
+} from './bot-host.js';
+
+export {
+  isValidGitHubRepoName,
+  MAX_BOT_IPC_FRAME_BYTES,
+  parseBotBrokerIpcRequest,
+  parseBotBrokerIpcResponse,
+  sanitizeGitHubAppInstallGuidance,
+  sanitizeGitHubBotBindingRef,
+  sanitizeGitHubBotOperationResult,
+  sanitizeGitHubBotStatus,
+  serializeBotBrokerIpcMessage,
+  type BotBrokerIpcErrorCode,
+  type BotBrokerIpcRequest,
+  type BotBrokerIpcResponse,
+  type GitHubBotImportRequestPayload,
+  type GitHubBotOperationResult,
+  type GitHubBotReason,
+  type GitHubBotRotateRequestPayload,
+  type GitHubBotServiceStatus,
+  type GitHubBotState,
+  type GitHubBotUnbindRequestPayload,
+} from './bot-protocol.js';

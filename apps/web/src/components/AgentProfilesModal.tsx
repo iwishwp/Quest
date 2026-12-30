@@ -11,6 +11,7 @@ import {
   type AgentProfileRuntimeKind,
   type ProfileApiError,
 } from '../utils/agentProfiles';
+import { AgentBotBindingSection } from './AgentBotBindingSection';
 import { AgentIcon } from './AgentIcon';
 
 interface ProfileDraft {
@@ -609,7 +610,7 @@ export function AgentProfilesModal({
                     </span>
                   ) : (
                     <span>
-                      当前批次仅支持创建、改名与切换默认基座；暂不提供删除、凭据托管或修改已有任务基座。
+                      更换默认基座后，该身份已绑定的 GitHub Bot 引用会自动保留且不扩大权限；暂不提供删除身份或修改已有任务基座。
                     </span>
                   )
                 ) : (
@@ -618,6 +619,14 @@ export function AgentProfilesModal({
                   </span>
                 )}
               </div>
+
+              {/* GitHub Bot Binding Section (for existing AgentProfile) */}
+              {editingProfile ? (
+                <AgentBotBindingSection
+                  profile={editingProfile}
+                  runtimeChanged={runtimeChanged}
+                />
+              ) : null}
 
               {/* Footer Actions */}
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-divider mt-auto">

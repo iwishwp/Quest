@@ -16,7 +16,9 @@ import {
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
 import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
+import { DesktopGitHubBotCoordinator } from './github-bot-coordinator.js';
 import { loadDesktopIsolatedGitHubAuthService } from './isolated-github-auth-bridge.js';
+import { loadDesktopIsolatedGitHubBotService } from './isolated-github-bot-bridge.js';
 import { isTrustedMainWindowIpcEvent, parseGitHubAuthAction } from './ipc-guard.js';
 import { DesktopLifecycleController } from './lifecycle.js';
 import {
@@ -71,6 +73,30 @@ const githubAuthCoordinator = new DesktopGitHubAuthCoordinator({
     daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
 });
 
+const githubBotCoordinator = new DesktopGitHubBotCoordinator({
+  platform: config.platform,
+  service: null,
+  isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+  getActiveSessionId: () => daemonManager?.getSessionId(),
+  verifyActiveSession: (signal) =>
+    daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
+  selectPemFile: async ({ title }) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title,
+      properties: ['openFile'],
+      filters: [{ name: 'GitHub App Private Key (PEM)', extensions: ['pem'] }],
+    };
+    const result = owner
+      ? await dialog.showOpenDialog(owner, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    return result.filePaths[0];
+  },
+});
+
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
   const windowAlive = Boolean(mainWindow && !mainWindow.isDestroyed());
   const mainWindowWebContentsId = windowAlive && mainWindow ? mainWindow.webContents.id : null;
@@ -122,6 +148,34 @@ function registerNarrowIpcHandlers(): void {
       throw new Error('Invalid authorization action');
     }
     return githubAuthCoordinator.requestGitHubAuthorization(action);
+  });
+
+  ipcMain.handle('quest:github-bot-status', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.getGitHubBotStatus();
+  });
+
+  ipcMain.handle('quest:github-bot-import-bind', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.importAndBind(rawInput);
+  });
+
+  ipcMain.handle('quest:github-bot-rotate-key', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.rotateKey(rawInput);
+  });
+
+  ipcMain.handle('quest:github-bot-unbind', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.unbind(rawInput);
   });
 
   ipcMain.handle(
@@ -243,23 +297,27 @@ function ensureMainWindow(): BrowserWindow {
   win.webContents.on('did-start-navigation', (_event, _targetUrl, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
       githubAuthCoordinator.handleMainDocumentReloaded();
+      githubBotCoordinator.handleMainDocumentReloaded();
     }
   });
 
   win.webContents.on('did-navigate', (_event, targetUrl) => {
     if (!isAllowedDesktopNavigation(targetUrl, allowedOrigin)) {
       githubAuthCoordinator.handleWindowDestroyed();
+      githubBotCoordinator.handleWindowDestroyed();
     }
   });
 
   win.webContents.on('render-process-gone', () => {
     githubAuthCoordinator.handleWindowDestroyed();
+    githubBotCoordinator.handleWindowDestroyed();
   });
 
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null;
       githubAuthCoordinator.handleWindowDestroyed();
+      githubBotCoordinator.handleWindowDestroyed();
     }
   });
 
@@ -386,6 +444,7 @@ async function shutdownAll(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   githubAuthCoordinator.shutdown();
+  githubBotCoordinator.shutdown();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -648,6 +707,12 @@ if (gotSingleInstanceLock) {
       if (isolatedAuthService) {
         githubAuthCoordinator.setService(isolatedAuthService);
       }
+      const isolatedBotService = await loadDesktopIsolatedGitHubBotService({
+        platform: config.platform,
+      });
+      if (isolatedBotService) {
+        githubBotCoordinator.setService(isolatedBotService);
+      }
 
       registerNarrowIpcHandlers();
 
@@ -655,6 +720,7 @@ if (gotSingleInstanceLock) {
         config,
         onSessionInvalidated: (sessionId) => {
           githubAuthCoordinator.handleSessionInvalidated(sessionId);
+          githubBotCoordinator.handleSessionInvalidated();
         },
       });
       const started = await daemonManager.start();

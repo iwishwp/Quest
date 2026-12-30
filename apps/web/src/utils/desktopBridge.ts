@@ -32,6 +32,121 @@ export interface GitHubAuthRequestResult {
   status: GitHubAuthRequestStatus;
 }
 
+export type GitHubBotRole = 'executor' | 'reviewer';
+
+export interface GitHubBotCommitIdentity {
+  name: string;
+  email: string;
+  botId: number;
+  botNodeId: string;
+  botLogin: string;
+}
+
+export interface GitHubBotRepositoryRef {
+  id: number;
+  nodeId: string;
+  fullName: string;
+}
+
+export interface GitHubBotBindingRef {
+  bindingId: string;
+  version: number;
+  profileId: string;
+  role: GitHubBotRole;
+  status: 'active' | 'disabled' | 'unbound';
+  appId: number;
+  appNodeId: string;
+  clientId: string;
+  appSlug: string;
+  appName: string;
+  ownerLogin: string;
+  ownerNodeId: string;
+  installationId: number;
+  installationAccountLogin: string;
+  installationAccountNodeId: string;
+  repositorySelection: 'selected' | 'all';
+  repositories: GitHubBotRepositoryRef[];
+  permissions: Record<string, 'read' | 'write' | 'admin'>;
+  publicKeyFingerprint: string;
+  commitIdentity: GitHubBotCommitIdentity;
+  createdAt: string;
+  updatedAt: string;
+  rotatedAt?: string;
+  originalFileReminder: string;
+}
+
+export interface GitHubAppInstallGuidance {
+  appId: number;
+  appNodeId: string;
+  clientId: string;
+  appSlug: string;
+  appName: string;
+  ownerLogin: string;
+  installUrl: string;
+  expectedRepositories: string[];
+  reason: 'not_installed' | 'installation_not_found' | 'target_owner_not_installed';
+  summary: string;
+  steps: string[];
+}
+
+export interface GitHubBotStatus {
+  platform: string;
+  state: GitHubAuthState;
+  reason: GitHubAuthReason;
+  bindings: GitHubBotBindingRef[];
+}
+
+export interface GitHubBotImportRequest {
+  profileId: string;
+  role: GitHubBotRole;
+  appId?: number;
+  clientId?: string;
+  installationId?: number;
+  repositories: string[];
+  userConfirmedReplace?: boolean;
+}
+
+export interface GitHubBotRotateRequest {
+  bindingId: string;
+  profileId: string;
+  installationId?: number;
+  repositories?: string[];
+  userConfirmedReplace: boolean;
+}
+
+export interface GitHubBotUnbindRequest {
+  bindingId: string;
+  profileId: string;
+}
+
+export type GitHubBotOperationResult =
+  | {
+    status: 'bound';
+    binding: GitHubBotBindingRef;
+    replacedBindingId?: string;
+    previousPublicKeyFingerprint?: string;
+  }
+  | {
+    status: 'not_installed';
+    guidance: GitHubAppInstallGuidance;
+  }
+  | {
+    status: 'rotated';
+    binding: GitHubBotBindingRef;
+    previousPublicKeyFingerprint: string;
+    gitHubRevocationPrompt: string;
+  }
+  | {
+    status: 'unbound';
+    binding: GitHubBotBindingRef;
+    gitHubRevocationPrompt: string;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'rejected' | 'failed';
+    code?: string;
+    message?: string;
+  };
+
 export interface QuestDesktopBridge {
   readonly isDesktop?: true;
   readonly platform?: string;
@@ -39,6 +154,10 @@ export interface QuestDesktopBridge {
   getSystemAuthStatus?: () => Promise<DesktopSystemAuthStatus>;
   getGitHubAuthStatus?: () => Promise<GitHubAuthStatus>;
   requestGitHubAuthorization?: (action: GitHubAuthAction) => Promise<GitHubAuthRequestResult>;
+  getGitHubBotStatus?: () => Promise<GitHubBotStatus>;
+  importGitHubBotBinding?: (request: GitHubBotImportRequest) => Promise<GitHubBotOperationResult>;
+  rotateGitHubBotKey?: (request: GitHubBotRotateRequest) => Promise<GitHubBotOperationResult>;
+  unbindGitHubBotBinding?: (request: GitHubBotUnbindRequest) => Promise<GitHubBotOperationResult>;
 }
 
 declare global {

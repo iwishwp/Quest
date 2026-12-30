@@ -44,7 +44,7 @@ npm run test:desktop    # 运行桌面端单元与集成测试（仅用临时 HO
 
 - **路径策略**：Linux 使用 `${XDG_CONFIG_HOME:-~/.config}`，macOS 使用 `~/Library/Application Support`，Windows 使用 `%APPDATA%`；全程使用跨平台 `node:path`，支持含空格与中文路径。
 - **进程回收**：Linux/macOS 通过独立进程组 `SIGTERM` 优雅退出并持续检查整个进程组（含父进程先退出后的后代），超时升级 `SIGKILL`；Windows 通过 `taskkill /pid <pid> /T` 优雅终止整棵树并在超时后升级 `taskkill /pid <pid> /T /F`；仅回收自身托管的进程树，保留外部非托管 Daemon。
-- **验证覆盖**：已在 Linux 完成桌面端 34 项单元与集成测试（覆盖 Windows/Linux/macOS 三平台路径与隔离策略、主窗口 IPC 来源校验、实时会话撤销锁定、非空服务替换防迟到回写、`opened` 流程归属与主文档重载/超时精确取消、同账号重认证终态释放、令牌模式/平台错配/短码来源清洗）以及临时 `HOME`/DB/凭据/动态端口下的真实 Electron 验收（验证 `getGitHubAuthStatus`/`requestGitHubAuthorization` 默认关闭、未知动作静默拒绝与同源 `<iframe>` 无法访问桥接）；Windows 与 macOS 的真实 Electron 进程树回收及真实 OS 级隔离凭据服务（A 线）与前端授权 UI（C 线）联调尚未完成。
+- **验证覆盖**：已在 Linux 完成桌面端 40 项单元与集成测试（覆盖 Windows/Linux/macOS 三平台路径与隔离策略、主窗口 IPC 来源校验、异步 `verifyActiveSession` 提交前重验与按目标 ID 撤销隔离、非空服务替换防迟到回写、`opened` 流程归属与主文档重载/启动超时/流程超时精确取消、防旧取消误伤新流程与重复取消、匹配终态释放同账号重认证、令牌模式/平台错配/短码来源清洗）以及临时 `HOME`/DB/凭据/动态端口下的真实 Electron 验收（验证 `getGitHubAuthStatus`/`requestGitHubAuthorization` 默认关闭、未知动作静默拒绝与同源 `<iframe>` 无法访问桥接）；Windows 与 macOS 的真实 Electron 进程树回收及真实 OS 级隔离凭据服务（A 线）与前端授权 UI（C 线）联调尚未完成。
 
 ## 依赖与后续缺口（待后续里程碑与跨工作区协调）
 

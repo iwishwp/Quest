@@ -38,17 +38,17 @@ Quest 负责安全保存和使用私钥与令牌。AgentProfile 只保存绑定�
 
 ## 独立隔离宿主与受限桌面桥接（M3.6.6 第二批）
 
-- **实现范围（A 隔离服务线）**：
-  - `apps/daemon/src/credential-broker/host/` 提供独立可运行 broker 宿主（`broker-host.ts` / `broker-host-entry.ts`）、Linux 原生双向内核 `SO_PEERCRED` helper（`native/linux-peercred-helper.c` + `linux-peercred.ts`）、三平台适配边界（`platform-adapters.ts`）以及供桌面主进程导入的受限客户端工厂（`createRestrictedGitHubAuthClient`）。
-  - 最小受控本地 IPC 仅暴露 `github_auth.get_status` 与 `github_auth.request_authorization`（`connect` / `reauthenticate` / `cancel`），严格禁止通用命令、私钥/令牌导出、短码或路径透传；状态一律以服务实时重读为准，`opened` 仅表示受保护引导已启动，失败不返回原始错误文本。
-  - 对应桌面端窄接口契约：`window.questDesktop.getGitHubAuthStatus()` 与 `window.questDesktop.requestGitHubAuthorization(action)`（仅处理本人授权，Bot 导入暂不做，缺桥接按不可用处理）。
+- **三线整合范围（A 隔离服务 + B 桌面主进程 + C 前端设置界面）**：
+  - **A 隔离服务线**（`apps/daemon/src/credential-broker/host/`）：提供独立 broker 宿主（`broker-host.ts` / `broker-host-entry.ts`）、Linux 原生双向内核 `SO_PEERCRED` helper（`native/linux-peercred-helper.c` + `linux-peercred.ts`，禁止无条件 `unlink` 与生产自动编译）、三平台适配边界（`platform-adapters.ts`）以及零宿主依赖的专用桌面客户端入口（`desktop-client.ts` / `dist/credential-broker/host/desktop-client.js`，导出 `createDesktopGitHubAuthServiceAdapter`）。最小受控本地 IPC 仅开放 `github_auth.get_status` 与 `github_auth.request_authorization`（`connect` / `reauthenticate` / `cancel`），支持按 `(sessionId, initiatorId, requestId)` 精确关联 `activeFlowRequestId` / `activeFlowState` 与一次性 `requestId` 防复用；`requestId` 仅作关联与精确取消，绝不作为可信身份来源。
+  - **B 桌面主进程线**（`apps/desktop/src/isolated-github-auth-bridge.ts`、`github-auth-coordinator.ts`、`ipc-guard.ts`、`preload.cts`）：主进程动态加载 A 线 `desktop-client.js`（不引入 Daemon 宿主或私有依赖），默认保守关闭（`service_missing` / `isolation_unverified`）。通过 `window.questDesktop.getGitHubAuthStatus()` 与 `window.questDesktop.requestGitHubAuthorization(action)` 仅向顶层主窗口暴露脱敏状态；流程在途且服务确认 `pending` 时仅透传非秘密布尔字段 `authorizationPending: true`，绝不向渲染层传递 `requestId`、`flowId`、短码、令牌或原始错误。
+  - **C 前端设置界面线**（`apps/web/src/components/SettingsModal.tsx`、`utils/githubAuth.ts`）：统一 GitHub 账号与仓库校验（仅在受保护来源经 `verified_binding` 核验后放行 4-4 形态真实账号）；支持提前手动刷新或关闭/重开设置弹窗时保留 `pending` 取消控件并阻止重复启动，待终态匹配释放；普通 Web 浏览器与三平台无服务均安全禁用（Bot 导入暂不做）。
 - **验证步骤（临时非特权进程，不安装系统组件、不触碰真实凭据）**：
-  1. 运行 `node --test --import tsx 'apps/daemon/src/credential-broker/**/*.test.ts'` 验证 Linux 原生 `SO_PEERCRED` 双向对端凭证读取、独立子进程宿主启动、同 UID 普通客户端拦截、伪造身份与环境变量绕过拦截、通用命令/密钥 IPC 拦截、合成 Device Flow 状态重读与零秘密/短码/路径泄漏，以及 Windows/macOS 适配边界保守禁用。
-  2. 运行 `npm -w @quest/daemon run typecheck && npm -w @quest/daemon run build` 验证类型检查与产物构建。
+  1. 运行全量校验：`npm run build && npm run typecheck && npm run check:ui && npm test && npm run test:guards && npm run test:ci && npm run test:ui-check`。
+  2. 在 Linux 临时 HOME/DB/动态端口与合成 GitHub 平台夹具下运行真实 Electron 主窗口 + `preload.cjs` + 真实协调器 + `desktop-client.js` + 真实 Unix socket 联合验收，验证生产默认禁用、首次 `connect`、提前刷新与重开设置保留取消控件、取消重试、4-4 真实账号（`DEMO-2026`）绑定、同账号重认证、会话撤销与跨会话隔离、普通 Web 禁用及明暗双主题无控制台错误与零秘密/短码/路径泄漏（脱敏截图存仓库外）。
 - **部署条件与三系统缺口**：
-  - **Linux**：已通过临时非特权真进程与 Unix socket 双向内核 `SO_PEERCRED` 验证；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、将凭据目录设为该账号独占 `0700`、核验桌面可信宿主进程并接入 Polkit/PAM 系统级真人核验。当前未安装系统服务，默认同 UID 环境下保持 `unavailable` / `isolation_unverified`。
-  - **Windows**：已定义独立 Windows Service 命名管道 + 显式 DACL / `GetNamedPipeClientProcessId` / 客户端令牌 SID 与 Windows Hello 适配边界，未完成真实 Windows 实机与服务部署核验，保守禁用（`service_missing` / `isolation_unverified`）。
-  - **macOS**：已定义签名 XPC Service / LaunchAgent Mach Service + 内核 `audit_token_t` / Team ID / 独立 Keychain Access Group 与 LocalAuthentication 适配边界，未完成真实 macOS 签名与实机核验，保守禁用（`service_missing` / `isolation_unverified`）。
+  - **Linux**：已通过临时非特权真进程、Unix socket 双向内核 `SO_PEERCRED` 与真实 Electron 联合合成验收；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、配置 `0700` 凭据目录、预置受信任原生 helper、补齐 Electron 独立宿主证明（非单靠 helper `SO_PEERCRED`）并接入 Polkit/PAM 系统级真人核验。生产默认保持禁用。
+  - **Windows**：已定义独立 Windows Service 命名管道 + 显式 DACL / `GetNamedPipeClientProcessId` / 客户端令牌 SID 与 Windows Hello 适配边界，尚未在真实 Windows 实机部署与核验，保守禁用（`service_missing` / `isolation_unverified`）。
+  - **macOS**：已定义签名 XPC Service / LaunchAgent Mach Service + 内核 `audit_token_t` / Team ID / 独立 Keychain Access Group 与 LocalAuthentication 适配边界，尚未在真实 macOS 签名与实机核验，保守禁用（`service_missing` / `isolation_unverified`）。
 
 ## 验收场景
 

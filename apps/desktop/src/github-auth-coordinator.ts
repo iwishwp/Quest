@@ -1068,32 +1068,60 @@ export class DesktopGitHubAuthCoordinator {
   private async handleCancelRequest(
     service: IsolatedGitHubAuthService,
   ): Promise<GitHubAuthActionResult> {
+    // Pin target flow, epoch, and service BEFORE any async await so a stale
+    // cancel can never cancel a newer flow or fire duplicate cancellations.
     const startEpoch = this.epoch;
+    const pinnedFlow =
+      this.activeFlow && this.activeFlow.service === service ? this.activeFlow : null;
     const controller = new AbortController();
-    const currentSessionId = this.verifyActiveSession
-      ? await this.resolveVerifiedSessionId(controller.signal, startEpoch)
-      : this.getLiveSessionId();
+    this.inFlightCancelControllers.add(controller);
 
-    const active = this.activeFlow;
-    let cancelledFlow: ActiveAuthorizationFlow | null = null;
-    if (
-      active &&
-      active.service === service &&
-      (currentSessionId === undefined || active.sessionId === currentSessionId)
-    ) {
-      // Only cancel the flow bound to the same session; never let a stale
-      // cancel touch a different session's active flow.
-      if (currentSessionId !== undefined && active.sessionId === currentSessionId) {
-        cancelledFlow = active;
-        this.releaseActiveFlow(active);
-        active.cancelReason = 'user_cancelled';
-        active.controller?.abort();
+    try {
+      const currentSessionId = this.verifyActiveSession
+        ? await this.resolveVerifiedSessionId(controller.signal, startEpoch)
+        : this.getLiveSessionId();
+
+      // Re-verify invariants before performing ANY side effect.
+      if (
+        this.shuttingDown ||
+        this.service !== service ||
+        this.epoch !== startEpoch ||
+        controller.signal.aborted ||
+        !this.safeIsWindowAlive()
+      ) {
+        if (
+          this.lastCancelEventReason === 'service_disconnected' ||
+          this.lastCancelEventReason === 'service_replaced'
+        ) {
+          return { status: 'unavailable' };
+        }
+        return { status: 'failed' };
+      }
+
+      if (!currentSessionId) {
+        return { status: 'failed' };
+      }
+
+      let cancelledFlow: ActiveAuthorizationFlow | null = null;
+      if (pinnedFlow !== null) {
+        // Ensure the pinned flow is still the live uncancelled flow for this exact session.
+        if (
+          this.activeFlow !== pinnedFlow ||
+          pinnedFlow.cancelReason !== undefined ||
+          pinnedFlow.sessionId !== currentSessionId
+        ) {
+          return { status: 'failed' };
+        }
+        cancelledFlow = pinnedFlow;
+        this.releaseActiveFlow(pinnedFlow);
+        pinnedFlow.cancelReason = 'user_cancelled';
+        pinnedFlow.controller?.abort();
         if (service.cancelActiveFlow) {
           try {
             await Promise.resolve(
               service.cancelActiveFlow({
-                requestId: active.requestId,
-                sessionId: active.sessionId,
+                requestId: pinnedFlow.requestId,
+                sessionId: pinnedFlow.sessionId,
                 reason: 'user_cancelled',
               }),
             );
@@ -1101,17 +1129,26 @@ export class DesktopGitHubAuthCoordinator {
             // Continue to explicit cancel request below or fall back cleanly.
           }
         }
+        // Re-check invariants after awaiting cancelActiveFlow before invoking requestAuthorization('cancel').
+        if (
+          this.shuttingDown ||
+          this.service !== service ||
+          this.epoch !== startEpoch ||
+          controller.signal.aborted ||
+          !this.safeIsWindowAlive() ||
+          this.revokedSessionIds.has(pinnedFlow.sessionId)
+        ) {
+          return { status: 'cancelled' };
+        }
+      } else if (this.activeFlow !== null) {
+        // A newer flow started while this unpinned cancel was awaiting verification;
+        // never cancel a flow that did not exist when cancel was requested.
+        return { status: 'failed' };
       }
-    }
 
-    if (!currentSessionId) {
-      return { status: 'failed' };
-    }
+      const requestId = cancelledFlow?.requestId ?? crypto.randomUUID();
+      const targetSessionId = cancelledFlow?.sessionId ?? currentSessionId;
 
-    const requestId = cancelledFlow?.requestId ?? crypto.randomUUID();
-    const targetSessionId = cancelledFlow?.sessionId ?? currentSessionId;
-
-    try {
       const raw = await runWithTimeout(
         service.requestAuthorization('cancel', {
           platform: this.platform,
@@ -1127,6 +1164,7 @@ export class DesktopGitHubAuthCoordinator {
         this.shuttingDown ||
         this.service !== service ||
         this.epoch !== startEpoch ||
+        controller.signal.aborted ||
         !this.safeIsWindowAlive() ||
         this.revokedSessionIds.has(targetSessionId)
       ) {
@@ -1144,7 +1182,9 @@ export class DesktopGitHubAuthCoordinator {
       if (isServiceUnreachableError(err)) {
         return { status: 'unavailable' };
       }
-      return cancelledFlow ? { status: 'cancelled' } : { status: 'failed' };
+      return { status: 'failed' };
+    } finally {
+      this.inFlightCancelControllers.delete(controller);
     }
   }
 }

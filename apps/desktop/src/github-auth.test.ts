@@ -1162,3 +1162,132 @@ test('B1-async: late handleSessionInvalidated("A") and expired verification neve
   assert.equal((await coordinator.getGitHubAuthStatus()).account, 'user-b');
   assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
 });
+
+test('B2-async: stale cancel awaiting verifyActiveSession across reload never cancels new same-session flow or sends duplicate cancel', async () => {
+  const startedRequestIds: string[] = [];
+  const cancelActiveFlowCalls: Array<{ requestId: string; sessionId: string; reason: string }> = [];
+  const cancelActionCalls: string[] = [];
+  const pendingVerifyForOldCancel = createDeferred<{ valid: boolean; sessionId?: string }>();
+  let holdNextVerify = false;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return {
+        platform: 'linux',
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+      };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') {
+        startedRequestIds.push(ctx.requestId);
+        return { status: 'opened' };
+      }
+      cancelActionCalls.push(ctx.requestId);
+      return { status: 'cancelled' };
+    },
+    cancelActiveFlow(ctx) {
+      cancelActiveFlowCalls.push(ctx);
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_A',
+    verifyActiveSession: async () => {
+      if (holdNextVerify) {
+        holdNextVerify = false;
+        return pendingVerifyForOldCancel.promise;
+      }
+      return { valid: true, sessionId: 'sess_A' };
+    },
+  });
+
+  // 1. Session A opens req1.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  const req1 = startedRequestIds[0];
+
+  // 2. Start cancel whose verifyActiveSession hangs.
+  holdNextVerify = true;
+  const staleCancelPromise = coordinator.requestGitHubAuthorization('cancel');
+
+  // 3. Reload cancels req1 via window_reloaded.
+  coordinator.handleMainDocumentReloaded();
+  assert.deepEqual(cancelActiveFlowCalls, [
+    { requestId: req1, sessionId: 'sess_A', reason: 'window_reloaded' },
+  ]);
+
+  // 4. Same session A opens a new flow req2.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  const req2 = startedRequestIds[1];
+  assert.notEqual(req2, req1);
+
+  // 5. Release the stale cancel's verification: MUST NOT cancel req2 or send duplicate cancel!
+  pendingVerifyForOldCancel.resolve({ valid: true, sessionId: 'sess_A' });
+  assert.deepEqual(await staleCancelPromise, { status: 'failed' });
+  assert.equal(cancelActiveFlowCalls.length, 1);
+  assert.equal(cancelActionCalls.length, 0);
+
+  // 6. req2 is still owned (duplicate connect rejected).
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+});
+
+test('B2-async: concurrent duplicate cancels for the same flow send cancel only once', async () => {
+  const cancelActiveFlowCalls: string[] = [];
+  const cancelActionCalls: string[] = [];
+  const v1 = createDeferred<{ valid: boolean; sessionId?: string }>();
+  const v2 = createDeferred<{ valid: boolean; sessionId?: string }>();
+  let holdCancels = false;
+  let cancelVerifyIndex = 0;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      return {
+        platform: 'win32',
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+      };
+    },
+    async requestAuthorization(action, ctx) {
+      if (action === 'connect') return { status: 'opened' };
+      cancelActionCalls.push(ctx.requestId);
+      return { status: 'cancelled' };
+    },
+    cancelActiveFlow(ctx) {
+      cancelActiveFlowCalls.push(ctx.requestId);
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'win32',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess_dup_cancel',
+    verifyActiveSession: async () => {
+      if (holdCancels) {
+        cancelVerifyIndex += 1;
+        if (cancelVerifyIndex === 1) return v1.promise;
+        if (cancelVerifyIndex === 2) return v2.promise;
+      }
+      return { valid: true, sessionId: 'sess_dup_cancel' };
+    },
+  });
+
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+
+  holdCancels = true;
+  const c1 = coordinator.requestGitHubAuthorization('cancel');
+  const c2 = coordinator.requestGitHubAuthorization('cancel');
+  v1.resolve({ valid: true, sessionId: 'sess_dup_cancel' });
+  v2.resolve({ valid: true, sessionId: 'sess_dup_cancel' });
+
+  const [r1, r2] = await Promise.all([c1, c2]);
+  assert.deepEqual(r1, { status: 'cancelled' });
+  assert.deepEqual(r2, { status: 'failed' });
+  assert.equal(cancelActiveFlowCalls.length, 1);
+  assert.equal(cancelActionCalls.length, 1);
+});

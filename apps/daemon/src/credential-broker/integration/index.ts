@@ -1,4 +1,8 @@
 export {
+  createTrustedBotIdentitySourceFromHost,
+  type TrustedBotHostReadSeam,
+} from './bot-identity-bridge.js';
+export {
   createGitHubAppsBrokerAdapter,
   type ControlledReviewPublishInput,
   type GitHubAppsBrokerAdapter,

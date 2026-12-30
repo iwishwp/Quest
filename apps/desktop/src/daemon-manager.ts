@@ -23,6 +23,13 @@ export interface DaemonManagerOptions {
   fetchImpl?: typeof fetch;
   startupTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  onSessionInvalidated?: (sessionId?: string) => void;
+}
+
+export interface HumanSessionVerificationResult {
+  valid: boolean;
+  sessionId?: string;
+  revoked?: boolean;
 }
 
 interface SnapshotLike {
@@ -95,6 +102,7 @@ export class DaemonManager {
   private readonly fetchImpl: typeof fetch;
   private readonly startupTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly onSessionInvalidated?: (sessionId?: string) => void;
 
   private child: ChildProcess | null = null;
   private detached = false;
@@ -110,6 +118,7 @@ export class DaemonManager {
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.startupTimeoutMs = opts.startupTimeoutMs ?? 15000;
     this.baseEnv = opts.env ?? process.env;
+    this.onSessionInvalidated = opts.onSessionInvalidated;
   }
 
   getBaseUrl(): string | null {
@@ -122,6 +131,10 @@ export class DaemonManager {
 
   getSessionToken(): string | undefined {
     return this.sessionToken;
+  }
+
+  getSessionId(): string | undefined {
+    return this.sessionId;
   }
 
   getRecentLogs(): string[] {
@@ -347,6 +360,15 @@ export class DaemonManager {
       this.sessionToken = exchanged.token;
       this.sessionId = exchanged.sessionId;
 
+      child.once('exit', () => {
+        if (this.child === child) {
+          const prevSessionId = this.sessionId;
+          this.sessionToken = undefined;
+          this.sessionId = undefined;
+          this.onSessionInvalidated?.(prevSessionId);
+        }
+      });
+
       return {
         baseUrl: discoveredBaseUrl,
         managed: true,
@@ -356,6 +378,63 @@ export class DaemonManager {
     } catch (err) {
       await this.stop();
       throw err;
+    }
+  }
+
+  async verifyHumanSession(signal?: AbortSignal): Promise<HumanSessionVerificationResult> {
+    if (!this.baseUrl || !this.sessionToken || !this.sessionId) {
+      return { valid: false, revoked: true };
+    }
+    if (this.managed && (!this.child || this.child.exitCode !== null || this.child.signalCode !== null)) {
+      const prevSessionId = this.sessionId;
+      this.sessionToken = undefined;
+      this.sessionId = undefined;
+      this.onSessionInvalidated?.(prevSessionId);
+      return { valid: false, revoked: true };
+    }
+
+    const currentSessionId = this.sessionId;
+    const currentToken = this.sessionToken;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    timer.unref();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timer);
+        return { valid: false };
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/api/auth/grants`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${currentToken}`,
+        },
+        signal: controller.signal,
+      });
+      if (res.status === 401 || res.status === 403) {
+        if (this.sessionId === currentSessionId) {
+          this.sessionToken = undefined;
+          this.sessionId = undefined;
+          this.onSessionInvalidated?.(currentSessionId);
+        }
+        return { valid: false, revoked: true };
+      }
+      if (!res.ok) {
+        return { valid: false };
+      }
+      if (this.sessionId !== currentSessionId) {
+        return { valid: false, revoked: true };
+      }
+      return { valid: true, sessionId: currentSessionId };
+    } catch {
+      return { valid: false };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -415,9 +494,13 @@ export class DaemonManager {
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
       const proc = this.child;
+      const prevSessionId = this.sessionId;
       this.child = null;
       this.sessionToken = undefined;
       this.sessionId = undefined;
+      if (prevSessionId) {
+        this.onSessionInvalidated?.(prevSessionId);
+      }
       if (this.managed && proc) {
         await terminateProcessTree(proc, {
           platform: this.config.platform,

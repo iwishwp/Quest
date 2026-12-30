@@ -6,7 +6,11 @@ Quest 桌面端采用 Electron 外壳复用现有 Web UI（`apps/web`）并托�
 
 - **复用现有 Web UI**：主进程启动仅监听 `127.0.0.1` 的本地 UI 网关（`src/ui-bridge-server.ts`），直接提供 `apps/web/dist` 静态产物（或按需代理到 Vite 开发服务），并将 `/api/*` 与 `/ws` 透明反向代理到独立的 Quest Daemon。
 - **独立 Node Daemon 启动与配对**：`src/daemon-manager.ts` 启动独立的 Node.js Daemon 进程，仅在内存中捕获一次性引导码 `qboot_*`，通过 `POST /api/local-bootstrap/exchange` 换取可撤销人类会话 `qhs_*`。不放宽配对鉴权，日志与错误输出自动脱敏。
-- **渲染进程最小权限**：`BrowserWindow` 强制 `nodeIntegration: false`、`contextIsolation: true`、`sandbox: true`、`webSecurity: true`；`src/preload.cts` 仅暴露 `window.questDesktop` 窄接口（运行时只读信息与受控目录选择 `selectDirectory`），不提供任意文件读写、命令执行或凭据访问；导航锁定到本地 UI 网关同源，外部链接仅允许 `http:`/`https:` 交由系统浏览器打开。
+- **渲染进程最小权限**：`BrowserWindow` 强制 `nodeIntegration: false`、`nodeIntegrationInSubFrames: false`、`contextIsolation: true`、`sandbox: true`、`webSecurity: true`；`src/preload.cts` 仅暴露 `window.questDesktop` 窄接口（运行时只读信息、受控目录选择 `selectDirectory` 与 GitHub 本人授权状态/动作桥接），不提供任意文件读写、命令执行或凭据访问；导航锁定到本地 UI 网关同源，外部链接仅允许 `http:`/`https:` 交由系统浏览器打开。
+- **主窗口来源校验与 GitHub 本人授权协调器**：`src/ipc-guard.ts` 校验所有桌面 IPC 必须来自当前存活主窗口的顶层 frame 且同源于本地 UI 网关，拒绝子框架（含同源 `<iframe>`）、外部或已销毁窗口、跨源导航与未知动作。`src/github-auth-coordinator.ts` 通过可注入的窄服务接口（`IsolatedGitHubAuthService`，待真实 OS 隔离服务合入接线）提供 `window.questDesktop.getGitHubAuthStatus()` 与 `window.questDesktop.requestGitHubAuthorization('connect' | 'reauthenticate' | 'cancel')`：
+  - **默认关闭（fail-closed）**：未接入经核验的 OS 隔离服务时返回 `state: 'unavailable'` / `reason: 'service_missing'` 与 `{ status: 'unavailable' }`；不信任环境开关、前端标记、同用户文件权限或单独 `safeStorage`，不把普通弹窗当作系统级验证。
+  - **实时会话校验与隔离端持有秘密**：主进程通过 `DaemonManager.verifyHumanSession()` 实时向受信任 Daemon 校验人类会话（不信任启动缓存或渲染层，撤销或进程退出后锁定旧会话直至出现可信新会话）；主进程不接触任何令牌、短码、PEM 或路径；返回结果按严格白名单清洗，拦截明确令牌模式（`ghu_`/`ghp_`/`qhs_`/`qboot_` 等）、平台错配、异常结构及未经 `verified_binding` 来源核验的短码形态账号，失败不透传原始错误文本；状态以服务实时重读为准，`opened` 仅表示隔离端受保护引导已启动；仅处理人类本人授权（Bot 导入暂不经此接口）。
+  - **流程归属、并发与防迟到回写**：`opened` 后继续保留活跃流程归属直至隔离服务回报终态（通过 `activeRequestId` 严格要求 `activeFlowRequestId === 原请求ID` 且 `activeFlowState` 为明确终态才释放，`null`/缺失/错 ID/单独状态均不释放，避免旧结果误清同账号重认证或新流程）或被取消/超时，同时拒绝并发及顺序重复启动；在取消、窗口销毁、主文档重载、会话失效、流程超时、服务断连或非空服务替换时递增代际并按原 `sessionId + requestId` 精确取消旧流程，确保旧取消不作用新会话、旧服务迟到响应不回写。
 
 ## 生命周期与实例隔离
 
@@ -40,7 +44,7 @@ npm run test:desktop    # 运行桌面端单元与集成测试（仅用临时 HO
 
 - **路径策略**：Linux 使用 `${XDG_CONFIG_HOME:-~/.config}`，macOS 使用 `~/Library/Application Support`，Windows 使用 `%APPDATA%`；全程使用跨平台 `node:path`，支持含空格与中文路径。
 - **进程回收**：Linux/macOS 通过独立进程组 `SIGTERM` 优雅退出并持续检查整个进程组（含父进程先退出后的后代），超时升级 `SIGKILL`；Windows 通过 `taskkill /pid <pid> /T` 优雅终止整棵树并在超时后升级 `taskkill /pid <pid> /T /F`；仅回收自身托管的进程树，保留外部非托管 Daemon。
-- **验证覆盖**：已在 Linux 完成单元测试、独立 Daemon + UI 桥接集成测试（含同 `HOME` 凭据隔离与 POSIX 后代进程树回收回归）以及真实 Electron 正/负例最小闭环验证；Windows 与 macOS 的路径解析与跨平台 `dev` 启动器已完成单元测试，但 Windows `taskkill` 进程树回收与 macOS 进程组回收仅完成代码实现、尚未在对应平台或 CI 上执行验证。
+- **验证覆盖**：已在 Linux 完成桌面端 40 项单元与集成测试（覆盖 Windows/Linux/macOS 三平台路径与隔离策略、主窗口 IPC 来源校验、异步 `verifyActiveSession` 提交前重验与按目标 ID 撤销隔离、非空服务替换防迟到回写、`opened` 流程归属与主文档重载/启动超时/流程超时精确取消、防旧取消误伤新流程与重复取消、匹配终态释放同账号重认证、令牌模式/平台错配/短码来源清洗）以及临时 `HOME`/DB/凭据/动态端口下的真实 Electron 验收（验证 `getGitHubAuthStatus`/`requestGitHubAuthorization` 默认关闭、未知动作静默拒绝与同源 `<iframe>` 无法访问桥接）；Windows 与 macOS 的真实 Electron 进程树回收及真实 OS 级隔离凭据服务（A 线）与前端授权 UI（C 线）联调尚未完成。
 
 ## 依赖与后续缺口（待后续里程碑与跨工作区协调）
 

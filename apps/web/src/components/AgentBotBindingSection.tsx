@@ -22,6 +22,7 @@ import {
   parseRepositoryListInput,
   readGitHubBotStatus,
   suggestBotRoleForProfile,
+  triggerGitHubBotHumanVerification,
   triggerGitHubBotImport,
   triggerGitHubBotRotate,
   triggerGitHubBotUnbind,
@@ -47,7 +48,7 @@ export function AgentBotBindingSection({
 }: AgentBotBindingSectionProps) {
   const [snapshot, setSnapshot] = useState<GitHubBotSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
-  const [busyAction, setBusyAction] = useState<'import' | 'rotate' | 'unbind' | null>(null);
+  const [busyAction, setBusyAction] = useState<'import' | 'rotate' | 'unbind' | 'verify' | null>(null);
 
   const [role, setRole] = useState<GitHubBotRole>(() => suggestBotRoleForProfile(profile));
   const [appIdentifier, setAppIdentifier] = useState('');
@@ -108,6 +109,42 @@ export function AgentBotBindingSection({
     () => getRoleRegistrationGuide(role, profile.name),
     [role, profile.name],
   );
+
+  const handleVerifyHuman = async () => {
+    if (!presentation?.canVerifyHuman || busyAction) return;
+    setBusyAction('verify');
+    setFeedback(null);
+    try {
+      const result = await triggerGitHubBotHumanVerification();
+      const refreshed = await readGitHubBotStatus();
+      setSnapshot(refreshed);
+
+      if (result.status === 'verified') {
+        if (refreshed.status.state === 'ready' && refreshed.status.reason === 'ok') {
+          setFeedback({
+            tone: 'success',
+            message:
+              '已完成例行系统核验并解锁 Bot 绑定视图；导入、轮换私钥与解绑仍会每次独立要求高风险核验。',
+          });
+        } else {
+          setFeedback({
+            tone: 'danger',
+            message:
+              '系统核验返回完成，但重读状态仍处于锁定或不可用（可能未启用例行核验缓存或会话已失效），请检查系统策略后重试。',
+          });
+        }
+      } else if (result.status === 'cancelled') {
+        setFeedback({ tone: 'info', message: result.message || '已取消系统级真人核验。' });
+      } else {
+        setFeedback({
+          tone: 'danger',
+          message: result.message || '系统级真人核验未通过，请稍后重试。',
+        });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleImportBind = async () => {
     if (!presentation?.canManage || busyAction) return;
@@ -331,6 +368,18 @@ export function AgentBotBindingSection({
                 <li key={step}>{step}</li>
               ))}
             </ul>
+          ) : null}
+          {presentation.canVerifyHuman ? (
+            <div className="pt-1 flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                disabled={loading || busyAction !== null}
+                onClick={() => void handleVerifyHuman()}
+                className="bg-content-primary text-surface-bg rounded-btn px-3 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-40 focus-visible:ring-1 focus-visible:ring-content-primary/25 shrink-0"
+              >
+                {busyAction === 'verify' ? '系统核验中…' : '系统核验解锁'}
+              </button>
+            </div>
           ) : null}
         </div>
       ) : null}

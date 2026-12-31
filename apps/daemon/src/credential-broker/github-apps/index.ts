@@ -43,10 +43,40 @@ export {
 export {
   createTrustedPemImportFromBytes,
   createTrustedPemImportFromHostSelectedFile,
+  createTrustedPemImportFromProtectedFile,
   isTrustedPemSource,
+  type ProtectedPemImportFileOptions,
   type TrustedPemSource,
   type TrustedPemSourceKind,
 } from './pem-import.js';
+
+export {
+  GitHubAppBindingStore,
+  type GitHubAppBindingPersistence,
+  type PersistedGitHubAppBindingRecord,
+  type RotateKeyParams,
+  type RotateKeyResult,
+  type SaveBindingParams,
+  type SaveBindingResult,
+  type VerifiedAppSnapshot,
+} from './store.js';
+
+export {
+  createProtectedGitHubAppBindingPersistence,
+  createProtectedGitHubAppBindingStore,
+  createProtectedGitHubAppsCredentialService,
+  loadGitHubAppsMasterKeyFromFile,
+  type ProtectedGitHubAppBindingPersistenceOptions,
+  type ProtectedGitHubAppBindingStoreOptions,
+  type ProtectedGitHubAppsCredentialServiceOptions,
+} from './protected-store.js';
+
+export {
+  assertAllowedGitHubAppsApiRequest,
+  createRestrictedGitHubHttpClient,
+  type GitHubAppsFetchLike,
+  type RestrictedGitHubHttpClientOptions,
+} from './restricted-http.js';
 
 export {
   GitHubAppsCredentialService,

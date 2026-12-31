@@ -40,7 +40,31 @@
 - **本地解绑**：点击 **本地解绑** 会从隔离服务清除本地私钥并失效绑定引用；不会自动删除磁盘原 `.pem` 文件，也不会自动撤销 GitHub 端密钥或卸载 App，请按需在 GitHub 端完成撤销。
 - **更换默认 BaseAgent 保留绑定**：GitHub Bot 绑定按稳定的 `AgentProfile.id` 关联。更换公输或明鉴的默认 BaseAgent（如 `codex` <-> `acp` <-> `pi-rpc`）时，已有 GitHub Bot 绑定引用与提交身份会自动保留，且不会扩大或转移权限。
 
-## 4. 输出契约（供 C 线合入/审查消费）
+## 4. 独立服务账号安全导入 PEM 与受保护持久化
+
+### 4.1 独立服务账号如何导入 `.pem`（严禁扩大原文件可读权限）
+
+生产模式下隔离凭据服务以独立系统账号（例如 `quest-broker`）运行，通常无法直接读取用户家目录下 `0600` 权限的 `.pem` 文件。**严禁**为迁就读取而对原 `.pem` 执行 `chmod o+r`、`chmod 644` 或将其复制到 `/tmp` 等共享目录；受保护导入校验（`createTrustedPemImportFromProtectedFile`）在 POSIX 上会直接拒绝任何 group/other 可读写的导入源与符号链接。
+
+推荐采用以下任一不扩大原文件权限的可行方式：
+
+1. **桌面端受信任句柄传递（推荐）**：由桌面端原生文件选择器在当前用户上下文打开只读文件句柄，通过受控 IPC（如 Unix Socket `SCM_RIGHTS`）交给隔离服务直接读取，原 `.pem` 权限全程保持 `0600` 不变。
+2. **受控一次性 Staging 复制（Linux 运维/本机验收）**：在独立服务专属的 `0700` 导入目录（`allowedBaseDir`，属主为 `quest-broker`）中创建 `0600` 一次性副本，导入后由服务立即清理该副本，原下载文件不被修改也不放宽权限：
+   ```text
+   install -m 0600 -o quest-broker -g quest-broker \
+     /path/to/downloaded-app.pem \
+     /var/lib/quest-broker/inbox/import-once.pem
+   ```
+3. **systemd 凭据注入**：主密钥（32 字节 AES-256）可通过 `LoadCredential` 或 `0600` 属主 `quest-broker` 的密钥文件提供，避免明文环境变量或普通用户可读路径。
+
+### 4.2 受保护持久化存储、受限传输与重启行为
+
+- **加密落盘**：绑定元数据与活跃私钥沿用项目 AES-256-GCM + AAD 方案加密写入 `0700` 凭据目录中的 `0600` 文件（原子临时文件 + `fsync` + `rename`），磁盘不留明文私钥或 PEM。
+- **不持久化短期票据**：GitHub App JWT 与短期安装令牌（`ghs_*`）仅驻留内存并在轮换、停用、解绑或重启时失效，绝不写入磁盘。
+- **故障隔离与回滚**：目录/文件权限漂移、符号链接替换、密文损坏、主密钥不匹配或并发版本冲突均 fail-closed 拒绝；绑定/轮换写入失败时自动回滚内存状态，不留半状态。
+- **真实受限传输**：`createRestrictedGitHubHttpClient` 默认关闭，仅在显式启用后访问固定官方 `https://api.github.com`，禁用重定向与缓存，严格白名单校验方法/路径/查询参数/请求体与超时，并对超时和网络异常脱敏。
+
+## 5. 输出契约（供 C 线合入/审查消费）
 
 隔离服务对外及下游消费者（C 线）仅输出**非秘密绑定引用**与 **GitHub Bot 提交身份**：
 
@@ -50,10 +74,10 @@
   - `email`: `<botId>+<appSlug>[bot]@users.noreply.github.com`
   - `botId` / `botNodeId` / `botLogin`
 
-## 5. 三平台隔离边界与当前限制
+## 6. 三平台隔离边界与当前限制
 
 | 平台 | 隔离机制 | 当前状态 |
 |---|---|---|
-| **Linux** | 独立服务进程 + Unix socket 双向内核 `SO_PEERCRED` + `0700` 凭据目录 + 系统级真人核验（Polkit/PAM） | 临时非特权合成验收通过；生产默认保守关闭，需独立服务账号部署后启用 |
+| **Linux** | 独立服务进程 + Unix socket 双向内核 `SO_PEERCRED` + `0700` 加密凭据目录 + 系统级真人核验（Polkit/PAM） | 加密持久化存储、受限传输工厂与合成验收已通过；生产默认保守关闭，需独立服务账号部署并完成真实 GitHub App 验收后启用 |
 | **Windows** | 独立 Windows Service 命名管道 + DACL + 客户端令牌 SID + Windows Hello | 边界已定义，实机未验证，默认保守禁用 (`service_missing`) |
 | **macOS** | 签名 XPC / Mach Service + `audit_token_t` + 独立 Keychain + LocalAuthentication | 边界已定义，实机未验证，默认保守禁用 (`service_missing`) |

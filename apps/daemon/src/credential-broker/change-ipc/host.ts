@@ -37,6 +37,17 @@ interface ChangeIpcRequestContext {
 const requestContextStorage = new AsyncLocalStorage<ChangeIpcRequestContext>();
 
 /**
+ * Runs a broker-internal read-only inspection bound to an attested kernel peer
+ * without attaching any human approval decision (cannot satisfy `approve` caller checks).
+ */
+export function runWithChangeIpcReadContext<T>(
+  peerCred: KernelPeerCredentials,
+  fn: () => T,
+): T {
+  return requestContextStorage.run({ peerCred }, fn);
+}
+
+/**
  * Creates a `CallerAttestationVerifier` bound to the active Change IPC request's
  * kernel `SO_PEERCRED` peer and server-side frozen `TrustedHumanDecisionRecord`.
  *

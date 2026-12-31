@@ -1,4 +1,44 @@
 export {
+  createBrokerTrustedHumanDecisionAuthority,
+  type BrokerTrustedHumanDecisionAuthority,
+  type BrokerTrustedHumanDecisionAuthorityOptions,
+  type DecisionAuthorityStateChangeEvent,
+  type LiveDecisionTargetFacts,
+  type RegisterTrustedHumanDecisionInput,
+  type RegisterTrustedHumanDecisionResult,
+  type VerifiedOsHumanSessionContext,
+} from './decision-authority.js';
+export {
+  createIsolatedChangeDecisionClient,
+  type IsolatedChangeDecisionClient,
+  type IsolatedChangeDecisionClientConfig,
+  type RecordHumanDecisionClientResult,
+  type RevokeHumanDecisionClientResult,
+} from './decision-client.js';
+export {
+  startIsolatedChangeDecisionHost,
+  type IsolatedChangeDecisionHostHandle,
+  type IsolatedChangeDecisionHostOptions,
+} from './decision-host.js';
+export {
+  DEFAULT_DECISION_TTL_MS,
+  MAX_DECISION_IPC_FRAME_BYTES,
+  MAX_DECISION_TTL_MS,
+  MIN_DECISION_TTL_MS,
+  parseChangeDecisionIpcRequest,
+  parseChangeDecisionIpcResponse,
+  sanitizeChangeDecisionStatus,
+  serializeChangeDecisionIpcMessage,
+  type ChangeDecisionExpectedSnapshot,
+  type ChangeDecisionIpcErrorCode,
+  type ChangeDecisionIpcRequest,
+  type ChangeDecisionIpcResponse,
+  type ChangeDecisionServiceStatus,
+  type RecordHumanDecisionPayload,
+  type RecordedHumanDecisionReceipt,
+  type RevokeHumanDecisionPayload,
+} from './decision-protocol.js';
+export {
   createIsolatedChangeAccess,
   createIsolatedChangeClient,
   type IsolatedChangeClient,

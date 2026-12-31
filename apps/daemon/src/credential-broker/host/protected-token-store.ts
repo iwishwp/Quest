@@ -167,6 +167,8 @@ function decryptRecords(
  * - Encrypts all token records at rest with AES-256-GCM + AAD; zero plaintext on disk.
  * - Performs atomic `0600` temp-file write + fsync + rename.
  * - Re-checks directory and file ownership/mode on load and every write; fails closed on tampering.
+ * - Granting mutations publish only after durable persistence; revoking mutations narrow
+ *   in-memory state immediately and still throw `secret_store_persist_failed` on write failure.
  */
 export function createFileProtectedTokenStore(
   options: FileProtectedTokenStoreOptions,
@@ -187,7 +189,10 @@ export function createFileProtectedTokenStore(
   }
 
   const storePath = path.join(options.secretStoreDir, STORE_FILENAME);
-  const records = new Map<string, StoredGitHubUserTokenRecord>();
+  // Published state. Only replaced after a candidate state is durably persisted
+  // (granting operations) or, for revoking operations, conservatively narrowed in
+  // memory even when persistence fails (the caller still receives an error).
+  let records = new Map<string, StoredGitHubUserTokenRecord>();
 
   // Load existing encrypted store if present
   let storeExists = false;
@@ -210,20 +215,25 @@ export function createFileProtectedTokenStore(
       throw new Error('secret_store_corrupted');
     }
     for (const record of decryptRecords(parsed, key)) {
-      records.set(record.bindingId, Object.freeze({
-        ...record,
-        authorizedRepositories: Object.freeze([...record.authorizedRepositories]),
-      }));
+      records.set(record.bindingId, freezeRecord(record));
     }
   }
 
-  function persist(): void {
-    assertStrictOwnerAndMode(options.secretStoreDir, 'dir', expectedOwnerUid);
-    const envelope = encryptRecords(Array.from(records.values()), key!);
-    const serialized = `${JSON.stringify(envelope)}\n`;
+  function freezeRecord(record: StoredGitHubUserTokenRecord): StoredGitHubUserTokenRecord {
+    return Object.freeze({
+      ...record,
+      authorizedRepositories: Object.freeze([...record.authorizedRepositories]),
+    });
+  }
+
+  /**
+   * Durably writes the given candidate state. Throws `secret_store_persist_failed`
+   * for ANY failure (missing/replaced directory, permission drift, I/O error) and
+   * never mutates published state.
+   */
+  function persistCandidate(candidate: ReadonlyMap<string, StoredGitHubUserTokenRecord>): void {
     const tmpName = `.github-user-tokens.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
     const tmpPath = path.join(options.secretStoreDir, tmpName);
-
     const flags =
       fsConstants.O_WRONLY
       | fsConstants.O_CREAT
@@ -231,13 +241,19 @@ export function createFileProtectedTokenStore(
       | (fsConstants.O_NOFOLLOW ?? 0);
 
     let fd: number | undefined;
+    let tmpCreated = false;
     try {
+      assertStrictOwnerAndMode(options.secretStoreDir, 'dir', expectedOwnerUid);
+      const envelope = encryptRecords(Array.from(candidate.values()), key!);
+      const serialized = `${JSON.stringify(envelope)}\n`;
       fd = openSync(tmpPath, flags, 0o600);
+      tmpCreated = true;
       writeFileSync(fd, serialized, 'utf8');
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
       renameSync(tmpPath, storePath);
+      tmpCreated = false;
     } catch {
       if (fd !== undefined) {
         try {
@@ -246,22 +262,47 @@ export function createFileProtectedTokenStore(
           // ignore
         }
       }
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        // ignore
+      if (tmpCreated) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
       }
       throw new Error('secret_store_persist_failed');
     }
   }
 
+  /**
+   * Granting/replacing mutation: publish ONLY after the candidate is persisted.
+   * On failure the published state is untouched and the error propagates.
+   */
+  function commitGranting(mutate: (draft: Map<string, StoredGitHubUserTokenRecord>) => void): void {
+    const candidate = new Map(records);
+    mutate(candidate);
+    persistCandidate(candidate);
+    records = candidate;
+  }
+
+  /**
+   * Revoking/narrowing mutation (delete, reauth_required, repository removal):
+   * the narrowed state is ALWAYS published in memory so the credential is refused
+   * immediately, but a persistence failure is still surfaced as an error so callers
+   * never report a durable revocation that did not happen. The next successful
+   * persist writes the narrowed state.
+   */
+  function commitRevoking(mutate: (draft: Map<string, StoredGitHubUserTokenRecord>) => void): void {
+    const candidate = new Map(records);
+    mutate(candidate);
+    records = candidate;
+    persistCandidate(candidate);
+  }
+
   return {
     put(record: StoredGitHubUserTokenRecord): void {
-      records.set(record.bindingId, Object.freeze({
-        ...record,
-        authorizedRepositories: Object.freeze([...record.authorizedRepositories]),
-      }));
-      persist();
+      commitGranting((draft) => {
+        draft.set(record.bindingId, freezeRecord(record));
+      });
     },
 
     replace(oldBindingId: string, nextRecord: StoredGitHubUserTokenRecord): boolean {
@@ -274,12 +315,10 @@ export function createFileProtectedTokenStore(
       ) {
         return false;
       }
-      records.delete(oldBindingId);
-      records.set(nextRecord.bindingId, Object.freeze({
-        ...nextRecord,
-        authorizedRepositories: Object.freeze([...nextRecord.authorizedRepositories]),
-      }));
-      persist();
+      commitGranting((draft) => {
+        draft.delete(oldBindingId);
+        draft.set(nextRecord.bindingId, freezeRecord(nextRecord));
+      });
       return true;
     },
 
@@ -299,13 +338,14 @@ export function createFileProtectedTokenStore(
     markReauthRequired(bindingId: string, reason: string): GitHubUserBindingRef | undefined {
       const existing = records.get(bindingId);
       if (!existing) return undefined;
-      const updated: StoredGitHubUserTokenRecord = Object.freeze({
+      const updated = freezeRecord({
         ...existing,
         status: 'reauth_required',
         reauthReason: reason,
       });
-      records.set(bindingId, updated);
-      persist();
+      commitRevoking((draft) => {
+        draft.set(bindingId, updated);
+      });
       return toPublicBindingRef(updated);
     },
 
@@ -314,15 +354,16 @@ export function createFileProtectedTokenStore(
       if (!existing) return undefined;
       const normalized = repository.toLowerCase();
       const hasRepo = existing.authorizedRepositories.some((repo) => repo.toLowerCase() === normalized);
-      const authorizedRepositories = hasRepo
-        ? existing.authorizedRepositories
-        : Object.freeze([...existing.authorizedRepositories, repository]);
-      const updated: StoredGitHubUserTokenRecord = Object.freeze({
+      if (hasRepo) {
+        return toPublicBindingRef(existing);
+      }
+      const updated = freezeRecord({
         ...existing,
-        authorizedRepositories,
+        authorizedRepositories: [...existing.authorizedRepositories, repository],
       });
-      records.set(bindingId, updated);
-      persist();
+      commitGranting((draft) => {
+        draft.set(bindingId, updated);
+      });
       return toPublicBindingRef(updated);
     },
 
@@ -330,24 +371,24 @@ export function createFileProtectedTokenStore(
       const existing = records.get(bindingId);
       if (!existing) return undefined;
       const normalized = repository.toLowerCase();
-      const authorizedRepositories = Object.freeze(
-        existing.authorizedRepositories.filter((repo) => repo.toLowerCase() !== normalized),
-      );
-      const updated: StoredGitHubUserTokenRecord = Object.freeze({
+      const updated = freezeRecord({
         ...existing,
-        authorizedRepositories,
+        authorizedRepositories: existing.authorizedRepositories.filter((repo) => repo.toLowerCase() !== normalized),
       });
-      records.set(bindingId, updated);
-      persist();
+      commitRevoking((draft) => {
+        draft.set(bindingId, updated);
+      });
       return toPublicBindingRef(updated);
     },
 
     delete(bindingId: string): boolean {
-      const deleted = records.delete(bindingId);
-      if (deleted) {
-        persist();
+      if (!records.has(bindingId)) {
+        return false;
       }
-      return deleted;
+      commitRevoking((draft) => {
+        draft.delete(bindingId);
+      });
+      return true;
     },
 
     listRefs(): GitHubUserBindingRef[] {

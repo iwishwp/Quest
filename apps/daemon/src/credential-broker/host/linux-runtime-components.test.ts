@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -96,6 +96,124 @@ test('createFileProtectedTokenStore encrypts tokens at rest with AES-256-GCM, su
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B1: createFileProtectedTokenStore publishes granting writes only after persist and conservatively narrows revoking writes on failure', () => {
+  const parent = makeTemp0700Dir('quest-token-store-b1-');
+  const dir = path.join(parent, 'store');
+  const movedDir = path.join(parent, 'store-moved');
+  const keyFile = path.join(parent, 'master.key');
+  const masterKey = randomBytes(32);
+  writeFileSync(keyFile, `${masterKey.toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+  // Create 0700 store directory
+  const createdStoreDir = mkdtempSync(path.join(parent, 's-'));
+  chmodSync(createdStoreDir, 0o700);
+  renameSync(createdStoreDir, dir);
+
+  const makeRecord = (bindingId: string, tokenSuffix: string, repos: string[] = ['acme/quest']) => ({
+    bindingId,
+    appClientId: 'Iv1.synthetic001',
+    sessionId: 'linux-logind:1000:2',
+    initiatorId: 'linux-user:1000:alice',
+    humanId: 'MDQ6VXNlcjEwMDE=',
+    humanLogin: 'alice-synth',
+    accessToken: `synthetic-tok-${tokenSuffix}-${randomBytes(4).toString('hex')}`,
+    tokenType: 'bearer' as const,
+    scope: '',
+    boundAt: 1_700_000_000_000,
+    status: 'active' as const,
+    authorizedRepositories: repos,
+  });
+
+  try {
+    const store = createFileProtectedTokenStore({
+      secretStoreDir: dir,
+      masterKeyFile: keyFile,
+    });
+
+    // Seed initial binding while dir is present
+    const initial = makeRecord('bind-1', 'v1', ['acme/quest']);
+    store.put(initial);
+    assert.equal(store.get('bind-1')?.bindingId, 'bind-1');
+
+    // Temporarily move store directory away to simulate persistence failure (ENOENT)
+    renameSync(dir, movedDir);
+
+    // 1. Granting put: throws and MUST NOT become readable in memory
+    assert.throws(
+      () => store.put(makeRecord('bind-new', 'new')),
+      /secret_store_persist_failed/,
+    );
+    assert.equal(store.get('bind-new'), undefined);
+
+    // 2. Granting replace: throws and MUST keep old binding intact, not publish replacement
+    assert.throws(
+      () => store.replace('bind-1', makeRecord('bind-2', 'v2')),
+      /secret_store_persist_failed/,
+    );
+    assert.equal(store.get('bind-1')?.bindingId, 'bind-1');
+    assert.equal(store.get('bind-2'), undefined);
+
+    // 3. Granting addAuthorizedRepository: throws and MUST NOT grant repo in memory
+    assert.throws(
+      () => store.addAuthorizedRepository('bind-1', 'acme/extra'),
+      /secret_store_persist_failed/,
+    );
+    assert.deepEqual(store.get('bind-1')?.authorizedRepositories, ['acme/quest']);
+
+    // 4. Revoking removeAuthorizedRepository: throws (never falsely succeeds) AND narrows in memory
+    assert.throws(
+      () => store.removeAuthorizedRepository('bind-1', 'acme/quest'),
+      /secret_store_persist_failed/,
+    );
+    assert.deepEqual(store.get('bind-1')?.authorizedRepositories, []);
+
+    // 5. Revoking markReauthRequired: throws AND conservatively marks reauth_required in memory
+    assert.throws(
+      () => store.markReauthRequired('bind-1', 'token_revoked'),
+      /secret_store_persist_failed/,
+    );
+    assert.equal(store.get('bind-1')?.status, 'reauth_required');
+
+    // 6. Revoking delete: throws (never falsely returns true) AND conservatively deletes in memory
+    assert.throws(
+      () => store.delete('bind-1'),
+      /secret_store_persist_failed/,
+    );
+    assert.equal(store.get('bind-1'), undefined);
+
+    // Restore directory: in-memory state still does not contain bind-new or bind-1;
+    // normal granting/revoking operations succeed and survive reload.
+    renameSync(movedDir, dir);
+    assert.equal(store.get('bind-new'), undefined);
+    assert.equal(store.get('bind-1'), undefined);
+
+    const fresh = makeRecord('bind-fresh', 'fresh', ['acme/quest']);
+    store.put(fresh);
+    const added = store.addAuthorizedRepository('bind-fresh', 'acme/extra');
+    assert.deepEqual(added?.authorizedRepositories, ['acme/quest', 'acme/extra']);
+    const replaced = store.replace('bind-fresh', makeRecord('bind-rotated', 'rot', ['acme/quest']));
+    assert.equal(replaced, true);
+    assert.equal(store.get('bind-fresh'), undefined);
+    assert.equal(store.get('bind-rotated')?.bindingId, 'bind-rotated');
+
+    // Reload from disk confirms exact durable state
+    const reloaded = createFileProtectedTokenStore({
+      secretStoreDir: dir,
+      masterKeyFile: keyFile,
+    });
+    assert.equal(reloaded.get('bind-new'), undefined);
+    assert.equal(reloaded.get('bind-fresh'), undefined);
+    assert.equal(reloaded.get('bind-rotated')?.bindingId, 'bind-rotated');
+    assert.equal(reloaded.delete('bind-rotated'), true);
+    assert.equal(
+      createFileProtectedTokenStore({ secretStoreDir: dir, masterKeyFile: keyFile }).get('bind-rotated'),
+      undefined,
+    );
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
   }
 });
 

@@ -47,10 +47,20 @@ function event(status, patch = {}) {
   emit({ type: 'assistant.dispatch_upserted', dispatch: item });
   return item;
 }
-async function makeTicket(id, conversationId, input) {
+async function makeTicket(id, conversationId, input, workspace) {
   const { title, description, members, targetRoleId, projectId } = input;
   const requesterId = 'assistant:profile-personal-assistant:' + conversationId;
-  const params = {
+  const params = workspace ? {
+    binding: '1'.repeat(64), workspaceVersion: workspace.version, workspaceMode: workspace.mode,
+    title, conversationId, projectId, projectName: '示例项目',
+    cwd: workspace.targetPath, sourcePath: workspace.sourcePath,
+    ...(workspace.repoRoot ? { repoRoot: workspace.repoRoot } : {}),
+    ...(workspace.branch ? { branch: workspace.branch } : {}),
+    ...(workspace.baseRef ? { baseRef: workspace.baseRef } : {}),
+    ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+    description, members, targetRoleId, recipient: '实现者',
+    impact: workspace.riskSummary,
+  } : {
     binding: '1'.repeat(64), title, conversationId, projectId, projectName: '示例项目', cwd: 'demo path',
     description, members, targetRoleId, recipient: '实现者',
     impact: '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。',
@@ -122,8 +132,15 @@ Object.assign(QuestClient.prototype, {
   async sendAssistantMessage(id, input) { calls.push(['chat', id, input]); },
   async requestAssistantDispatch(conversationId, input) {
     calls.push(['request', conversationId, input]);
-    item = { id: 'new', approvalId: 'ticket', conversationId, input, createdAt: Date.now() };
-    ticket = await makeTicket(item.approvalId, conversationId, input);
+    const workspace = input.workspaceMode ? {
+      version: 2,
+      mode: input.workspaceMode,
+      targetPath: 'demo path',
+      sourcePath: 'demo path',
+      riskSummary: '非 Git 项目，将在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。',
+    } : undefined;
+    item = { id: 'new', approvalId: 'ticket', conversationId, input, ...(workspace ? { workspace } : {}), createdAt: Date.now() };
+    ticket = await makeTicket(item.approvalId, conversationId, input, workspace);
     event('pending_approval');
     update('pending');
     return item;

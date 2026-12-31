@@ -92,9 +92,14 @@ export function OperationApprovalCard({
   const [showCredentialHelp, setShowCredentialHelp] = useState(false);
 
   const isDispatch = Boolean(dispatchReview) || isAssistantDispatchTicket(ticket);
+  const dispatchMode = dispatchReview?.dispatch.workspace?.mode ??
+    (ticket.paramsSummary?.workspaceMode === 'worktree' ? 'worktree'
+      : ticket.paramsSummary?.workspaceMode === 'shared' ? 'shared' : undefined);
   const opMeta = isDispatch ? {
     title: '个人助理委派任务',
-    impact: '批准后仍需核对方案并点击「继续派发」。届时将在项目原目录创建任务，仅向收件人投递并启动该 Agent。任务成员可见任务内容，Agent 可能写入共享目录。',
+    impact: dispatchMode === 'worktree'
+      ? '批准后仍需核对方案并点击「继续派发」。届时将在独立 Git Worktree 创建任务，仅向收件人投递并启动该 Agent；创建失败不会回落主目录。'
+      : '批准后仍需核对方案并点击「继续派发」。届时将在项目原目录创建任务，仅向收件人投递并启动该 Agent。任务成员可见任务内容，Agent 可能写入共享目录。',
     mayRequireCredentials: false,
   } : getOperationDisplayMeta(ticket.operationId, definitions);
   const statusMeta = getApprovalStatusMeta(ticket.status);

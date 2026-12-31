@@ -129,9 +129,12 @@ import {
   createTaskWorktree,
   getWorkspaceDiff,
   hasSetupScriptInDir,
+  inspectGitWorktreeBase,
   inspectWorktreeDirtyState,
+  inspectWorktreeRuntimeState,
   listWorkspaceFiles,
   readWorkspaceFile,
+  resolveGitRepoRoot,
   resolveWorktreeCreateTarget,
   validateGitRefInput,
   WorktreeError,
@@ -1705,6 +1708,38 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
           });
 
           let turnAttempted = false;
+          const isStartupCancelled = (): boolean => {
+            const run = activeTaskRun.get(taskId);
+            return Boolean(run && run.startupId === startupId && run.cancelled);
+          };
+          const abortCancelledStartup = (role: AgentRole, session?: AgentSession): void => {
+            const latest = store.getTaskSessions(taskId).find((s) => s.roleId === role.id) ?? session;
+            if (latest) {
+              latest.status = 'idle';
+              latest.activeTurnId = undefined;
+              latest.statusDetail = '已中断';
+              broadcast(store.upsertSession(latest));
+            }
+
+            const cancelAgentMsg: ChannelMessage = {
+              id: `msg-${randomUUID().slice(0, 8)}`,
+              taskId,
+              channelId: `ch-${taskId}`,
+              authorId: role.id,
+              authorName: role.name,
+              kind: 'agent',
+              content: '[已中断]',
+              createdAt: Date.now(),
+            };
+            broadcast(store.appendMessage(cancelAgentMsg));
+
+            const cancelDelivery = store.updateDelivery(delivery.id, (d) => {
+              d.status = 'failed';
+              d.statusDetail = '启动时已中断（未送达）';
+              d.responseMessageId = cancelAgentMsg.id;
+            });
+            if (cancelDelivery) publishDelivery(cancelDelivery);
+          };
           try {
             const deliveringUpdate = store.updateDelivery(delivery.id, (d) => {
               d.status = 'delivering';
@@ -1713,39 +1748,26 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (deliveringUpdate) broadcast(deliveringUpdate.event);
 
+            await dispatchService.beforeTurn(delivery);
+            if (serverClosed) return;
+            if (isStartupCancelled()) {
+              abortCancelledStartup(targetRole);
+              continue;
+            }
             const { session, handle } = await ensureAgentHandle(taskId, targetRole.id);
+            if (serverClosed) return;
             const role = resolveTaskMemberRole(task, session.roleId) ?? targetRole;
-            const run = activeTaskRun.get(taskId);
-            const cancelled = Boolean(run && run.startupId === startupId && run.cancelled);
-            if (cancelled) {
-              const latest = store.getTaskSessions(taskId).find((s) => s.roleId === session.roleId) ?? session;
-              latest.status = 'idle';
-              latest.activeTurnId = undefined;
-              latest.statusDetail = '已中断';
-              broadcast(store.upsertSession(latest));
-
-              const cancelAgentMsg: ChannelMessage = {
-                id: `msg-${randomUUID().slice(0, 8)}`,
-                taskId,
-                channelId: `ch-${taskId}`,
-                authorId: session.roleId,
-                authorName: role.name,
-                kind: 'agent',
-                content: '[已中断]',
-                createdAt: Date.now(),
-              };
-              broadcast(store.appendMessage(cancelAgentMsg));
-
-              const cancelDelivery = store.updateDelivery(delivery.id, (d) => {
-                d.status = 'failed';
-                d.statusDetail = '启动时已中断（未送达）';
-                d.responseMessageId = cancelAgentMsg.id;
-              });
-              if (cancelDelivery) publishDelivery(cancelDelivery);
+            if (isStartupCancelled()) {
+              abortCancelledStartup(role, session);
               continue;
             }
 
-            dispatchService.beforeTurn(delivery);
+            await dispatchService.beforeTurn(delivery);
+            if (serverClosed) return;
+            if (isStartupCancelled()) {
+              abortCancelledStartup(role, session);
+              continue;
+            }
             reports.beforeTurn(delivery);
             const context = dispatchContext ?? {
               task: store.getTask(taskId) ?? task,
@@ -1792,6 +1814,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
             });
             if (completedUpdate) publishDelivery(completedUpdate);
           } catch (err) {
+            if (serverClosed) return;
             const safeReason = err instanceof OperationError && delivery.id.startsWith('delegate-')
               ? `${err.code}: 派发条件已变化，未向成员发送消息`
               : formatExecutionError(err, 'turn');
@@ -2386,6 +2409,99 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     directoryBusy: (path, exceptTaskId) => store.getTasks().some(task =>
       task.id !== exceptTaskId && hasActiveOrStartingSession(task.id) &&
       (activeTaskRun.get(task.id)?.directoryKey ?? canonicalPathKey(resolveTaskRoot(task.id)!)) === canonicalPathKey(path)),
+    detectGitRepo: detectGitRepository,
+    resolveGitRepoRoot,
+    resolveWorktreeTarget: async ({ worktreeKey, title, repoPath }) => {
+      try {
+        const base = await inspectGitWorktreeBase(repoPath);
+        const target = await resolveWorktreeCreateTarget({
+          taskId: worktreeKey,
+          code: worktreeKey,
+          title,
+          repoPath: base.repoRoot,
+          baseRef: base.baseCommit,
+          worktreesRoot: opts.worktreesRoot,
+        });
+        return {
+          repoRoot: base.repoRoot,
+          wtPath: target.wtPath,
+          branch: target.branch,
+          baseRef: base.baseRef,
+          baseCommit: base.baseCommit,
+        };
+      } catch (err) {
+        if (err instanceof WorktreeError) {
+          throw new OperationError(
+            err.code === 'worktree_invalid_ref' ? 400 : 422,
+            err.code,
+            err.message,
+          );
+        }
+        throw err;
+      }
+    },
+    createWorktree: async ({ worktreeKey, title, repoPath, branch, baseRef }) => {
+      const lockKey = `dispatch-wt:${worktreeKey}`;
+      if (pendingWorktreeOps.has(lockKey)) {
+        throw new OperationError(
+          409,
+          'worktree_operation_in_progress',
+          'worktree_operation_in_progress: 当前委派正在创建独立 Worktree，请稍候完成后再操作。',
+        );
+      }
+      pendingWorktreeOps.add(lockKey);
+      try {
+        const gitInfo = await detectGitRepository(repoPath);
+        if (!gitInfo.isGitRepo) {
+          throw new OperationError(
+            400,
+            'not_a_git_repository',
+            'not_a_git_repository: 当前目录不是 Git 仓库，无法创建独立 Worktree。',
+          );
+        }
+        if (hasSetupScriptInDir(repoPath)) {
+          throw new OperationError(
+            403,
+            'worktree_setup_script_requires_human',
+            'worktree_setup_script_requires_human: 仓库包含初始化脚本（.quest/setup.sh），委派不会自动执行未经审批的脚本；请由人类核查脚本后通过人类入口创建 Worktree。',
+          );
+        }
+        const createWorktreeFn = opts.createWorktree ?? createTaskWorktree;
+        let createdWt: { worktree: NonNullable<Task['worktree']>; setupRan: boolean };
+        try {
+          createdWt = await createWorktreeFn({
+            taskId: worktreeKey,
+            code: worktreeKey,
+            title,
+            repoPath,
+            branch,
+            baseRef,
+            worktreesRoot: opts.worktreesRoot,
+            setupScriptPolicy: 'reject',
+            createPolicy: 'strict_new',
+          });
+        } catch (err) {
+          if (err instanceof WorktreeError && err.code === 'worktree_setup_script_requires_human') {
+            throw new OperationError(403, err.code, err.message);
+          }
+          if (err instanceof WorktreeError && err.code === 'worktree_invalid_ref') {
+            throw new OperationError(400, err.code, err.message);
+          }
+          const safe = formatSafeWorktreeError(err, 'create');
+          throw new OperationError(422, safe.code, safe.message);
+        }
+        return {
+          worktree: {
+            ...createdWt.worktree,
+            instanceId: createdWt.worktree.instanceId ?? `wt-${randomUUID().slice(0, 12)}`,
+          },
+          setupRan: createdWt.setupRan,
+        };
+      } finally {
+        pendingWorktreeOps.delete(lockKey);
+      }
+    },
+    inspectWorktreeState: inspectWorktreeRuntimeState,
   });
 
   operationEngine.registerHandler('task.create', ({ caller, params, idempotencyKey }) => {

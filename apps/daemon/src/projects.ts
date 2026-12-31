@@ -44,21 +44,25 @@ export function normalizeProjectPath(rawPath: string): string {
 
 export function canonicalPathKey(resolvedPath: string): string {
   const abs = path.resolve(resolvedPath);
+  const realpath = fs.realpathSync.native ? fs.realpathSync.native : fs.realpathSync;
+  let current = abs;
+  const missingTail: string[] = [];
   let target = abs;
-  try {
-    target = fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
-  } catch {
-    // Path may not exist yet (e.g. before clone); canonicalize parent dir if possible
-    const parent = path.dirname(abs);
-    if (parent && parent !== abs) {
-      try {
-        const realParent = fs.realpathSync.native
-          ? fs.realpathSync.native(parent)
-          : fs.realpathSync(parent);
-        target = path.join(realParent, path.basename(abs));
-      } catch {
+  while (true) {
+    try {
+      const real = realpath(current);
+      target = missingTail.length > 0 ? path.join(real, ...missingTail.reverse()) : real;
+      break;
+    } catch {
+      // Path (or multiple intermediate dirs, e.g. under macOS /var -> /private/var)
+      // may not exist yet; walk up to the nearest existing ancestor and rejoin the tail.
+      const parent = path.dirname(current);
+      if (!parent || parent === current) {
         target = abs;
+        break;
       }
+      missingTail.push(path.basename(current));
+      current = parent;
     }
   }
   return process.platform === 'win32' ? target.toLowerCase() : target;

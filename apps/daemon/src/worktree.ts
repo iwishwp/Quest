@@ -26,6 +26,7 @@ export type WorktreeErrorCode =
   | 'worktree_setup_timeout'
   | 'worktree_setup_script_requires_human'
   | 'worktree_path_conflict'
+  | 'worktree_branch_conflict'
   | 'worktree_invalid_ref'
   | 'worktree_dirty_requires_human'
   | 'worktree_archive_unverified_state'
@@ -139,6 +140,48 @@ function sanitizeDirtyPathForDisplay(relPath: string): string {
     return '[REDACTED_SENSITIVE_PATH]';
   }
   return relPath;
+}
+
+export async function resolveGitRepoRoot(repoPath: string): Promise<string | undefined> {
+  try {
+    const out = (await runGit(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function inspectGitWorktreeBase(repoPath: string): Promise<{
+  repoRoot: string;
+  baseRef: string;
+  baseCommit: string;
+}> {
+  let repoRoot: string;
+  try {
+    repoRoot = (await runGit(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  } catch {
+    throw new WorktreeError(
+      'worktree_git_failed',
+      '无法识别有效的 Git 仓库根目录，请确认项目目录后重试。',
+    );
+  }
+  let baseCommit: string;
+  try {
+    baseCommit = (await runGit(repoRoot, ['rev-parse', '--verify', 'HEAD'])).trim();
+  } catch {
+    throw new WorktreeError(
+      'worktree_git_failed',
+      '当前 Git 仓库尚无可用提交（HEAD 无效），无法创建独立 Worktree，请先提交初始版本或改选共享项目原目录。',
+    );
+  }
+  let baseRef = 'HEAD';
+  try {
+    const sym = (await runGit(repoRoot, ['symbolic-ref', '-q', 'HEAD'])).trim();
+    if (sym) baseRef = sym;
+  } catch {
+    // Detached HEAD keeps 'HEAD'
+  }
+  return { repoRoot, baseRef, baseCommit };
 }
 
 export async function resolveWorktreeCreateTarget(opts: {
@@ -256,6 +299,60 @@ export async function assertSafeAgentWorktreeArchive(worktree: WorktreeRef): Pro
   }
 }
 
+export interface WorktreeRuntimeState {
+  registered: boolean;
+  repoRoot?: string;
+  wtPath?: string;
+  branch?: string;
+  headCommit?: string;
+}
+
+export async function inspectWorktreeRuntimeState(opts: {
+  repoRoot: string;
+  wtPath: string;
+}): Promise<WorktreeRuntimeState> {
+  let wtStat: fs.Stats;
+  try {
+    wtStat = fs.lstatSync(opts.wtPath);
+  } catch {
+    return { registered: false };
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return { registered: false };
+  }
+  const registered = await isRegisteredWorktree(opts.repoRoot, opts.wtPath);
+  if (!registered) {
+    return { registered: false };
+  }
+  try {
+    const [wtTop, wtCommon, repoCommon, symRef, headCommit] = await Promise.all([
+      runGit(opts.wtPath, ['rev-parse', '--show-toplevel']).then((s) => s.trim()),
+      runGit(opts.wtPath, ['rev-parse', '--git-common-dir']).then((s) => s.trim()),
+      runGit(opts.repoRoot, ['rev-parse', '--git-common-dir']).then((s) => s.trim()),
+      runGit(opts.wtPath, ['symbolic-ref', '-q', 'HEAD']).then((s) => s.trim()).catch(() => ''),
+      runGit(opts.wtPath, ['rev-parse', '--verify', 'HEAD']).then((s) => s.trim()),
+    ]);
+    const wtCommonAbs = path.resolve(opts.wtPath, wtCommon);
+    const repoCommonAbs = path.resolve(opts.repoRoot, repoCommon);
+    if (canonicalizeExistingPath(wtCommonAbs) !== canonicalizeExistingPath(repoCommonAbs)) {
+      return { registered: false };
+    }
+    if (canonicalizeExistingPath(wtTop) !== canonicalizeExistingPath(opts.wtPath)) {
+      return { registered: false };
+    }
+    const branch = symRef.startsWith('refs/heads/') ? symRef.slice('refs/heads/'.length) : undefined;
+    return {
+      registered: true,
+      repoRoot: opts.repoRoot,
+      wtPath: wtTop,
+      branch,
+      headCommit,
+    };
+  } catch {
+    return { registered: false };
+  }
+}
+
 export async function createTaskWorktree(opts: {
   taskId: string;
   code: string;
@@ -265,8 +362,10 @@ export async function createTaskWorktree(opts: {
   baseRef?: string;
   worktreesRoot?: string;
   setupScriptPolicy?: 'run' | 'reject';
+  createPolicy?: 'reuse' | 'strict_new';
 }): Promise<{ worktree: WorktreeRef; setupRan: boolean }> {
   const setupScriptPolicy = opts.setupScriptPolicy ?? 'run';
+  const createPolicy = opts.createPolicy ?? 'reuse';
   const normalizedBranch = opts.branch ? validateGitRefInput(opts.branch, 'branch') : '';
   const normalizedBaseRef = opts.baseRef ? validateGitRefInput(opts.baseRef, 'baseRef') : '';
 
@@ -282,7 +381,6 @@ export async function createTaskWorktree(opts: {
   const repoName = path.basename(repoRoot);
   const worktreesRoot = opts.worktreesRoot ?? path.join(os.homedir(), '.quest', 'worktrees');
   const wtPath = path.join(worktreesRoot, repoName, opts.taskId);
-  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
 
   const cleanCode = opts.code.replace(/[^a-zA-Z0-9]/g, '');
   const branch = normalizedBranch || `quest/${cleanCode || opts.taskId}-${slugify(opts.title)}`;
@@ -302,6 +400,23 @@ export async function createTaskWorktree(opts: {
   } catch {
     branchExists = false;
   }
+
+  if (createPolicy === 'strict_new') {
+    if (targetExists) {
+      throw new WorktreeError(
+        'worktree_path_conflict',
+        'Worktree 目标路径已被占用，已保留原有文件与目录，未创建独立 Worktree。',
+      );
+    }
+    if (branchExists) {
+      throw new WorktreeError(
+        'worktree_branch_conflict',
+        '目标 Git 分支已存在，已保留原有分支，未创建独立 Worktree。',
+      );
+    }
+  }
+
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
 
   if (setupScriptPolicy === 'reject') {
     const refToCheck = branchExists ? branch : normalizedBaseRef || 'HEAD';

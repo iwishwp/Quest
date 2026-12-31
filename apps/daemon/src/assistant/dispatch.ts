@@ -1,13 +1,32 @@
 import fs from 'node:fs';
 import type {
-  AgentGroupMember, AgentRole, AssistantDispatch, AssistantDispatchInput, CallerIdentity,
-  ChannelMessageDelivery, OperationApprovalTicket, QuestEvent, Task,
+  AgentGroupMember, AgentRole, AssistantDispatch, AssistantDispatchInput,
+  AssistantDispatchWorkspace, CallerIdentity, ChannelMessageDelivery,
+  DispatchWorkspaceMode, OperationApprovalTicket, QuestEvent, Task, WorktreeRef,
 } from '@quest/protocol';
 import { OperationError, type QuestOperationEngine } from '../operations/engine.js';
 import { canonicalizeForHash, computeOperationFingerprint, hashSecret } from '../operations/registry.js';
 import { canonicalPathKey } from '../projects.js';
 import type { QuestStore } from '../store.js';
+import type { WorktreeRuntimeState } from '../worktree.js';
 import { PERSONAL_ASSISTANT_PROFILE_ID } from './runtime-policy.js';
+
+export const LEGACY_SHARED_IMPACT =
+  '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。';
+export const WORKTREE_IMPACT =
+  '在独立 Git Worktree 创建任务并唤醒指定成员，隔离项目主目录写入；创建失败不会回落主目录。';
+export const SHARED_GIT_IMPACT =
+  '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能直接写入共享主目录（已显式选择共享目录，不使用独立 Worktree）。';
+export const SHARED_NONGIT_IMPACT =
+  '非 Git 项目，将在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。';
+
+export interface ResolvedDispatchWorktreeTarget {
+  repoRoot: string;
+  wtPath: string;
+  branch: string;
+  baseRef: string;
+  baseCommit: string;
+}
 
 interface Dependencies {
   store: QuestStore;
@@ -18,16 +37,47 @@ interface Dependencies {
   directoryBusy(path: string, exceptTaskId?: string): boolean;
   createTask(input: AssistantDispatchInput, emit: (event: QuestEvent) => void): Task;
   drain(taskId: string): void;
+  detectGitRepo(rootPath: string): Promise<{ isGitRepo: boolean }>;
+  resolveGitRepoRoot(rootPath: string): Promise<string | undefined>;
+  resolveWorktreeTarget(opts: {
+    worktreeKey: string;
+    title: string;
+    repoPath: string;
+  }): Promise<ResolvedDispatchWorktreeTarget>;
+  createWorktree(opts: {
+    worktreeKey: string;
+    title: string;
+    repoPath: string;
+    branch: string;
+    baseRef: string;
+  }): Promise<{ worktree: WorktreeRef; setupRan: boolean }>;
+  inspectWorktreeState(opts: {
+    repoRoot: string;
+    wtPath: string;
+  }): Promise<WorktreeRuntimeState>;
 }
 
 function reject(code: string, status = 409): never {
   throw new OperationError(status, code, code);
 }
 
+function worktreeKeyForDispatch(dispatchId: string): string {
+  const digest = dispatchId.startsWith('delegate-')
+    ? dispatchId.slice('delegate-'.length)
+    : dispatchId;
+  return `dispatch-${digest.slice(0, 12)}`;
+}
+
 function validateInput(input: AssistantDispatchInput): void {
   const text = (value: unknown): value is string => typeof value === 'string' && Boolean(value.trim());
   const keys = ['clientMsgId', 'sourceMessageId', 'title', 'description', 'projectId', 'targetRoleId'];
-  if (!input || Object.keys(input).some(k => !keys.includes(k) && k !== 'members') ||
+  const allowedKeys = [...keys, 'members', 'workspaceMode'];
+  const validWorkspaceMode =
+    input?.workspaceMode === undefined ||
+    input.workspaceMode === 'worktree' ||
+    input.workspaceMode === 'shared';
+  if (!input || Object.keys(input).some(k => !allowedKeys.includes(k)) ||
+      !validWorkspaceMode ||
       !keys.every(k => text(input[k as keyof AssistantDispatchInput])) ||
       !Array.isArray(input.members) || !input.members.length ||
       input.members.some(m => !m || !text(m.roleId) || m.roleId.trim() !== m.roleId ||
@@ -40,9 +90,15 @@ function validateInput(input: AssistantDispatchInput): void {
 
 // Only the authenticated human routes construct this operation. No token or grant is issued.
 export class AssistantDispatchService {
+  private readonly inFlightResumes = new Map<string, Promise<AssistantDispatch>>();
   constructor(private readonly deps: Dependencies) {}
 
-  private operation(id: string, conversationId: string, input: AssistantDispatchInput) {
+  private async operation(
+    id: string,
+    conversationId: string,
+    input: AssistantDispatchInput,
+    options?: { existingWorkspace?: AssistantDispatchWorkspace; legacyV1?: boolean; verifying?: boolean },
+  ) {
     const { store } = this.deps;
     const config = store.getAssistantConfig();
     const conversation = store.getAssistantConversation(conversationId);
@@ -60,24 +116,111 @@ export class AssistantDispatchService {
       reject('project_directory_unavailable');
     }
     if (!stats?.isDirectory()) reject('project_directory_unavailable');
-    const binding = hashSecret(canonicalizeForHash({
-      config, project, root: canonicalPathKey(project.rootPath), device: String(stats.dev), inode: String(stats.ino),
-      roles, profiles: roles.map(role => store.getProfile(role.id)),
-      source: hashSecret(source.content), conversationId, input,
-    }));
+
     const caller: CallerIdentity = {
       kind: 'agent_session', principalId: `assistant:${config.profileId}:${conversationId}`,
       displayName: config.profile.name, entry: 'system', scope: { kind: 'project', projectId: project.id },
       allowedOperations: ['task.create'], isolationBoundary: 'controlled_tool',
     };
+
+    // Preserve exact v1 binding & fingerprint for legacy dispatches (no workspace field)
+    // so existing approvals never change meaning or break verification across upgrades.
+    if (options?.legacyV1) {
+      const binding = hashSecret(canonicalizeForHash({
+        config, project, root: canonicalPathKey(project.rootPath), device: String(stats.dev), inode: String(stats.ino),
+        roles, profiles: roles.map(role => store.getProfile(role.id)),
+        source: hashSecret(source.content), conversationId, input,
+      }));
+      return {
+        caller, operationId: 'task.create' as const, targetId: project.id, idempotencyKey: id,
+        workspace: undefined as AssistantDispatchWorkspace | undefined,
+        params: {
+          binding, conversationId, title: input.title, description: input.description,
+          projectId: project.id, projectName: project.name, cwd: project.rootPath,
+          members: input.members, targetRoleId: input.targetRoleId,
+          recipient: roles.find(r => r.id === input.targetRoleId)!.name,
+          impact: LEGACY_SHARED_IMPACT,
+        },
+      };
+    }
+
+    const gitInfo = await this.deps.detectGitRepo(project.rootPath);
+    const mode: DispatchWorkspaceMode = options?.existingWorkspace
+      ? options.existingWorkspace.mode
+      : input.workspaceMode ?? (gitInfo.isGitRepo ? 'worktree' : 'shared');
+
+    let workspace: AssistantDispatchWorkspace;
+    if (mode === 'worktree') {
+      if (!gitInfo.isGitRepo) {
+        if (options?.verifying) reject('dispatch_binding_changed');
+        reject('not_a_git_repository', 400);
+      }
+      const target = await this.deps.resolveWorktreeTarget({
+        worktreeKey: worktreeKeyForDispatch(id),
+        title: input.title,
+        repoPath: project.rootPath,
+      });
+      workspace = {
+        version: 2,
+        mode: 'worktree',
+        targetPath: target.wtPath,
+        sourcePath: project.rootPath,
+        repoRoot: target.repoRoot,
+        branch: target.branch,
+        baseRef: target.baseRef,
+        baseCommit: target.baseCommit,
+        riskSummary: WORKTREE_IMPACT,
+      };
+    } else {
+      const repoRoot = gitInfo.isGitRepo
+        ? await this.deps.resolveGitRepoRoot(project.rootPath)
+        : undefined;
+      workspace = {
+        version: 2,
+        mode: 'shared',
+        targetPath: project.rootPath,
+        sourcePath: project.rootPath,
+        ...(repoRoot ? { repoRoot } : {}),
+        riskSummary: repoRoot ? SHARED_GIT_IMPACT : SHARED_NONGIT_IMPACT,
+      };
+    }
+
+    const binding = hashSecret(canonicalizeForHash({
+      workspaceVersion: workspace.version,
+      workspaceMode: workspace.mode,
+      targetPath: canonicalPathKey(workspace.targetPath),
+      sourcePath: canonicalPathKey(workspace.sourcePath),
+      repoRoot: workspace.repoRoot ? canonicalPathKey(workspace.repoRoot) : null,
+      branch: workspace.branch ?? null,
+      baseRef: workspace.baseRef ?? null,
+      baseCommit: workspace.baseCommit ?? null,
+      config, project, root: canonicalPathKey(project.rootPath), device: String(stats.dev), inode: String(stats.ino),
+      roles, profiles: roles.map(role => store.getProfile(role.id)),
+      source: hashSecret(source.content), conversationId, input,
+    }));
+
     return {
       caller, operationId: 'task.create' as const, targetId: project.id, idempotencyKey: id,
+      workspace,
       params: {
-        binding, conversationId, title: input.title, description: input.description,
-        projectId: project.id, projectName: project.name, cwd: project.rootPath,
-        members: input.members, targetRoleId: input.targetRoleId,
+        binding,
+        workspaceVersion: workspace.version,
+        workspaceMode: workspace.mode,
+        conversationId,
+        title: input.title,
+        description: input.description,
+        projectId: project.id,
+        projectName: project.name,
+        cwd: workspace.targetPath,
+        sourcePath: workspace.sourcePath,
+        ...(workspace.repoRoot ? { repoRoot: workspace.repoRoot } : {}),
+        ...(workspace.branch ? { branch: workspace.branch } : {}),
+        ...(workspace.baseRef ? { baseRef: workspace.baseRef } : {}),
+        ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+        members: input.members,
+        targetRoleId: input.targetRoleId,
         recipient: roles.find(r => r.id === input.targetRoleId)!.name,
-        impact: '在项目原目录创建任务并唤醒指定成员，成员可见任务内容，可能写入共享目录。',
+        impact: workspace.riskSummary,
       },
     };
   }
@@ -94,9 +237,13 @@ export class AssistantDispatchService {
     }
     const key = `assistant:${input.clientMsgId}`;
     if (store.getIdempotentEntry(key)) reject('idempotency_conflict');
-    const operation = this.operation(id, conversationId, input);
+    const operation = await this.operation(id, conversationId, input);
     await engine.execute({
-      ...operation,
+      caller: operation.caller,
+      operationId: operation.operationId,
+      targetId: operation.targetId,
+      idempotencyKey: operation.idempotencyKey,
+      params: operation.params,
       persistApproval: insert => {
         let ticket!: OperationApprovalTicket;
         store.commitAssistantChanges(emit => {
@@ -104,7 +251,9 @@ export class AssistantDispatchService {
           ticket = insert();
           const ts = now();
           emit(store.saveAssistantDispatch({
-            id, conversationId, input, approvalId: ticket.id,
+            id, conversationId, input,
+            ...(operation.workspace ? { workspace: operation.workspace } : {}),
+            approvalId: ticket.id,
             status: 'pending_approval', createdAt: ts, updatedAt: ts,
           }));
           store.saveIdempotent(key, { id }, operation.params.binding);
@@ -122,10 +271,20 @@ export class AssistantDispatchService {
     return next;
   }
 
-  private verify(dispatch: AssistantDispatch) {
-    const op = this.operation(dispatch.id, dispatch.conversationId, dispatch.input);
+  private async verify(dispatch: AssistantDispatch) {
+    const legacyV1 = !dispatch.workspace;
+    const op = await this.operation(dispatch.id, dispatch.conversationId, dispatch.input, {
+      existingWorkspace: dispatch.workspace,
+      legacyV1,
+      verifying: true,
+    });
     const ticket = this.deps.store.getOperationApproval(dispatch.approvalId);
-    if (ticket?.paramsFingerprint !== computeOperationFingerprint({ ...op, actorId: op.caller.principalId })) {
+    if (ticket?.paramsFingerprint !== computeOperationFingerprint({
+      actorId: op.caller.principalId,
+      operationId: op.operationId,
+      targetId: op.targetId,
+      params: op.params,
+    })) {
       reject('dispatch_binding_changed');
     }
     if (this.deps.directoryBusy(op.params.cwd, dispatch.taskId)) reject('project_directory_busy');
@@ -133,45 +292,141 @@ export class AssistantDispatchService {
   }
 
   async resume(id: string, human: CallerIdentity): Promise<AssistantDispatch> {
-    const { store, engine } = this.deps;
-    engine.expireStaleApprovals();
-    const dispatch = store.getAssistantDispatch(id);
-    if (!dispatch) reject('dispatch_not_found', 404);
-    if (dispatch.status !== 'pending_approval') return dispatch;
-    const ticket = store.getOperationApproval(dispatch.approvalId);
-    const auditDenial = (reasonCode: string) => engine.auditExternalExecution({
-      caller: human, operationId: 'task.create', targetId: dispatch.input.projectId,
-      decision: 'deny', outcome: 'denied', approvalId: dispatch.approvalId, idempotencyKey: id, reasonCode,
-    });
-    if (ticket?.status !== 'approved') {
-      auditDenial('dispatch_approval_required');
-      reject('dispatch_approval_required');
-    }
+    const existing = this.inFlightResumes.get(id);
+    if (existing) return existing;
+
+    const run = (async () => {
+      const { store, engine } = this.deps;
+      engine.expireStaleApprovals();
+      const dispatch = store.getAssistantDispatch(id);
+      if (!dispatch) reject('dispatch_not_found', 404);
+      if (dispatch.status !== 'pending_approval') return dispatch;
+      const ticket = store.getOperationApproval(dispatch.approvalId);
+      const auditDenial = (reasonCode: string) => engine.auditExternalExecution({
+        caller: human, operationId: 'task.create', targetId: dispatch.input.projectId,
+        decision: 'deny', outcome: 'denied', approvalId: dispatch.approvalId, idempotencyKey: id, reasonCode,
+      });
+      if (ticket?.status !== 'approved') {
+        auditDenial('dispatch_approval_required');
+        reject('dispatch_approval_required');
+      }
+      try {
+        const op = await this.verify(dispatch);
+        await engine.execute({
+          caller: op.caller,
+          operationId: op.operationId,
+          targetId: op.targetId,
+          idempotencyKey: op.idempotencyKey,
+          params: op.params,
+          approvalId: ticket.id,
+        });
+      } catch (err) {
+        const latest = store.getAssistantDispatch(id)!;
+        const errorCode = err instanceof OperationError ? err.code : 'dispatch_binding_changed';
+        if (latest.status === 'failed' && latest.errorCode === 'approval_failed' && errorCode !== 'approval_failed') {
+          return this.save({ ...latest, errorCode });
+        }
+        if (latest.status !== 'pending_approval') return latest;
+        auditDenial(errorCode);
+        if (errorCode === 'project_directory_busy' || errorCode === 'worktree_operation_in_progress') throw err;
+        return this.save({ ...latest, status: 'failed', errorCode });
+      }
+      return store.getAssistantDispatch(id)!;
+    })();
+
+    this.inFlightResumes.set(id, run);
     try {
-      await engine.execute({ ...this.verify(dispatch), approvalId: ticket.id });
-    } catch (err) {
-      const latest = store.getAssistantDispatch(id)!;
-      if (latest.status !== 'pending_approval') return latest;
-      const errorCode = err instanceof OperationError ? err.code : 'dispatch_binding_changed';
-      auditDenial(errorCode);
-      if (errorCode === 'project_directory_busy') throw err;
-      return this.save({ ...latest, status: 'failed', errorCode });
+      return await run;
+    } finally {
+      if (this.inFlightResumes.get(id) === run) {
+        this.inFlightResumes.delete(id);
+      }
     }
-    return store.getAssistantDispatch(id)!;
   }
 
-  // Called synchronously by task.create after the engine atomically consumes the ticket.
-  create(id: string): Task {
+  private async assertWorktreeRuntimeMatches(workspace: AssistantDispatchWorkspace): Promise<void> {
+    if (!workspace.repoRoot || !workspace.branch || !workspace.baseCommit) {
+      reject('dispatch_binding_changed');
+    }
+    const state = await this.deps.inspectWorktreeState({
+      repoRoot: workspace.repoRoot,
+      wtPath: workspace.targetPath,
+    });
+    if (
+      !state.registered ||
+      !state.wtPath ||
+      !state.repoRoot ||
+      canonicalPathKey(state.wtPath) !== canonicalPathKey(workspace.targetPath) ||
+      canonicalPathKey(state.repoRoot) !== canonicalPathKey(workspace.repoRoot) ||
+      state.branch !== workspace.branch ||
+      state.headCommit !== workspace.baseCommit
+    ) {
+      reject('dispatch_binding_changed');
+    }
+  }
+
+  // Called by task.create after the engine atomically claims the approval ticket.
+  async create(id: string): Promise<Task> {
     const { store, now, createTask, broadcast, drain } = this.deps;
     const dispatch = store.getAssistantDispatch(id);
     if (!dispatch || dispatch.status !== 'pending_approval' ||
         store.getOperationApproval(dispatch.approvalId)?.status !== 'executing') reject('dispatch_not_claimed');
-    this.verify(dispatch);
-    const { input } = dispatch;
+    await this.verify(dispatch);
+    const { input, workspace } = dispatch;
+
+    let createdWorktree: { worktree: WorktreeRef; setupRan: boolean } | undefined;
+    if (workspace?.mode === 'worktree') {
+      if (!workspace.repoRoot || !workspace.branch || !workspace.baseCommit) {
+        reject('dispatch_binding_changed');
+      }
+      // Create the isolated worktree BEFORE creating the task or waking any agent.
+      // Any failure throws immediately and NEVER falls back to the main project directory.
+      createdWorktree = await this.deps.createWorktree({
+        worktreeKey: worktreeKeyForDispatch(id),
+        title: input.title,
+        repoPath: workspace.repoRoot,
+        branch: workspace.branch,
+        baseRef: workspace.baseCommit,
+      });
+      if (
+        canonicalPathKey(createdWorktree.worktree.path) !== canonicalPathKey(workspace.targetPath) ||
+        createdWorktree.worktree.branch !== workspace.branch ||
+        canonicalPathKey(createdWorktree.worktree.repoPath) !== canonicalPathKey(workspace.repoRoot)
+      ) {
+        reject('dispatch_binding_changed');
+      }
+      // Verify actual on-disk Git worktree ownership, path, branch, and HEAD === baseCommit
+      // instead of trusting declared return values.
+      await this.assertWorktreeRuntimeMatches(workspace);
+      // Re-check dispatch & conversation state after async worktree creation.
+      const freshDispatch = store.getAssistantDispatch(id);
+      const freshConversation = store.getAssistantConversation(dispatch.conversationId);
+      if (!freshDispatch || freshDispatch.status !== 'pending_approval' ||
+          store.getOperationApproval(dispatch.approvalId)?.status !== 'executing') {
+        reject('dispatch_not_claimed');
+      }
+      if (!freshConversation || freshConversation.status !== 'active') {
+        reject('conversation_archived');
+      }
+    }
+
     let task!: Task;
     store.commitAssistantChanges(emit => {
       task = createTask(input, emit);
       const ts = now();
+      if (createdWorktree) {
+        emit(store.appendMessage({
+          id: `msg-wt-${id}`,
+          taskId: task.id,
+          channelId: `ch-${task.id}`,
+          authorId: 'system',
+          authorName: 'Quest Daemon',
+          kind: 'process',
+          content: `已创建 Worktree (${createdWorktree.worktree.branch})${createdWorktree.setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+          processSummary: `已创建 Worktree (${createdWorktree.worktree.branch})${createdWorktree.setupRan ? ' 并执行了 .quest/setup.sh' : ''}`,
+          createdAt: ts,
+        }));
+      }
       const messageId = `msg-${id}`;
       const role = store.getRole(input.targetRoleId)!;
       emit(store.appendMessageWithDeliveries({
@@ -183,7 +438,11 @@ export class AssistantDispatchService {
           status: 'queued', requestedMode: 'queue', createdAt: ts, updatedAt: ts,
         }],
       }));
-      task = { ...task, status: 'in_progress' };
+      task = {
+        ...task,
+        status: 'in_progress',
+        ...(createdWorktree ? { worktreeRequired: true, worktree: createdWorktree.worktree } : {}),
+      };
       emit(store.upsertTask(task));
       emit(store.saveAssistantDispatch({ ...dispatch, status: 'dispatching', taskId: task.id, updatedAt: ts }));
     }).forEach(broadcast);
@@ -191,14 +450,25 @@ export class AssistantDispatchService {
     return task;
   }
 
-  beforeTurn(delivery: ChannelMessageDelivery): void {
+  async beforeTurn(delivery: ChannelMessageDelivery): Promise<void> {
     if (!delivery.id.startsWith('delegate-')) return;
     const dispatch = this.deps.store.getAssistantDispatch(delivery.id);
     if (!dispatch || dispatch.status !== 'dispatching' || dispatch.taskId !== delivery.taskId ||
         dispatch.input.targetRoleId !== delivery.roleId) reject('dispatch_not_active');
+    const conversation = this.deps.store.getAssistantConversation(dispatch.conversationId);
+    if (!conversation || conversation.status !== 'active') reject('conversation_archived');
+    const project = this.deps.store.getProject(dispatch.input.projectId);
+    if (!project) reject('project_not_found', 404);
+    let stats: fs.BigIntStats | undefined;
+    try {
+      stats = fs.statSync(project.rootPath, { bigint: true });
+    } catch {
+      reject('project_directory_unavailable');
+    }
+    if (!stats?.isDirectory()) reject('project_directory_unavailable');
+
     const task = this.deps.store.getTask(delivery.taskId);
-    const { input } = dispatch;
-    const operation = this.verify(dispatch);
+    const { input, workspace } = dispatch;
     const sessions = this.deps.store.getTaskSessions(delivery.taskId);
     const membersChanged = input.members.some(member => {
       const session = sessions.find(s => s.roleId === member.roleId);
@@ -206,7 +476,40 @@ export class AssistantDispatchService {
         session.reasoningEffort !== (member.reasoningEffort?.trim() || undefined) ||
         session.responsibility !== (member.responsibility?.trim() || undefined);
     });
-    if (membersChanged || task?.projectId !== input.projectId || task.cwd !== operation.params.cwd ||
+
+    if (workspace?.mode === 'worktree') {
+      if (canonicalPathKey(project.rootPath) !== canonicalPathKey(workspace.sourcePath)) {
+        reject('dispatch_binding_changed');
+      }
+      if (
+        membersChanged ||
+        !task ||
+        task.projectId !== input.projectId ||
+        task.title !== input.title.trim() ||
+        task.description !== input.description.trim() ||
+        !task.worktreeRequired ||
+        !task.worktree ||
+        task.worktree.archived ||
+        canonicalPathKey(task.worktree.path) !== canonicalPathKey(workspace.targetPath) ||
+        task.worktree.branch !== workspace.branch ||
+        !workspace.repoRoot ||
+        canonicalPathKey(task.worktree.repoPath) !== canonicalPathKey(workspace.repoRoot) ||
+        task.participants.filter(p => p.type === 'agent_role').length !== input.members.length
+      ) {
+        reject('dispatch_binding_changed');
+      }
+      // Re-verify actual on-disk Git repo ownership, path, branch, and HEAD === baseCommit
+      // right before the first turn starts, catching any mutation while queued.
+      await this.assertWorktreeRuntimeMatches(workspace);
+      return;
+    }
+
+    const expectedCwd = workspace?.targetPath ?? project.rootPath;
+    if (workspace && canonicalPathKey(project.rootPath) !== canonicalPathKey(workspace.sourcePath)) {
+      reject('dispatch_binding_changed');
+    }
+    if (this.deps.directoryBusy(expectedCwd, dispatch.taskId)) reject('project_directory_busy');
+    if (membersChanged || task?.projectId !== input.projectId || task.cwd !== expectedCwd ||
         task.title !== input.title.trim() || task.description !== input.description.trim() ||
         task.worktree || task.participants.filter(p => p.type === 'agent_role').length !== input.members.length) {
       reject('dispatch_binding_changed');
@@ -231,7 +534,7 @@ export class AssistantDispatchService {
     }
     if (delivery.status === 'delivered') this.save({ ...dispatch, status: 'dispatched' });
     if (delivery.status === 'failed') {
-      const code = /^(EXECUTION_[A-Z_]+|conversation_archived|dispatch_binding_changed|project_directory_busy):/
+      const code = /^(EXECUTION_[A-Z_]+|conversation_archived|dispatch_binding_changed|project_directory_busy|worktree_[a-z_]+):/
         .exec(delivery.statusDetail ?? '')?.[1];
       this.save({ ...dispatch, status: 'failed', errorCode: code ?? 'delivery_failed' });
     }
@@ -247,7 +550,11 @@ export class AssistantDispatchService {
     const { status } = ticket;
     if (status === 'expired' || status === 'revoked' || status === 'rejected' ||
         status === 'failed' || status === 'interrupted') {
-      this.save({ ...dispatch, status, errorCode: `approval_${status}` });
+      const specificCode = status === 'failed'
+        ? /^(worktree_[a-z_]+|not_a_git_repository|dispatch_binding_changed|conversation_archived|project_directory_unavailable)\b/
+            .exec(ticket.note ?? '')?.[1]
+        : undefined;
+      this.save({ ...dispatch, status, errorCode: specificCode ?? `approval_${status}` });
     }
   }
 

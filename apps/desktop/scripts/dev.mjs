@@ -1,7 +1,6 @@
-import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnElectronDesktop } from './launch-utils.mjs';
 
 const INHERITED_STABLE_ENV_KEYS = [
   'QUEST_DB_PATH',
@@ -28,29 +27,23 @@ export function buildDevLaunchEnv(baseEnv = process.env) {
   return next;
 }
 
+export {
+  buildElectronDisplayArgs,
+  buildElectronLaunchArgs,
+  isLinuxWaylandSession,
+} from './launch-utils.mjs';
+
 function runCli() {
-  const require = createRequire(import.meta.url);
-  const electronBinary = require('electron');
   const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const env = buildDevLaunchEnv(process.env);
   const extraArgs = process.argv.slice(2);
 
-  const child = spawn(electronBinary, ['.', '--dev', ...extraArgs], {
-    cwd: desktopRoot,
+  spawnElectronDesktop({
+    baseArgs: ['.', '--dev'],
+    desktopRoot,
     env,
-    stdio: 'inherit',
-  });
-
-  child.on('error', (err) => {
-    console.error(`[quest-desktop] failed to launch Electron dev instance: ${err.message}`);
-    process.exit(1);
-  });
-
-  child.on('exit', (code, signal) => {
-    if (signal) {
-      process.exit(1);
-    }
-    process.exit(code ?? 0);
+    extraArgs,
+    label: 'dev',
   });
 }
 

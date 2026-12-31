@@ -57,7 +57,7 @@
 **启动门禁（fail-closed，与 `--preflight` 复用同一套安全规则）**：在读取 `masterKeyFile`、启动任何 helper/子进程或打开任何 Unix socket **之前**，入口强制核验：
 - 实际运行进程为非 root（`uid !== 0`）且与 `--expected-broker-uid` 一致，并与桌面/Daemon UID 分离；
 - 所有受信可执行文件（`helper`、`loginctl`、Polkit/PAM 验证器、可选提示程序、桌面主进程与已启用的独立 Daemon 可执行文件）均须为 root 所有、非符号链接、不可组写/他人写、可执行，且从 `/` 到目标文件的**完整祖先目录链**均须为 root 所有、真实目录且不可组写/他人写（禁止 `/tmp` 或普通用户可替换路径）；
-- `secretStoreDir`（`0700`）与 `masterKeyFile`（`0600`）为非符号链接且归属 `expectedBrokerUid`，其祖先目录链与套接字父目录均不可被组或他人写入；
+- `secretStoreDir` 与 `botPemStagingDir` 须严格为 `0700`（属主可读写遍历、无组或他人权限，拒绝 `0000`），`masterKeyFile` 须为 `0400` 或 `0600`（兼容 systemd `LoadCredential` 只读 `0400` 与常规 `0600`，禁止 `0000`、执行位与组或他人权限），三者均须为非符号链接且归属 `expectedBrokerUid`，其祖先目录链与套接字父目录均不可被组或他人写入；
 - 若任一条件不满足，入口直接输出脱敏 JSON 并以退出码 `2` 退出，**不读密钥、不 spawn 子进程、不绑定任何套接字**。Bot 宿主与变更 IPC 缺少真实依赖工厂时保持禁用（不写假成功）；多套接字启动中途失败时自动回滚并关闭已启动的套接字；收到 `SIGTERM` / `SIGINT` 时幂等停机并清理套接字与会话缓存。
 
 | 参数 | 作用 | 未提供时 |
@@ -76,7 +76,7 @@
 | `--trusted-daemon-exe`（可重复） | 独立 Daemon 专用非通用可执行文件路径 | Daemon 只读投影禁用 |
 | `--daemon-separate-uid` | 声明独立 Daemon 已使用独立 UID | Daemon 只读投影禁用 |
 | `--loginctl-bin` | `loginctl` 绝对路径 | 启动门禁拒绝 |
-| `--secret-dir` / `--master-key-file` | 加密持久化目录（`0700`）与主密钥文件（`0600`） | 启动门禁拒绝 |
+| `--secret-dir` / `--master-key-file` | 加密持久化目录（严格 `0700`）与主密钥文件（`0400` 或 `0600`） | 启动门禁拒绝 |
 | `--human-verify-backend polkit\|pam` + `--human-verify-bin` | 系统级真人核验 | 启动门禁拒绝 |
 | `--prompt-helper-bin` | 受保护短码提示 | connect 返回 `unavailable` |
 | `--app-client-id` + `--enable-github-transport` | 真实 Device Flow | 传输关闭 |

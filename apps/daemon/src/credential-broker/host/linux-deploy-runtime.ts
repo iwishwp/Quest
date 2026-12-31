@@ -1109,7 +1109,7 @@ function evaluateLinuxBrokerSecurity(
       const st = statPath(config.secretStoreDir);
       if (!st || !st.isDirectory || st.isSymbolicLink) {
         record('secret_store_dir', 'fail', 'missing_or_not_directory');
-      } else if ((st.mode & 0o077) !== 0) {
+      } else if ((st.mode & 0o777) !== 0o700) {
         record('secret_store_dir', 'fail', 'permissions_not_0700');
       } else if (isValidUidNumber(config.expectedBrokerUid) && st.uid !== config.expectedBrokerUid) {
         record('secret_store_dir', 'fail', 'owner_uid_mismatch');
@@ -1136,7 +1136,7 @@ function evaluateLinuxBrokerSecurity(
         const st = statPath(config.botPemStagingDir);
         if (!st || !st.isDirectory || st.isSymbolicLink) {
           record('bot_pem_staging_dir', 'fail', 'missing_or_not_directory');
-        } else if ((st.mode & 0o077) !== 0) {
+        } else if ((st.mode & 0o777) !== 0o700) {
           record('bot_pem_staging_dir', 'fail', 'permissions_not_0700');
         } else if (isValidUidNumber(config.expectedBrokerUid) && st.uid !== config.expectedBrokerUid) {
           record('bot_pem_staging_dir', 'fail', 'owner_uid_mismatch');
@@ -1160,10 +1160,11 @@ function evaluateLinuxBrokerSecurity(
         record('master_key_file', 'fail', chain.reason);
       } else {
         const st = statPath(config.masterKeyFile);
+        const filePerm = st ? st.mode & 0o777 : -1;
         if (!st || !st.isFile || st.isSymbolicLink) {
           record('master_key_file', 'fail', 'missing_or_not_regular_file');
-        } else if ((st.mode & 0o077) !== 0) {
-          record('master_key_file', 'fail', 'permissions_not_0600');
+        } else if (filePerm !== 0o400 && filePerm !== 0o600) {
+          record('master_key_file', 'fail', 'permissions_not_0400_or_0600');
         } else if (isValidUidNumber(config.expectedBrokerUid) && st.uid !== config.expectedBrokerUid) {
           record('master_key_file', 'fail', 'owner_uid_mismatch');
         } else {

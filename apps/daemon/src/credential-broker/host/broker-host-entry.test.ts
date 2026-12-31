@@ -649,7 +649,42 @@ test('read-only preflight and formal startup share identical security rules: non
   });
   assert.equal(permissiveSecrets.preflight.ok, false);
   assert.ok(permissiveSecrets.preflight.blockingIssues.includes('secret_store_dir:permissions_not_0700'));
-  assert.ok(permissiveSecrets.preflight.blockingIssues.includes('master_key_file:permissions_not_0600'));
+  assert.ok(permissiveSecrets.preflight.blockingIssues.includes('master_key_file:permissions_not_0400_or_0600'));
+
+  // Negative 7b (M1): 0000 secretStoreDir / 0000 masterKeyFile / 0700 executable masterKeyFile MUST fail
+  const zeroModeSecrets = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/var/lib/quest-broker/secrets'
+        ? { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040000, uid: 998 }
+        : p === '/run/credentials/quest-broker.service/master.key'
+          ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100000, uid: 998 }
+          : baseDeps.statPath!(p),
+  });
+  assert.equal(zeroModeSecrets.preflight.ok, false);
+  assert.ok(zeroModeSecrets.preflight.blockingIssues.includes('secret_store_dir:permissions_not_0700'));
+  assert.ok(zeroModeSecrets.preflight.blockingIssues.includes('master_key_file:permissions_not_0400_or_0600'));
+
+  const execMasterKey = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/run/credentials/quest-broker.service/master.key'
+        ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100700, uid: 998 }
+        : baseDeps.statPath!(p),
+  });
+  assert.equal(execMasterKey.preflight.ok, false);
+  assert.ok(execMasterKey.preflight.blockingIssues.includes('master_key_file:permissions_not_0400_or_0600'));
+
+  // Positive 7c (M1): systemd LoadCredential read-only 0400 masterKeyFile MUST pass
+  const readonlySystemdKey = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/run/credentials/quest-broker.service/master.key'
+        ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100400, uid: 998 }
+        : baseDeps.statPath!(p),
+  });
+  assert.equal(readonlySystemdKey.preflight.ok, true);
+  assert.deepEqual(readonlySystemdKey.preflight.blockingIssues, []);
 
   // Negative 8: tampered client config (non-root owner) MUST fail
   const tamperedReport = assertSameVerdict({

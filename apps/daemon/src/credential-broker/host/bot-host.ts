@@ -235,6 +235,34 @@ export async function startIsolatedGitHubBotHost(
     return 'isolation_unverified';
   }
 
+  async function verifyGateSessionForRead(
+    selfCred: KernelPeerCredentials,
+    peerCred: KernelPeerCredentials,
+    action: 'bot.get_status' | 'bot.get_identity_projection',
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: BotBrokerIpcErrorCode }> {
+    const gateDecision = await options.isolationGate!.verifyPeerForBotOperation({
+      selfCred,
+      peerCred,
+      tier: 'routine',
+      action,
+      allowUserInteraction: false,
+    });
+    if (closed) {
+      return { ok: false, code: 'service_unavailable' };
+    }
+    if (!gateDecision.allowed) {
+      return { ok: false, code: mapDecisionToIpcError(gateDecision.decision) };
+    }
+    const attestedSession = gateDecision.attestation.session;
+    if (!attestedSession || typeof attestedSession.sessionId !== 'string' || attestedSession.sessionId.trim().length === 0) {
+      return { ok: false, code: 'human_verification_required' };
+    }
+    if (revokedSessions.has(attestedSession.sessionId)) {
+      return { ok: false, code: 'human_verification_required' };
+    }
+    return { ok: true };
+  }
+
   function mapHighRiskBotOpToCore(op: HighRiskBotOperation): HighRiskOperation {
     if (op === 'import_bind') return 'import_key';
     if (op === 'rotate_key') return 'rotate_key';
@@ -333,7 +361,15 @@ export async function startIsolatedGitHubBotHost(
 
       if (req.method === 'github_bot.get_identity_projection') {
         if (options.evaluateProjectionPeer) {
+          // Separate standalone Daemon projection policy (distinct from desktop human session).
           const projDecision = await options.evaluateProjectionPeer({ selfCred, peerCred });
+          if (closed) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: 'service_unavailable',
+            });
+          }
           if (!projDecision.allowed) {
             return serializeBotBrokerIpcMessage({
               version: 1,
@@ -342,18 +378,16 @@ export async function startIsolatedGitHubBotHost(
             });
           }
         } else if (options.isolationGate) {
-          const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+          const readCheck = await verifyGateSessionForRead(
             selfCred,
             peerCred,
-            tier: 'routine',
-            action: 'bot.get_identity_projection',
-            allowUserInteraction: false,
-          });
-          if (!gateDecision.allowed) {
+            'bot.get_identity_projection',
+          );
+          if (!readCheck.ok) {
             return serializeBotBrokerIpcMessage({
               version: 1,
               ok: false,
-              code: mapDecisionToIpcError(gateDecision.decision),
+              code: readCheck.code,
             });
           }
         } else {
@@ -387,26 +421,16 @@ export async function startIsolatedGitHubBotHost(
 
       if (req.method === 'github_bot.get_status') {
         if (options.isolationGate) {
-          const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+          const readCheck = await verifyGateSessionForRead(
             selfCred,
             peerCred,
-            tier: 'routine',
-            action: 'bot.get_status',
-            allowUserInteraction: false,
-          });
-          if (
-            !gateDecision.allowed
-            || !gateDecision.attestation.session
-            || revokedSessions.has(gateDecision.attestation.session.sessionId)
-          ) {
+            'bot.get_status',
+          );
+          if (!readCheck.ok) {
             return serializeBotBrokerIpcMessage({
               version: 1,
               ok: false,
-              code:
-                gateDecision.attestation.session
-                && revokedSessions.has(gateDecision.attestation.session.sessionId)
-                  ? 'human_verification_required'
-                  : mapDecisionToIpcError(gateDecision.decision),
+              code: readCheck.code,
             });
           }
         } else {

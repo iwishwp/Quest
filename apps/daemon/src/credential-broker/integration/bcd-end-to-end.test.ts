@@ -595,6 +595,7 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
   let routinePkcheckAllow = false;
   let sessionLocked = false;
   let desktopProcessAlive = true;
+  let activeDesktopSession = '2';
   let secretDirMode = 0o40700;
   let onLookupAction: (() => void) | undefined;
   let onHighRiskVerifyAction: (() => void) | undefined;
@@ -605,6 +606,9 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
     readFile(filePath: string): string | undefined {
       if (!desktopProcessAlive && filePath.startsWith('/proc/2000/')) {
         return undefined;
+      }
+      if (filePath.endsWith('/cgroup')) {
+        return `0::/user.slice/user-1000.slice/session-${activeDesktopSession}.scope\n`;
       }
       return baseProc.readFile(filePath);
     },
@@ -627,7 +631,7 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
         return {
           exitCode: 0,
           stdout: [
-            'Id=2',
+            `Id=${activeDesktopSession}`,
             `User=${currentUid}`,
             'Name=alice',
             'State=active',
@@ -861,7 +865,32 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
     assert.equal(rebound.status, 'bound');
     assert.equal(highRiskPkcheckCalls, 7);
 
-    // 8. B1-unbind-revoke: Explicit session revocation blocks unbind & post-revoke routine getStatus
+    // 8. Gate-backed cross-process projection: readable before revoke, rejected after revoke (both methods + blocked_no_fallback), and other valid session still works!
+    routinePkcheckAllow = true;
+    const gateProjectionSource = createCrossProcessBotIdentitySource({
+      platform: 'linux',
+      linux: {
+        socketPath,
+        helperBinaryPath: compiled.binaryPath,
+        expectServerUid: currentUid,
+        forbidSameUid: false,
+      },
+    });
+    const repoMeta = { isGitRepo: true, remoteUrl: 'https://github.com/acme/quest.git' };
+
+    const beforeRevokeRef = await gateProjectionSource.getBindingRefForProfile?.('gongshu');
+    const beforeRevokeIdent = await gateProjectionSource.getCommitIdentityForProfile?.('gongshu');
+    assert.equal(beforeRevokeRef?.bindingId, rebound.binding.bindingId);
+    assert.equal(beforeRevokeIdent?.name, 'quest-gongshu[bot]');
+    const beforeRevokeResolved = await resolveTaskGitCommitIdentityAsync({
+      profileId: 'gongshu',
+      project: repoMeta,
+      actualRepo: repoMeta,
+      trustedBotIdentitySource: gateProjectionSource,
+    });
+    assert.equal(beforeRevokeResolved.mode, 'trusted_bot');
+
+    // Explicit session revocation blocks unbind, routine getStatus, AND both gate-backed projection reads!
     assert.ok(capturedSessionId);
     botHost.revokeSession(capturedSessionId);
     const revokedUnbind = await botClient.unbind(
@@ -871,10 +900,33 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
     assert.equal(revokedUnbind.status, 'locked');
     assert.equal(botHost.getBindingRefForProfile('gongshu')?.bindingId, rebound.binding.bindingId);
 
-    routinePkcheckAllow = true;
     const postRevokeStatus = await botClient.getStatus({ platform: 'linux' });
     assert.equal(postRevokeStatus.state, 'locked');
     assert.equal(postRevokeStatus.reason, 'human_verification_required');
+
+    assert.equal(await gateProjectionSource.getBindingRefForProfile?.('gongshu'), undefined);
+    assert.equal(await gateProjectionSource.getCommitIdentityForProfile?.('gongshu'), undefined);
+    const afterRevokeResolved = await resolveTaskGitCommitIdentityAsync({
+      profileId: 'gongshu',
+      project: repoMeta,
+      actualRepo: repoMeta,
+      trustedBotIdentitySource: gateProjectionSource,
+    });
+    assert.equal(afterRevokeResolved.mode, 'blocked_no_fallback');
+
+    // Another valid live desktop session (session-3) can still read the projection cleanly!
+    activeDesktopSession = '3';
+    const otherSessionRef = await gateProjectionSource.getBindingRefForProfile?.('gongshu');
+    const otherSessionIdent = await gateProjectionSource.getCommitIdentityForProfile?.('gongshu');
+    assert.equal(otherSessionRef?.bindingId, rebound.binding.bindingId);
+    assert.equal(otherSessionIdent?.name, 'quest-gongshu[bot]');
+    const otherSessionResolved = await resolveTaskGitCommitIdentityAsync({
+      profileId: 'gongshu',
+      project: repoMeta,
+      actualRepo: repoMeta,
+      trustedBotIdentitySource: gateProjectionSource,
+    });
+    assert.equal(otherSessionResolved.mode, 'trusted_bot');
   } finally {
     await botHost.close();
     rmSync(sandboxDir, { recursive: true, force: true });
@@ -1182,7 +1234,7 @@ test('B+C+D-3: test-hosted Unix socket SO_PEERCRED createCrossProcessBotIdentity
   }
 });
 
-test('B+C+D-4: isolated trusted changeBroker entrypoint verifies independent review, approve_only, human vs bot merge policy routing, and revoked-session zero-write', async () => {
+test('B+C+D-4: standalone ChangeFlow policy simulation (mock ChangeAccess/ChangeProvider) verifies independent review gate, approve_only, human vs bot policy routing, and revoked-session zero-write', async () => {
   const repoDir = makeTemp0700Dir('quest-bcd-policy-repo-');
   execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
   execFileSync('git', ['config', 'user.name', 'Personal Fallback'], { cwd: repoDir });

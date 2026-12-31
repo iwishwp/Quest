@@ -164,7 +164,8 @@ node --test --import tsx apps/daemon/src/credential-broker/host/*.test.ts
 | 真实 Unix socket + SO_PEERCRED + 会话核验 + Polkit + 受保护提示 + 加密持久化 + 受控 Device Flow 端到端 | 临时目录、合成 `/proc` 与 `loginctl` / `pkcheck`、离线 fetch | 通过（模拟） |
 | 被动查询不弹窗、锁屏拒绝、Shell 父进程拒绝、重启后读回加密绑定、锁屏时丢弃在途授权 | 同上 | 通过（模拟） |
 | Bot 高风险每次重新核验、写前锁屏/进程失活/隔离失效/核验期间目标变更/显式撤销零写 | 测试进程托管 Unix socket + `createBotIsolationGate` 合成夹具 | 通过（模拟） |
-| B+C+D 跨进程非秘密 Bot 身份投影 → 临时 Git 提交作者 → 解绑阻断 + 独立审查/本人与 Bot 策略分流 | 测试进程托管 Unix socket + 真实 `linux-peercred-helper` + `createCrossProcessBotIdentitySource` + 窄 `changeAccess` 入口 | 通过（模拟，非独立 OS 服务进程） |
+| B+C+D 跨进程非秘密 Bot 身份投影 → 临时 Git 提交作者 → 解绑阻断回退及会话撤销拒绝投影 | 测试进程托管 Unix socket + 真实 `linux-peercred-helper` + `createCrossProcessBotIdentitySource` | 通过（模拟，非独立 OS 服务进程） |
+| ChangeFlow 策略模拟测试（无独审阻断、仅批准、本人与指定 Bot 策略分流、撤销零写） | 独立模拟 `ChangeAccess`/`ChangeProvider`（非实际 `changeBroker`，真实 B+C 模块联调见 `bc-end-to-end.test.ts`） | 通过（模拟） |
 | Linux 隔离 Electron 明暗自检与设置页交互核验（`locked` 显式能力/禁用/取消/重认证） | 临时 `HOME`/DB、隔离端口、合成桥接 | 通过（模拟） |
 | 生产 Daemon 入口默认接线 Bot 宿主/跨进程投影、真实服务账号、systemd、Polkit agent、GitHub 账号 | — | 未运行 / 未装配（默认禁用） |
 | Windows / macOS 实机 | — | 未运行 |

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -333,6 +333,7 @@ test('createBotIsolationGate enforces high-risk fresh Polkit verification and bl
       if (p === '/proc/2222/status') return 'PPid:\t2000\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
       if (p === '/proc/2222/cgroup') return '0::/user.slice/user-1000.slice/session-2.scope\n';
       if (p === '/proc/2000/stat') return '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
+      if (p === '/proc/2000/status') return 'PPid:\t1\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
       return undefined;
     },
     readLink(p: string) {
@@ -453,6 +454,7 @@ test('B2: createBotIsolationGate rejects in-flight attestPeer and Polkit routine
       if (p === '/proc/2222/cgroup') return '0::/user.slice/user-1000.slice/session-2.scope\n';
       if (p === '/proc/2000/stat') return '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
       if (p === '/proc/2000/status') return 'PPid:\t1\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
+      if (p === '/proc/2000/status') return 'PPid:\t1\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
       return undefined;
     },
     readLink(p: string) {
@@ -556,4 +558,385 @@ test('B2: createBotIsolationGate rejects in-flight attestPeer and Polkit routine
   assert.equal(rFresh.allowed, true);
   assert.equal(rFresh.humanVerification?.cached, false);
   assert.equal(pkcheckCalls, 2);
+});
+
+test('B3: createBotIsolationGate re-verifies desktop subject liveness after Polkit returns (mid-auth lock/exit rejected vs live control)', async () => {
+  type CmdRes = { readonly exitCode: number; readonly stdout: string; readonly stderr: string };
+  const brokerCred = { pid: 100, uid: 998, gid: 998, exe: '/usr/lib/quest/linux-peercred-helper' };
+  const clientCred = { pid: 2222, uid: 1000, gid: 1000, exe: '/usr/lib/quest/linux-peercred-helper' };
+
+  let sessionLocked = false;
+  let desktopExited = false;
+  let holdPkcheck = false;
+  let resolvePkcheck: ((res: CmdRes) => void) | undefined;
+
+  const procReader: ProcFileReader = {
+    readFile(p: string) {
+      if (p === '/proc/2222/stat') return '2222 (helper) S 2000 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555666 0 0';
+      if (p === '/proc/2222/status') return 'PPid:\t2000\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
+      if (p === '/proc/2222/cgroup') return '0::/user.slice/user-1000.slice/session-2.scope\n';
+      if (p === '/proc/2000/stat') {
+        return desktopExited ? undefined : '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
+      }
+      if (p === '/proc/2000/status') {
+        return desktopExited ? undefined : 'PPid:\t1\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
+      }
+      return undefined;
+    },
+    readLink(p: string) {
+      if (p === '/proc/2222/exe') return '/usr/lib/quest/linux-peercred-helper';
+      if (p === '/proc/2000/exe') return desktopExited ? undefined : '/usr/lib/quest/quest-desktop';
+      return undefined;
+    },
+  };
+
+  const commandRunner = async (binary: string): Promise<CmdRes> => {
+    if (binary === '/usr/bin/loginctl') {
+      return {
+        exitCode: 0,
+        stdout: `Id=2\nUser=1000\nName=alice\nState=active\nType=wayland\nClass=user\nRemote=no\nActive=yes\nLockedHint=${sessionLocked ? 'yes' : 'no'}\nSeat=seat0\n`,
+        stderr: '',
+      };
+    }
+    if (holdPkcheck) {
+      holdPkcheck = false;
+      return new Promise<CmdRes>((resolve) => {
+        resolvePkcheck = resolve;
+      });
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+
+  const gate = createBotIsolationGate({
+    expectedBrokerUid: 998,
+    trustedClientUids: [1000],
+    trustedClientExePaths: ['/usr/lib/quest/linux-peercred-helper'],
+    secretStoreDir: '/var/lib/quest-broker/secrets',
+    sessionAttestor: createLinuxDesktopSessionAttestor({
+      loginctlPath: '/usr/bin/loginctl',
+      trustedClientExePaths: ['/usr/lib/quest/linux-peercred-helper'],
+      trustedParentExePaths: ['/usr/lib/quest/quest-desktop'],
+      agentsRunUnderSeparateUid: true,
+      procReader,
+      commandRunner,
+    }),
+    humanVerificationProvider: createLinuxHumanVerificationProvider({
+      backend: 'polkit',
+      binaryPath: '/usr/bin/pkcheck',
+      routineCacheTtlMs: 0,
+      commandRunner,
+    }),
+    statSecretStoreDir: () => ({
+      isDirectory: true,
+      isSymbolicLink: false,
+      mode: 0o40700,
+      uid: 998,
+    }),
+  });
+
+  // 1. Desktop locks while Polkit high_risk is in flight -> denied even though pkcheck exits 0
+  holdPkcheck = true;
+  const pLock = gate.verifyPeerForBotOperation({
+    selfCred: brokerCred,
+    peerCred: clientCred,
+    tier: 'high_risk',
+    highRiskOperation: 'import_key',
+    action: 'bot.import_pem',
+  });
+  await new Promise((r) => setImmediate(r));
+  sessionLocked = true;
+  resolvePkcheck!({ exitCode: 0, stdout: '', stderr: '' });
+  const rLock = await pLock;
+  assert.equal(rLock.allowed, false);
+  sessionLocked = false;
+
+  // 2. Desktop process exits while Polkit is in flight -> denied
+  holdPkcheck = true;
+  const pExit = gate.verifyPeerForBotOperation({
+    selfCred: brokerCred,
+    peerCred: clientCred,
+    tier: 'high_risk',
+    highRiskOperation: 'rotate_key',
+    action: 'bot.rotate_key',
+  });
+  await new Promise((r) => setImmediate(r));
+  desktopExited = true;
+  resolvePkcheck!({ exitCode: 0, stdout: '', stderr: '' });
+  const rExit = await pExit;
+  assert.equal(rExit.allowed, false);
+  desktopExited = false;
+
+  // 3. Control: desktop stays live & unlocked -> allowed
+  const rOk = await gate.verifyPeerForBotOperation({
+    selfCred: brokerCred,
+    peerCred: clientCred,
+    tier: 'high_risk',
+    highRiskOperation: 'import_key',
+    action: 'bot.import_pem',
+  });
+  assert.equal(rOk.allowed, true);
+});
+
+test('B3: broker host re-verifies desktop liveness after Polkit, before prompt, before token commit, and before repo expansion (zero writes on mid-await loss vs normal control)', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux-only real Unix socket SO_PEERCRED integration test');
+    return;
+  }
+  const compiled = compileLinuxPeerCredHelperForTest();
+  if (!compiled.ok) {
+    t.skip(`C compiler unavailable in test environment: ${compiled.reason}`);
+    return;
+  }
+
+  const sandboxDir = makeTemp0700Dir('quest-linux-b3-e2e-');
+  const secretDir = mkdtempSync(path.join(sandboxDir, 'store-'));
+  chmodSync(secretDir, 0o700);
+  const socketPath = path.join(sandboxDir, 'broker.sock');
+  const masterKeyFile = path.join(sandboxDir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
+
+  const syntheticBrokerUid = typeof process.getuid === 'function' ? process.getuid() : 998;
+  const syntheticClientUid = syntheticBrokerUid + 1;
+  const fakeAccessToken = `synthetic-${randomBytes(12).toString('hex')}`;
+
+  let nowMs = 1_700_000_000_000;
+  let sessionLocked = false;
+  let desktopExited = false;
+  let lockOnPkcheck = false;
+  let lockOnDeviceCode = false;
+  let exitOnFetchUser = false;
+  let lockOnFetchRepo = false;
+  const promptFrames: string[] = [];
+  let deviceCodeCalls = 0;
+
+  const procReader: ProcFileReader = {
+    readFile(filePath: string): string | undefined {
+      if (filePath === '/proc/2000/stat') {
+        return desktopExited ? undefined : '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
+      }
+      if (filePath === '/proc/2000/status') {
+        return desktopExited ? undefined : `PPid:\t1\nTracerPid:\t0\nUid:\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\n`;
+      }
+      if (filePath.endsWith('/stat')) {
+        return '2222 (helper) S 2000 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777888 0 0';
+      }
+      if (filePath.endsWith('/status')) {
+        return `PPid:\t2000\nTracerPid:\t0\nUid:\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\n`;
+      }
+      if (filePath.endsWith('/cgroup')) {
+        return `0::/user.slice/user-${syntheticClientUid}.slice/session-2.scope\n`;
+      }
+      return undefined;
+    },
+    readLink(filePath: string): string | undefined {
+      if (filePath === '/proc/2000/exe') return desktopExited ? undefined : '/usr/lib/quest/quest-desktop';
+      if (filePath.endsWith('/exe')) return compiled.binaryPath;
+      return undefined;
+    },
+  };
+
+  const commandRunner = async (binary: string) => {
+    if (binary === '/usr/bin/loginctl') {
+      return {
+        exitCode: 0,
+        stdout: [
+          'Id=2',
+          `User=${syntheticClientUid}`,
+          'Name=alice',
+          'State=active',
+          'Type=wayland',
+          'Class=user',
+          'Remote=no',
+          'Active=yes',
+          `LockedHint=${sessionLocked ? 'yes' : 'no'}`,
+          'Seat=seat0',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (binary === '/usr/bin/pkcheck') {
+      if (lockOnPkcheck) {
+        lockOnPkcheck = false;
+        sessionLocked = true;
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    return { exitCode: 127, stdout: '', stderr: 'unknown' };
+  };
+
+  const fetchImpl = async (url: string) => ({
+    status: 200,
+    redirected: false,
+    async text() {
+      if (url === 'https://github.com/login/device/code') {
+        deviceCodeCalls += 1;
+        if (lockOnDeviceCode) {
+          lockOnDeviceCode = false;
+          sessionLocked = true;
+        }
+        return JSON.stringify({
+          device_code: 'synth-dc-b3',
+          user_code: 'B3OK-1234',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+          interval: 5,
+        });
+      }
+      if (url === 'https://github.com/login/oauth/access_token') {
+        return JSON.stringify({
+          access_token: fakeAccessToken,
+          token_type: 'bearer',
+          scope: '',
+        });
+      }
+      if (url === 'https://api.github.com/user') {
+        if (exitOnFetchUser) {
+          exitOnFetchUser = false;
+          desktopExited = true;
+        }
+        return JSON.stringify({
+          node_id: 'MDQ6VXNlcjEwMDE=',
+          login: 'alice-synth',
+          type: 'User',
+        });
+      }
+      if (url === 'https://api.github.com/repos/acme/quest') {
+        if (lockOnFetchRepo) {
+          lockOnFetchRepo = false;
+          sessionLocked = true;
+        }
+        return JSON.stringify({
+          node_id: 'R_kgDOQuest001',
+          full_name: 'acme/quest',
+          permissions: { pull: true, triage: true, push: true, maintain: false, admin: false },
+        });
+      }
+      return JSON.stringify({});
+    },
+  });
+
+  const cliConfig = parseLinuxBrokerHostCliArgs([
+    '--socket', socketPath,
+    '--secret-dir', secretDir,
+    '--master-key-file', masterKeyFile,
+    '--helper-bin', compiled.binaryPath,
+    '--expected-broker-uid', String(syntheticBrokerUid),
+    '--trusted-client-uid', String(syntheticClientUid),
+    '--trusted-client-exe', compiled.binaryPath,
+    '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+    '--loginctl-bin', '/usr/bin/loginctl',
+    '--human-verify-backend', 'polkit',
+    '--human-verify-bin', '/usr/bin/pkcheck',
+    '--routine-cache-ttl-ms', '0',
+    '--prompt-helper-bin', '/usr/lib/quest/quest-protected-prompt',
+    '--app-client-id', 'Iv1.synthetic001',
+    '--enable-github-transport',
+    '--allow-elevated-with-os-human-verify',
+  ]);
+
+  const built = buildLinuxBrokerHostRuntime(cliConfig, {
+    procReader,
+    commandRunner,
+    fetchImpl,
+    clock: () => nowMs,
+    deliverPromptFrame: async (frame) => {
+      promptFrames.push(frame);
+    },
+    statSecretStoreDir: () => ({
+      isDirectory: true,
+      isSymbolicLink: false,
+      mode: 0o40700,
+      uid: syntheticBrokerUid,
+    }),
+    evaluatePeerPolicy: () => ({
+      allowed: true,
+      reason: 'ok',
+      humanVerified: true,
+    }),
+  });
+
+  const rawAttestor = built.sessionAttestor!;
+  const host = await startIsolatedBrokerHost({
+    ...built.options,
+    sessionAttestor: {
+      verifySubjectLive: rawAttestor.verifySubjectLive,
+      attestPeer(input) {
+        return rawAttestor.attestPeer({
+          selfCred: { ...input.selfCred, uid: syntheticBrokerUid },
+          peerCred: { ...input.peerCred, uid: syntheticClientUid, exe: compiled.binaryPath },
+        });
+      },
+    },
+  });
+
+  const client = createLinuxUnixSocketHostAdapter({
+    socketPath,
+    helperBinaryPath: compiled.binaryPath,
+    forbidSameUid: false,
+  });
+  const encStorePath = path.join(secretDir, 'github-user-tokens.enc.json');
+  const session = {
+    sessionId: `linux-logind:${syntheticClientUid}:2`,
+    initiatorId: `linux-user:${syntheticClientUid}:alice`,
+  };
+
+  try {
+    // 1. Mid-Polkit lock -> connect fails with unavailable, zero device-code request, zero prompt
+    lockOnPkcheck = true;
+    const rAfterPolkitLock = await client.requestGitHubAuthorization('connect', { requestId: 'req-b3-1' });
+    assert.equal(rAfterPolkitLock.status, 'unavailable');
+    assert.equal(deviceCodeCalls, 0);
+    assert.equal(promptFrames.length, 0);
+    sessionLocked = false;
+
+    // 2. Mid-device-code HTTP lock -> guardedPromptChannel aborts before prompt delivery, zero activeFlow
+    lockOnDeviceCode = true;
+    const rBeforePromptLock = await client.requestGitHubAuthorization('connect', { requestId: 'req-b3-2' });
+    assert.equal(rBeforePromptLock.status, 'failed');
+    assert.equal(deviceCodeCalls, 1);
+    assert.equal(promptFrames.length, 0);
+    assert.equal(host.activeFlowId(), undefined);
+    sessionLocked = false;
+
+    // 3. Mid-poll desktop exit (during GET /user) -> token discarded, ZERO write to encrypted store
+    const rStartForExit = await client.requestGitHubAuthorization('connect', { requestId: 'req-b3-3' });
+    assert.equal(rStartForExit.status, 'opened');
+    assert.equal(promptFrames.length, 1);
+    exitOnFetchUser = true;
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+    assert.equal(host.activeFlowId(), undefined);
+    assert.equal(existsSync(encStorePath), false);
+    desktopExited = false;
+
+    // 4. Normal control: connect + poll commits encrypted binding cleanly
+    const rControl = await client.requestGitHubAuthorization('connect', { requestId: 'req-b3-4' });
+    assert.equal(rControl.status, 'opened');
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+    assert.equal(existsSync(encStorePath), true);
+    const readyBeforeRepo = await client.getGitHubAuthStatus();
+    assert.equal(readyBeforeRepo.state, 'ready');
+    assert.equal(readyBeforeRepo.account, 'alice-synth');
+    assert.deepEqual(readyBeforeRepo.repositories, []);
+
+    // 5. Mid-repo-verification lock (during GET /repos/acme/quest) -> ZERO repo expansion
+    lockOnFetchRepo = true;
+    const repoDenied = await host.verifyRepositoryAccess('acme/quest', session);
+    assert.equal(repoDenied, false);
+    sessionLocked = false;
+    const statusAfterDeniedRepo = await client.getGitHubAuthStatus();
+    assert.deepEqual(statusAfterDeniedRepo.repositories, []);
+
+    // 6. Normal control: repo verification while live & unlocked expands authorizedRepositories
+    const repoAllowed = await host.verifyRepositoryAccess('acme/quest', session);
+    assert.equal(repoAllowed, true);
+    const statusAfterAllowedRepo = await client.getGitHubAuthStatus();
+    assert.deepEqual(statusAfterAllowedRepo.repositories, ['acme/quest']);
+  } finally {
+    await host.close();
+    rmSync(sandboxDir, { recursive: true, force: true });
+    cleanupCachedLinuxPeerCredHelper();
+  }
 });

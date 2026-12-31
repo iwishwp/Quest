@@ -351,11 +351,16 @@ export async function startIsolatedBrokerHost(
     },
   };
 
-  // Internal guarded channel that fails closed if no real promptChannel was configured.
+  // Internal guarded channel that fails closed if no real promptChannel was configured
+  // or if the desktop session became inactive/locked/revoked during upstream HTTP awaits.
   const guardedPromptChannel: ProtectedPromptChannel = {
     async open(prompt) {
       if (!options.promptChannel) {
         throw new Error('protected_prompt_channel_missing');
+      }
+      const ctx = sessionContextStorage.getStore();
+      if (!ctx || !(await reverifyAttestedContextIfConfigured(ctx))) {
+        throw new Error('session_no_longer_live');
       }
       await options.promptChannel.open(prompt);
     },
@@ -374,6 +379,13 @@ export async function startIsolatedBrokerHost(
     promptChannel: guardedPromptChannel,
     httpTransport: options.httpTransport,
     tokenStore: options.tokenStore,
+    verifyLiveSessionBeforeCommit: async (sessionId, initiatorId) => {
+      const ctx = sessionContextStorage.getStore();
+      if (!ctx || ctx.sessionId !== sessionId || ctx.initiatorId !== initiatorId) {
+        return false;
+      }
+      return reverifyAttestedContextIfConfigured(ctx);
+    },
     clock,
   });
 
@@ -633,8 +645,8 @@ export async function startIsolatedBrokerHost(
         });
       }
 
-      // Re-check live session & isolation after await before activating flow.
-      if (!isLiveBoundContext(ctx)) {
+      // Re-check live session, OS desktop subject & logind, and isolation after await before activating flow.
+      if (!(await reverifyAttestedContextIfConfigured(ctx))) {
         recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, requestId, 'failed');
         try {
           await userService.cancelAuthorization({
@@ -750,6 +762,36 @@ export async function startIsolatedBrokerHost(
             allowUserInteraction: isInteractiveAuthRequest,
           });
           humanVerified = hvResult.verified === true;
+          // Re-verify stable desktop subject, logind session, and revocation after OS auth await.
+          if (humanVerified) {
+            if (closed || revokedSessions.has(attestation.session.sessionId)) {
+              return serializeBrokerIpcMessage({
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+              });
+            }
+            const subjectStillLive = await options.sessionAttestor.verifySubjectLive({
+              subjectPid: attestation.session.subjectPid,
+              subjectStartTimeTicks: attestation.session.subjectStartTimeTicks,
+              uid: attestation.desktopSession?.uid ?? peerCred.uid,
+              desktopSessionId: attestation.session.desktopSessionId,
+            });
+            if (!subjectStillLive) {
+              return serializeBrokerIpcMessage({
+                version: 1,
+                ok: false,
+                code: 'isolation_unverified',
+              });
+            }
+            if (closed || revokedSessions.has(attestation.session.sessionId)) {
+              return serializeBrokerIpcMessage({
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+              });
+            }
+          }
         } else if (attestation.assessment.requiresOsHumanVerification) {
           // Same-UID agent residual risk requires OS-level Polkit/PAM verification; fail closed.
           humanVerified = false;

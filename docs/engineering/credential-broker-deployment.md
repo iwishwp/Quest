@@ -77,7 +77,7 @@
 - `get_status` 属于被动查询：调用 Polkit 时不允许交互，绝不弹窗。没有有效授权时返回 `locked / human_verification_required`。
 - `connect` / `reauthenticate` 属于交互操作：允许弹出 Polkit 认证。通过后只把短码交给受保护提示程序。
 - 日常授权按 `会话 + UID + 桌面父进程 pid + starttime` 缓存（默认 60 秒，最长 5 分钟）。高风险操作不缓存。
-- 轮询 GitHub 前会复核桌面主体是否仍存活（starttime 一致、未被 ptrace、路径固定），以及 logind 会话是否仍处于活跃、未锁屏、本地、图形会话。复核失败就丢弃这次授权，且不会请求 token 端点。
+- 在系统认证返回后、受保护提示交付短码前、轮询与令牌落盘前、仓库扩权前，以及 Bot gate 的系统认证返回后，都会复核稳定桌面主体（starttime 一致、未被 ptrace、路径固定）、logind 活跃未锁屏图形会话及撤销状态；复核失败即中止且不写入凭据或仓库授权。
 - 撤销会话或关闭服务时，清理日常授权缓存，在途授权记为 cancelled。
 
 ## 三、同 UID 普通进程冒充风险评估

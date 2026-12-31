@@ -466,10 +466,21 @@ export function createBotIsolationGate(
         allowUserInteraction: request.allowUserInteraction ?? (effectiveTier === 'high_risk'),
       });
 
+      let subjectStillLive = true;
+      if (humanVerification.verified === true && !wasSessionInvalidatedSince(attestation.session.sessionId, startSeq)) {
+        subjectStillLive = await options.sessionAttestor.verifySubjectLive({
+          subjectPid: attestation.session.subjectPid,
+          subjectStartTimeTicks: attestation.session.subjectStartTimeTicks,
+          uid: attestation.desktopSession?.uid ?? request.peerCred.uid,
+          desktopSessionId: attestation.session.desktopSessionId,
+        });
+      }
+
       const revokedDuringVerify = wasSessionInvalidatedSince(attestation.session.sessionId, startSeq);
       const effectiveHumanVerified = humanVerification.verified === true && !revokedDuringVerify;
+      const effectiveTrustedHost = subjectStillLive;
       const highRiskOsAuthVerified =
-        effectiveTier === 'high_risk' ? effectiveHumanVerified : false;
+        effectiveTier === 'high_risk' ? effectiveHumanVerified && effectiveTrustedHost : false;
 
       const evaluated = evaluateLinuxPeerIsolation({
         platform: 'linux',
@@ -479,7 +490,7 @@ export function createBotIsolationGate(
         trustedClientUids: options.trustedClientUids,
         trustedClientExePaths: options.trustedClientExePaths,
         secretStoreDir: options.secretStoreDir,
-        trustedHostAttested: true,
+        trustedHostAttested: effectiveTrustedHost,
         humanVerificationVerified: effectiveHumanVerified,
         highRiskOsAuthVerified,
         statSecretStoreDir: options.statSecretStoreDir,
@@ -487,6 +498,7 @@ export function createBotIsolationGate(
 
       const allowed =
         evaluated.decision.allowed
+        && effectiveTrustedHost
         && effectiveHumanVerified
         && (request.highRiskOperation === undefined || highRiskOsAuthVerified);
 

@@ -98,6 +98,9 @@ function createRejectedBotService(platform: string): IsolatedGitHubBotService {
         bindings: [],
       };
     },
+    async verifyHuman() {
+      return rejectedResult;
+    },
     async importAndBind() {
       return rejectedResult;
     },

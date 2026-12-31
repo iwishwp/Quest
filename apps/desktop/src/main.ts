@@ -156,6 +156,13 @@ function registerNarrowIpcHandlers(): void {
     return githubBotCoordinator.getGitHubBotStatus();
   });
 
+  ipcMain.handle('quest:github-bot-verify-human', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.verifyHuman();
+  });
+
   ipcMain.handle('quest:github-bot-import-bind', async (event, rawInput: unknown) => {
     if (!isTrustedSender(event)) {
       throw new Error('Untrusted IPC sender');

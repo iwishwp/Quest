@@ -93,10 +93,17 @@ test('Polkit and PAM backends map denied, cancelled, malformed stdout, and unava
   });
   assert.equal((await polkitDenied.verify(BASE_REQ)).reason, 'denied');
 
+  const polkitInteraction = createLinuxHumanVerificationProvider({
+    backend: 'polkit',
+    binaryPath: '/usr/bin/pkcheck',
+    commandRunner: async () => ({ exitCode: 2, stdout: '', stderr: 'Interaction required' }),
+  });
+  assert.equal((await polkitInteraction.verify({ ...BASE_REQ, allowUserInteraction: false })).reason, 'interaction_required');
+
   const polkitCancelled = createLinuxHumanVerificationProvider({
     backend: 'polkit',
     binaryPath: '/usr/bin/pkcheck',
-    commandRunner: async () => ({ exitCode: 2, stdout: '', stderr: 'Dismissed' }),
+    commandRunner: async () => ({ exitCode: 3, stdout: '', stderr: 'Dismissed' }),
   });
   assert.equal((await polkitCancelled.verify(BASE_REQ)).reason, 'cancelled');
 

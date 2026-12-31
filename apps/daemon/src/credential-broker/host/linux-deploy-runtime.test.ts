@@ -138,7 +138,7 @@ test('end-to-end Linux deployable path: Unix socket + desktop session attestatio
       }
       polkitPassiveCalls += 1;
       // Passive check before interactive grant fails with denied (requires user interaction)
-      return { exitCode: 1, stdout: '', stderr: 'Authorization required' };
+      return { exitCode: 2, stdout: '', stderr: 'Authorization requires interaction' };
     }
     return { exitCode: 127, stdout: '', stderr: 'unknown' };
   };

@@ -24,6 +24,7 @@ export interface LinuxHumanVerificationResult {
     | 'disabled'
     | 'unavailable'
     | 'denied'
+    | 'interaction_required'
     | 'cancelled'
     | 'missing_process_start_time'
     | 'invalid_config';
@@ -211,7 +212,17 @@ export function createLinuxHumanVerificationProvider(
             reason: 'denied',
           };
         }
+        // pkcheck(1): 0 authorized, 1 not authorized, 2 obtainable with interaction,
+        // 3 dialog dismissed, other values are errors.
         if (res.exitCode === 2) {
+          return {
+            verified: false,
+            backend: 'polkit',
+            tier: request.tier,
+            reason: 'interaction_required',
+          };
+        }
+        if (res.exitCode === 3) {
           return {
             verified: false,
             backend: 'polkit',

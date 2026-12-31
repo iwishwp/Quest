@@ -26,6 +26,7 @@ export interface LinuxHumanVerificationResult {
     | 'denied'
     | 'interaction_required'
     | 'cancelled'
+    | 'session_invalidated'
     | 'missing_process_start_time'
     | 'invalid_config';
   readonly cached?: boolean;
@@ -88,6 +89,14 @@ export function createLinuxHumanVerificationProvider(
 
   // Cache ONLY for routine tier, keyed by `${sessionId}\0${uid}\0${pid}\0${startTimeTicks}`.
   const routineGrants = new Map<string, { readonly sessionId: string; readonly expiresAt: number }>();
+  // Monotonic invalidation sequence to reject late-resolving in-flight verifications.
+  let invalidationSeq = 0;
+  let clearedAtSeq = 0;
+  const sessionInvalidatedAt = new Map<string, number>();
+
+  function wasInvalidatedSince(sessionId: string, startSeq: number): boolean {
+    return clearedAtSeq > startSeq || (sessionInvalidatedAt.get(sessionId) ?? 0) > startSeq;
+  }
 
   function cacheKey(req: LinuxHumanVerificationRequest): string | undefined {
     if (!req.startTimeTicks || !/^\d+$/.test(req.startTimeTicks)) return undefined;
@@ -168,6 +177,8 @@ export function createLinuxHumanVerificationProvider(
         };
       }
 
+      const startSeq = invalidationSeq;
+
       if (options.backend === 'polkit') {
         const actionId = request.tier === 'high_risk'
           ? (options.highRiskActionId ?? DEFAULT_POLKIT_HIGH_RISK_ACTION)
@@ -192,6 +203,14 @@ export function createLinuxHumanVerificationProvider(
         }
 
         const res = await runner(options.binaryPath, args, timeoutMs);
+        if (wasInvalidatedSince(request.sessionId, startSeq)) {
+          return {
+            verified: false,
+            backend: 'polkit',
+            tier: request.tier,
+            reason: 'session_invalidated',
+          };
+        }
         if (res.exitCode === 0) {
           const nowMs = clock();
           writeCachedRoutine(request, nowMs);
@@ -267,6 +286,14 @@ export function createLinuxHumanVerificationProvider(
       }
 
       const res = await runner(options.binaryPath, args, timeoutMs);
+      if (wasInvalidatedSince(request.sessionId, startSeq)) {
+        return {
+          verified: false,
+          backend: 'pam',
+          tier: request.tier,
+          reason: 'session_invalidated',
+        };
+      }
       if (res.exitCode === 0) {
         try {
           const parsed = JSON.parse(res.stdout.trim()) as { verified?: unknown };
@@ -311,6 +338,8 @@ export function createLinuxHumanVerificationProvider(
     },
 
     invalidateSession(sessionId: string): void {
+      invalidationSeq += 1;
+      sessionInvalidatedAt.set(sessionId, invalidationSeq);
       for (const [key, entry] of routineGrants.entries()) {
         if (entry.sessionId === sessionId) {
           routineGrants.delete(key);
@@ -319,6 +348,8 @@ export function createLinuxHumanVerificationProvider(
     },
 
     clear(): void {
+      invalidationSeq += 1;
+      clearedAtSeq = invalidationSeq;
       routineGrants.clear();
     },
   };

@@ -129,3 +129,102 @@ test('Polkit and PAM backends map denied, cancelled, malformed stdout, and unava
   });
   assert.equal((await pamBadStdout.verify(BASE_REQ)).verified, false);
 });
+
+test('B2: invalidateSession and clear reject in-flight Polkit/PAM routine and high_risk verifications without caching', async () => {
+  type RunnerRes = { readonly exitCode: number; readonly stdout: string; readonly stderr: string };
+  let resolveRunner: ((res: RunnerRes) => void) | undefined;
+  let callCount = 0;
+
+  // 1. Polkit routine suspended -> invalidateSession -> resolve exitCode 0 -> MUST NOT verify or cache
+  const polkit = createLinuxHumanVerificationProvider({
+    backend: 'polkit',
+    binaryPath: '/usr/bin/pkcheck',
+    routineCacheTtlMs: 60_000,
+    commandRunner: async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<RunnerRes>((resolve) => {
+          resolveRunner = resolve;
+        });
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  const pendingRoutine = polkit.verify(BASE_REQ);
+  assert.equal(callCount, 1);
+  polkit.invalidateSession(BASE_REQ.sessionId);
+  resolveRunner!({ exitCode: 0, stdout: '', stderr: '' });
+
+  const lateRoutine = await pendingRoutine;
+  assert.equal(lateRoutine.verified, false);
+  assert.equal(lateRoutine.reason, 'session_invalidated');
+
+  // Next routine verify MUST NOT hit cache (must invoke runner again)
+  const freshRoutine = await polkit.verify(BASE_REQ);
+  assert.equal(freshRoutine.verified, true);
+  assert.equal(freshRoutine.cached, false);
+  assert.equal(callCount, 2);
+
+  // 2. Polkit high_risk suspended -> invalidateSession -> resolve exitCode 0 -> rejected
+  let resolveHighRisk: ((res: RunnerRes) => void) | undefined;
+  const polkitHr = createLinuxHumanVerificationProvider({
+    backend: 'polkit',
+    binaryPath: '/usr/bin/pkcheck',
+    commandRunner: () => new Promise<RunnerRes>((resolve) => {
+      resolveHighRisk = resolve;
+    }),
+  });
+  const pendingHr = polkitHr.verify({ ...BASE_REQ, tier: 'high_risk', action: 'bot.import_pem' });
+  polkitHr.invalidateSession(BASE_REQ.sessionId);
+  resolveHighRisk!({ exitCode: 0, stdout: '', stderr: '' });
+  const lateHr = await pendingHr;
+  assert.equal(lateHr.verified, false);
+  assert.equal(lateHr.reason, 'session_invalidated');
+
+  // 3. PAM routine suspended -> invalidateSession -> resolve verified:true -> rejected & uncached
+  let pamCalls = 0;
+  let resolvePam: ((res: RunnerRes) => void) | undefined;
+  const pam = createLinuxHumanVerificationProvider({
+    backend: 'pam',
+    binaryPath: '/usr/lib/quest/quest-pam-verify',
+    routineCacheTtlMs: 60_000,
+    commandRunner: async () => {
+      pamCalls += 1;
+      if (pamCalls === 1) {
+        return new Promise<RunnerRes>((resolve) => {
+          resolvePam = resolve;
+        });
+      }
+      return { exitCode: 0, stdout: '{"verified":true}\n', stderr: '' };
+    },
+  });
+  const pendingPam = pam.verify(BASE_REQ);
+  pam.invalidateSession(BASE_REQ.sessionId);
+  resolvePam!({ exitCode: 0, stdout: '{"verified":true}\n', stderr: '' });
+  const latePam = await pendingPam;
+  assert.equal(latePam.verified, false);
+  assert.equal(latePam.reason, 'session_invalidated');
+
+  const freshPam = await pam.verify(BASE_REQ);
+  assert.equal(freshPam.verified, true);
+  assert.equal(freshPam.cached, false);
+  assert.equal(pamCalls, 2);
+
+  // 4. clear() rejects in-flight verification, while invalidating an unrelated session does not
+  let resolveClear: ((res: RunnerRes) => void) | undefined;
+  const polkitClear = createLinuxHumanVerificationProvider({
+    backend: 'polkit',
+    binaryPath: '/usr/bin/pkcheck',
+    commandRunner: () => new Promise<RunnerRes>((resolve) => {
+      resolveClear = resolve;
+    }),
+  });
+  const pendingClear = polkitClear.verify(BASE_REQ);
+  polkitClear.invalidateSession('linux-logind:1000:other');
+  polkitClear.clear();
+  resolveClear!({ exitCode: 0, stdout: '', stderr: '' });
+  const lateClear = await pendingClear;
+  assert.equal(lateClear.verified, false);
+  assert.equal(lateClear.reason, 'session_invalidated');
+});

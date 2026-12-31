@@ -433,3 +433,127 @@ test('createBotIsolationGate enforces high-risk fresh Polkit verification and bl
   assert.equal(spoofed.allowed, false);
   assert.ok(spoofed.assessment.findings.includes('shell_parent_detected'));
 });
+
+test('B2: createBotIsolationGate rejects in-flight attestPeer and Polkit routine/high_risk after invalidateSession without caching', async () => {
+  type CmdRes = { readonly exitCode: number; readonly stdout: string; readonly stderr: string };
+  const brokerCred = { pid: 100, uid: 998, gid: 998, exe: '/usr/lib/quest/linux-peercred-helper' };
+  const clientCred = { pid: 2222, uid: 1000, gid: 1000, exe: '/usr/lib/quest/linux-peercred-helper' };
+  const activeSessionStdout = 'Id=2\nUser=1000\nName=alice\nState=active\nType=wayland\nClass=user\nRemote=no\nActive=yes\nLockedHint=no\nSeat=seat0\n';
+
+  let holdLoginctl = false;
+  let resolveLoginctl: ((res: CmdRes) => void) | undefined;
+  let holdPkcheck = false;
+  let resolvePkcheck: ((res: CmdRes) => void) | undefined;
+  let pkcheckCalls = 0;
+
+  const procReader: ProcFileReader = {
+    readFile(p: string) {
+      if (p === '/proc/2222/stat') return '2222 (helper) S 2000 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555666 0 0';
+      if (p === '/proc/2222/status') return 'PPid:\t2000\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
+      if (p === '/proc/2222/cgroup') return '0::/user.slice/user-1000.slice/session-2.scope\n';
+      if (p === '/proc/2000/stat') return '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
+      if (p === '/proc/2000/status') return 'PPid:\t1\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n';
+      return undefined;
+    },
+    readLink(p: string) {
+      if (p === '/proc/2222/exe') return '/usr/lib/quest/linux-peercred-helper';
+      if (p === '/proc/2000/exe') return '/usr/lib/quest/quest-desktop';
+      return undefined;
+    },
+  };
+
+  const commandRunner = async (binary: string): Promise<CmdRes> => {
+    if (binary === '/usr/bin/loginctl') {
+      if (holdLoginctl) {
+        holdLoginctl = false;
+        return new Promise<CmdRes>((resolve) => {
+          resolveLoginctl = resolve;
+        });
+      }
+      return { exitCode: 0, stdout: activeSessionStdout, stderr: '' };
+    }
+    pkcheckCalls += 1;
+    if (holdPkcheck) {
+      holdPkcheck = false;
+      return new Promise<CmdRes>((resolve) => {
+        resolvePkcheck = resolve;
+      });
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+
+  const sessionAttestor = createLinuxDesktopSessionAttestor({
+    loginctlPath: '/usr/bin/loginctl',
+    trustedClientExePaths: ['/usr/lib/quest/linux-peercred-helper'],
+    trustedParentExePaths: ['/usr/lib/quest/quest-desktop'],
+    agentsRunUnderSeparateUid: true,
+    procReader,
+    commandRunner,
+  });
+
+  const humanVerificationProvider = createLinuxHumanVerificationProvider({
+    backend: 'polkit',
+    binaryPath: '/usr/bin/pkcheck',
+    routineCacheTtlMs: 60_000,
+    commandRunner,
+  });
+
+  const gate = createBotIsolationGate({
+    expectedBrokerUid: 998,
+    trustedClientUids: [1000],
+    trustedClientExePaths: ['/usr/lib/quest/linux-peercred-helper'],
+    secretStoreDir: '/var/lib/quest-broker/secrets',
+    sessionAttestor,
+    humanVerificationProvider,
+    statSecretStoreDir: () => ({
+      isDirectory: true,
+      isSymbolicLink: false,
+      mode: 0o40700,
+      uid: 998,
+    }),
+  });
+
+  // 1. Invalidate while attestPeer (loginctl) is in flight -> denied without invoking Polkit
+  holdLoginctl = true;
+  const pAttest = gate.verifyPeerForBotOperation({
+    selfCred: brokerCred,
+    peerCred: clientCred,
+    tier: 'routine',
+    action: 'bot.get_status',
+  });
+  gate.invalidateSession('linux-logind:1000:2');
+  resolveLoginctl!({ exitCode: 0, stdout: activeSessionStdout, stderr: '' });
+  const rAttest = await pAttest;
+  assert.equal(rAttest.allowed, false);
+  assert.equal(rAttest.decision.reason, 'human_verification_required');
+  assert.equal(pkcheckCalls, 0);
+
+  // 2. Invalidate while Polkit high_risk is in flight -> denied even if pkcheck exits 0
+  holdPkcheck = true;
+  const pHr = gate.verifyPeerForBotOperation({
+    selfCred: brokerCred,
+    peerCred: clientCred,
+    tier: 'high_risk',
+    highRiskOperation: 'import_key',
+    action: 'bot.import_pem',
+  });
+  // Allow attestPeer microtask to advance to pkcheck
+  await new Promise((r) => setImmediate(r));
+  gate.invalidateSession('linux-logind:1000:2');
+  resolvePkcheck!({ exitCode: 0, stdout: '', stderr: '' });
+  const rHr = await pHr;
+  assert.equal(rHr.allowed, false);
+  assert.equal(rHr.decision.reason, 'human_verification_required');
+  assert.equal(pkcheckCalls, 1);
+
+  // 3. Control: subsequent fresh call succeeds cleanly (no stale cache from #2)
+  const rFresh = await gate.verifyPeerForBotOperation({
+    selfCred: brokerCred,
+    peerCred: clientCred,
+    tier: 'routine',
+    action: 'bot.get_status',
+  });
+  assert.equal(rFresh.allowed, true);
+  assert.equal(rFresh.humanVerification?.cached, false);
+  assert.equal(pkcheckCalls, 2);
+});

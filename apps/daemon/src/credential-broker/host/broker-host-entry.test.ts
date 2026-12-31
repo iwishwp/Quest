@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   createTrustedPemImportFromBytes,
   GitHubAppsCredentialService,
+  type GitHubAppsFetchLike,
   type GitHubHttpClient,
 } from '../github-apps/index.js';
 import { createCrossProcessBotIdentitySource } from '../integration/bot-identity-bridge.js';
@@ -740,7 +741,7 @@ test('missing B/D factories stay disabled (no fake success) and partial startup 
       assert.equal(existsSync(changeSocket), false);
       assert.deepEqual(noFactoriesService.readiness.botHost, {
         enabled: false,
-        reason: 'missing_bot_dependencies',
+        reason: 'missing_bot_pem_staging_dir',
       });
       assert.deepEqual(noFactoriesService.readiness.daemonProjection, {
         enabled: false,
@@ -1233,5 +1234,444 @@ test('standalone service unified revokeSession invalidates both Auth and Bot ses
     await service.close();
     rmSync(dir, { recursive: true, force: true });
     rmSync(secretDir, { recursive: true, force: true });
+  }
+});
+
+test('A+B standalone integration: default disabled Bot HTTP, strict staging-only PEM import, encrypted restart recovery, key rotation, and unbind', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+
+  const dir = makeTemp0700Dir('quest-ab-lifecycle-');
+  const secretDir = makeTemp0700Dir('quest-ab-secrets-');
+  const stagingDir = makeTemp0700Dir('quest-ab-staging-');
+  const outsideDir = makeTemp0700Dir('quest-ab-outside-');
+  const masterKeyFile = path.join(dir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
+
+  const authSocket = path.join(dir, 'auth.sock');
+  const botSocket = path.join(dir, 'bot.sock');
+  const brokerUid = process.getuid!();
+  const desktopUid = brokerUid + 1;
+
+  // Verify Bot HTTP switch is independent and default OFF even when personal --enable-github-transport is ON
+  const defaultOffConfig = parseLinuxBrokerHostCliArgs([
+    '--auth-socket', authSocket,
+    '--bot-socket', botSocket,
+    '--bot-pem-staging-dir', stagingDir,
+    '--helper-bin', compiled.binaryPath,
+    '--expected-broker-uid', String(brokerUid),
+    '--trusted-client-uid', String(desktopUid),
+    '--trusted-client-exe', compiled.binaryPath,
+    '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+    '--loginctl-bin', '/usr/bin/loginctl',
+    '--secret-dir', secretDir,
+    '--master-key-file', masterKeyFile,
+    '--human-verify-backend', 'polkit',
+    '--human-verify-bin', '/usr/bin/pkcheck',
+    '--agents-separate-uid',
+    '--enable-github-transport',
+  ]);
+  assert.equal(defaultOffConfig.enableGitHubTransport, true);
+  assert.equal(defaultOffConfig.enableGitHubBotTransport, false);
+
+  const securityDeps = createSyntheticTrustedSecurityDeps({
+    brokerUid,
+    rootOwnedExecutables: [
+      compiled.binaryPath,
+      '/usr/lib/quest/quest-desktop',
+      '/usr/bin/loginctl',
+      '/usr/bin/pkcheck',
+    ],
+    brokerOwned0700Dirs: [secretDir, stagingDir],
+    brokerOwned0600Files: [masterKeyFile],
+    socketParentDirs: [dir],
+  });
+
+  // Staging dir equal to secretStoreDir MUST be rejected by unified security check
+  const collidingStagingConfig = parseLinuxBrokerHostCliArgs([
+    '--auth-socket', authSocket,
+    '--bot-socket', botSocket,
+    '--bot-pem-staging-dir', secretDir,
+    '--helper-bin', compiled.binaryPath,
+    '--expected-broker-uid', String(brokerUid),
+    '--trusted-client-uid', String(desktopUid),
+    '--trusted-client-exe', compiled.binaryPath,
+    '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+    '--loginctl-bin', '/usr/bin/loginctl',
+    '--secret-dir', secretDir,
+    '--master-key-file', masterKeyFile,
+    '--human-verify-backend', 'polkit',
+    '--human-verify-bin', '/usr/bin/pkcheck',
+    '--agents-separate-uid',
+  ]);
+  const collidingCheck = evaluateLinuxBrokerHostStartupPrerequisites(collidingStagingConfig, securityDeps);
+  assert.equal(collidingCheck.ok, false);
+  assert.ok(collidingCheck.blockingIssues.includes('bot_pem_staging_dir:must_be_distinct_from_secret_store_dir'));
+
+  // Synthetic fetch matching B's restricted-http GitHubAppsFetchLike
+  let fetchCalls = 0;
+  const botFetchImpl: GitHubAppsFetchLike = async (input) => {
+    fetchCalls += 1;
+    const url = new URL(input);
+    const respond = (status: number, body: unknown) => ({
+      status,
+      redirected: false,
+      headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+      async text() {
+        return JSON.stringify(body);
+      },
+    });
+    if (url.pathname === '/app') {
+      return respond(200, {
+        id: 7001,
+        node_id: 'APP_node_7001',
+        client_id: 'Iv1.7001gongshu',
+        slug: 'gongshu-ai',
+        name: 'Gongshu AI',
+        owner: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+        permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+      });
+    }
+    if (url.pathname === '/users/gongshu-ai%5Bbot%5D') {
+      return respond(200, {
+        id: 9001,
+        node_id: 'BOT_node_9001',
+        login: 'gongshu-ai[bot]',
+        type: 'Bot',
+      });
+    }
+    if (url.pathname === '/app/installations/88001') {
+      return respond(200, {
+        id: 88001,
+        app_id: 7001,
+        app_slug: 'gongshu-ai',
+        suspended_at: null,
+        repository_selection: 'selected',
+        account: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+        permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+      });
+    }
+    if (url.pathname === '/app/installations/88001/access_tokens') {
+      return respond(201, {
+        token: `ghs_${randomBytes(12).toString('hex')}`,
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        repository_selection: 'selected',
+        permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+        repositories: [
+          {
+            id: 5001,
+            node_id: 'R_repo_5001',
+            full_name: 'alice/quest',
+            archived: false,
+            disabled: false,
+            owner: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+          },
+        ],
+      });
+    }
+    return respond(404, { message: 'not_found' });
+  };
+
+  const makeDesktopProcAndRunner = () => {
+    const procReader: ProcFileReader = {
+      readFile(filePath: string): string | undefined {
+        if (filePath.endsWith('/stat')) {
+          return '2222 (helper) S 2000 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777888 0 0';
+        }
+        if (filePath.endsWith('/status')) {
+          return `PPid:\t2000\nTracerPid:\t0\nUid:\t${desktopUid}\t${desktopUid}\t${desktopUid}\t${desktopUid}\n`;
+        }
+        if (filePath.endsWith('/cgroup')) {
+          return '0::/user.slice/user-1000.slice/session-2.scope\n';
+        }
+        if (filePath.endsWith('/loginuid')) {
+          return `${desktopUid}\n`;
+        }
+        return undefined;
+      },
+      readLink(filePath: string): string | undefined {
+        if (filePath === '/proc/2000/exe') return '/usr/lib/quest/quest-desktop';
+        if (filePath.endsWith('/exe')) return compiled.binaryPath;
+        return undefined;
+      },
+    };
+    const commandRunner = async (binary: string) => {
+      if (binary === '/usr/bin/loginctl') {
+        return {
+          exitCode: 0,
+          stdout: [
+            'Id=2',
+            `User=${desktopUid}`,
+            'Name=alice',
+            'State=active',
+            'Type=wayland',
+            'Class=user',
+            'Remote=no',
+            'Active=yes',
+            'LockedHint=no',
+            'Seat=seat0',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (binary === '/usr/bin/pkcheck') {
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      return { exitCode: 127, stdout: '', stderr: '' };
+    };
+    return { procReader, commandRunner };
+  };
+
+  const sendBotRequest = async (payloadObj: Record<string, unknown>) => {
+    const res = await sendLinuxPeerCredRequest({
+      socketPath: botSocket,
+      payload: serializeBotBrokerIpcMessage(payloadObj as Parameters<typeof serializeBotBrokerIpcMessage>[0]),
+      forbidSameUid: false,
+      helperBinaryPath: compiled.binaryPath,
+    });
+    assert.equal(res.ok, true);
+    const parsed = parseBotBrokerIpcResponse(res.response!);
+    assert.ok(parsed);
+    return parsed;
+  };
+
+  const { privateKey: key1 } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem1 = key1.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const { privateKey: key2 } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem2 = key2.export({ type: 'pkcs1', format: 'pem' }).toString();
+
+  try {
+    // 1. Default-disabled Bot HTTP: even with valid staging PEM, outbound fetch MUST NOT be called when --enable-github-bot-transport is omitted
+    const offService = await startStandaloneLinuxBrokerService(defaultOffConfig, {
+      securityDeps,
+      runtimeOverrides: {
+        ...makeDesktopProcAndRunner(),
+        botFetchImpl,
+        statSecretStoreDir: () => ({
+          isDirectory: true,
+          isSymbolicLink: false,
+          mode: 0o040700,
+          uid: brokerUid,
+        }),
+      },
+      // Simulate verified distinct-UID desktop peer for real Unix socket IPC in non-root sandbox
+      botEvaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+    });
+    try {
+      assert.equal(offService.readiness.botHost.enabled, true);
+      const stagedOffPem = path.join(stagingDir, 'off-test.pem');
+      writeFileSync(stagedOffPem, pem1, { mode: 0o600 });
+      chmodSync(stagedOffPem, 0o600);
+
+      // Direct check on appsService: outbound HTTP disabled -> zero fetch calls
+      await assert.rejects(
+        () =>
+          offService.botHost!.appsService.importAndBind({
+            profileId: 'gongshu',
+            role: 'executor',
+            pemSource: createTrustedPemImportFromBytes(Buffer.from(pem1, 'utf8'), { sourceKind: 'host-file-dialog' }),
+            target: {
+              expectedAppId: 7001,
+              expectedClientId: 'Iv1.7001gongshu',
+              installationId: 88001,
+              repositories: [{ fullName: 'alice/quest' }],
+            },
+          }),
+        /未启用|已关闭|禁用/,
+      );
+      assert.equal(fetchCalls, 0);
+      rmSync(stagedOffPem, { force: true });
+    } finally {
+      await offService.close();
+    }
+
+    // 2. Full A+B lifecycle with --enable-github-bot-transport:
+    //    reject outside PEM -> reject 0644 staging PEM -> import 0600 staging PEM (auto-deleted)
+    //    -> restart recovery -> key rotation -> restart recovery -> unbind -> restart recovery
+    const enabledConfig = parseLinuxBrokerHostCliArgs([
+      '--auth-socket', authSocket,
+      '--bot-socket', botSocket,
+      '--bot-pem-staging-dir', stagingDir,
+      '--enable-github-bot-transport',
+      '--github-bot-http-timeout-ms', '5000',
+      '--helper-bin', compiled.binaryPath,
+      '--expected-broker-uid', String(brokerUid),
+      '--trusted-client-uid', String(brokerUid), // note: we test real IPC with distinct desktopUid below via appsService + staging importer
+      '--trusted-client-exe', compiled.binaryPath,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+    ]);
+    // Keep trusted-client-uid distinct from brokerUid (required by startup security gate!)
+    const validEnabledConfig: LinuxBrokerHostCliConfig = {
+      ...enabledConfig,
+      trustedClientUids: Object.freeze([desktopUid]),
+    };
+
+    const startWiredService = () =>
+      startStandaloneLinuxBrokerService(validEnabledConfig, {
+        securityDeps,
+        runtimeOverrides: {
+          ...makeDesktopProcAndRunner(),
+          botFetchImpl,
+          statSecretStoreDir: () => ({
+            isDirectory: true,
+            isSymbolicLink: false,
+            mode: 0o040700,
+            uid: brokerUid,
+          }),
+        },
+      });
+
+    // Run 1: Import & bind via real A+B protected store + strict staging importer
+    const svc1 = await startWiredService();
+    let bindingId: string;
+    try {
+      assert.equal(svc1.readiness.botHost.enabled, true);
+      assert.ok(svc1.botHost);
+
+      // 2a. Arbitrary local PEM path outside stagingDir MUST be rejected via real createTrustedPemImportFromProtectedFile
+      const outsidePem = path.join(outsideDir, 'arbitrary.pem');
+      writeFileSync(outsidePem, pem1, { mode: 0o600 });
+      chmodSync(outsidePem, 0o600);
+      const { createTrustedPemImportFromProtectedFile } = await import('../github-apps/index.js');
+      await assert.rejects(
+        () =>
+          createTrustedPemImportFromProtectedFile(outsidePem, {
+            allowedBaseDir: stagingDir,
+            expectedOwnerUid: brokerUid,
+            requireStrictPrivateMode: true,
+            deleteStagingFileAfterRead: true,
+          }),
+        /staging|目录|UNTRUSTED_PEM_SOURCE/,
+      );
+      assert.equal(existsSync(outsidePem), true, 'outside file must never be deleted');
+
+      // 2b. Permissive 0644 file inside stagingDir MUST be rejected
+      const permissivePem = path.join(stagingDir, 'permissive.pem');
+      writeFileSync(permissivePem, pem1, { mode: 0o644 });
+      chmodSync(permissivePem, 0o644);
+      await assert.rejects(
+        () =>
+          createTrustedPemImportFromProtectedFile(permissivePem, {
+            allowedBaseDir: stagingDir,
+            expectedOwnerUid: brokerUid,
+            requireStrictPrivateMode: true,
+            deleteStagingFileAfterRead: true,
+          }),
+        /权限|0600|UNTRUSTED_PEM_SOURCE/,
+      );
+      rmSync(permissivePem, { force: true });
+
+      // 2c. Strict 0600 file inside stagingDir succeeds, deletes staging file after read, and persists isolated encrypted store
+      const stagedPem1 = path.join(stagingDir, 'bind-key1.pem');
+      writeFileSync(stagedPem1, pem1, { mode: 0o600 });
+      chmodSync(stagedPem1, 0o600);
+      const pemSource1 = await createTrustedPemImportFromProtectedFile(stagedPem1, {
+        allowedBaseDir: stagingDir,
+        expectedOwnerUid: brokerUid,
+        requireStrictPrivateMode: true,
+        deleteStagingFileAfterRead: true,
+      });
+      const bound = await svc1.botHost.appsService.importAndBind({
+        profileId: 'gongshu',
+        role: 'executor',
+        pemSource: pemSource1,
+        target: {
+          expectedAppId: 7001,
+          expectedClientId: 'Iv1.7001gongshu',
+          installationId: 88001,
+          repositories: [{ fullName: 'alice/quest' }],
+        },
+      });
+      bindingId = bound.binding.bindingId;
+      assert.equal(bound.binding.version, 1);
+      assert.equal(existsSync(stagedPem1), false, 'staging PEM file MUST be deleted after read');
+      assert.equal(
+        existsSync(path.join(secretDir, 'github-apps-bindings.enc.json')),
+        true,
+        'encrypted Bot store file must be isolated as github-apps-bindings.enc.json',
+      );
+      assert.equal(
+        existsSync(path.join(secretDir, 'github-user-tokens.enc.json')),
+        false,
+        'personal user token store file must remain separate',
+      );
+      assert.ok(fetchCalls > 0);
+    } finally {
+      await svc1.close();
+    }
+
+    // Run 2: Restart recovery + key rotation
+    const svc2 = await startWiredService();
+    try {
+      const restored = svc2.botHost!.getBindingRefForProfile('gongshu');
+      assert.ok(restored, 'Bot binding MUST recover across broker restart');
+      assert.equal(restored.bindingId, bindingId!);
+      assert.equal(restored.version, 1);
+      assert.equal(restored.commitIdentity.botLogin, 'gongshu-ai[bot]');
+
+      // Rotate key via strict staging PEM
+      const stagedPem2 = path.join(stagingDir, 'rotate-key2.pem');
+      writeFileSync(stagedPem2, pem2, { mode: 0o600 });
+      chmodSync(stagedPem2, 0o600);
+      const { createTrustedPemImportFromProtectedFile } = await import('../github-apps/index.js');
+      const pemSource2 = await createTrustedPemImportFromProtectedFile(stagedPem2, {
+        allowedBaseDir: stagingDir,
+        expectedOwnerUid: brokerUid,
+        requireStrictPrivateMode: true,
+        deleteStagingFileAfterRead: true,
+      });
+      const rotated = await svc2.botHost!.appsService.rotateBindingKey({
+        bindingId: bindingId!,
+        pemSource: pemSource2,
+        userConfirmedReplace: true,
+        target: {
+          expectedAppId: 7001,
+          expectedClientId: 'Iv1.7001gongshu',
+          installationId: 88001,
+          repositories: [{ fullName: 'alice/quest' }],
+        },
+      });
+      assert.equal(rotated.binding.version, 2);
+      assert.equal(existsSync(stagedPem2), false, 'rotated staging PEM MUST be deleted after read');
+    } finally {
+      await svc2.close();
+    }
+
+    // Run 3: Verify rotated version=2 recovered across restart, then unbind
+    const svc3 = await startWiredService();
+    try {
+      const restoredV2 = svc3.botHost!.getBindingRefForProfile('gongshu');
+      assert.ok(restoredV2);
+      assert.equal(restoredV2.version, 2);
+
+      svc3.botHost!.appsService.unbindBinding(bindingId!);
+      assert.equal(svc3.botHost!.getBindingRefForProfile('gongshu'), undefined);
+
+      // Verify same-UID IPC on botSocket still fails closed
+      const ipcResp = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
+      assert.equal(ipcResp.ok, false);
+    } finally {
+      await svc3.close();
+    }
+
+    // Run 4: Verify unbind persisted across restart
+    const svc4 = await startWiredService();
+    try {
+      assert.equal(svc4.botHost!.getBindingRefForProfile('gongshu'), undefined);
+    } finally {
+      await svc4.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+    rmSync(stagingDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,15 @@
 import { accessSync, constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { HighRiskOperation, IsolationCheckResult } from '../core/isolation.js';
-import type { GitHubAppsCredentialService, GitHubHttpClient } from '../github-apps/index.js';
+import {
+  createProtectedGitHubAppsCredentialService,
+  createRestrictedGitHubHttpClient,
+  createTrustedPemImportFromProtectedFile,
+  type GitHubAppsCredentialService,
+  type GitHubAppsFetchLike,
+  type GitHubHttpClient,
+  type TrustedPemSource,
+} from '../github-apps/index.js';
 import type { GitHubHttpTransport, ProtectedPromptChannel, ProtectedTokenStore } from '../github-user/index.js';
 import {
   startIsolatedGitHubBotHost,
@@ -47,6 +55,9 @@ export interface LinuxBrokerHostCliConfig {
   readonly socketModeOctal?: string;
   readonly botSocketPath?: string;
   readonly botSocketModeOctal?: string;
+  readonly botPemStagingDir?: string;
+  readonly enableGitHubBotTransport: boolean;
+  readonly githubBotHttpTimeoutMs?: number;
   readonly changeSocketPath?: string;
   readonly changeSocketModeOctal?: string;
   readonly secretStoreDir?: string;
@@ -114,6 +125,9 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
   let socketModeOctal: string | undefined;
   let botSocketPath: string | undefined;
   let botSocketModeOctal: string | undefined;
+  let botPemStagingDir: string | undefined;
+  let enableGitHubBotTransport = false;
+  let githubBotHttpTimeoutMs: number | undefined;
   let changeSocketPath: string | undefined;
   let changeSocketModeOctal: string | undefined;
   let secretStoreDir: string | undefined;
@@ -157,6 +171,15 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
       i += 1;
     } else if (arg === '--bot-socket-mode' && next && VALID_OCTAL_MODE.test(next)) {
       botSocketModeOctal = next;
+      i += 1;
+    } else if (arg === '--bot-pem-staging-dir' && next) {
+      botPemStagingDir = next;
+      i += 1;
+    } else if (arg === '--enable-github-bot-transport') {
+      enableGitHubBotTransport = true;
+    } else if (arg === '--github-bot-http-timeout-ms' && next) {
+      const parsed = parseNonNegativeInt(next);
+      if (parsed !== undefined && parsed >= 1_000) githubBotHttpTimeoutMs = parsed;
       i += 1;
     } else if (arg === '--change-socket' && next) {
       changeSocketPath = next;
@@ -247,6 +270,9 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
     socketModeOctal,
     botSocketPath,
     botSocketModeOctal,
+    botPemStagingDir,
+    enableGitHubBotTransport,
+    githubBotHttpTimeoutMs,
     changeSocketPath,
     changeSocketModeOctal,
     secretStoreDir,
@@ -281,6 +307,7 @@ export interface LinuxBrokerHostRuntimeOverrides {
   readonly procReader?: ProcFileReader;
   readonly commandRunner?: CommandRunner;
   readonly fetchImpl?: FetchLike;
+  readonly botFetchImpl?: GitHubAppsFetchLike;
   readonly deliverPromptFrame?: (frameJson: string) => Promise<void>;
   readonly masterKey?: Buffer;
   readonly tokenStore?: ProtectedTokenStore;
@@ -1092,6 +1119,34 @@ function evaluateLinuxBrokerSecurity(
     }
   }
 
+  // 5b. Dedicated Bot PEM staging directory (optional; required when Bot host is enabled)
+  if (config.botPemStagingDir !== undefined) {
+    if (!isNormalizedAbsolutePosixPath(config.botPemStagingDir)) {
+      record('bot_pem_staging_dir', 'fail', 'not_normalized_absolute_path');
+    } else if (config.botPemStagingDir === config.secretStoreDir) {
+      record('bot_pem_staging_dir', 'fail', 'must_be_distinct_from_secret_store_dir');
+    } else {
+      const chain = verifyLinuxTrustedPathChain(config.botPemStagingDir, {
+        statPath,
+        allowedOwnerUids: brokerAllowedAncestors,
+      });
+      if (!chain.ok) {
+        record('bot_pem_staging_dir', 'fail', chain.reason);
+      } else {
+        const st = statPath(config.botPemStagingDir);
+        if (!st || !st.isDirectory || st.isSymbolicLink) {
+          record('bot_pem_staging_dir', 'fail', 'missing_or_not_directory');
+        } else if ((st.mode & 0o077) !== 0) {
+          record('bot_pem_staging_dir', 'fail', 'permissions_not_0700');
+        } else if (isValidUidNumber(config.expectedBrokerUid) && st.uid !== config.expectedBrokerUid) {
+          record('bot_pem_staging_dir', 'fail', 'owner_uid_mismatch');
+        } else {
+          record('bot_pem_staging_dir', 'pass', 'ok');
+        }
+      }
+    }
+  }
+
   // 6. Master key file (0600, broker-owned, non-symlink, safe ancestor chain)
   if (!deps.hasInjectedTokenStoreOrMasterKey) {
     if (!isNormalizedAbsolutePosixPath(config.masterKeyFile)) {
@@ -1505,6 +1560,7 @@ export interface BotHostFactoryContext {
 export interface BotHostDependencies {
   readonly http: GitHubHttpClient;
   readonly appsService?: GitHubAppsCredentialService;
+  readonly pemImporter?: (hostSelectedPemPath: string) => Promise<TrustedPemSource>;
 }
 
 export type BotHostDependenciesFactory = (
@@ -1651,18 +1707,64 @@ export async function startStandaloneLinuxBrokerService(
   let changeHost: StandaloneSubHostHandle | undefined;
 
   let botHostReadiness: StandaloneSubHostReadiness = config.botSocketPath
-    ? Object.freeze({ enabled: false, reason: 'missing_bot_dependencies' })
+    ? config.botPemStagingDir
+      ? Object.freeze({ enabled: false, reason: 'missing_bot_dependencies' })
+      : Object.freeze({ enabled: false, reason: 'missing_bot_pem_staging_dir' })
     : Object.freeze({ enabled: false, reason: 'not_configured' });
   let changeHostReadiness: StandaloneSubHostReadiness = config.changeSocketPath
     ? Object.freeze({ enabled: false, reason: 'missing_change_host_factory' })
     : Object.freeze({ enabled: false, reason: 'not_configured' });
 
+  const effectiveBotFactory: BotHostDependenciesFactory | undefined =
+    options.botHostDependenciesFactory
+    ?? (config.botSocketPath && config.botPemStagingDir
+      ? (ctx: BotHostFactoryContext): BotHostDependencies | undefined => {
+        const masterKey = options.runtimeOverrides?.masterKey;
+        const masterKeyFile = masterKey ? undefined : ctx.masterKeyFile;
+        if (!masterKey && !masterKeyFile) {
+          return undefined;
+        }
+        const http = createRestrictedGitHubHttpClient({
+          enabled: ctx.config.enableGitHubBotTransport,
+          timeoutMs: ctx.config.githubBotHttpTimeoutMs,
+          fetchImpl: options.runtimeOverrides?.botFetchImpl,
+        });
+        const appsService = createProtectedGitHubAppsCredentialService({
+          isolation: {
+            platform: 'linux',
+            mechanism: 'broker-process-verified',
+            verified: true,
+            detail: 'standalone-linux-broker',
+          },
+          http,
+          secretStoreDir: ctx.secretStoreDir,
+          masterKey,
+          masterKeyFile,
+          expectedOwnerUid: ctx.expectedBrokerUid,
+          now: ctx.clock,
+        });
+        const allowedBaseDir = ctx.config.botPemStagingDir!;
+        const expectedOwnerUid = ctx.expectedBrokerUid;
+        return {
+          http,
+          appsService,
+          pemImporter: (filePath: string) =>
+            createTrustedPemImportFromProtectedFile(filePath, {
+              allowedBaseDir,
+              expectedOwnerUid,
+              requireStrictPrivateMode: true,
+              deleteStagingFileAfterRead: true,
+            }),
+        };
+      }
+      : undefined);
+
   try {
     authHost = await startIsolatedBrokerHost(runtime.options);
     startedClosers.push(() => authHost.close());
 
-    if (config.botSocketPath && options.botHostDependenciesFactory) {
-      const botDeps = await options.botHostDependenciesFactory({
+    if (config.botSocketPath && effectiveBotFactory) {
+      const botDeps = await effectiveBotFactory({
         config,
         secretStoreDir: config.secretStoreDir!,
         masterKeyFile: config.masterKeyFile,
@@ -1671,12 +1773,29 @@ export async function startStandaloneLinuxBrokerService(
         clock: options.runtimeOverrides?.clock,
       });
       if (botDeps) {
+        const strictPemImporter =
+          botDeps.pemImporter
+          ?? (config.botPemStagingDir
+            ? (filePath: string) =>
+              createTrustedPemImportFromProtectedFile(filePath, {
+                allowedBaseDir: config.botPemStagingDir!,
+                expectedOwnerUid: config.expectedBrokerUid!,
+                requireStrictPrivateMode: true,
+                deleteStagingFileAfterRead: true,
+              })
+            : undefined);
+        if (!strictPemImporter && !options.botHostDependenciesFactory) {
+          throw new LinuxBrokerStartupError('untrusted_or_incomplete_prerequisites', [
+            'bot_pem_staging_dir:missing_bot_pem_staging_dir',
+          ]);
+        }
         botHost = await startIsolatedGitHubBotHost({
           socketPath: config.botSocketPath,
           socketModeOctal: config.botSocketModeOctal ?? '0600',
           helperBinaryPath: config.helperBinaryPath!,
           http: botDeps.http,
           appsService: botDeps.appsService,
+          pemImporter: strictPemImporter,
           secretStoreDir: config.secretStoreDir,
           expectedBrokerUid: config.expectedBrokerUid,
           trustedClientUids: config.trustedClientUids,

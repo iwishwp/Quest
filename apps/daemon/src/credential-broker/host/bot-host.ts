@@ -5,6 +5,7 @@ import {
   GitHubAppSecurityError,
   sanitizeErrorMessage,
   type GitHubHttpClient,
+  type TrustedPemSource,
 } from '../github-apps/index.js';
 import {
   GitHubBotSetupService,
@@ -49,6 +50,11 @@ export interface IsolatedGitHubBotHostOptions {
   readonly helperBinaryPath: string;
   readonly http: GitHubHttpClient;
   readonly appsService?: GitHubAppsCredentialService;
+  /**
+   * Optional strict PEM importer injected by the standalone broker host
+   * (e.g. `createTrustedPemImportFromProtectedFile` pinned to a broker-owned `0700` staging dir).
+   */
+  readonly pemImporter?: (hostSelectedPemPath: string) => Promise<TrustedPemSource>;
   readonly secretStoreDir?: string;
   readonly expectedBrokerUid?: number;
   readonly trustedClientUids?: readonly number[];
@@ -127,6 +133,7 @@ export async function startIsolatedGitHubBotHost(
   options: IsolatedGitHubBotHostOptions,
 ): Promise<IsolatedGitHubBotHostHandle> {
   const now = options.now ?? (() => Date.now());
+  const importPemFromPath = options.pemImporter ?? createTrustedPemImportFromHostSelectedFile;
   const revokedSessions = new Set<string>();
   const inFlightProfiles = new Set<string>();
   let closed = false;
@@ -674,7 +681,7 @@ export async function startIsolatedGitHubBotHost(
           try {
             // Re-verify non-interactively BEFORE reading sensitive PEM file.
             await assertLiveAsync();
-            const pemSource = await createTrustedPemImportFromHostSelectedFile(
+            const pemSource = await importPemFromPath(
               req.payload.hostSelectedPemPath,
             );
             // Re-verify non-interactively after PEM read and again right before saveBinding.
@@ -735,7 +742,7 @@ export async function startIsolatedGitHubBotHost(
             };
 
             await assertLiveAsync();
-            const pemSource = await createTrustedPemImportFromHostSelectedFile(
+            const pemSource = await importPemFromPath(
               req.payload.hostSelectedPemPath,
             );
             await assertLiveAsync();

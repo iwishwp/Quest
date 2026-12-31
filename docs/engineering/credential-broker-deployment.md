@@ -65,6 +65,8 @@
 | `--auth-socket`（别名 `--socket`） / `--helper-bin` | 本人授权套接字路径、预置 helper | 必需，否则退出（退出码 2） |
 | `--socket-mode` | 本人授权套接字权限（八进制） | `0600` |
 | `--bot-socket` / `--bot-socket-mode` | Bot 宿主套接字路径与权限 | Bot 宿主不启用 |
+| `--bot-pem-staging-dir` | broker 独占 `0700` 专用 PEM 暂存目录（必须与 `--secret-dir` 不同；读后自动删除暂存副本，绝不回退任意本地路径） | Bot 宿主保持禁用 |
+| `--enable-github-bot-transport` / `--github-bot-http-timeout-ms` | Bot 专用受控 GitHub API HTTP 显式开关与超时（独立于个人 `--enable-github-transport`） | 默认关闭（`false`） |
 | `--change-socket` / `--change-socket-mode` | 变更 IPC 套接字路径与权限（可选） | 变更 IPC 不启用 |
 | `--expected-broker-uid` | 服务账号 UID | 启动门禁拒绝 |
 | `--trusted-client-uid`（可重复） | 允许的桌面用户 UID（不得与 broker 相同） | 启动门禁拒绝 |
@@ -243,12 +245,12 @@ WantedBy=multi-user.target
 
 Windows 待解决：`UserConsentVerifier` 的结果在客户端进程内产生，需要设计服务端可验证的挑战签名，否则同用户进程可以伪造结果。
 
-## 五、B 线 Bot 隔离接入与 B/D 线最小工厂注入
+## 五、A+B 线 Bot 宿主装配与 D 线工厂注入
 
-独立服务宿主通过 `startStandaloneLinuxBrokerService`（从 `credential-broker/host/index.ts` 导出）为 B 线和 D 线保留最小工厂注入点，**缺依赖即禁用，不写假成功**：
+独立服务宿主通过 `startStandaloneLinuxBrokerService`（从 `credential-broker/host/index.ts` 导出）已完成 A+B 线默认装配，并为 D 线保留最小工厂注入点，**缺依赖即禁用，不写假成功**：
 
-- `botHostDependenciesFactory(ctx)`：由 B 线提供加密持久化 `appsService` 与专用受控 `http` 客户端；未注入或返回 `undefined` 时，Bot 宿主保持 `{ enabled: false, reason: 'missing_bot_dependencies' }`，不绑定 `--bot-socket`。
-- `changeHostFactory(ctx)`：由 D 线提供变更审批/合入 IPC 宿主句柄（`{ socketPath, revokeSession?, close }`）；未注入或返回 `undefined` 时，变更 IPC 保持 `{ enabled: false, reason: 'missing_change_host_factory' }`，不绑定 `--change-socket`。
+- **A+B 线默认 Bot 宿主装配**：当同时配置 `--bot-socket`、`--bot-pem-staging-dir`（broker 独占 `0700`、与 `--secret-dir` 分离）与 `--master-key-file` 时，自动装配 B 线的 `createProtectedGitHubAppsCredentialService`（加密持久化至 `secretStoreDir/github-apps-bindings.enc.json`，与个人令牌文件 `github-user-tokens.enc.json` 隔离）、`createRestrictedGitHubHttpClient`（受独立开关 `--enable-github-bot-transport` 控制，默认关闭）及 `createTrustedPemImportFromProtectedFile`（仅允许专用 staging 目录下的 `0600` 文件且读后删除，绝不回退任意本地 PEM 路径）。仍保留 `botHostDependenciesFactory(ctx)` 供测试或定制覆盖。
+- **D 线变更 IPC 工厂注入**：`changeHostFactory(ctx)` 由 D 线提供变更审批/合入 IPC 宿主句柄（`{ socketPath, revokeSession?, close }`）；未注入或返回 `undefined` 时，变更 IPC 保持 `{ enabled: false, reason: 'missing_change_host_factory' }`，不绑定 `--change-socket`。
 
 B 线独立使用 `createBotIsolationGate`（从 `credential-broker/host/index.ts` 导出）给 Bot 凭据操作把关，无需修改宿主核心模块。
 

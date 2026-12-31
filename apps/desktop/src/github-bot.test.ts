@@ -323,3 +323,105 @@ test('B1: coordinator surfaces interactiveHumanVerificationAvailable strictly on
 
   windowAlive = false;
 });
+
+test('B1 concurrency & session-switch regression: Promise.all invokes verifyHuman once, silent A->B switches in precheck/ready/postStatus never pass, and retry succeeds cleanly', async () => {
+  let activeSessionId = 'sess-A';
+  let unlocked = false;
+  let verifyCalls = 0;
+  let onGetStatus: (() => Promise<void>) | undefined;
+
+  const service: IsolatedGitHubBotService = {
+    async getStatus() {
+      if (onGetStatus) {
+        await onGetStatus();
+      }
+      return unlocked
+        ? { platform: 'linux', state: 'ready', reason: 'ok', bindings: [] }
+        : {
+            platform: 'linux',
+            state: 'locked',
+            reason: 'human_verification_required',
+            bindings: [],
+            interactiveHumanVerificationAvailable: true,
+          };
+    },
+    async verifyHuman() {
+      verifyCalls += 1;
+      unlocked = true;
+      return { status: 'verified' };
+    },
+    async importAndBind() {
+      return { status: 'locked' };
+    },
+    async rotateKey() {
+      return { status: 'locked' };
+    },
+    async unbind() {
+      return { status: 'locked' };
+    },
+  };
+
+  const coordinator = new DesktopGitHubBotCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSessionId,
+    verifyActiveSession: async () => ({ valid: true, sessionId: activeSessionId }),
+    selectPemFile: async () => null,
+  });
+
+  // 1. Concurrent Promise.all([verifyHuman(), verifyHuman()]) MUST invoke service.verifyHuman strictly once
+  const [r1, r2] = await Promise.all([coordinator.verifyHuman(), coordinator.verifyHuman()]);
+  assert.equal(verifyCalls, 1);
+  const statuses = [r1.status, r2.status].sort();
+  assert.deepEqual(statuses, ['failed', 'verified']);
+  assert.equal(r1.status === 'failed' ? r1.code : r2.code, 'VERIFY_IN_PROGRESS');
+
+  // 2. Silent A->B session switch (no epoch bump) during initial precheck getStatus (locked) MUST NOT prompt B
+  unlocked = false;
+  verifyCalls = 0;
+  activeSessionId = 'sess-A';
+  onGetStatus = async () => {
+    activeSessionId = 'sess-B';
+    onGetStatus = undefined;
+  };
+  const switchedInLockedPrecheck = await coordinator.verifyHuman();
+  assert.equal(switchedInLockedPrecheck.status, 'locked');
+  assert.equal(verifyCalls, 0);
+
+  // 3. Silent A->B session switch during initial precheck getStatus (ready fast-path) MUST NOT return verified for B
+  unlocked = true;
+  activeSessionId = 'sess-A';
+  onGetStatus = async () => {
+    activeSessionId = 'sess-B';
+    onGetStatus = undefined;
+  };
+  const switchedInReadyPrecheck = await coordinator.verifyHuman();
+  assert.equal(switchedInReadyPrecheck.status, 'locked');
+  assert.equal(verifyCalls, 0);
+
+  // 4. Silent A->B session switch during final postStatus getStatus MUST NOT return A's verified to B
+  unlocked = false;
+  verifyCalls = 0;
+  activeSessionId = 'sess-A';
+  let statusCallCount = 0;
+  onGetStatus = async () => {
+    statusCallCount += 1;
+    if (statusCallCount === 2) {
+      activeSessionId = 'sess-B';
+      onGetStatus = undefined;
+    }
+  };
+  const switchedInPostStatus = await coordinator.verifyHuman();
+  assert.equal(verifyCalls, 1);
+  assert.equal(switchedInPostStatus.status, 'locked');
+
+  // 5. After failure/switch, verifyInFlight is cleanly released and valid retry on sess-B succeeds
+  unlocked = false;
+  verifyCalls = 0;
+  onGetStatus = undefined;
+  activeSessionId = 'sess-B';
+  const retryOnB = await coordinator.verifyHuman();
+  assert.equal(retryOnB.status, 'verified');
+  assert.equal(verifyCalls, 1);
+});

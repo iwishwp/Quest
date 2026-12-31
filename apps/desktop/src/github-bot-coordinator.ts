@@ -784,67 +784,106 @@ export class DesktopGitHubBotCoordinator {
     if (this.shuttingDown || !this.isWindowAlive()) {
       return { status: 'cancelled', message: '窗口不可用，已取消核验' };
     }
-    if (!this.service || typeof this.service.verifyHuman !== 'function') {
+    const service = this.service;
+    if (!service || typeof service.verifyHuman !== 'function') {
       return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用' };
     }
     if (this.verifyInFlight) {
       return { status: 'failed', code: 'VERIFY_IN_PROGRESS', message: '系统级真人核验正在进行中，请完成当前验证' };
     }
 
-    const precheck = await this.getGitHubBotStatus();
-    if (precheck.state === 'ready' && precheck.reason === 'ok') {
-      return { status: 'verified' };
-    }
-    if (precheck.state === 'unavailable') {
-      return {
-        status: 'unavailable',
-        code: precheck.reason,
-        message: '受保护 GitHub Bot 凭据服务不可用',
-      };
-    }
-    if (
-      precheck.state !== 'locked'
-      || precheck.reason !== 'human_verification_required'
-      || precheck.interactiveHumanVerificationAvailable !== true
-    ) {
-      return {
-        status: 'locked',
-        code: 'human_verification_required',
-        message: '当前环境不支持交互式系统核验或会话已锁定',
-      };
-    }
-
+    // Acquire single-flight lock and pin context synchronously BEFORE any await.
+    this.verifyInFlight = true;
     const startEpoch = this.epoch;
-    const service = this.service;
-    if (!service || typeof service.verifyHuman !== 'function') {
-      return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用' };
-    }
     const verifyHumanFn = service.verifyHuman.bind(service);
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(this.requestTimeoutMs, 35_000));
     timer.unref();
 
-    this.verifyInFlight = true;
+    const isHostContextUnchanged = (): boolean =>
+      !this.shuttingDown
+      && this.epoch === startEpoch
+      && this.isWindowAlive()
+      && this.service === service;
+
+    const isSyncSessionPinned = (pinnedSessionId: string): boolean => {
+      const currentSyncId = this.getActiveSessionId()?.trim() || null;
+      if (initialSyncSessionId !== null) {
+        return currentSyncId === pinnedSessionId;
+      }
+      return currentSyncId === null || currentSyncId === pinnedSessionId;
+    };
+
+    const assertPinnedSessionLive = async (
+      pinnedSessionId: string,
+    ): Promise<GitHubBotHumanVerificationResult | null> => {
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      }
+      if (!isSyncSessionPinned(pinnedSessionId)) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      }
+      const liveId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      }
+      if (!liveId || liveId !== pinnedSessionId || !isSyncSessionPinned(pinnedSessionId)) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      }
+      return null;
+    };
+
     try {
-      const startSessionId = await this.verifyLiveSessionId(controller.signal);
-      if (!startSessionId) {
+      const verifiedStartSessionId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已取消核验' };
+      }
+      const pinnedSessionId = initialSyncSessionId ?? verifiedStartSessionId;
+      if (
+        !pinnedSessionId
+        || !verifiedStartSessionId
+        || verifiedStartSessionId !== pinnedSessionId
+        || !isSyncSessionPinned(pinnedSessionId)
+      ) {
         return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝核验' };
       }
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
-        return { status: 'cancelled', message: '窗口或会话状态已变化，已取消核验' };
+
+      const precheck = await this.getGitHubBotStatus();
+      const afterPrecheckErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPrecheckErr) {
+        return afterPrecheckErr;
+      }
+
+      if (precheck.state === 'ready' && precheck.reason === 'ok') {
+        return { status: 'verified' };
+      }
+      if (precheck.state === 'unavailable') {
+        return {
+          status: 'unavailable',
+          code: precheck.reason,
+          message: '受保护 GitHub Bot 凭据服务不可用',
+        };
+      }
+      if (
+        precheck.state !== 'locked'
+        || precheck.reason !== 'human_verification_required'
+        || precheck.interactiveHumanVerificationAvailable !== true
+      ) {
+        return {
+          status: 'locked',
+          code: 'human_verification_required',
+          message: '当前环境不支持交互式系统核验或会话已锁定',
+        };
       }
 
       const rawResult = await verifyHumanFn({
         platform: this.platform,
         signal: controller.signal,
       });
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
-        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
-      }
-
-      const postSessionId = await this.verifyLiveSessionId(controller.signal);
-      if (!postSessionId || postSessionId !== startSessionId) {
-        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      const afterPromptErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPromptErr) {
+        return afterPromptErr;
       }
 
       const sanitized = sanitizeGitHubBotHumanVerificationResult(rawResult);
@@ -853,9 +892,11 @@ export class DesktopGitHubBotCoordinator {
       }
 
       const postStatus = await this.getGitHubBotStatus();
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
-        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      const afterPostStatusErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPostStatusErr) {
+        return afterPostStatusErr;
       }
+
       if (postStatus.state === 'ready' && postStatus.reason === 'ok') {
         return { status: 'verified' };
       }

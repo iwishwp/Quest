@@ -1435,3 +1435,238 @@ test('M2-timeout: start request timeout cancels original flow exactly once witho
   assert.equal(cancelCalls.length, 1);
   assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
 });
+
+test('interactiveHumanVerificationAvailable is surfaced strictly on locked/human_verification_required with live session and verified isolation', async () => {
+  // 1. Live session + explicit boolean true -> surfaced
+  assert.deepEqual(
+    sanitizeGitHubAuthStatus(
+      'linux',
+      {
+        platform: 'linux',
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+      true,
+    ),
+    {
+      platform: 'linux',
+      state: 'locked',
+      reason: 'human_verification_required',
+      repositories: [],
+      interactiveHumanVerificationAvailable: true,
+    },
+  );
+
+  // 2. Missing live session -> stripped even if service sent true
+  const noSession = sanitizeGitHubAuthStatus(
+    'linux',
+    {
+      platform: 'linux',
+      state: 'locked',
+      reason: 'human_verification_required',
+      repositories: [],
+      interactiveHumanVerificationAvailable: true,
+    },
+    false,
+  );
+  assert.equal(noSession.state, 'locked');
+  assert.equal('interactiveHumanVerificationAvailable' in noSession, false);
+
+  // 3. Omitted / false / non-boolean -> stripped
+  for (const val of [undefined, false, 'true', 1, {}]) {
+    const res = sanitizeGitHubAuthStatus(
+      'linux',
+      {
+        platform: 'linux',
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+        interactiveHumanVerificationAvailable: val,
+      },
+      true,
+    );
+    assert.equal(res.state, 'locked');
+    assert.equal('interactiveHumanVerificationAvailable' in res, false);
+  }
+
+  // 4. Unverified isolation -> fails closed to unavailable/isolation_unverified without flag
+  const unverified = sanitizeGitHubAuthStatus(
+    'linux',
+    {
+      platform: 'linux',
+      state: 'locked',
+      reason: 'human_verification_required',
+      repositories: [],
+      isolationVerified: false,
+      interactiveHumanVerificationAvailable: true,
+    },
+    true,
+  );
+  assert.deepEqual(unverified, {
+    platform: 'linux',
+    state: 'unavailable',
+    reason: 'isolation_unverified',
+    repositories: [],
+  });
+
+  // 5. Ready or unavailable -> never surfaces interactiveHumanVerificationAvailable
+  const ready = sanitizeGitHubAuthStatus(
+    'linux',
+    {
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      repositories: [],
+      interactiveHumanVerificationAvailable: true,
+    },
+    true,
+  );
+  assert.equal('interactiveHumanVerificationAvailable' in ready, false);
+
+  const unavailable = sanitizeGitHubAuthStatus(
+    'linux',
+    {
+      platform: 'linux',
+      state: 'unavailable',
+      reason: 'service_missing',
+      repositories: [],
+      interactiveHumanVerificationAvailable: true,
+    },
+    true,
+  );
+  assert.equal('interactiveHumanVerificationAvailable' in unavailable, false);
+});
+
+test('interactive verification lifecycle: passive refresh never prompts, supports connect/pending/cancel/failure/reauthenticate and session isolation', async () => {
+  let activeSession: string | undefined = 'sess_interactive';
+  let statusCalls = 0;
+  const authActions: Array<{ action: string; requestId: string; sessionId: string }> = [];
+  const cancelHooks: Array<{ requestId: string; sessionId: string; reason: string }> = [];
+  let mode: 'locked_interactive' | 'pending_locked' | 'ready_bound' = 'locked_interactive';
+  let nextConnectResult: { status: string } = { status: 'opened' };
+  let activeRequestId: string | undefined;
+
+  const service: IsolatedGitHubAuthService = {
+    async getStatus() {
+      statusCalls += 1;
+      if (mode === 'locked_interactive') {
+        return {
+          platform: 'linux',
+          state: 'locked',
+          reason: 'human_verification_required',
+          repositories: [],
+          interactiveHumanVerificationAvailable: true,
+        };
+      }
+      if (mode === 'pending_locked') {
+        return {
+          platform: 'linux',
+          state: 'locked',
+          reason: 'human_verification_required',
+          repositories: [],
+          interactiveHumanVerificationAvailable: true,
+          activeFlowRequestId: activeRequestId,
+          activeFlowState: 'pending',
+        };
+      }
+      return {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        account: 'synth-human',
+        repositories: ['acme/quest'],
+        activeFlowRequestId: activeRequestId,
+        activeFlowState: 'completed',
+      };
+    },
+    async requestAuthorization(action, ctx) {
+      authActions.push({ action, requestId: ctx.requestId, sessionId: ctx.sessionId });
+      if (action === 'connect' || action === 'reauthenticate') {
+        if (nextConnectResult.status === 'opened') {
+          activeRequestId = ctx.requestId;
+        }
+        return nextConnectResult;
+      }
+      return { status: 'cancelled' };
+    },
+    cancelActiveFlow(ctx) {
+      cancelHooks.push(ctx);
+    },
+  };
+
+  const coordinator = new DesktopGitHubAuthCoordinator({
+    platform: 'linux',
+    service,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSession,
+    verifyActiveSession: async () =>
+      activeSession ? { valid: true, sessionId: activeSession } : { valid: false },
+  });
+
+  // 1. Passive refresh returns locked + interactiveHumanVerificationAvailable without calling requestAuthorization.
+  const initial = await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(initial, {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    interactiveHumanVerificationAvailable: true,
+  });
+  assert.equal(statusCalls, 1);
+  assert.equal(authActions.length, 0);
+
+  // 2. Denied/failed interactive verification releases flow cleanly so user can retry.
+  nextConnectResult = { status: 'cancelled' };
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'cancelled' });
+  nextConnectResult = { status: 'failed' };
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+
+  // 3. Successful connect opens flow, blocks duplicate connect, and preserves authorizationPending while locked.
+  nextConnectResult = { status: 'opened' };
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+
+  mode = 'pending_locked';
+  const pendingStatus = await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(pendingStatus, {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    interactiveHumanVerificationAvailable: true,
+    authorizationPending: true,
+  });
+
+  // 4. Cancel works and clears pending flow.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('cancel'), { status: 'cancelled' });
+  mode = 'locked_interactive';
+  const afterCancel = await coordinator.getGitHubAuthStatus();
+  assert.equal(afterCancel.authorizationPending, undefined);
+
+  // 5. Re-connect -> completes to ready_bound -> reauthenticate works.
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'opened' });
+  mode = 'ready_bound';
+  const boundStatus = await coordinator.getGitHubAuthStatus();
+  assert.equal(boundStatus.state, 'ready');
+  assert.equal(boundStatus.account, 'synth-human');
+  assert.equal('interactiveHumanVerificationAvailable' in boundStatus, false);
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('reauthenticate'), { status: 'opened' });
+
+  // 6. Session invalidation cancels active flow and strips interactiveHumanVerificationAvailable.
+  const openedReq = activeRequestId;
+  activeSession = undefined;
+  coordinator.handleSessionInvalidated('sess_interactive');
+  assert.ok(cancelHooks.some((c) => c.requestId === openedReq && c.reason === 'session_invalidated'));
+
+  mode = 'locked_interactive';
+  const invalidatedStatus = await coordinator.getGitHubAuthStatus();
+  assert.deepEqual(invalidatedStatus, {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+  });
+  assert.deepEqual(await coordinator.requestGitHubAuthorization('connect'), { status: 'failed' });
+});

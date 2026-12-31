@@ -22,6 +22,7 @@ export interface GitHubAuthStatus {
   account?: string;
   repositories: string[];
   authorizationPending?: boolean;
+  interactiveHumanVerificationAvailable?: boolean;
 }
 
 export type GitHubAuthAction = 'connect' | 'reauthenticate' | 'cancel';

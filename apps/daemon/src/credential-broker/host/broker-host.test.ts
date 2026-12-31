@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -130,17 +131,69 @@ function createSyntheticGitHubTransport(options: {
   };
 }
 
-test('standalone Linux broker host child process rejects same-UID client, forged identity, generic commands, and env bypass', { skip: process.platform !== 'linux' }, async () => {
+test('standalone Linux broker host child process refuses untrusted startup, and when configured rejects same-UID client, forged identity, generic commands, and env bypass', { skip: process.platform !== 'linux' }, async () => {
   const compiled = compileLinuxPeerCredHelperForTest();
   assert.equal(compiled.ok, true);
 
   const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-proc-'));
   chmodSync(dir, 0o700);
   const socketPath = path.join(dir, 'broker.sock');
+  const secretDir = mkdtempSync(path.join(dir, 'secrets-'));
+  chmodSync(secretDir, 0o700);
+  const masterKeyFile = path.join(dir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
 
-  const child = spawn(
+  // 0. Without trust prerequisites, entrypoint MUST refuse to start (even with env bypass flags) and create no socket.
+  const untrustedChild = spawn(
     process.execPath,
     ['--import', 'tsx', ENTRY_PATH, '--socket', socketPath, '--helper-bin', compiled.binaryPath],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        QUEST_BYPASS_ISOLATION: '1',
+        QUEST_ALLOW_SAME_UID: 'true',
+        QUEST_HUMAN_VERIFIED: 'true',
+      },
+    },
+  );
+  let untrustedStdout = '';
+  untrustedChild.stdout.setEncoding('utf8');
+  untrustedChild.stdout.on('data', (chunk: string) => {
+    untrustedStdout += chunk;
+  });
+  const untrustedExit = await new Promise<number | null>((resolve) => {
+    untrustedChild.once('exit', (code) => resolve(code));
+  });
+  assert.equal(untrustedExit, 2);
+  const untrustedPayload = JSON.parse(untrustedStdout.trim()) as {
+    ready?: boolean;
+    reason?: string;
+    blockingIssues?: string[];
+  };
+  assert.equal(untrustedPayload.ready, false);
+  assert.equal(untrustedPayload.reason, 'untrusted_or_incomplete_prerequisites');
+  assert.equal(existsSync(socketPath), false);
+
+  const currentUid = process.getuid!();
+  const child = spawn(
+    process.execPath,
+    [
+      '--import', 'tsx', ENTRY_PATH,
+      '--socket', socketPath,
+      '--helper-bin', compiled.binaryPath,
+      '--expected-broker-uid', String(currentUid),
+      '--trusted-client-uid', String(currentUid + 1),
+      '--trusted-client-exe', compiled.binaryPath,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+    ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {

@@ -122,12 +122,25 @@ const platform = {
 const osGateState = {
   peerMode: 'trusted_desktop' as 'trusted_desktop' | 'untrusted_daemon' | 'human_cancelled',
   desktopSessionLive: true,
+  hasRoutineCache: true,
   invalidationEpoch: 0,
+  activeQuestSessionId: 'sess-human-dec',
+  switchSessionDuringNextHighRiskPromptTo: undefined as string | undefined,
+  revokeOldSessionOnPromptSwitch: false,
+  switchSessionDuringNextRevokeTo: undefined as string | undefined,
 };
 
 const sessionState = {
   sessionId: 'sess-human-dec',
   initiatorId: 'init-alice-dec',
+  humanId: HUMAN_ID,
+  humanLogin: 'alice',
+  active: true,
+};
+
+const sessionBState = {
+  sessionId: 'sess-human-dec-b',
+  initiatorId: 'init-alice-dec-b',
   humanId: HUMAN_ID,
   humanLogin: 'alice',
   active: true,
@@ -445,7 +458,9 @@ const appHttp: AppsHttpClient = async (req) => {
   return { status: 404, redirected: false, async json() { return { message: 'Not found' }; } };
 };
 
-function createSyntheticOsGate(): BotIsolationGate {
+function createSyntheticOsGate(
+  onPromptSwitchRevoke: (oldSessionId: string) => void,
+): BotIsolationGate {
   return {
     async verifyPeerForBotOperation(req) {
       if (osGateState.peerMode === 'untrusted_daemon') {
@@ -521,8 +536,73 @@ function createSyntheticOsGate(): BotIsolationGate {
         };
       }
 
+      if (req.tier === 'routine' && req.action === 'change_decision.pre_attest' && !osGateState.hasRoutineCache) {
+        return {
+          allowed: false,
+          decision: { allowed: false, reason: 'human_verification_required', humanVerified: false },
+          coreCheck: { allowed: true, platform: 'linux', mode: 'os-isolated', highRiskVerified: false },
+          assessment: {
+            riskLevel: 'mitigated',
+            trusted: true,
+            requiresOsHumanVerification: true,
+            findings: [],
+            summary: 'desktop main attested without routine cache',
+          },
+          attestation: {
+            attested: true,
+            session: {
+              sessionId: 'os-desktop-sess-1',
+              initiatorId: 'os-init-1',
+              desktopSessionId: 'logind-sess-1',
+              startTimeTicks: '1000',
+              subjectPid: 4242,
+              subjectStartTimeTicks: '900',
+            },
+            desktopSession: {
+              sessionId: 'logind-sess-1',
+              uid: req.peerCred.uid,
+              user: 'alice',
+              state: 'active',
+              type: 'wayland',
+              class: 'user',
+              remote: false,
+              active: true,
+              lockedHint: false,
+            },
+            assessment: {
+              riskLevel: 'mitigated',
+              trusted: true,
+              requiresOsHumanVerification: true,
+              findings: [],
+              summary: 'desktop main attested without routine cache',
+            },
+          },
+          humanVerification: {
+            verified: false,
+            backend: 'polkit',
+            tier: 'routine',
+            reason: 'interaction_required',
+          },
+          invalidationEpoch: osGateState.invalidationEpoch,
+        };
+      }
+
+      if (req.tier === 'routine' && req.action === 'change_decision.revoke' && osGateState.switchSessionDuringNextRevokeTo) {
+        osGateState.activeQuestSessionId = osGateState.switchSessionDuringNextRevokeTo;
+        osGateState.switchSessionDuringNextRevokeTo = undefined;
+      }
+
       if (req.tier === 'high_risk') {
         counters.osHighRiskVerifications += 1;
+        if (osGateState.switchSessionDuringNextHighRiskPromptTo) {
+          const prev = osGateState.activeQuestSessionId;
+          osGateState.activeQuestSessionId = osGateState.switchSessionDuringNextHighRiskPromptTo;
+          osGateState.switchSessionDuringNextHighRiskPromptTo = undefined;
+          if (osGateState.revokeOldSessionOnPromptSwitch) {
+            osGateState.revokeOldSessionOnPromptSwitch = false;
+            onPromptSwitchRevoke(prev);
+          }
+        }
       }
 
       return {
@@ -612,6 +692,14 @@ async function main() {
             authenticatedAt: 1_699_999_000_000,
           };
         }
+        if (sessionBState.active && sessionId === sessionBState.sessionId && initiatorId === sessionBState.initiatorId) {
+          return {
+            sessionId,
+            initiatorId,
+            principalType: 'human',
+            authenticatedAt: 1_699_999_000_000,
+          };
+        }
         return undefined;
       },
     },
@@ -620,19 +708,21 @@ async function main() {
     clock: now,
   });
 
-  const started = await userService.startAuthorization({
-    sessionId: sessionState.sessionId,
-    initiatorId: sessionState.initiatorId,
-    repository: REPO,
-  });
-  clock += 6_000;
-  const polled = await userService.pollAuthorization({
-    flowId: started.flowId,
-    sessionId: sessionState.sessionId,
-    initiatorId: sessionState.initiatorId,
-  });
-  if (polled.state !== 'completed' || !polled.bindingRef) {
-    throw new Error(`device_flow_failed:${polled.state}`);
+  for (const s of [sessionState, sessionBState]) {
+    const started = await userService.startAuthorization({
+      sessionId: s.sessionId,
+      initiatorId: s.initiatorId,
+      repository: REPO,
+    });
+    clock += 6_000;
+    const polled = await userService.pollAuthorization({
+      flowId: started.flowId,
+      sessionId: s.sessionId,
+      initiatorId: s.initiatorId,
+    });
+    if (polled.state !== 'completed' || !polled.bindingRef) {
+      throw new Error(`device_flow_failed:${polled.state}`);
+    }
   }
 
   const appsService = new GitHubAppsCredentialService({
@@ -714,11 +804,19 @@ async function main() {
 
   const broker = createGitHubIntegratedBroker({
     githubUserService: userService,
-    resolveHumanInitiatorId: (sid) => (sid === sessionState.sessionId && sessionState.active ? sessionState.initiatorId : undefined),
+    resolveHumanInitiatorId: (sid) => {
+      if (sid === sessionState.sessionId && sessionState.active) return sessionState.initiatorId;
+      if (sid === sessionBState.sessionId && sessionBState.active) return sessionBState.initiatorId;
+      return undefined;
+    },
     isolationGuard,
     callerVerifier,
     sessionProvider: {
-      getSession: (sid) => (sid === sessionState.sessionId ? sessionState : undefined),
+      getSession: (sid) => {
+        if (sid === sessionState.sessionId) return sessionState;
+        if (sid === sessionBState.sessionId) return sessionBState;
+        return undefined;
+      },
     },
     taskProvider: {
       getTask: (pid, tid) => (pid === taskState.projectId && tid === taskState.taskId ? taskState : undefined),
@@ -734,7 +832,10 @@ async function main() {
   const authority = createBrokerTrustedHumanDecisionAuthority({
     brokerEpochId,
     now,
-    isSessionLive: (sid) => sid === sessionState.sessionId && sessionState.active && osGateState.desktopSessionLive,
+    isSessionLive: (sid) =>
+      osGateState.desktopSessionLive
+      && ((sid === sessionState.sessionId && sessionState.active)
+        || (sid === sessionBState.sessionId && sessionBState.active)),
     onDecisionChanged(event) {
       if (event.kind === 'registered') {
         taskState.humanDecisionRevoked = false;
@@ -767,12 +868,22 @@ async function main() {
     helperBinaryPath,
     broker,
     authority,
-    isolationGate: enableIsolationGate ? createSyntheticOsGate() : undefined,
+    isolationGate: enableIsolationGate
+      ? createSyntheticOsGate((oldSessionId) => {
+        authority.revokeSession(oldSessionId);
+      })
+      : undefined,
     resolveQuestSessionId: enableSessionMapper
-      ? (gateDecision) =>
-        gateDecision.attestation.session?.sessionId === 'os-desktop-sess-1' && sessionState.active
-          ? sessionState.sessionId
-          : undefined
+      ? (gateDecision) => {
+        if (gateDecision.attestation.session?.sessionId !== 'os-desktop-sess-1') return undefined;
+        if (osGateState.activeQuestSessionId === sessionState.sessionId && sessionState.active) {
+          return sessionState.sessionId;
+        }
+        if (osGateState.activeQuestSessionId === sessionBState.sessionId && sessionBState.active) {
+          return sessionBState.sessionId;
+        }
+        return undefined;
+      }
       : undefined,
     now,
   });
@@ -827,6 +938,31 @@ async function main() {
     if (cmd.cmd === 'set_inspect_delay') {
       platform.inspectDelayMs = Number(cmd.ms ?? 0);
       process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'set_inspect_delay' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'set_routine_cache') {
+      osGateState.hasRoutineCache = Boolean(cmd.value);
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'set_routine_cache' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'set_active_quest_session') {
+      osGateState.activeQuestSessionId = String(cmd.sessionId);
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'set_active_quest_session' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'arm_session_switch_during_prompt') {
+      osGateState.switchSessionDuringNextHighRiskPromptTo = String(cmd.toSessionId);
+      osGateState.revokeOldSessionOnPromptSwitch = Boolean(cmd.revokeOld);
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'arm_session_switch_during_prompt' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'arm_session_switch_during_revoke') {
+      osGateState.switchSessionDuringNextRevokeTo = String(cmd.toSessionId);
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'arm_session_switch_during_revoke' })}\n`);
       return;
     }
 

@@ -195,6 +195,34 @@ export async function startIsolatedChangeDecisionHost(
       }
 
       if (req.method === 'change_decision.revoke') {
+        // Pre-attest desktop subject & Quest session mapping BEFORE awaiting routine verification
+        // so a session switch A -> B while awaiting can NEVER revoke B's decisions.
+        const preAttest = await gate.verifyPeerForBotOperation({
+          selfCred,
+          peerCred,
+          tier: 'routine',
+          action: 'change_decision.pre_attest',
+          allowUserInteraction: false,
+        });
+        if (closed) {
+          return respond({ version: 1, ok: false, code: 'service_unavailable' });
+        }
+        if (!preAttest.attestation.attested || !preAttest.attestation.session) {
+          return respond({
+            version: 1,
+            ok: false,
+            code: mapGateErrorToDecisionCode(preAttest),
+          });
+        }
+        const preQuestSessionId = resolveMappedSessionId(resolveQuestSession, preAttest);
+        if (!preQuestSessionId) {
+          return respond({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+
         const gateDecision = await gate.verifyPeerForBotOperation({
           selfCred,
           peerCred,
@@ -212,17 +240,26 @@ export async function startIsolatedChangeDecisionHost(
             code: mapGateErrorToDecisionCode(gateDecision),
           });
         }
-        const questSessionId = resolveMappedSessionId(resolveQuestSession, gateDecision);
-        if (!questSessionId) {
+        const postQuestSessionId = resolveMappedSessionId(resolveQuestSession, gateDecision);
+        if (
+          !postQuestSessionId
+          || postQuestSessionId !== preQuestSessionId
+          || gateDecision.invalidationEpoch !== preAttest.invalidationEpoch
+          || gateDecision.attestation.session.sessionId !== preAttest.attestation.session.sessionId
+          || gateDecision.attestation.session.desktopSessionId !== preAttest.attestation.session.desktopSessionId
+          || gateDecision.attestation.session.subjectPid !== preAttest.attestation.session.subjectPid
+          || gateDecision.attestation.session.subjectStartTimeTicks !== preAttest.attestation.session.subjectStartTimeTicks
+        ) {
           return respond({
             version: 1,
             ok: false,
             code: 'human_verification_required',
+            message: '撤销核验期间桌面主体或 Quest 会话已切换，已阻止误撤其他会话决定',
           });
         }
         const p = req.payload;
         const revokedCount = options.authority.revokeDecisions({
-          sessionId: questSessionId,
+          sessionId: preQuestSessionId,
           ...(p.decisionId !== undefined ? { decisionId: p.decisionId } : {}),
           ...(p.projectId !== undefined ? { projectId: p.projectId } : {}),
           ...(p.taskId !== undefined ? { taskId: p.taskId } : {}),
@@ -236,11 +273,49 @@ export async function startIsolatedChangeDecisionHost(
         });
       }
 
-      // B1: Capture revocation epoch BEFORE awaiting interactive OS human verification
-      // so revocations occurring during the OS prompt abort this registration.
+      // B1 & B2: Non-interactive pre-attestation BEFORE prompting for high-risk OS verification.
+      // Does NOT require a pre-existing routine grant (`preAttest.allowed` may be false when OS
+      // auth hasn't run yet); we only require OS desktop subject attestation (`attested: true`)
+      // so we pin the original desktop subject, invalidationEpoch, revocationEpoch, and Quest
+      // session mapping BEFORE the interactive prompt. High-risk OS verification still prompts
+      // strictly once.
       const startedAtRevocationEpoch = options.authority.getRevocationEpoch();
+      const preAttest = await gate.verifyPeerForBotOperation({
+        selfCred,
+        peerCred,
+        tier: 'routine',
+        action: 'change_decision.pre_attest',
+        allowUserInteraction: false,
+      });
+      if (closed) {
+        return respond({ version: 1, ok: false, code: 'service_unavailable' });
+      }
+      if (!preAttest.attestation.attested || !preAttest.attestation.session) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: mapGateErrorToDecisionCode(preAttest),
+          message: '缺少桌面主进程 OS 会话证明，已拒绝登记决定',
+        });
+      }
+      const preSession = Object.freeze({
+        sessionId: preAttest.attestation.session.sessionId,
+        desktopSessionId: preAttest.attestation.session.desktopSessionId,
+        subjectPid: preAttest.attestation.session.subjectPid,
+        subjectStartTimeTicks: preAttest.attestation.session.subjectStartTimeTicks,
+        invalidationEpoch: preAttest.invalidationEpoch,
+      });
+      const preQuestSessionId = resolveMappedSessionId(resolveQuestSession, preAttest);
+      if (!preQuestSessionId) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'human_verification_required',
+          message: '当前桌面会话未绑定活跃 Quest 真人会话，已拒绝登记决定',
+        });
+      }
 
-      // change_decision.record: requires fresh OS-level high-risk human verification
+      // change_decision.record: single fresh OS-level high-risk human verification
       // (never reuses routine cache; rejects Daemon, renderer, and ordinary processes).
       const gateDecision = await gate.verifyPeerForBotOperation({
         selfCred,
@@ -276,12 +351,20 @@ export async function startIsolatedChangeDecisionHost(
       });
 
       const pinnedQuestSessionId = resolveMappedSessionId(resolveQuestSession, gateDecision);
-      if (!pinnedQuestSessionId) {
+      if (
+        !pinnedQuestSessionId
+        || pinnedQuestSessionId !== preQuestSessionId
+        || attestedSession.invalidationEpoch !== preSession.invalidationEpoch
+        || attestedSession.sessionId !== preSession.sessionId
+        || attestedSession.desktopSessionId !== preSession.desktopSessionId
+        || attestedSession.subjectPid !== preSession.subjectPid
+        || attestedSession.subjectStartTimeTicks !== preSession.subjectStartTimeTicks
+      ) {
         return respond({
           version: 1,
           ok: false,
           code: 'human_verification_required',
-          message: '当前桌面会话未绑定活跃 Quest 真人会话，已拒绝登记决定',
+          message: 'OS 核验期间桌面主体或 Quest 真人会话已切换，已阻止登记决定',
         });
       }
 

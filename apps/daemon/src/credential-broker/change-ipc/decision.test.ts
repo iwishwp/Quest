@@ -885,9 +885,23 @@ test(
         undefined,
       );
 
-      // 5. Re-unlock desktop session & record fresh approve_and_merge -> human merge succeeds as 'alice'
+      // 5. Re-unlock desktop session: prior decision stays permanently discarded (no resurrection),
+      //    while a fresh explicit registration can succeed after unlock.
       await harness.sendCmd({ cmd: 'set_desktop_session_live', live: true });
-      // Note: revokeSession permanently marks old session revoked in authority; verify restart behavior next!
+      assert.equal(
+        changeAccess.authorize({
+          sessionId: 'sess-human-dec',
+          projectId: 'proj-dec',
+          taskId: 'task-dec',
+          executorProfileId: 'gongshu',
+          ref: { provider: 'github', repository: 'org/repo', number: 42 },
+          action: 'merge',
+          mergeIdentityMode: 'human',
+          mergePolicyRevision: 1,
+          assertCurrent: () => {},
+        }),
+        undefined,
+      );
       const stats = await harness.sendCmd({ cmd: 'get_counters' });
       assert.equal((stats.counters as Record<string, number>).mergePuts, 0);
     } finally {
@@ -997,6 +1011,114 @@ test(
       assert.equal(counters.botMergePuts, 0);
     } finally {
       await restarted.close();
+    }
+  },
+);
+
+test(
+  'B2 cross-process E2E: same OS desktop switching Quest session A->B during high-risk prompt (with A revoked) produces zero decisions/writes on both A & B, late revoke does not harm B, and first-time registration without routine cache prompts strictly once',
+  { skip: !compiled.ok },
+  async () => {
+    const harness = await startDecisionWorker(compiled.ok ? compiled.binaryPath : '');
+    try {
+      const decisionClient = createIsolatedChangeDecisionClient({
+        platform: 'linux',
+        decisionSocketPath: harness.decisionSocketPath,
+        brokerUid: harness.brokerUid,
+        helperBinaryPath: harness.helperBinaryPath,
+        forbidSameUid: false,
+      });
+      const changeClient = createIsolatedChangeClient({
+        platform: 'linux',
+        changeSocketPath: harness.changeSocketPath,
+        brokerUid: harness.brokerUid,
+        helperBinaryPath: harness.helperBinaryPath,
+        forbidSameUid: false,
+      });
+      assert.ok(changeClient.changeAccess);
+      const changeAccess = changeClient.changeAccess;
+
+      // 1. Cold start with NO routine cache: during high-risk OS prompt, Quest session switches A -> B and A is revoked.
+      await harness.sendCmd({ cmd: 'set_routine_cache', value: false });
+      await harness.sendCmd({ cmd: 'set_active_quest_session', sessionId: 'sess-human-dec' });
+      await harness.sendCmd({
+        cmd: 'arm_session_switch_during_prompt',
+        toSessionId: 'sess-human-dec-b',
+        revokeOld: true,
+      });
+
+      const switchedRec = await decisionClient.recordDecision(makeRecordPayload());
+      assert.equal(switchedRec.ok, false);
+      if (!switchedRec.ok) assert.equal(switchedRec.code, 'human_verification_required');
+
+      // NEITHER session A NOR session B received a decision; zero upstream writes.
+      for (const sid of ['sess-human-dec', 'sess-human-dec-b']) {
+        assert.equal(
+          changeAccess.authorize({
+            sessionId: sid,
+            projectId: 'proj-dec',
+            taskId: 'task-dec',
+            executorProfileId: 'gongshu',
+            ref: { provider: 'github', repository: 'org/repo', number: 42 },
+            action: 'approve',
+            assertCurrent: () => {},
+          }),
+          undefined,
+        );
+      }
+
+      // 2. Normal first-time registration on B WITHOUT routine cache succeeds and prompts high-risk strictly ONCE.
+      let stats = await harness.sendCmd({ cmd: 'get_counters' });
+      const promptsBefore = (stats.counters as Record<string, number>).osHighRiskVerifications;
+
+      const normalRecB = await decisionClient.recordDecision(makeRecordPayload());
+      assert.equal(normalRecB.ok, true);
+
+      stats = await harness.sendCmd({ cmd: 'get_counters' });
+      assert.equal((stats.counters as Record<string, number>).osHighRiskVerifications, promptsBefore + 1);
+      assert.ok(
+        changeAccess.authorize({
+          sessionId: 'sess-human-dec-b',
+          projectId: 'proj-dec',
+          taskId: 'task-dec',
+          executorProfileId: 'gongshu',
+          ref: { provider: 'github', repository: 'org/repo', number: 42 },
+          action: 'merge',
+          assertCurrent: () => {},
+        }),
+      );
+
+      // 3. A late revoke initiated while active session was A that switches to B mid-check MUST fail and MUST NOT harm B's decision.
+      await harness.sendCmd({ cmd: 'set_routine_cache', value: true });
+      await harness.sendCmd({ cmd: 'set_active_quest_session', sessionId: 'sess-human-dec' });
+      await harness.sendCmd({ cmd: 'arm_session_switch_during_revoke', toSessionId: 'sess-human-dec-b' });
+
+      const lateRevoke = await decisionClient.revokeDecision({
+        projectId: 'proj-dec',
+        taskId: 'task-dec',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+      });
+      assert.equal(lateRevoke.ok, false);
+      if (!lateRevoke.ok) assert.equal(lateRevoke.code, 'human_verification_required');
+
+      // B's decision MUST remain intact!
+      assert.ok(
+        changeAccess.authorize({
+          sessionId: 'sess-human-dec-b',
+          projectId: 'proj-dec',
+          taskId: 'task-dec',
+          executorProfileId: 'gongshu',
+          ref: { provider: 'github', repository: 'org/repo', number: 42 },
+          action: 'merge',
+          assertCurrent: () => {},
+        }),
+      );
+
+      stats = await harness.sendCmd({ cmd: 'get_counters' });
+      assert.equal((stats.counters as Record<string, number>).approvePosts, 0);
+      assert.equal((stats.counters as Record<string, number>).mergePuts, 0);
+    } finally {
+      await harness.close();
     }
   },
 );

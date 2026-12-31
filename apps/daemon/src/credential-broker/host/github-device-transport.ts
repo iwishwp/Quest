@@ -107,7 +107,10 @@ export function createControlledGitHubDeviceTransport(
         '受控传输要求禁用重定向与缓存',
       );
     }
-    if (!isAllowedGitHubDeviceFlowRequest(request.method, request.url)) {
+    if (
+      (request.method !== 'GET' && request.method !== 'POST')
+      || !isAllowedGitHubDeviceFlowRequest(request.method, request.url)
+    ) {
       throw new GitHubUserCredentialError(
         'forbidden_url',
         '禁止通过 Device Flow 受控传输访问非白名单端点',

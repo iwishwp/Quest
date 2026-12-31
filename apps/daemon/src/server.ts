@@ -114,8 +114,8 @@ import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
 import {
-  resolveTaskGitCommitIdentity,
-  type TrustedBotIdentitySource,
+  resolveTaskGitCommitIdentityAsync,
+  type TrustedBotIdentitySourceLike,
 } from './runtime/commit-identity.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
@@ -178,10 +178,11 @@ export interface DaemonServerOptions {
   /** Enables Quest self-repo default human merge policy when isolated human auth is ready. */
   githubHumanMergeDefaultReady?: boolean;
   /**
-   * Trusted host Bot binding/commit identity source (aligned with B-line `bot-host.ts`).
+   * Trusted host Bot binding/commit identity source (aligned with B-line `bot-host.ts`
+   * and real cross-process Unix socket projection `createCrossProcessBotIdentitySource`).
    * Never populated from ordinary client input; missing/inactive bindings fail closed.
    */
-  trustedBotIdentitySource?: TrustedBotIdentitySource;
+  trustedBotIdentitySource?: TrustedBotIdentitySourceLike;
   host?: string;
   port?: number;
   store: QuestStore;
@@ -1385,7 +1386,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const actualGitRepo = opts.trustedBotIdentitySource
       ? await detectGitRepository(desiredCwd)
       : undefined;
-    const resolvedGitIdentity = resolveTaskGitCommitIdentity({
+    const resolvedGitIdentity = await resolveTaskGitCommitIdentityAsync({
       profileId: role.id,
       project: taskProject,
       actualRepo: actualGitRepo,

@@ -148,7 +148,10 @@ export function createDesktopGitHubBotServiceAdapter(
   }
 
   async function invokeMutation(
-    request: Exclude<BotBrokerIpcRequest, { method: 'github_bot.get_status' }>,
+    request: Extract<
+      BotBrokerIpcRequest,
+      { method: 'github_bot.import_bind' | 'github_bot.rotate_key' | 'github_bot.unbind' }
+    >,
     context: DesktopGitHubBotCallContext,
   ): Promise<GitHubBotOperationResult> {
     const platform = context?.platform || defaultPlatform;
@@ -186,7 +189,11 @@ export function createDesktopGitHubBotServiceAdapter(
       }
       return { status: 'failed', code: parsed.code, message: '凭据服务拒绝了该请求' };
     }
-    if (parsed.method !== request.method) {
+    if (
+      parsed.method === 'github_bot.get_status'
+      || parsed.method === 'github_bot.get_identity_projection'
+      || parsed.method !== request.method
+    ) {
       return { status: 'failed', message: '凭据服务响应方法不匹配' };
     }
     return sanitizeGitHubBotOperationResult(parsed.result);

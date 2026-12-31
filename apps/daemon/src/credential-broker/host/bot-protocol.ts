@@ -85,6 +85,13 @@ export type BotBrokerIpcRequest =
   }
   | {
     readonly version: 1;
+    readonly method: 'github_bot.get_identity_projection';
+    readonly payload: {
+      readonly profileId: string;
+    };
+  }
+  | {
+    readonly version: 1;
     readonly method: 'github_bot.import_bind';
     readonly payload: GitHubBotImportRequestPayload;
   }
@@ -114,6 +121,12 @@ export type BotBrokerIpcResponse =
     readonly ok: true;
     readonly method: 'github_bot.get_status';
     readonly status: GitHubBotServiceStatus;
+  }
+  | {
+    readonly version: 1;
+    readonly ok: true;
+    readonly method: 'github_bot.get_identity_projection';
+    readonly binding: GitHubBotBindingRef | null;
   }
   | {
     readonly version: 1;
@@ -647,6 +660,29 @@ export function parseBotBrokerIpcRequest(
     };
   }
 
+  if (parsed.method === 'github_bot.get_identity_projection') {
+    if (!topKeys.every((k) => k === 'version' || k === 'method' || k === 'payload') || !isPlainObject(parsed.payload)) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    const p = parsed.payload;
+    if (!Object.keys(p).every((k) => k === 'profileId')) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    if (!isSafeString(p.profileId, 128) || !SAFE_ID_RE.test(p.profileId)) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    return {
+      ok: true,
+      request: {
+        version: 1,
+        method: 'github_bot.get_identity_projection',
+        payload: {
+          profileId: p.profileId,
+        },
+      },
+    };
+  }
+
   return { ok: false, code: 'forbidden_method' };
 }
 
@@ -686,6 +722,27 @@ export function parseBotBrokerIpcResponse(rawLine: string): BotBrokerIpcResponse
       ok: true,
       method: 'github_bot.get_status',
       status: sanitizeGitHubBotStatus(parsed.status),
+    };
+  }
+
+  if (parsed.method === 'github_bot.get_identity_projection') {
+    if (parsed.binding === null) {
+      return {
+        version: 1,
+        ok: true,
+        method: 'github_bot.get_identity_projection',
+        binding: null,
+      };
+    }
+    const sanitizedBinding = sanitizeGitHubBotBindingRef(parsed.binding);
+    if (!sanitizedBinding) {
+      return undefined;
+    }
+    return {
+      version: 1,
+      ok: true,
+      method: 'github_bot.get_identity_projection',
+      binding: sanitizedBinding,
     };
   }
 

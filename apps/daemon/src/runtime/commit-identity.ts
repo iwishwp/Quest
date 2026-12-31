@@ -44,6 +44,22 @@ export interface TrustedBotIdentitySource {
   getCommitIdentityForProfile?(profileId: string): TrustedBotCommitIdentity | undefined;
 }
 
+/**
+ * Async cross-process trusted host seam (e.g. Unix socket `SO_PEERCRED` projection client).
+ */
+export interface AsyncTrustedBotIdentitySource {
+  getBindingRefForProfile?(
+    profileId: string,
+  ): Promise<TrustedGitHubBotBindingRef | undefined> | TrustedGitHubBotBindingRef | undefined;
+  getCommitIdentityForProfile?(
+    profileId: string,
+  ): Promise<TrustedBotCommitIdentity | undefined> | TrustedBotCommitIdentity | undefined;
+}
+
+export type TrustedBotIdentitySourceLike =
+  | TrustedBotIdentitySource
+  | AsyncTrustedBotIdentitySource;
+
 export type TaskGitCommitIdentityEnv = Readonly<
   Record<
     'GIT_AUTHOR_NAME' | 'GIT_AUTHOR_EMAIL' | 'GIT_COMMITTER_NAME' | 'GIT_COMMITTER_EMAIL',
@@ -256,6 +272,118 @@ export function resolveTaskGitCommitIdentity(input: {
     identity: Object.freeze({ ...resolved }),
     env,
   };
+}
+
+/**
+ * Async variant of `resolveTaskGitCommitIdentity` that supports real cross-process
+ * trusted Bot identity projection sources (e.g. Unix socket `SO_PEERCRED` clients)
+ * as well as synchronous sources. Any lookup error or missing/inactive binding fails
+ * closed with `blocked_no_fallback` and never falls back to personal Git identity.
+ */
+export async function resolveTaskGitCommitIdentityAsync(input: {
+  readonly profileId: string;
+  readonly project?: Pick<Project, 'isGitRepo' | 'remoteUrl'>;
+  readonly actualRepo?: Pick<Project, 'isGitRepo' | 'remoteUrl'>;
+  readonly trustedBotIdentitySource?: TrustedBotIdentitySourceLike;
+}): Promise<ResolvedTaskGitCommitIdentity> {
+  const { profileId, project, actualRepo, trustedBotIdentitySource } = input;
+  if (!trustedBotIdentitySource) {
+    return { mode: 'unconfigured', fingerprint: 'unconfigured' };
+  }
+
+  const projectGitHubRepo = project?.isGitRepo
+    ? parseGitHubRepositoryFromRemote(project.remoteUrl)
+    : undefined;
+  let repoFullName: string | undefined;
+
+  if (actualRepo !== undefined) {
+    const actualGitHubRepo = actualRepo.isGitRepo
+      ? parseGitHubRepositoryFromRemote(actualRepo.remoteUrl)
+      : undefined;
+    if (
+      projectGitHubRepo
+      && (!actualGitHubRepo || actualGitHubRepo.toLowerCase() !== projectGitHubRepo.toLowerCase())
+    ) {
+      return {
+        mode: 'blocked_no_fallback',
+        reason: 'actual_repo_mismatch',
+        fingerprint: computeIdentityFingerprint([
+          'blocked_no_fallback',
+          'actual_repo_mismatch',
+          `${projectGitHubRepo.toLowerCase()}=>${actualGitHubRepo?.toLowerCase() ?? 'none'}`,
+        ]),
+        env: BLOCKED_GIT_IDENTITY_ENV,
+      };
+    }
+    repoFullName = actualGitHubRepo;
+  } else {
+    repoFullName = projectGitHubRepo;
+  }
+
+  if (!repoFullName) {
+    return { mode: 'unconfigured', fingerprint: 'unconfigured' };
+  }
+  const repoKey = repoFullName.toLowerCase();
+
+  let preloadedBinding: TrustedGitHubBotBindingRef | undefined;
+  let bindingLookupFailed = false;
+  if (typeof trustedBotIdentitySource.getBindingRefForProfile === 'function') {
+    try {
+      preloadedBinding = await trustedBotIdentitySource.getBindingRefForProfile(profileId);
+    } catch {
+      bindingLookupFailed = true;
+    }
+  }
+  if (bindingLookupFailed) {
+    return {
+      mode: 'blocked_no_fallback',
+      reason: 'trusted_binding_lookup_failed',
+      fingerprint: computeIdentityFingerprint([
+        'blocked_no_fallback',
+        'trusted_binding_lookup_failed',
+        repoKey,
+      ]),
+      env: BLOCKED_GIT_IDENTITY_ENV,
+    };
+  }
+
+  let preloadedDirect: TrustedBotCommitIdentity | undefined;
+  let directLookupFailed = false;
+  if (typeof trustedBotIdentitySource.getCommitIdentityForProfile === 'function') {
+    try {
+      preloadedDirect = await trustedBotIdentitySource.getCommitIdentityForProfile(profileId);
+    } catch {
+      directLookupFailed = true;
+    }
+  }
+  if (directLookupFailed) {
+    return {
+      mode: 'blocked_no_fallback',
+      reason: 'commit_identity_lookup_failed',
+      fingerprint: computeIdentityFingerprint([
+        'blocked_no_fallback',
+        'commit_identity_lookup_failed',
+        repoKey,
+      ]),
+      env: BLOCKED_GIT_IDENTITY_ENV,
+    };
+  }
+
+  const syncAdapter: TrustedBotIdentitySource = {
+    ...(typeof trustedBotIdentitySource.getBindingRefForProfile === 'function'
+      ? { getBindingRefForProfile: () => preloadedBinding }
+      : {}),
+    ...(typeof trustedBotIdentitySource.getCommitIdentityForProfile === 'function'
+      ? { getCommitIdentityForProfile: () => preloadedDirect }
+      : {}),
+  };
+
+  return resolveTaskGitCommitIdentity({
+    profileId,
+    project,
+    actualRepo,
+    trustedBotIdentitySource: syncAdapter,
+  });
 }
 
 /**

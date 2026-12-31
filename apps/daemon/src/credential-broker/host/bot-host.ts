@@ -1,3 +1,4 @@
+import type { HighRiskOperation } from '../core/isolation.js';
 import {
   createTrustedPemImportFromHostSelectedFile,
   GitHubAppsCredentialService,
@@ -12,11 +13,14 @@ import {
 } from '../github-apps/bot-setup.js';
 import {
   parseBotBrokerIpcRequest,
+  sanitizeGitHubBotBindingRef,
   sanitizeGitHubBotOperationResult,
   sanitizeGitHubBotStatus,
   serializeBotBrokerIpcMessage,
+  type BotBrokerIpcErrorCode,
   type GitHubBotOperationResult,
 } from './bot-protocol.js';
+import type { BotIsolationGate } from './linux-deploy-runtime.js';
 import {
   evaluateLinuxPeerIsolation,
   startLinuxPeerCredServer,
@@ -64,6 +68,26 @@ export interface IsolatedGitHubBotHostOptions {
   ) => boolean;
   readonly resolvePeerSession?: (peerCred: KernelPeerCredentials) => TrustedBotPeerSession | undefined;
   readonly isSessionLive?: (input: TrustedBotPeerSession & { readonly peerCred: KernelPeerCredentials }) => boolean;
+  /**
+   * Track-D isolation & human-verification gate (`createBotIsolationGate`).
+   * When provided, every Bot operation is verified through the real Track-D gate:
+   * - `get_status` runs routine non-interactive verification (never prompts).
+   * - High-risk operations (`import_bind`, `rotate_key`, `unbind`) invoke fresh
+   *   per-operation OS-level verification (`highRiskOperation` set, never cached)
+   *   and re-check session revocation before every write.
+   */
+  readonly isolationGate?: BotIsolationGate;
+  /**
+   * Optional peer policy for passive cross-process non-secret Bot identity projection
+   * (`github_bot.get_identity_projection`), e.g. allowing the separate Quest Daemon
+   * process to read only non-secret `GitHubBotBindingRef` / `commitIdentity` over
+   * `SO_PEERCRED` without exposing private keys or popping up interactive OS auth.
+   * When omitted, falls back to `isolationGate` (non-interactive) or `evaluatePeer`+`resolveLiveSession`.
+   */
+  readonly evaluateProjectionPeer?: (input: {
+    readonly selfCred: KernelPeerCredentials;
+    readonly peerCred: KernelPeerCredentials;
+  }) => PeerIsolationDecision | Promise<PeerIsolationDecision>;
   readonly now?: () => number;
   /**
    * Programmatic test-only policy evaluator.
@@ -201,11 +225,28 @@ export async function startIsolatedGitHubBotHost(
     return { status: 'failed', message: '操作失败，请稍后重试' };
   }
 
+  function mapDecisionToIpcError(decision: PeerIsolationDecision): BotBrokerIpcErrorCode {
+    if (decision.reason === 'human_verification_required') {
+      return 'human_verification_required';
+    }
+    if (decision.reason === 'peer_untrusted') {
+      return 'peer_untrusted';
+    }
+    return 'isolation_unverified';
+  }
+
+  function mapHighRiskBotOpToCore(op: HighRiskBotOperation): HighRiskOperation {
+    if (op === 'import_bind') return 'import_key';
+    if (op === 'rotate_key') return 'rotate_key';
+    return 'revoke_binding';
+  }
+
   function assertHighRiskWriteLive(params: {
     readonly selfCred: KernelPeerCredentials;
     readonly peerCred: KernelPeerCredentials;
     readonly pinnedSession: TrustedBotPeerSession;
     readonly context: HighRiskVerificationContext;
+    readonly verifiedByIsolationGate?: boolean;
     readonly expectedTargetBinding?: {
       readonly bindingId: string;
       readonly version: number;
@@ -219,33 +260,35 @@ export async function startIsolatedGitHubBotHost(
       throw new GitHubAppSecurityError('SESSION_INVALID', '原人类会话已撤销，已阻止写入');
     }
 
-    const liveDecision = evaluatePeer(params.selfCred, params.peerCred);
-    if (!liveDecision.allowed) {
-      if (liveDecision.reason === 'human_verification_required') {
-        throw new GitHubAppSecurityError('SESSION_INVALID', '缺少系统级真人核验，已阻止写入');
+    if (!params.verifiedByIsolationGate) {
+      const liveDecision = evaluatePeer(params.selfCred, params.peerCred);
+      if (!liveDecision.allowed) {
+        if (liveDecision.reason === 'human_verification_required') {
+          throw new GitHubAppSecurityError('SESSION_INVALID', '缺少系统级真人核验，已阻止写入');
+        }
+        throw new GitHubAppSecurityError('ISOLATION_UNAVAILABLE', '隔离边界已失效，已阻止写入');
       }
-      throw new GitHubAppSecurityError('ISOLATION_UNAVAILABLE', '隔离边界已失效，已阻止写入');
-    }
 
-    const liveSession = resolveLiveSession(params.peerCred);
-    if (
-      !liveSession
-      || liveSession.sessionId !== params.pinnedSession.sessionId
-      || liveSession.initiatorId !== params.pinnedSession.initiatorId
-    ) {
-      throw new GitHubAppSecurityError('SESSION_INVALID', '人类会话已失效或主体已变更，已阻止写入');
-    }
+      const liveSession = resolveLiveSession(params.peerCred);
+      if (
+        !liveSession
+        || liveSession.sessionId !== params.pinnedSession.sessionId
+        || liveSession.initiatorId !== params.pinnedSession.initiatorId
+      ) {
+        throw new GitHubAppSecurityError('SESSION_INVALID', '人类会话已失效或主体已变更，已阻止写入');
+      }
 
-    // B1: High-risk operations MUST have explicit positive high-risk verification.
-    // NEVER fall back to routine `decision.humanVerified`, ordinary session, or renderer flags.
-    const highRiskOk =
-      typeof options.isHighRiskHumanVerified === 'function'
-      && options.isHighRiskHumanVerified(params.peerCred, params.context) === true;
-    if (!highRiskOk) {
-      throw new GitHubAppSecurityError(
-        'SESSION_INVALID',
-        '缺少本次高风险操作的独立系统级核验，已拒绝执行',
-      );
+      // B1: High-risk operations MUST have explicit positive high-risk verification.
+      // NEVER fall back to routine `decision.humanVerified`, ordinary session, or renderer flags.
+      const highRiskOk =
+        typeof options.isHighRiskHumanVerified === 'function'
+        && options.isHighRiskHumanVerified(params.peerCred, params.context) === true;
+      if (!highRiskOk) {
+        throw new GitHubAppSecurityError(
+          'SESSION_INVALID',
+          '缺少本次高风险操作的独立系统级核验，已拒绝执行',
+        );
+      }
     }
 
     if (params.expectedTargetBinding) {
@@ -286,32 +329,105 @@ export async function startIsolatedGitHubBotHost(
         });
       }
 
-      const decision = evaluatePeer(selfCred, peerCred);
-      if (!decision.allowed) {
-        const code =
-          decision.reason === 'human_verification_required'
-            ? 'human_verification_required'
-            : decision.reason === 'peer_untrusted'
-              ? 'peer_untrusted'
-              : 'isolation_unverified';
-        return serializeBotBrokerIpcMessage({
-          version: 1,
-          ok: false,
-          code,
-        });
-      }
-
-      const session = resolveLiveSession(peerCred);
-      if (!session) {
-        return serializeBotBrokerIpcMessage({
-          version: 1,
-          ok: false,
-          code: 'human_verification_required',
-        });
-      }
-
       const req = parsed.request;
+
+      if (req.method === 'github_bot.get_identity_projection') {
+        if (options.evaluateProjectionPeer) {
+          const projDecision = await options.evaluateProjectionPeer({ selfCred, peerCred });
+          if (!projDecision.allowed) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: mapDecisionToIpcError(projDecision),
+            });
+          }
+        } else if (options.isolationGate) {
+          const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+            selfCred,
+            peerCred,
+            tier: 'routine',
+            action: 'bot.get_identity_projection',
+            allowUserInteraction: false,
+          });
+          if (!gateDecision.allowed) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: mapDecisionToIpcError(gateDecision.decision),
+            });
+          }
+        } else {
+          const decision = evaluatePeer(selfCred, peerCred);
+          if (!decision.allowed) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: mapDecisionToIpcError(decision),
+            });
+          }
+          const session = resolveLiveSession(peerCred);
+          if (!session) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: 'human_verification_required',
+            });
+          }
+        }
+
+        const activeRef = setupService.getActiveBindingRefByProfile(req.payload.profileId);
+        const binding = activeRef ? sanitizeGitHubBotBindingRef(activeRef) ?? null : null;
+        return serializeBotBrokerIpcMessage({
+          version: 1,
+          ok: true,
+          method: 'github_bot.get_identity_projection',
+          binding,
+        });
+      }
+
       if (req.method === 'github_bot.get_status') {
+        if (options.isolationGate) {
+          const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+            selfCred,
+            peerCred,
+            tier: 'routine',
+            action: 'bot.get_status',
+            allowUserInteraction: false,
+          });
+          if (
+            !gateDecision.allowed
+            || !gateDecision.attestation.session
+            || revokedSessions.has(gateDecision.attestation.session.sessionId)
+          ) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code:
+                gateDecision.attestation.session
+                && revokedSessions.has(gateDecision.attestation.session.sessionId)
+                  ? 'human_verification_required'
+                  : mapDecisionToIpcError(gateDecision.decision),
+            });
+          }
+        } else {
+          const decision = evaluatePeer(selfCred, peerCred);
+          if (!decision.allowed) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: mapDecisionToIpcError(decision),
+            });
+          }
+          const session = resolveLiveSession(peerCred);
+          if (!session) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: 'human_verification_required',
+            });
+          }
+        }
+
         const status = sanitizeGitHubBotStatus(
           {
             platform: process.platform,
@@ -329,11 +445,6 @@ export async function startIsolatedGitHubBotHost(
         });
       }
 
-      const pinnedSession: TrustedBotPeerSession = Object.freeze({
-        sessionId: session.sessionId,
-        initiatorId: session.initiatorId,
-      });
-
       const operation: HighRiskBotOperation =
         req.method === 'github_bot.import_bind'
           ? 'import_bind'
@@ -344,6 +455,65 @@ export async function startIsolatedGitHubBotHost(
       const targetBindingId =
         req.method === 'github_bot.import_bind' ? undefined : req.payload.bindingId;
 
+      let pinnedSession: TrustedBotPeerSession;
+      let verifiedByIsolationGate = false;
+
+      if (options.isolationGate) {
+        const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+          selfCred,
+          peerCred,
+          tier: 'high_risk',
+          action: `bot.${operation}`,
+          highRiskOperation: mapHighRiskBotOpToCore(operation),
+          allowUserInteraction: true,
+        });
+        if (
+          !gateDecision.allowed
+          || !gateDecision.coreCheck.allowed
+          || !gateDecision.coreCheck.highRiskVerified
+          || !gateDecision.attestation.session
+        ) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: mapDecisionToIpcError(gateDecision.decision),
+          });
+        }
+        if (revokedSessions.has(gateDecision.attestation.session.sessionId)) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+        pinnedSession = Object.freeze({
+          sessionId: gateDecision.attestation.session.sessionId,
+          initiatorId: gateDecision.attestation.session.initiatorId,
+        });
+        verifiedByIsolationGate = true;
+      } else {
+        const decision = evaluatePeer(selfCred, peerCred);
+        if (!decision.allowed) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: mapDecisionToIpcError(decision),
+          });
+        }
+        const session = resolveLiveSession(peerCred);
+        if (!session) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+        pinnedSession = Object.freeze({
+          sessionId: session.sessionId,
+          initiatorId: session.initiatorId,
+        });
+      }
+
       const highRiskContext: HighRiskVerificationContext = Object.freeze({
         operation,
         sessionId: pinnedSession.sessionId,
@@ -353,16 +523,19 @@ export async function startIsolatedGitHubBotHost(
       });
 
       // B1: High-risk operations require explicit positive per-operation system verification.
-      // Omitting `isHighRiskHumanVerified` ALWAYS fails closed (`human_verification_required`).
-      const highRiskVerified =
-        typeof options.isHighRiskHumanVerified === 'function'
-        && options.isHighRiskHumanVerified(peerCred, highRiskContext) === true;
-      if (!highRiskVerified) {
-        return serializeBotBrokerIpcMessage({
-          version: 1,
-          ok: false,
-          code: 'human_verification_required',
-        });
+      // When Track-D `isolationGate` is not attached, omitting `isHighRiskHumanVerified`
+      // ALWAYS fails closed (`human_verification_required`).
+      if (!verifiedByIsolationGate) {
+        const highRiskVerified =
+          typeof options.isHighRiskHumanVerified === 'function'
+          && options.isHighRiskHumanVerified(peerCred, highRiskContext) === true;
+        if (!highRiskVerified) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
       }
 
       // Serialize mutations per profile to prevent concurrent async re-entrancy changing the target.
@@ -396,6 +569,7 @@ export async function startIsolatedGitHubBotHost(
               peerCred,
               pinnedSession,
               context: highRiskContext,
+              verifiedByIsolationGate,
               expectedTargetBinding: expectedExisting,
             });
             // If there was no active binding at start, ensure none was created concurrently.
@@ -468,6 +642,7 @@ export async function startIsolatedGitHubBotHost(
                 peerCred,
                 pinnedSession,
                 context: highRiskContext,
+                verifiedByIsolationGate,
                 expectedTargetBinding: expectedTarget,
               });
 
@@ -526,6 +701,7 @@ export async function startIsolatedGitHubBotHost(
               peerCred,
               pinnedSession,
               context: highRiskContext,
+              verifiedByIsolationGate,
               expectedTargetBinding: expectedTarget,
             });
           const outcome = setupService.unbindBinding(req.payload.bindingId, {
@@ -561,6 +737,7 @@ export async function startIsolatedGitHubBotHost(
     revokeSession(sessionId: string): void {
       if (typeof sessionId === 'string' && sessionId.length > 0) {
         revokedSessions.add(sessionId);
+        options.isolationGate?.invalidateSession(sessionId);
       }
     },
     close(): Promise<void> {

@@ -1,5 +1,7 @@
 export {
+  createCrossProcessBotIdentitySource,
   createTrustedBotIdentitySourceFromHost,
+  type CrossProcessBotIdentitySourceOptions,
   type TrustedBotHostReadSeam,
 } from './bot-identity-bridge.js';
 export {

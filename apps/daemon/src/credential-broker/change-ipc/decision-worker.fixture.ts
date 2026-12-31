@@ -34,6 +34,7 @@ const helperBinaryPath = process.env.QUEST_TEST_HELPER_BIN!;
 const journalPath = process.env.QUEST_TEST_JOURNAL_PATH!;
 const brokerEpochId = process.env.QUEST_TEST_BROKER_EPOCH ?? 'epoch-decision-test-1';
 const enableIsolationGate = process.env.QUEST_TEST_ENABLE_ISOLATION_GATE !== '0';
+const enableSessionMapper = process.env.QUEST_TEST_ENABLE_SESSION_MAPPER !== '0';
 
 const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
@@ -767,10 +768,12 @@ async function main() {
     broker,
     authority,
     isolationGate: enableIsolationGate ? createSyntheticOsGate() : undefined,
-    resolveQuestSessionId: (gateDecision) =>
-      gateDecision.attestation.session?.sessionId === 'os-desktop-sess-1' && sessionState.active
-        ? sessionState.sessionId
-        : undefined,
+    resolveQuestSessionId: enableSessionMapper
+      ? (gateDecision) =>
+        gateDecision.attestation.session?.sessionId === 'os-desktop-sess-1' && sessionState.active
+          ? sessionState.sessionId
+          : undefined
+      : undefined,
     now,
   });
 

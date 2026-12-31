@@ -3,6 +3,7 @@ export {
   type BrokerTrustedHumanDecisionAuthority,
   type BrokerTrustedHumanDecisionAuthorityOptions,
   type DecisionAuthorityStateChangeEvent,
+  type DecisionRevocationFilter,
   type LiveDecisionTargetFacts,
   type RegisterTrustedHumanDecisionInput,
   type RegisterTrustedHumanDecisionResult,

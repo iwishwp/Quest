@@ -35,9 +35,10 @@ export interface IsolatedChangeDecisionHostOptions {
    */
   readonly isolationGate?: BotIsolationGate;
   /**
-   * Maps an OS-attested desktop session to the active Quest human `sessionId`
-   * owned by the broker host (NEVER accepted from client IPC payloads).
-   * Defaults to `gateDecision.attestation.session.sessionId`.
+   * Required server-side mapping from an OS-attested desktop session to the active
+   * Quest human `sessionId` owned by the broker host (NEVER falls back to raw OS
+   * session IDs and NEVER accepts client-supplied session IDs).
+   * Omitting it ALWAYS fails closed (`isolation_unverified`).
    */
   readonly resolveQuestSessionId?: (
     gateDecision: BotOperationGateDecision,
@@ -64,13 +65,29 @@ function mapGateErrorToDecisionCode(gateDecision: BotOperationGateDecision): Cha
   return 'isolation_unverified';
 }
 
+function resolveMappedSessionId(
+  resolver: (gateDecision: BotOperationGateDecision) => string | undefined,
+  gateDecision: BotOperationGateDecision,
+): string | undefined {
+  let mapped: string | undefined;
+  try {
+    mapped = resolver(gateDecision);
+  } catch {
+    return undefined;
+  }
+  if (typeof mapped !== 'string' || mapped.trim().length === 0) {
+    return undefined;
+  }
+  return mapped;
+}
+
 /**
  * Standalone OS-isolated Human Decision Registration Host for Track D.
  *
  * Listens on a dedicated Unix domain socket separate from Daemon's `changeSocketPath`.
- * Only the OS-attested Desktop Main process with fresh OS-level human verification
- * can register or revoke human approval decisions, and every registration re-reads
- * live PR facts, independent review, principals, and bindingId inside the broker.
+ * Requires BOTH `isolationGate` AND `resolveQuestSessionId`; omitting either fails
+ * closed. Re-verifies OS liveness, `closed` state, invalidation epoch, and unchanged
+ * Quest session mapping before committing any decision.
  */
 export async function startIsolatedChangeDecisionHost(
   options: IsolatedChangeDecisionHostOptions,
@@ -101,7 +118,9 @@ export async function startIsolatedChangeDecisionHost(
         return respond({ version: 1, ok: false, code: parsed.code });
       }
 
-      if (!options.isolationGate) {
+      // B2: Both OS isolation gate AND trusted Quest session mapping are mandatory.
+      // Never fall back to raw OS session IDs when resolveQuestSessionId is missing.
+      if (!options.isolationGate || typeof options.resolveQuestSessionId !== 'function') {
         if (parsed.request.method === 'change_decision.get_status') {
           return respond({
             version: 1,
@@ -118,11 +137,12 @@ export async function startIsolatedChangeDecisionHost(
           version: 1,
           ok: false,
           code: 'isolation_unverified',
-          message: '缺少 OS 桌面会话证明与真人核验门禁，已禁用决定登记',
+          message: '缺少 OS 桌面会话门禁或可信 Quest 会话映射，已禁用决定登记',
         });
       }
 
       const gate = options.isolationGate;
+      const resolveQuestSession = options.resolveQuestSessionId;
       const req = parsed.request;
 
       if (req.method === 'change_decision.get_status') {
@@ -149,9 +169,7 @@ export async function startIsolatedChangeDecisionHost(
             }),
           });
         }
-        const questSessionId = options.resolveQuestSessionId
-          ? options.resolveQuestSessionId(gateDecision)
-          : gateDecision.attestation.session.sessionId;
+        const questSessionId = resolveMappedSessionId(resolveQuestSession, gateDecision);
         if (!questSessionId) {
           return respond({
             version: 1,
@@ -194,9 +212,7 @@ export async function startIsolatedChangeDecisionHost(
             code: mapGateErrorToDecisionCode(gateDecision),
           });
         }
-        const questSessionId = options.resolveQuestSessionId
-          ? options.resolveQuestSessionId(gateDecision)
-          : gateDecision.attestation.session.sessionId;
+        const questSessionId = resolveMappedSessionId(resolveQuestSession, gateDecision);
         if (!questSessionId) {
           return respond({
             version: 1,
@@ -219,6 +235,10 @@ export async function startIsolatedChangeDecisionHost(
           revokedCount,
         });
       }
+
+      // B1: Capture revocation epoch BEFORE awaiting interactive OS human verification
+      // so revocations occurring during the OS prompt abort this registration.
+      const startedAtRevocationEpoch = options.authority.getRevocationEpoch();
 
       // change_decision.record: requires fresh OS-level high-risk human verification
       // (never reuses routine cache; rejects Daemon, renderer, and ordinary processes).
@@ -246,11 +266,17 @@ export async function startIsolatedChangeDecisionHost(
         });
       }
 
-      const attestedSession = gateDecision.attestation.session;
-      const questSessionId = options.resolveQuestSessionId
-        ? options.resolveQuestSessionId(gateDecision)
-        : attestedSession.sessionId;
-      if (!questSessionId) {
+      const attestedSession = Object.freeze({
+        sessionId: gateDecision.attestation.session.sessionId,
+        desktopSessionId: gateDecision.attestation.session.desktopSessionId,
+        subjectPid: gateDecision.attestation.session.subjectPid,
+        subjectStartTimeTicks: gateDecision.attestation.session.subjectStartTimeTicks,
+        uid: gateDecision.attestation.desktopSession?.uid ?? peerCred.uid,
+        invalidationEpoch: gateDecision.invalidationEpoch,
+      });
+
+      const pinnedQuestSessionId = resolveMappedSessionId(resolveQuestSession, gateDecision);
+      if (!pinnedQuestSessionId) {
         return respond({
           version: 1,
           ok: false,
@@ -262,11 +288,11 @@ export async function startIsolatedChangeDecisionHost(
       const p = req.payload;
       const result = await options.authority.registerDecision({
         osSession: {
-          sessionId: questSessionId,
+          sessionId: pinnedQuestSessionId,
           desktopSessionId: attestedSession.desktopSessionId,
           subjectPid: attestedSession.subjectPid,
           subjectStartTimeTicks: attestedSession.subjectStartTimeTicks,
-          uid: gateDecision.attestation.desktopSession?.uid ?? peerCred.uid,
+          uid: attestedSession.uid,
           source: 'os-human-verification',
           verifiedAtMs: gateDecision.humanVerification?.verifiedAt ?? now(),
         },
@@ -279,9 +305,15 @@ export async function startIsolatedChangeDecisionHost(
         decisionKind: p.decisionKind,
         expectedSnapshot: p.expectedSnapshot,
         ttlMs: p.ttlMs,
+        startedAtRevocationEpoch,
         inspectLiveTarget: () => runWithChangeIpcReadContext(peerCred, async () => {
+          if (closed) return undefined;
+          // B2: Confirm Quest session mapping has not switched before issuing broker inspect.
+          const currentMapped = resolveMappedSessionId(resolveQuestSession, gateDecision);
+          if (currentMapped !== pinnedQuestSessionId) return undefined;
+
           const rawBrokerGrant = options.broker.changeBroker.resolve({
-            sessionId: questSessionId,
+            sessionId: pinnedQuestSessionId,
             projectId: p.projectId,
             taskId: p.taskId,
             executorProfileId: p.executorProfileId,
@@ -294,7 +326,7 @@ export async function startIsolatedChangeDecisionHost(
           if (!rawBrokerGrant) return undefined;
 
           const resolvedAccess = changeAccess.authorize({
-            sessionId: questSessionId,
+            sessionId: pinnedQuestSessionId,
             projectId: p.projectId,
             taskId: p.taskId,
             executorProfileId: p.executorProfileId,
@@ -310,6 +342,7 @@ export async function startIsolatedChangeDecisionHost(
           if (!resolvedAccess) return undefined;
 
           const facts = await resolvedAccess.provider.inspect(p.ref);
+          if (closed) return undefined;
           const resolvedMode = rawBrokerGrant.binding.mergeIdentityMode ?? 'agent_profile';
           return {
             humanId: rawBrokerGrant.binding.humanId,
@@ -330,15 +363,26 @@ export async function startIsolatedChangeDecisionHost(
             peerCred,
             subjectPid: attestedSession.subjectPid,
             subjectStartTimeTicks: attestedSession.subjectStartTimeTicks,
-            uid: gateDecision.attestation.desktopSession?.uid ?? peerCred.uid,
+            uid: attestedSession.uid,
             desktopSessionId: attestedSession.desktopSessionId,
             sessionId: attestedSession.sessionId,
-            invalidationEpoch: gateDecision.invalidationEpoch,
+            invalidationEpoch: attestedSession.invalidationEpoch,
           });
-          return live.allowed === true;
+          // B2: Re-check closed AND unchanged Quest session mapping AFTER async reverify.
+          if (closed || live.allowed !== true) {
+            return false;
+          }
+          const postReverifyMapped = resolveMappedSessionId(resolveQuestSession, gateDecision);
+          if (postReverifyMapped !== pinnedQuestSessionId) {
+            return false;
+          }
+          return true;
         },
       });
 
+      if (closed) {
+        return respond({ version: 1, ok: false, code: 'service_unavailable' });
+      }
       if (!result.ok) {
         return respond({
           version: 1,

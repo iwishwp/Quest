@@ -44,6 +44,7 @@ async function startDecisionWorker(
   helperBinaryPath: string,
   options?: {
     readonly enableIsolationGate?: boolean;
+    readonly enableSessionMapper?: boolean;
     readonly brokerEpochId?: string;
   },
 ): Promise<DecisionWorkerHarness> {
@@ -65,6 +66,7 @@ async function startDecisionWorker(
         QUEST_TEST_JOURNAL_PATH: journalPath,
         QUEST_TEST_BROKER_EPOCH: options?.brokerEpochId ?? 'epoch-decision-test-1',
         QUEST_TEST_ENABLE_ISOLATION_GATE: options?.enableIsolationGate === false ? '0' : '1',
+        QUEST_TEST_ENABLE_SESSION_MAPPER: options?.enableSessionMapper === false ? '0' : '1',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
@@ -217,6 +219,7 @@ test('decision protocol and client reject self-reported identity fields, non-Lin
 test('authority serializes concurrent registrations and rejects overlapping in-flight attempts', async () => {
   const authority = createBrokerTrustedHumanDecisionAuthority({
     brokerEpochId: 'epoch-concurrent-1',
+    isSessionLive: () => true,
     now: () => 1_700_000_000_000,
   });
   let releaseFirst!: () => void;
@@ -288,6 +291,251 @@ test('authority serializes concurrent registrations and rejects overlapping in-f
   assert.equal(firstResult.ok, true);
   authority.dispose();
 });
+
+test('B1, B2 & M1 deterministic authority checks: in-flight revocation without collateral harm, permanent discard on session loss, missing isSessionLive fail-closed, and input/live freeze against mutation', async () => {
+  const makeLive = (bindingId = 'a'.repeat(64)) => ({
+    humanId: 'U_alice',
+    executorProfileId: 'gongshu',
+    executorId: 'BOT_gongshu',
+    bindingId,
+    mergeIdentityMode: 'agent_profile' as const,
+    mergePolicyRevision: 0,
+    facts: {
+      provider: 'github' as const,
+      repository: 'org/repo',
+      number: 42,
+      url: 'https://github.com/org/repo/pull/42',
+      title: TITLE,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      review: REVIEW_SUMMARY,
+      impact: IMPACT_SUMMARY,
+      checks: 'pending' as const,
+      independentReview: 'passed' as const,
+      mergeable: false,
+    },
+  });
+
+  const baseQuery = {
+    sessionId: 'sess-1',
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    executorProfileId: 'gongshu',
+    repository: 'org/repo',
+    number: 42,
+    mergeIdentityMode: 'agent_profile' as const,
+    mergePolicyRevision: 0,
+    operation: 'approve' as const,
+  };
+
+  // B2: missing isSessionLive MUST fail closed
+  const noLiveCheck = createBrokerTrustedHumanDecisionAuthority({
+    brokerEpochId: 'epoch-no-live',
+    isSessionLive: undefined as unknown as (sessionId: string) => boolean,
+    now: () => 1_700_000_000_000,
+  });
+  const blockedNoLive = await noLiveCheck.registerDecision({
+    osSession: {
+      sessionId: 'sess-1',
+      desktopSessionId: 'logind-1',
+      subjectPid: 1000,
+      subjectStartTimeTicks: '100',
+      uid: 1000,
+      source: 'os-human-verification',
+      verifiedAtMs: 1_700_000_000_000,
+    },
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    executorProfileId: 'gongshu',
+    ref: { provider: 'github', repository: 'org/repo', number: 42 },
+    mergeIdentityMode: 'agent_profile',
+    mergePolicyRevision: 0,
+    decisionKind: 'approve_and_merge',
+    expectedSnapshot: makeRecordPayload().expectedSnapshot,
+    inspectLiveTarget: async () => makeLive(),
+    assertOsSessionLive: () => true,
+  });
+  assert.equal(blockedNoLive.ok, false);
+  assert.equal(noLiveCheck.getLiveDecision(baseQuery), undefined);
+  noLiveCheck.dispose();
+
+  // B1: revokeTask, revokeBinding, and same-scope revokeDecisions during suspended inspectLiveTarget MUST abort commit
+  let sessionAlive = true;
+  const authority = createBrokerTrustedHumanDecisionAuthority({
+    brokerEpochId: 'epoch-b1-b2-m1',
+    isSessionLive: () => sessionAlive,
+    now: () => 1_700_000_000_000,
+  });
+
+  for (const revokeAction of [
+    () => authority.revokeTask('proj-1', 'task-1'),
+    () => authority.revokeBinding('a'.repeat(64)),
+    () => authority.revokeDecisions({ projectId: 'proj-1', taskId: 'task-1', repository: 'org/repo', number: 42 }),
+  ]) {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const pending = authority.registerDecision({
+      osSession: {
+        sessionId: 'sess-1',
+        desktopSessionId: 'logind-1',
+        subjectPid: 1000,
+        subjectStartTimeTicks: '100',
+        uid: 1000,
+        source: 'os-human-verification',
+        verifiedAtMs: 1_700_000_000_000,
+      },
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      executorProfileId: 'gongshu',
+      ref: { provider: 'github', repository: 'org/repo', number: 42 },
+      mergeIdentityMode: 'agent_profile',
+      mergePolicyRevision: 0,
+      decisionKind: 'approve_and_merge',
+      expectedSnapshot: makeRecordPayload().expectedSnapshot,
+      async inspectLiveTarget() {
+        await gate;
+        return makeLive('a'.repeat(64));
+      },
+      assertOsSessionLive: () => true,
+    });
+    revokeAction();
+    release();
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(authority.getLiveDecision(baseQuery), undefined);
+  }
+
+  // B1: revoking an UNRELATED task/binding during suspended inspectLiveTarget MUST NOT abort this registration
+  {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const pending = authority.registerDecision({
+      osSession: {
+        sessionId: 'sess-1',
+        desktopSessionId: 'logind-1',
+        subjectPid: 1000,
+        subjectStartTimeTicks: '100',
+        uid: 1000,
+        source: 'os-human-verification',
+        verifiedAtMs: 1_700_000_000_000,
+      },
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      executorProfileId: 'gongshu',
+      ref: { provider: 'github', repository: 'org/repo', number: 42 },
+      mergeIdentityMode: 'agent_profile',
+      mergePolicyRevision: 0,
+      decisionKind: 'approve_and_merge',
+      expectedSnapshot: makeRecordPayload().expectedSnapshot,
+      async inspectLiveTarget() {
+        await gate;
+        return makeLive('a'.repeat(64));
+      },
+      assertOsSessionLive: () => true,
+    });
+    authority.revokeTask('proj-1', 'other-task');
+    authority.revokeBinding('b'.repeat(64));
+    release();
+    const res = await pending;
+    assert.equal(res.ok, true);
+    assert.ok(authority.getLiveDecision(baseQuery));
+  }
+
+  // B2: when isSessionLive flips false, stored decision is PERMANENTLY discarded; flipping back to true MUST NOT resurrect it
+  sessionAlive = false;
+  assert.equal(authority.getLiveDecision(baseQuery), undefined);
+  sessionAlive = true;
+  assert.equal(authority.getLiveDecision(baseQuery), undefined);
+
+  // M1: synchronous mutation of input.decisionKind (approve_only -> approve_and_merge) and live object mutation MUST NOT escalate
+  {
+    let releaseInspect!: () => void;
+    const inspectGate = new Promise<void>((r) => { releaseInspect = r; });
+    let releaseReverify!: () => void;
+    const reverifyGate = new Promise<void>((r) => { releaseReverify = r; });
+    const mutableLive = makeLive('a'.repeat(64));
+    const mutableInput = {
+      osSession: {
+        sessionId: 'sess-1',
+        desktopSessionId: 'logind-1',
+        subjectPid: 1000,
+        subjectStartTimeTicks: '100',
+        uid: 1000,
+        source: 'os-human-verification' as const,
+        verifiedAtMs: 1_700_000_000_000,
+      },
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      executorProfileId: 'gongshu',
+      ref: { provider: 'github' as const, repository: 'org/repo', number: 42 },
+      mergeIdentityMode: 'agent_profile' as const,
+      mergePolicyRevision: 0,
+      decisionKind: 'approve_only' as 'approve_only' | 'approve_and_merge',
+      expectedSnapshot: { ...makeRecordPayload().expectedSnapshot },
+      async inspectLiveTarget() {
+        await inspectGate;
+        return mutableLive;
+      },
+      async assertOsSessionLive() {
+        await reverifyGate;
+        return true;
+      },
+    };
+
+    const pending = authority.registerDecision(mutableInput);
+    // Synchronously attempt to escalate decisionKind and alter title before first await resolves
+    mutableInput.decisionKind = 'approve_and_merge';
+    mutableInput.expectedSnapshot.title = 'Escalated Title';
+    releaseInspect();
+    // Wait a microtask so inspectLiveTarget completes and enters assertOsSessionLive
+    await new Promise((r) => setTimeout(r, 10));
+    mutableLive.executorId = 'BOT_hijacked';
+    mutableLive.facts.title = 'Hijacked Live Title';
+    releaseReverify();
+
+    const res = await pending;
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.record.decisionKind, 'approve_only');
+      assert.equal(res.record.executorId, 'BOT_gongshu');
+      assert.equal(res.record.title, TITLE);
+    }
+    const stored = authority.getLiveDecision(baseQuery);
+    assert.equal(stored?.decisionKind, 'approve_only');
+    assert.equal(stored?.executorId, 'BOT_gongshu');
+  }
+
+  authority.dispose();
+});
+
+test(
+  'B2 cross-process E2E: missing resolveQuestSessionId fails closed without falling back to raw OS session',
+  { skip: !compiled.ok },
+  async () => {
+    const harness = await startDecisionWorker(compiled.ok ? compiled.binaryPath : '', {
+      enableSessionMapper: false,
+    });
+    try {
+      const decisionClient = createIsolatedChangeDecisionClient({
+        platform: 'linux',
+        decisionSocketPath: harness.decisionSocketPath,
+        brokerUid: harness.brokerUid,
+        helperBinaryPath: harness.helperBinaryPath,
+        forbidSameUid: false,
+      });
+      const status = await decisionClient.getStatus();
+      assert.equal(status.state, 'unavailable');
+      assert.equal(status.reason, 'isolation_unverified');
+
+      const rec = await decisionClient.recordDecision(makeRecordPayload());
+      assert.equal(rec.ok, false);
+      if (!rec.ok) assert.equal(rec.code, 'isolation_unverified');
+    } finally {
+      await harness.close();
+    }
+  },
+);
 
 test(
   'cross-process E2E: missing OS isolation gate fails closed and blocks registration & writes',

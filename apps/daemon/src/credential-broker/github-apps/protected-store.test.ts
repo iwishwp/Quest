@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createCipheriv, generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -9,11 +10,13 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyGitHubAppJwt } from './jwt.js';
 import {
   createTrustedPemImportFromBytes,
@@ -852,5 +855,305 @@ test('createTrustedPemImportFromProtectedFile enforces strict 0600 mode, broker 
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('B1: multi-process same-version save allows exactly one winner, conflicts all others, and restart matches winner', async () => {
+  const dir = makeSecretDir('quest-m368-multiproc-');
+  const masterKeyHex = randomBytes(32).toString('hex');
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const protectedStoreUrl = pathToFileURL(path.join(moduleDir, 'protected-store.ts')).href;
+  const pemImportUrl = pathToFileURL(path.join(moduleDir, 'pem-import.ts')).href;
+  const typesUrl = pathToFileURL(path.join(moduleDir, 'types.ts')).href;
+
+  const workerScript = `
+    import { generateKeyPairSync } from 'node:crypto';
+    import { createProtectedGitHubAppBindingStore } from ${JSON.stringify(protectedStoreUrl)};
+    import { createTrustedPemImportFromBytes, importTrustedPem } from ${JSON.stringify(pemImportUrl)};
+    import { GitHubAppSecurityError } from ${JSON.stringify(typesUrl)};
+
+    const workerId = Number(process.env.WORKER_ID);
+    const dir = process.env.SECRET_DIR;
+    const masterKey = Buffer.from(process.env.MASTER_KEY_HEX, 'hex');
+    const store = createProtectedGitHubAppBindingStore({ secretStoreDir: dir, masterKey });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ format: 'pem', type: 'pkcs1' }).toString();
+    const imported = await importTrustedPem(
+      createTrustedPemImportFromBytes(pem, { sourceKind: 'host-file-dialog' }),
+    );
+
+    process.send({ type: 'ready', workerId });
+
+    await new Promise((resolve) => {
+      process.once('message', (msg) => {
+        if (msg && msg.type === 'go') resolve();
+      });
+    });
+
+    try {
+      const saved = store.saveBinding({
+        profileId: 'profile-worker-' + workerId,
+        role: 'executor',
+        snapshot: {
+          appId: 5000 + workerId,
+          appNodeId: 'APP_node_' + workerId,
+          clientId: 'Iv1.worker000' + workerId,
+          appSlug: 'worker-bot-' + workerId,
+          appName: 'Worker Bot ' + workerId,
+          owner: { id: 10, nodeId: 'U_owner_10', login: 'acme-owner', type: 'User' },
+          botId: 6000 + workerId,
+          botNodeId: 'BOT_node_' + workerId,
+          botLogin: 'worker-bot-' + workerId + '[bot]',
+          installationId: 7000 + workerId,
+          installationAccount: { id: 10, nodeId: 'U_owner_10', login: 'acme-owner', type: 'User' },
+          repositorySelection: 'selected',
+          repositories: [
+            {
+              id: 4001,
+              nodeId: 'R_repo_4001',
+              fullName: 'acme-owner/quest',
+              ownerNodeId: 'U_owner_10',
+              ownerLogin: 'acme-owner',
+            },
+          ],
+          permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+        },
+        privateKey: imported.privateKey,
+        publicKeyFingerprint: imported.publicKeyFingerprint,
+        shouldRemindUserToHandleDownload: true,
+      });
+      process.send({
+        type: 'done',
+        workerId,
+        outcome: 'saved',
+        bindingId: saved.binding.bindingId,
+        profileId: saved.binding.profileId,
+      });
+    } catch (err) {
+      process.send({
+        type: 'done',
+        workerId,
+        outcome: 'error',
+        code: err instanceof GitHubAppSecurityError ? err.code : 'UNKNOWN',
+      });
+    }
+  `;
+
+  try {
+    const workerCount = 4;
+    const children: ReturnType<typeof spawn>[] = [];
+    const readyPromises: Promise<void>[] = [];
+    const donePromises: Promise<{
+      workerId: number;
+      outcome: 'saved' | 'error';
+      bindingId?: string;
+      profileId?: string;
+      code?: string;
+    }>[] = [];
+
+    for (let i = 1; i <= workerCount; i += 1) {
+      const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', workerScript], {
+        env: {
+          ...process.env,
+          WORKER_ID: String(i),
+          SECRET_DIR: dir,
+          MASTER_KEY_HEX: masterKeyHex,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      children.push(child);
+
+      let resolveReady!: () => void;
+      let rejectReady!: (err: Error) => void;
+      readyPromises.push(
+        new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        }),
+      );
+
+      let resolveDone!: (value: {
+        workerId: number;
+        outcome: 'saved' | 'error';
+        bindingId?: string;
+        profileId?: string;
+        code?: string;
+      }) => void;
+      let rejectDone!: (err: Error) => void;
+      donePromises.push(
+        new Promise((res, rej) => {
+          resolveDone = res;
+          rejectDone = rej;
+        }),
+      );
+
+      let stderrText = '';
+      child.stderr?.on('data', (chunk) => {
+        stderrText += chunk.toString('utf8');
+      });
+      child.on('message', (msg: Record<string, unknown>) => {
+        if (msg.type === 'ready') {
+          resolveReady();
+        } else if (msg.type === 'done') {
+          resolveDone({
+            workerId: Number(msg.workerId),
+            outcome: msg.outcome as 'saved' | 'error',
+            bindingId: msg.bindingId as string | undefined,
+            profileId: msg.profileId as string | undefined,
+            code: msg.code as string | undefined,
+          });
+        }
+      });
+      child.on('exit', (code) => {
+        if (code !== 0) {
+          const err = new Error(`Worker ${i} exited with code ${code}: ${stderrText}`);
+          rejectReady(err);
+          rejectDone(err);
+        }
+      });
+    }
+
+    // Synchronize all 4 OS processes at the barrier, then release simultaneously
+    await Promise.all(readyPromises);
+    for (const child of children) {
+      child.send({ type: 'go' });
+    }
+    const results = await Promise.all(donePromises);
+
+    const winners = results.filter((r) => r.outcome === 'saved');
+    const conflicts = results.filter((r) => r.outcome === 'error' && r.code === 'VERSION_CONFLICT');
+    assert.equal(winners.length, 1, `Expected exactly 1 winner, got ${JSON.stringify(results)}`);
+    assert.equal(conflicts.length, workerCount - 1, `Expected ${workerCount - 1} conflicts, got ${JSON.stringify(results)}`);
+
+    // Lockfile must be cleanly released after completion
+    const lockPath = path.join(dir, '.github-apps-bindings.enc.json.lock');
+    assert.equal(existsSync(lockPath), false);
+
+    // Restarting a fresh store must observe the exact single winner
+    const restarted = createProtectedGitHubAppBindingStore({
+      secretStoreDir: dir,
+      masterKey: Buffer.from(masterKeyHex, 'hex'),
+    });
+    const allBindings = restarted.listBindings();
+    assert.equal(allBindings.length, 1);
+    assert.equal(allBindings[0].bindingId, winners[0].bindingId);
+    assert.equal(allBindings[0].profileId, winners[0].profileId);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B1: existing lockfile fails closed conservatively without stealing, and failed save releases its own lock', async () => {
+  const dir = makeSecretDir('quest-m368-lock-');
+  const masterKey = randomBytes(32);
+  const lockPath = path.join(dir, '.github-apps-bindings.enc.json.lock');
+  try {
+    const storeA = createProtectedGitHubAppBindingStore({ secretStoreDir: dir, masterKey });
+    const storeB = createProtectedGitHubAppBindingStore({ secretStoreDir: dir, masterKey });
+    const key1 = await importTrustedPem(
+      createTrustedPemImportFromBytes(generateRsaPem(), { sourceKind: 'host-file-dialog' }),
+    );
+    const key2 = await importTrustedPem(
+      createTrustedPemImportFromBytes(generateRsaPem(), { sourceKind: 'host-file-dialog' }),
+    );
+
+    // Simulate an active holder or unrecovered crash lockfile on disk
+    const existingLockContent = JSON.stringify({ version: 1, pid: 999999, createdAt: '2020-01-01T00:00:00.000Z' });
+    writeFileSync(lockPath, existingLockContent, { mode: 0o600 });
+
+    // Store MUST fail closed with VERSION_CONFLICT and NEVER steal or delete the existing lockfile
+    assert.throws(
+      () =>
+        storeA.saveBinding({
+          profileId: 'profile-gongshu',
+          role: 'executor',
+          snapshot: makeSnapshot(),
+          privateKey: key1.privateKey,
+          publicKeyFingerprint: key1.publicKeyFingerprint,
+          shouldRemindUserToHandleDownload: true,
+        }),
+      (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'VERSION_CONFLICT',
+    );
+    assert.equal(existsSync(lockPath), true);
+    assert.equal(readFileSync(lockPath, 'utf8'), existingLockContent);
+
+    // Symlink at lockPath must fail closed with STORE_PERSIST_FAILED
+    unlinkSync(lockPath);
+    const targetFile = path.join(dir, 'dummy.txt');
+    writeFileSync(targetFile, 'x', { mode: 0o600 });
+    symlinkSync(targetFile, lockPath);
+    assert.throws(
+      () =>
+        storeA.saveBinding({
+          profileId: 'profile-gongshu',
+          role: 'executor',
+          snapshot: makeSnapshot(),
+          privateKey: key1.privateKey,
+          publicKeyFingerprint: key1.publicKeyFingerprint,
+          shouldRemindUserToHandleDownload: true,
+        }),
+      (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'STORE_PERSIST_FAILED',
+    );
+    unlinkSync(lockPath);
+    unlinkSync(targetFile);
+
+    // StoreA writes revision 1 cleanly and releases lock
+    storeA.saveBinding({
+      profileId: 'profile-gongshu',
+      role: 'executor',
+      snapshot: makeSnapshot(),
+      privateKey: key1.privateKey,
+      publicKeyFingerprint: key1.publicKeyFingerprint,
+      shouldRemindUserToHandleDownload: true,
+    });
+    assert.equal(existsSync(lockPath), false);
+
+    // StoreB (stale at revision 0) fails with VERSION_CONFLICT inside lock and MUST release its lock
+    assert.throws(
+      () =>
+        storeB.saveBinding({
+          profileId: 'profile-mingjian',
+          role: 'reviewer',
+          snapshot: makeSnapshot({
+            appId: 1002,
+            appNodeId: 'APP_node_mingjian',
+            clientId: 'Iv1.mingjian0002',
+            appSlug: 'mingjian-bot',
+            botId: 2002,
+            botNodeId: 'BOT_node_mingjian',
+            botLogin: 'mingjian-bot[bot]',
+            permissions: { checks: 'write', pull_requests: 'read', metadata: 'read' },
+          }),
+          privateKey: key2.privateKey,
+          publicKeyFingerprint: key2.publicKeyFingerprint,
+          shouldRemindUserToHandleDownload: true,
+        }),
+      (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'VERSION_CONFLICT',
+    );
+    assert.equal(existsSync(lockPath), false);
+
+    // Subsequent fresh store can still write cleanly because failed save released its lock
+    const storeC = createProtectedGitHubAppBindingStore({ secretStoreDir: dir, masterKey });
+    const savedMingjian = storeC.saveBinding({
+      profileId: 'profile-mingjian',
+      role: 'reviewer',
+      snapshot: makeSnapshot({
+        appId: 1002,
+        appNodeId: 'APP_node_mingjian',
+        clientId: 'Iv1.mingjian0002',
+        appSlug: 'mingjian-bot',
+        botId: 2002,
+        botNodeId: 'BOT_node_mingjian',
+        botLogin: 'mingjian-bot[bot]',
+        permissions: { checks: 'write', pull_requests: 'read', metadata: 'read' },
+      }),
+      privateKey: key2.privateKey,
+      publicKeyFingerprint: key2.publicKeyFingerprint,
+      shouldRemindUserToHandleDownload: true,
+    });
+    assert.equal(savedMingjian.binding.role, 'reviewer');
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

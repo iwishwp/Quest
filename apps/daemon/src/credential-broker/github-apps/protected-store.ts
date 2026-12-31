@@ -8,6 +8,7 @@ import {
 import {
   closeSync,
   constants as fsConstants,
+  fstatSync,
   fsyncSync,
   lstatSync,
   openSync,
@@ -392,7 +393,93 @@ export function createProtectedGitHubAppBindingPersistence(
   const key = resolveMasterKey(options, expectedOwnerUid);
   const storeFileName = assertSafeStoreFileName(options.storeFileName ?? DEFAULT_STORE_FILENAME);
   const storePath = path.join(options.secretStoreDir, storeFileName);
+  const lockPath = path.join(options.secretStoreDir, `.${storeFileName}.lock`);
   let currentRevision = 0;
+
+  /**
+   * Acquires an atomic cross-process lockfile via `O_CREAT | O_EXCL | O_NOFOLLOW`.
+   * Strictly conservative: NEVER steals an existing lock by timeout; any existing
+   * lockfile (active concurrent writer or unrecovered crash) fails closed with
+   * `VERSION_CONFLICT`.
+   */
+  function acquireWriteLock(): () => void {
+    const lockFlags =
+      fsConstants.O_WRONLY
+      | fsConstants.O_CREAT
+      | fsConstants.O_EXCL
+      | (fsConstants.O_NOFOLLOW ?? 0);
+
+    let lockFd: number;
+    try {
+      lockFd = openSync(lockPath, lockFlags, 0o600);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
+        try {
+          if (lstatSync(lockPath).isSymbolicLink()) {
+            throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '凭据存储锁文件禁止使用符号链接');
+          }
+        } catch (lstatErr) {
+          if (lstatErr instanceof GitHubAppSecurityError) throw lstatErr;
+        }
+        throw new GitHubAppSecurityError(
+          'VERSION_CONFLICT',
+          '受保护凭据存储正在被其他进程写入或存在未清理的写入锁，已拒绝并发覆盖',
+        );
+      }
+      if (code === 'ELOOP') {
+        throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '凭据存储锁文件禁止使用符号链接');
+      }
+      throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '无法获取受保护凭据存储写入锁');
+    }
+
+    let lockIno: number | undefined;
+    let lockDev: number | undefined;
+    try {
+      const st = fstatSync(lockFd);
+      lockIno = st.ino;
+      lockDev = st.dev;
+      const meta = `${JSON.stringify({ version: 1, pid: process.pid, createdAt: new Date().toISOString() })}\n`;
+      writeFileSync(lockFd, meta, 'utf8');
+      fsyncSync(lockFd);
+    } catch {
+      try {
+        closeSync(lockFd);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+      throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '初始化受保护凭据存储写入锁失败');
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      try {
+        closeSync(lockFd);
+      } catch {
+        // ignore
+      }
+      try {
+        const currentStat = lstatSync(lockPath);
+        const sameFile =
+          !currentStat.isSymbolicLink()
+          && currentStat.isFile()
+          && (lockIno === undefined || currentStat.ino === lockIno)
+          && (lockDev === undefined || currentStat.dev === lockDev);
+        if (sameFile) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        // ignore
+      }
+    };
+  }
 
   function readOnDiskEnvelopeIfExists(
     errorCode: 'STORE_CORRUPTED' | 'STORE_PERSIST_FAILED',
@@ -455,56 +542,74 @@ export function createProtectedGitHubAppBindingPersistence(
         throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '受保护凭据存储目录校验失败，已阻止写入');
       }
 
-      // Check on-disk revision before overwriting to catch concurrent/stale-writer conflicts.
-      const onDisk = readOnDiskEnvelopeIfExists('STORE_PERSIST_FAILED');
-      const onDiskRevision = onDisk?.revision ?? 0;
-      if (onDiskRevision !== currentRevision) {
-        throw new GitHubAppSecurityError(
-          'VERSION_CONFLICT',
-          '受保护凭据存储已被其他实例修改，存在版本冲突，已拒绝覆盖',
-        );
-      }
-
-      const nextRevision = currentRevision + 1;
-      const tmpName = `.${storeFileName}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
-      const tmpPath = path.join(options.secretStoreDir, tmpName);
-      const flags =
-        fsConstants.O_WRONLY
-        | fsConstants.O_CREAT
-        | fsConstants.O_EXCL
-        | (fsConstants.O_NOFOLLOW ?? 0);
-
-      let fd: number | undefined;
-      let tmpCreated = false;
+      const releaseLock = acquireWriteLock();
       try {
-        const envelope = encryptRecords(records, nextRevision, key);
-        const serialized = `${JSON.stringify(envelope)}\n`;
-        fd = openSync(tmpPath, flags, 0o600);
-        tmpCreated = true;
-        writeFileSync(fd, serialized, 'utf8');
-        fsyncSync(fd);
-        closeSync(fd);
-        fd = undefined;
-        renameSync(tmpPath, storePath);
-        tmpCreated = false;
-        currentRevision = nextRevision;
-      } catch (error) {
-        if (fd !== undefined) {
-          try {
-            closeSync(fd);
-          } catch {
-            // ignore
-          }
+        // Re-verify directory integrity inside the lock before reading & committing.
+        try {
+          assertStrictOwnerAndMode(
+            options.secretStoreDir,
+            'dir',
+            expectedOwnerUid,
+            'STORE_PERSIST_FAILED',
+          );
+        } catch (error) {
+          if (error instanceof GitHubAppSecurityError) throw error;
+          throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '受保护凭据存储目录校验失败，已阻止写入');
         }
-        if (tmpCreated) {
-          try {
-            unlinkSync(tmpPath);
-          } catch {
-            // ignore
-          }
+
+        // Check on-disk revision inside the cross-process lock to prevent lost updates.
+        const onDisk = readOnDiskEnvelopeIfExists('STORE_PERSIST_FAILED');
+        const onDiskRevision = onDisk?.revision ?? 0;
+        if (onDiskRevision !== currentRevision) {
+          throw new GitHubAppSecurityError(
+            'VERSION_CONFLICT',
+            '受保护凭据存储已被其他实例修改，存在版本冲突，已拒绝覆盖',
+          );
         }
-        if (error instanceof GitHubAppSecurityError) throw error;
-        throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '写入受保护凭据存储失败');
+
+        const nextRevision = currentRevision + 1;
+        const tmpName = `.${storeFileName}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+        const tmpPath = path.join(options.secretStoreDir, tmpName);
+        const flags =
+          fsConstants.O_WRONLY
+          | fsConstants.O_CREAT
+          | fsConstants.O_EXCL
+          | (fsConstants.O_NOFOLLOW ?? 0);
+
+        let fd: number | undefined;
+        let tmpCreated = false;
+        try {
+          const envelope = encryptRecords(records, nextRevision, key);
+          const serialized = `${JSON.stringify(envelope)}\n`;
+          fd = openSync(tmpPath, flags, 0o600);
+          tmpCreated = true;
+          writeFileSync(fd, serialized, 'utf8');
+          fsyncSync(fd);
+          closeSync(fd);
+          fd = undefined;
+          renameSync(tmpPath, storePath);
+          tmpCreated = false;
+          currentRevision = nextRevision;
+        } catch (error) {
+          if (fd !== undefined) {
+            try {
+              closeSync(fd);
+            } catch {
+              // ignore
+            }
+          }
+          if (tmpCreated) {
+            try {
+              unlinkSync(tmpPath);
+            } catch {
+              // ignore
+            }
+          }
+          if (error instanceof GitHubAppSecurityError) throw error;
+          throw new GitHubAppSecurityError('STORE_PERSIST_FAILED', '写入受保护凭据存储失败');
+        }
+      } finally {
+        releaseLock();
       }
     },
   };

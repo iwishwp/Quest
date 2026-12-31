@@ -137,7 +137,8 @@ if (!d.allowed) { /* 拒绝；只把 d.decision.reason 返回给调用方 */ }
 
 - 填写 `highRiskOperation` 后会强制每次重新做系统级核验，不复用日常缓存。返回的 `coreCheck.highRiskVerified` 可以交给 Broker Core 做审计。
 - `d.attestation.session.sessionId / initiatorId` 是唯一可信的人类会话标识。客户端传入的 Profile ID 不能作为授权依据。
-- 会话结束或解绑时调用 `gate.invalidateSession(sessionId)`。
+- 会话结束或解绑时调用 `gate.invalidateSession(sessionId)`（`startIsolatedGitHubBotHost` 在注入 `isolationGate` 后会自动将 `revokeSession` 联动到该 gate，并在写前同步复查会话失效与目标绑定版本）。
+- 跨进程只读身份投影：Daemon 侧使用 `createCrossProcessBotIdentitySource` 通过 Unix socket `SO_PEERCRED` 调用 `github_bot.get_identity_projection` 仅读取非秘密 `GitHubBotBindingRef` / `commitIdentity` 投影，不接触私钥/令牌或同进程宿主对象；未部署或核验失败默认阻断（`blocked_no_fallback`），绝不回退个人 Git 身份。
 - 返回结构中不含秘密，但不要把 `assessment.findings` 原样展示给渲染层，以免泄露进程路径。
 
 ## 六、C 线桌面与前端合入
@@ -162,7 +163,9 @@ node --test --import tsx apps/daemon/src/credential-broker/host/*.test.ts
 |---|---|---|
 | 真实 Unix socket + SO_PEERCRED + 会话核验 + Polkit + 受保护提示 + 加密持久化 + 受控 Device Flow 端到端 | 临时目录、合成 `/proc` 与 `loginctl` / `pkcheck`、离线 fetch | 通过（模拟） |
 | 被动查询不弹窗、锁屏拒绝、Shell 父进程拒绝、重启后读回加密绑定、锁屏时丢弃在途授权 | 同上 | 通过（模拟） |
-| Bot 高风险每次重新核验、Polkit 拒绝、冒充拦截 | 合成夹具 | 通过（模拟） |
+| Bot 高风险每次重新核验、Polkit 拒绝、冒充拦截、写前会话失效阻断 | 真实 Unix socket + `createBotIsolationGate` 合成夹具 | 通过（模拟） |
+| B+C+D 跨进程非秘密 Bot 身份投影 → 临时 Git 提交作者 → 解绑阻断回退 | 真实 Unix socket + `createCrossProcessBotIdentitySource` + 临时 Git 仓库 | 通过（模拟） |
+| Linux 隔离 Electron 明暗自检与设置页交互核验（`locked` 显式能力/禁用/取消/重认证） | 临时 `HOME`/DB、隔离端口、合成桥接 | 通过（模拟） |
 | 真实服务账号、systemd、Polkit agent、GitHub 账号 | — | 未运行 |
 | Windows / macOS 实机 | — | 未运行 |
 

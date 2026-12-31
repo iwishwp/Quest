@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { ChangeAccess } from './change-flow/contracts.js';
+import { createIsolatedChangeAccess } from './credential-broker/change-ipc/client.js';
 import {
   describeLinuxBrokerClientConfigStatus,
   loadLinuxBrokerClientConfig,
@@ -24,11 +26,15 @@ export interface DaemonBrokerClientWiring {
   readonly configResult: LinuxBrokerClientConfigLoadResult;
   readonly trustedBotIdentitySource?: AsyncTrustedBotIdentitySource;
   /**
-   * Reserved non-secret endpoint for Track D's `changeAccess` client wiring.
-   * Only populated when `/etc/quest/broker-client.json` passes trust validation
-   * and declares `changeSocketPath`.
+   * Non-secret change-IPC endpoint parsed from `/etc/quest/broker-client.json`
+   * when `changeSocketPath` is configured.
    */
   readonly changeAccessEndpoint?: DaemonChangeAccessEndpointConfig;
+  /**
+   * Isolated `ChangeAccess` client wired from `changeSocketPath` (never includes
+   * `createIsolatedChangeDecisionClient`, which is exclusive to Desktop Main).
+   */
+  readonly changeAccess?: ChangeAccess;
   readonly statusSummary: string;
 }
 
@@ -98,10 +104,20 @@ export function resolveDaemonBrokerClientWiring(
       })
     : undefined;
 
+  const changeAccess = changeAccessEndpoint
+    ? createIsolatedChangeAccess({
+        platform: 'linux',
+        changeSocketPath: changeAccessEndpoint.socketPath,
+        brokerUid: changeAccessEndpoint.expectServerUid,
+        helperBinaryPath: changeAccessEndpoint.helperBinaryPath,
+      })
+    : undefined;
+
   return Object.freeze({
     configResult,
     trustedBotIdentitySource,
     ...(changeAccessEndpoint ? { changeAccessEndpoint } : {}),
+    ...(changeAccess ? { changeAccess } : {}),
     statusSummary,
   });
 }
@@ -136,6 +152,7 @@ async function runDaemonEntrypoint(): Promise<void> {
     store,
     credentialsPath,
     trustedBotIdentitySource: brokerWiring.trustedBotIdentitySource,
+    changeAccess: brokerWiring.changeAccess,
   });
 
   console.log(`[quest-daemon] listening on ${daemon.baseUrl}`);

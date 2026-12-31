@@ -188,6 +188,50 @@ test('daemon broker wiring: fails closed without personal identity fallback when
   assert.equal(unreachableIdentity.mode, 'blocked_no_fallback');
   assert.equal(unreachableIdentity.env.GIT_AUTHOR_NAME, '');
   assert.equal(unreachableIdentity.env.GIT_COMMITTER_EMAIL, '');
+  // On a test host without /usr/libexec/quest/linux-peercred-helper on disk,
+  // createIsolatedChangeAccess must fail closed (`undefined`).
+  assert.equal(enabledWiring.changeAccess, undefined);
+});
+
+test('daemon broker wiring: wires createIsolatedChangeAccess when changeSocketPath and usable helper binary exist, and never imports decision client', () => {
+  const indexSource = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), 'index.ts'),
+    'utf8',
+  );
+  assert.equal(/^import[^;]*createIsolatedChangeDecisionClient/m.test(indexSource), false);
+  assert.equal(/^import[^;]*decision-client/m.test(indexSource), false);
+
+  if (process.platform !== 'linux') return;
+  // Use a real existing root-owned non-node ELF binary (e.g. /usr/bin/true) via mocked client-config
+  // solely to verify createIsolatedChangeAccess constructs a live ChangeAccess when helper is usable.
+  const realElfHelper = '/usr/bin/true';
+  if (!fs.existsSync(realElfHelper)) return;
+  const validRaw = JSON.stringify({
+    version: 1,
+    brokerUid: (process.getuid?.() ?? 1000) + 1,
+    helperBinaryPath: realElfHelper,
+    authSocketPath: '/run/quest-broker/auth.sock',
+    botSocketPath: '/run/quest-broker/bot.sock',
+    changeSocketPath: '/run/quest-broker/change.sock',
+    decisionSocketPath: '/run/quest-broker/decision.sock',
+  });
+  const wiring = resolveDaemonBrokerClientWiring({
+    platform: 'linux',
+    currentUid: process.getuid?.() ?? 1000,
+    statPath: (p) => {
+      if (['/', '/etc', '/etc/quest', '/usr', '/usr/bin', '/run'].includes(p)) {
+        return { ok: true, stat: dirStat(0, 0o755) };
+      }
+      if (p === DEFAULT_LINUX_BROKER_CLIENT_CONFIG_PATH) return { ok: true, stat: fileStat(0, 0o644, validRaw.length) };
+      if (p === realElfHelper) return { ok: true, stat: fileStat(0, 0o755, 8192) };
+      return { ok: false, code: 'ENOENT' };
+    },
+    readConfigFile: () => ({ ok: true, content: validRaw }),
+    readBinaryMagic: () => ELF_MAGIC,
+  });
+  assert.equal(wiring.configResult.status, 'enabled');
+  assert.ok(wiring.changeAccess, 'expected createIsolatedChangeAccess to be wired when changeSocketPath + usable helper exist');
+  assert.equal(typeof wiring.changeAccess.authorize, 'function');
 });
 
 test('daemon real entrypoint: boots in isolated temp HOME/DB/port and logs clear broker client status', async () => {

@@ -364,8 +364,6 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
   const currentUid = typeof process.getuid === 'function' ? process.getuid() : 1000;
   const distinctBrokerUid = currentUid + 500;
   const baseAttestor = createLinuxDesktopSessionAttestor({
-    expectedBrokerUid: distinctBrokerUid,
-    trustedClientUids: [currentUid],
     trustedClientExePaths: [compiled.binaryPath],
     trustedParentExePaths: ['/usr/lib/quest/quest-desktop'],
     loginctlPath: '/usr/bin/loginctl',
@@ -425,9 +423,15 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
     },
   });
 
+  const statusCtx = (activeRequestId?: string) => ({
+    platform: 'linux',
+    ...(activeRequestId ? { activeRequestId } : {}),
+    signal: new AbortController().signal,
+  });
+
   // Also verify default fail-closed adapter without socket
   const defaultDesktopClient = createDesktopGitHubAuthServiceAdapter({ platform: 'linux' });
-  assert.deepEqual(await defaultDesktopClient.getStatus({ platform: 'linux' }), {
+  assert.deepEqual(await defaultDesktopClient.getStatus(statusCtx()), {
     platform: 'linux',
     state: 'unavailable',
     reason: 'service_missing',
@@ -446,7 +450,7 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
 
   try {
     // 1. Same-UID peer is rejected fail-closed with zero interactive Polkit popups and no capability flag
-    const sameUidStatus = await desktopClient.getStatus({ platform: 'linux' });
+    const sameUidStatus = await desktopClient.getStatus(statusCtx());
     assert.equal(sameUidStatus.state, 'unavailable');
     assert.equal(sameUidStatus.reason, 'isolation_unverified');
     assert.equal('interactiveHumanVerificationAvailable' in sameUidStatus, false);
@@ -454,7 +458,7 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
 
     // 2. Trusted distinct-UID broker: passive getStatus returns locked/human_verification_required + interactiveHumanVerificationAvailable: true, ZERO interactive popups
     simulateSameUidPeer = false;
-    const lockedStatus = await desktopClient.getStatus({ platform: 'linux' });
+    const lockedStatus = await desktopClient.getStatus(statusCtx());
     assert.deepEqual(lockedStatus, {
       platform: 'linux',
       state: 'locked',
@@ -499,17 +503,17 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
     );
     for (let i = 0; i < 40; i += 1) {
       nowMs += 1500;
-      const s = await desktopClient.getStatus({ platform: 'linux', activeRequestId: req2 });
+      const s = await desktopClient.getStatus(statusCtx(req2));
       if (s.state === 'ready' && s.account === 'synth-human') break;
       await delay(25);
     }
-    const boundStatus = await desktopClient.getStatus({ platform: 'linux', activeRequestId: req2 });
+    const boundStatus = await desktopClient.getStatus(statusCtx(req2));
     assert.equal(boundStatus.state, 'ready', JSON.stringify(boundStatus));
     assert.equal(boundStatus.account, 'synth-human', JSON.stringify(boundStatus));
 
     // 4. Advance clock past routine cache TTL (300s) -> locked + interactiveHumanVerificationAvailable: true
     nowMs += 305_000;
-    const relocked = await desktopClient.getStatus({ platform: 'linux' });
+    const relocked = await desktopClient.getStatus(statusCtx());
     assert.equal(relocked.state, 'locked');
     assert.equal(relocked.interactiveHumanVerificationAvailable, true);
 
@@ -527,11 +531,11 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
     );
     for (let i = 0; i < 40; i += 1) {
       nowMs += 1500;
-      const s = await desktopClient.getStatus({ platform: 'linux', activeRequestId: reqWrong });
+      const s = await desktopClient.getStatus(statusCtx(reqWrong));
       if (s.activeFlowState === 'failed') break;
       await delay(25);
     }
-    const afterWrong = await desktopClient.getStatus({ platform: 'linux' });
+    const afterWrong = await desktopClient.getStatus(statusCtx());
     assert.equal(afterWrong.state, 'ready');
     assert.equal(afterWrong.account, 'synth-human');
 
@@ -550,11 +554,11 @@ test('B+C+D-1: desktop-client -> Unix socket -> Track D host covers locked inter
     );
     for (let i = 0; i < 40; i += 1) {
       nowMs += 1500;
-      const s = await desktopClient.getStatus({ platform: 'linux', activeRequestId: reqSame });
+      const s = await desktopClient.getStatus(statusCtx(reqSame));
       if (s.activeFlowState === 'completed') break;
       await delay(25);
     }
-    const afterSame = await desktopClient.getStatus({ platform: 'linux' });
+    const afterSame = await desktopClient.getStatus(statusCtx());
     assert.equal(afterSame.state, 'ready');
     assert.equal(afterSame.account, 'synth-human');
   } finally {
@@ -592,8 +596,6 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
   let capturedSessionId: string | undefined;
 
   const sessionAttestor = createLinuxDesktopSessionAttestor({
-    expectedBrokerUid: syntheticBrokerUid,
-    trustedClientUids: [currentUid],
     trustedClientExePaths: [compiled.binaryPath],
     trustedParentExePaths: ['/usr/lib/quest/quest-desktop'],
     loginctlPath: '/usr/bin/loginctl',
@@ -796,8 +798,6 @@ test('B+C+D-3: real cross-process createCrossProcessBotIdentitySource over Unix 
   execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir });
 
   const sessionAttestor = createLinuxDesktopSessionAttestor({
-    expectedBrokerUid: syntheticBrokerUid,
-    trustedClientUids: [currentUid],
     trustedClientExePaths: [compiled.binaryPath],
     trustedParentExePaths: ['/usr/lib/quest/quest-desktop'],
     loginctlPath: '/usr/bin/loginctl',

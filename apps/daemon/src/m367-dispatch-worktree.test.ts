@@ -898,3 +898,130 @@ test('Interrupt during post-handle async beforeTurn aborts undelivered turn, rel
     canonicalPathKey(control.workspace!.targetPath),
   );
 });
+
+
+test('Symlinked ancestor (macOS /var -> /private/var) preserves exact conflict codes while still catching real symlink replacement', async (t) => {
+  const realBase = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m367-real-'));
+  const symBase = path.join(os.tmpdir(), `quest-m367-sym-${process.pid}-${Date.now()}`);
+  fs.symlinkSync(realBase, symBase, 'dir');
+  const altDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-m367-alt-'));
+  t.after(() => {
+    fs.rmSync(symBase, { recursive: true, force: true });
+    fs.rmSync(realBase, { recursive: true, force: true });
+    fs.rmSync(altDir, { recursive: true, force: true });
+  });
+
+  const gitRepoPath = path.join(symBase, 'git-repo');
+  const worktreesRoot = path.join(symBase, 'nested', 'worktrees');
+  initGitRepo(gitRepoPath);
+
+  const starts: string[] = [];
+  const store = new QuestStore({ dbPath: path.join(realBase, 'quest.db') });
+  const server = await startDaemonServer({
+    store,
+    port: 0,
+    credentialsPath: path.join(realBase, 'credentials.json'),
+    worktreesRoot,
+    runtimes: {
+      codex: {
+        kind: 'codex',
+        async start(task, _role, _cb, _thread, _model, _tools, options) {
+          if (options?.executionPolicy === 'assistant_restricted') {
+            return { async sendTurn() { return 'ok'; }, stop() {} };
+          }
+          starts.push(task.id);
+          return { async sendTurn() { return 'done'; }, stop() {} };
+        },
+      },
+    },
+    probeAvailability: async (role) => ({
+      roleId: role.id, roleName: role.name, runtimeKind: role.runtimeKind,
+      command: 'fake', status: 'available', checkedAt: Date.now(), detail: 'synthetic',
+    }),
+  });
+  const client = new QuestClient({ baseUrl: server.baseUrl, token: server.token });
+  t.after(async () => {
+    client.disconnect();
+    await server.close();
+    store.close();
+  });
+
+  const { conversation } = await client.setupAssistant({ name: '助理', runtimeKind: 'codex' });
+  const project = await client.bindProject({ name: 'Git项目', rootPath: gitRepoPath });
+  const source = await client.sendAssistantMessage(conversation.id, { content: '符号链接祖先回归' });
+
+  // Verify canonicalPathKey is stable before and after intermediate directories are created
+  const deepTarget = path.join(worktreesRoot, 'git-repo', 'dispatch-probe');
+  const keyBefore = canonicalPathKey(deepTarget);
+  fs.mkdirSync(path.dirname(deepTarget), { recursive: true });
+  assert.equal(canonicalPathKey(deepTarget), keyBefore);
+  fs.rmSync(path.join(symBase, 'nested'), { recursive: true, force: true });
+
+  // 1) Unmanaged file at target path under symlinked ancestor -> worktree_path_conflict (not dispatch_binding_changed)
+  const conflictReq = await client.requestAssistantDispatch(conversation.id, {
+    clientMsgId: 'sym-path-conflict',
+    sourceMessageId: source.id,
+    projectId: project.id,
+    title: '符号链接祖先路径冲突',
+    description: '验证冲突错误码准确',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await client.resolveOperationApproval(conflictReq.approvalId, { approved: true });
+  fs.mkdirSync(path.dirname(conflictReq.workspace!.targetPath), { recursive: true });
+  fs.writeFileSync(conflictReq.workspace!.targetPath, 'keep-sym-conflict');
+  const conflictRes = await client.resumeAssistantDispatch(conflictReq.id);
+  assert.equal(conflictRes.status, 'failed');
+  assert.equal(conflictRes.errorCode, 'worktree_path_conflict');
+  assert.equal(fs.readFileSync(conflictReq.workspace!.targetPath, 'utf8'), 'keep-sym-conflict');
+  assert.equal(starts.length, 0);
+
+  // 2) Pre-existing branch under symlinked ancestor -> worktree_branch_conflict (not dispatch_binding_changed)
+  const branchReq = await client.requestAssistantDispatch(conversation.id, {
+    clientMsgId: 'sym-branch-conflict',
+    sourceMessageId: source.id,
+    projectId: project.id,
+    title: '符号链接祖先分支冲突',
+    description: '验证分支冲突错误码准确',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await client.resolveOperationApproval(branchReq.approvalId, { approved: true });
+  fs.mkdirSync(path.dirname(branchReq.workspace!.targetPath), { recursive: true });
+  execFileSync('git', ['worktree', 'add', '-b', branchReq.workspace!.branch!, branchReq.workspace!.targetPath, 'HEAD'], {
+    cwd: gitRepoPath,
+    stdio: 'pipe',
+  });
+  const extraCommit = commitFile(branchReq.workspace!.targetPath, 'sym-b1.txt', 'branch content\n', 'sym b1');
+  execFileSync('git', ['worktree', 'remove', branchReq.workspace!.targetPath], { cwd: gitRepoPath, stdio: 'pipe' });
+  const branchRes = await client.resumeAssistantDispatch(branchReq.id);
+  assert.equal(branchRes.status, 'failed');
+  assert.equal(branchRes.errorCode, 'worktree_branch_conflict');
+  assert.equal(
+    execFileSync('git', ['rev-parse', `refs/heads/${branchReq.workspace!.branch!}`], { cwd: gitRepoPath, encoding: 'utf8' }).trim(),
+    extraCommit,
+  );
+  assert.equal(starts.length, 0);
+
+  // 3) Real symlink replacement pointing target to another directory -> still rejected as dispatch_binding_changed
+  const replaceReq = await client.requestAssistantDispatch(conversation.id, {
+    clientMsgId: 'sym-target-replace',
+    sourceMessageId: source.id,
+    projectId: project.id,
+    title: '目标路径被符号链接替换',
+    description: '真实替换仍须作为漂移拦截',
+    members: [{ roleId: 'role-codex' }],
+    targetRoleId: 'role-codex',
+    workspaceMode: 'worktree',
+  });
+  await client.resolveOperationApproval(replaceReq.approvalId, { approved: true });
+  fs.mkdirSync(path.dirname(replaceReq.workspace!.targetPath), { recursive: true });
+  fs.symlinkSync(altDir, replaceReq.workspace!.targetPath, 'dir');
+  const replaceRes = await client.resumeAssistantDispatch(replaceReq.id);
+  assert.equal(replaceRes.status, 'failed');
+  assert.equal(replaceRes.errorCode, 'dispatch_binding_changed');
+  assert.equal(fs.lstatSync(replaceReq.workspace!.targetPath).isSymbolicLink(), true);
+  assert.equal(starts.length, 0);
+});

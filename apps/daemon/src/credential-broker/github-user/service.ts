@@ -26,6 +26,7 @@ import type {
   ProtectedTokenStore,
   ScopedApprovalRequest,
   ScopedReadRequest,
+  ScopedUserMergeRequest,
   StartDeviceFlowRequest,
   StoredGitHubUserTokenRecord,
   TrustedHumanSession,
@@ -45,6 +46,14 @@ export interface GitHubUserCredentialServiceConfig {
   readonly promptChannel: ProtectedPromptChannel;
   readonly httpTransport: GitHubHttpTransport;
   readonly tokenStore?: ProtectedTokenStore;
+  /**
+   * Optional async liveness hook invoked after upstream HTTP awaits and before
+   * committing a token binding or expanding authorized repositories.
+   */
+  readonly verifyLiveSessionBeforeCommit?: (
+    sessionId: string,
+    initiatorId: string,
+  ) => Promise<boolean>;
   readonly clock?: Clock;
   readonly audit?: AuditSink;
   readonly timeoutMs?: number;
@@ -73,6 +82,7 @@ export interface GitHubUserCredentialService {
   unbind(request: UnbindRequest): Promise<UnbindResult>;
   createScopedReadTransport(request: ScopedReadRequest): ChangeProviderTransport;
   authorizePullRequestApproval(request: ScopedApprovalRequest): ChangeProviderTransport | undefined;
+  authorizePullRequestUserMerge(request: ScopedUserMergeRequest): ChangeProviderTransport | undefined;
 }
 
 export function createGitHubUserCredentialService(
@@ -190,6 +200,7 @@ export function createGitHubUserCredentialService(
     promptChannel: config.promptChannel,
     transport,
     tokenStore,
+    verifyLiveSessionBeforeCommit: config.verifyLiveSessionBeforeCommit,
     clock,
     audit: config.audit,
   });
@@ -252,7 +263,23 @@ export function createGitHubUserCredentialService(
       try {
         const access = await transport.fetchRepositoryAccess(record.accessToken, canonical);
 
-        // Re-verify isolation, live session, active binding, and per-(binding, repo) sequence before committing.
+        // Re-verify isolation, live session, OS desktop liveness, active binding, and per-(binding, repo) sequence before committing.
+        assertIsolationVerified(isolationGuard);
+        verifyLiveHumanSession(sessionId, initiatorId);
+        if (config.verifyLiveSessionBeforeCommit) {
+          let live = false;
+          try {
+            live = await config.verifyLiveSessionBeforeCommit(sessionId, initiatorId);
+          } catch {
+            live = false;
+          }
+          if (!live) {
+            throw new GitHubUserCredentialError(
+              'untrusted_session',
+              '桌面会话或隔离边界已失效，已拒绝写入仓库授权',
+            );
+          }
+        }
         assertIsolationVerified(isolationGuard);
         verifyLiveHumanSession(sessionId, initiatorId);
         requireOwnedActiveBinding(bindingId, sessionId, initiatorId);
@@ -517,6 +544,156 @@ export function createGitHubUserCredentialService(
           emitAudit({
             at: clock(),
             action: 'approval.execute',
+            outcome: 'allowed',
+            sessionId,
+            initiatorId,
+            bindingId,
+            repository: canonicalRepo,
+            pullNumber: grant.number,
+          });
+          return token;
+        },
+        onAuthRejected: (status) => handleAuthRejected(bindingId, sessionId, initiatorId, status),
+      });
+    },
+
+    authorizePullRequestUserMerge({
+      bindingId,
+      sessionId,
+      initiatorId,
+      policyMode,
+      explicitHumanApproveAndMerge,
+      grant,
+      assertSessionLive,
+      verifyBeforeSend,
+    }: ScopedUserMergeRequest): ChangeProviderTransport | undefined {
+      if (!isolationGuard.evaluate().verified) {
+        emitAudit({
+          at: clock(),
+          action: 'user_merge.authorize',
+          outcome: 'denied',
+          sessionId,
+          initiatorId,
+          bindingId,
+          repository: grant.repository,
+          pullNumber: grant.number,
+          reasonCode: 'isolation_disabled',
+        });
+        return undefined;
+      }
+
+      if (policyMode !== 'human' || explicitHumanApproveAndMerge !== true || grant.operation !== 'merge') {
+        emitAudit({
+          at: clock(),
+          action: 'user_merge.authorize',
+          outcome: 'denied',
+          sessionId,
+          initiatorId,
+          bindingId,
+          repository: grant.repository,
+          pullNumber: grant.number,
+          reasonCode: policyMode !== 'human'
+            ? 'policy_not_human_merge'
+            : !explicitHumanApproveAndMerge
+              ? 'explicit_approve_and_merge_required'
+              : 'invalid_operation',
+        });
+        return undefined;
+      }
+
+      let record: StoredGitHubUserTokenRecord;
+      try {
+        verifyLiveHumanSession(sessionId, initiatorId);
+        record = requireOwnedActiveBinding(bindingId, sessionId, initiatorId);
+      } catch (error) {
+        emitAudit({
+          at: clock(),
+          action: 'user_merge.authorize',
+          outcome: 'denied',
+          sessionId,
+          initiatorId,
+          bindingId,
+          repository: grant.repository,
+          pullNumber: grant.number,
+          reasonCode: error instanceof GitHubUserCredentialError ? error.code : 'authorization_denied',
+        });
+        return undefined;
+      }
+
+      let canonicalRepo: string;
+      try {
+        canonicalRepo = validateGitHubRepositoryName(grant.repository).canonical;
+      } catch {
+        return undefined;
+      }
+
+      if (
+        grant.provider !== 'github'
+        || grant.origin !== GITHUB_WEB_ORIGIN
+        || grant.humanId !== record.humanId
+        || grant.independentReview !== 'passed'
+        || !grant.review.trim()
+        || !grant.impact.trim()
+        || !isRepositoryAuthorized(record, canonicalRepo)
+      ) {
+        emitAudit({
+          at: clock(),
+          action: 'user_merge.authorize',
+          outcome: 'denied',
+          sessionId,
+          initiatorId,
+          bindingId,
+          repository: canonicalRepo,
+          pullNumber: grant.number,
+          reasonCode: 'user_merge_scope_mismatch',
+        });
+        return undefined;
+      }
+
+      emitAudit({
+        at: clock(),
+        action: 'user_merge.authorize',
+        outcome: 'allowed',
+        sessionId,
+        initiatorId,
+        bindingId,
+        repository: canonicalRepo,
+        pullNumber: grant.number,
+      });
+
+      let consumed = false;
+      const getLiveTokenForUserMerge = (): string => {
+        try {
+          assertIsolationVerified(isolationGuard);
+          verifyLiveHumanSession(sessionId, initiatorId);
+          const live = requireOwnedActiveBinding(bindingId, sessionId, initiatorId);
+          if (live.humanId !== grant.humanId || !isRepositoryAuthorized(live, canonicalRepo)) {
+            throw new ChangeWriteRejected('用户绑定或仓库权限已变更');
+          }
+          return live.accessToken;
+        } catch (error) {
+          if (error instanceof ChangeWriteRejected) throw error;
+          throw new ChangeWriteRejected('用户会话或凭据授权已失效，请重新认证');
+        }
+      };
+
+      return transport.createScopedUserMergeTransport({
+        repository: canonicalRepo,
+        pullNumber: grant.number,
+        expectedHeadSha: grant.headSha,
+        expectedMergeMethod: grant.githubMergeMethod,
+        getReadToken: getLiveTokenForUserMerge,
+        assertSessionLive,
+        verifyBeforeSend,
+        consumeMergeToken: () => {
+          if (consumed) {
+            throw new ChangeWriteRejected('一次性本人合入授权已被消费');
+          }
+          const token = getLiveTokenForUserMerge();
+          consumed = true;
+          emitAudit({
+            at: clock(),
+            action: 'user_merge.execute',
             outcome: 'allowed',
             sessionId,
             initiatorId,

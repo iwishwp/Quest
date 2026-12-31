@@ -64,6 +64,7 @@ import type {
   TaskStep,
   TaskWorktreeInfo,
   UpdateAgentGroupInput,
+  UpdateProjectMergePolicyInput,
   UpdateSessionConfigInput,
   UpdateTaskCollaborationInput,
   UpdateTaskStatusInput,
@@ -98,8 +99,11 @@ import {
   cloneGitRepository,
   detectGitRepository,
   inspectBindDirectory,
+  normalizeProjectGitHubMergePolicy,
   normalizeProjectName,
   normalizeProjectPath,
+  resolveDefaultProjectGitHubMergePolicy,
+  validateCloneUrl,
   type GitCommandRunner,
 } from './projects.js';
 import { probeAgentAvailability } from './runtime/availability.js';
@@ -109,6 +113,10 @@ import { ChangeError, ChangeFlow, type ChangeAccess } from './change-flow/index.
 import { AssistantReports } from './assistant/reports.js';
 import { PersonalAssistantService } from './assistant/service.js';
 import { CodexRuntime } from './runtime/codex.js';
+import {
+  resolveTaskGitCommitIdentityAsync,
+  type TrustedBotIdentitySourceLike,
+} from './runtime/commit-identity.js';
 import { AcpAgentRuntime } from './runtime/acp.js';
 import { PiRpcAgentRuntime } from './runtime/pi-rpc.js';
 import {
@@ -170,6 +178,14 @@ export interface DaemonServerOptions {
   changeBroker?: ChangeBroker;
   /** Direct flow injection for isolated tests. */
   changeAccess?: ChangeAccess;
+  /** Enables Quest self-repo default human merge policy when isolated human auth is ready. */
+  githubHumanMergeDefaultReady?: boolean;
+  /**
+   * Trusted host Bot binding/commit identity source (aligned with B-line `bot-host.ts`
+   * and real cross-process Unix socket projection `createCrossProcessBotIdentitySource`).
+   * Never populated from ordinary client input; missing/inactive bindings fail closed.
+   */
+  trustedBotIdentitySource?: TrustedBotIdentitySourceLike;
   host?: string;
   port?: number;
   store: QuestStore;
@@ -760,6 +776,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
   store.reconcileInFlightOnStartup();
   const liveHandles = new Map<string, LiveAgentHandle>();
   const liveHandleCwds = new Map<string, string>();
+  const liveHandleGitIdentityFingerprints = new Map<string, string>();
   const startingHandles = new Set<string>();
   const pendingWorktreeOps = new Set<string>();
   const pendingApprovals = new Map<string, (approved: boolean) => void>();
@@ -1067,6 +1084,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         handle.stop();
         liveHandles.delete(handleKey);
         liveHandleCwds.delete(handleKey);
+        liveHandleGitIdentityFingerprints.delete(handleKey);
         evicted += 1;
       }
     }
@@ -1366,13 +1384,33 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       session.statusDetail = '正在启动 Codex';
       broadcast(store.upsertSession(session));
     }
+    // Re-verify the task's actual effective repository and trusted Bot binding BEFORE reusing any live handle.
+    const taskProject = task.projectId ? store.getProject(task.projectId) : undefined;
+    const actualGitRepo = opts.trustedBotIdentitySource
+      ? await detectGitRepository(desiredCwd)
+      : undefined;
+    const resolvedGitIdentity = await resolveTaskGitCommitIdentityAsync({
+      profileId: role.id,
+      project: taskProject,
+      actualRepo: actualGitRepo,
+      trustedBotIdentitySource: opts.trustedBotIdentitySource,
+    });
+    const runtimeStartOptions = resolvedGitIdentity.env
+      ? { gitCommitIdentityEnv: resolvedGitIdentity.env }
+      : undefined;
+
     const existingHandle = liveHandles.get(key);
     const existingCwd = liveHandleCwds.get(key);
+    const existingGitFp = liveHandleGitIdentityFingerprints.get(key);
     if (existingHandle && (existingHandle.isAlive?.() ?? true)) {
-      if (existingCwd && existingCwd !== desiredCwd) {
+      if (
+        (existingCwd && existingCwd !== desiredCwd)
+        || existingGitFp !== resolvedGitIdentity.fingerprint
+      ) {
         existingHandle.stop();
         liveHandles.delete(key);
         liveHandleCwds.delete(key);
+        liveHandleGitIdentityFingerprints.delete(key);
       } else {
         await existingHandle.setModelConfig?.({
           model: session.model,
@@ -1380,11 +1418,11 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         });
         return { session, handle: existingHandle };
       }
-    }
-    if (existingHandle) {
+    } else if (existingHandle) {
       existingHandle.stop();
       liveHandles.delete(key);
       liveHandleCwds.delete(key);
+      liveHandleGitIdentityFingerprints.delete(key);
     }
 
     if (session.runtimeKind !== role.runtimeKind && session.externalSessionId) {
@@ -1535,7 +1573,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       }, session.externalSessionId, {
         model: session.model,
         reasoningEffort: session.reasoningEffort,
-      }, channelTools);
+      }, channelTools, runtimeStartOptions);
       handleStarted = true;
     } catch (err) {
       exited = true;
@@ -1593,6 +1631,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
 
     liveHandles.set(key, wrappedHandle);
     liveHandleCwds.set(key, desiredCwd);
+    liveHandleGitIdentityFingerprints.set(key, resolvedGitIdentity.fingerprint);
     return { session, handle: wrappedHandle };
   };
 
@@ -1822,6 +1861,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
               liveHandles.get(key)?.stop();
               liveHandles.delete(key);
               liveHandleCwds.delete(key);
+              liveHandleGitIdentityFingerprints.delete(key);
               const failed = store.getTaskSessions(taskId).find((s) => s.roleId === targetRole.id);
               if (failed && (failed.activeTurnId || !(err instanceof SessionResumeError))) {
                 failed.activeTurnId = undefined;
@@ -2189,7 +2229,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     return project;
   });
 
-  operationEngine.registerHandler('project.bind', async ({ params }) => {
+  operationEngine.registerHandler('project.bind', async ({ caller, params }) => {
     const rawPath = typeof params.rootPath === 'string' ? params.rootPath : '';
     const normalizedPath = normalizeProjectPath(rawPath);
     const name = normalizeProjectName(
@@ -2207,25 +2247,54 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         `该目录已绑定为项目「${duplicate.name}」，请直接使用现有项目或选择其他目录。`,
       );
     }
+    let githubMergePolicy: Project['githubMergePolicy'];
+    if (params.githubMergePolicy !== undefined) {
+      if (caller.kind !== 'human') {
+        throw new OperationError(403, 'human_only_operation', '仅人类会话可配置项目 GitHub 合入身份策略。');
+      }
+      githubMergePolicy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+        isGitRepo: inspected.isGitRepo,
+        remoteUrl: inspected.remoteUrl,
+        hasProfile: (id) => Boolean(store.getProfile(id)),
+      });
+    } else if (caller.kind === 'human') {
+      githubMergePolicy = resolveDefaultProjectGitHubMergePolicy(inspected.remoteUrl, {
+        isGitRepo: inspected.isGitRepo,
+        isolatedHumanMergeReady: Boolean(opts.githubHumanMergeDefaultReady),
+      });
+    }
     const { project, event } = store.createProject({
       name,
       rootPath: inspected.rootPath,
       isGitRepo: inspected.isGitRepo,
       ...(inspected.remoteUrl ? { remoteUrl: inspected.remoteUrl } : {}),
+      ...(githubMergePolicy ? { githubMergePolicy } : {}),
     });
     broadcast(event);
     return project;
   });
 
-  operationEngine.registerHandler('project.clone', async ({ params }) => {
+  operationEngine.registerHandler('project.clone', async ({ caller, params }) => {
     const rawUrl = typeof params.remoteUrl === 'string' ? params.remoteUrl : '';
     const rawTarget = typeof params.targetPath === 'string' ? params.targetPath : '';
     const normalizedTarget = normalizeProjectPath(rawTarget);
-    // Validate project name BEFORE any Git or filesystem side effects
+    // Validate project name, clone URL, caller privilege, and merge policy BEFORE any Git or filesystem side effects.
     const name = normalizeProjectName(
       typeof params.name === 'string' ? params.name : undefined,
       normalizedTarget,
     );
+    const { sanitizedUrl } = validateCloneUrl(rawUrl);
+    let prevalidatedMergePolicy: Project['githubMergePolicy'];
+    if (params.githubMergePolicy !== undefined) {
+      if (caller.kind !== 'human') {
+        throw new OperationError(403, 'human_only_operation', '仅人类会话可配置项目 GitHub 合入身份策略。');
+      }
+      prevalidatedMergePolicy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+        isGitRepo: true,
+        remoteUrl: sanitizedUrl,
+        hasProfile: (id) => Boolean(store.getProfile(id)),
+      });
+    }
     const targetCanonical = canonicalPathKey(normalizedTarget);
     const duplicate = store
       .getProjects()
@@ -2242,11 +2311,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       targetPath: normalizedTarget,
       gitRunner: opts.gitCloneRunner,
     });
+    const githubMergePolicy =
+      prevalidatedMergePolicy !== undefined
+        ? prevalidatedMergePolicy
+        : caller.kind === 'human'
+          ? resolveDefaultProjectGitHubMergePolicy(cloned.remoteUrl, {
+              isGitRepo: cloned.isGitRepo,
+              isolatedHumanMergeReady: Boolean(opts.githubHumanMergeDefaultReady),
+            })
+          : undefined;
     const { project, event } = store.createProject({
       name,
       rootPath: cloned.rootPath,
       isGitRepo: cloned.isGitRepo,
       ...(cloned.remoteUrl ? { remoteUrl: cloned.remoteUrl } : {}),
+      ...(githubMergePolicy ? { githubMergePolicy } : {}),
     });
     broadcast(event);
     return project;
@@ -2258,6 +2337,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
     const updated = store.renameProject(targetId, name);
     if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
     broadcast(updated.event);
+    return updated.project;
+  });
+
+  operationEngine.registerHandler('project.update_merge_policy', ({ targetId, params }) => {
+    if (!targetId) throw new OperationError(400, 'target_project_required', 'targetId is required');
+    const project = store.getProject(targetId);
+    if (!project) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    const policy = normalizeProjectGitHubMergePolicy(params.githubMergePolicy, {
+      isGitRepo: project.isGitRepo,
+      remoteUrl: project.remoteUrl,
+      hasProfile: (id) => Boolean(store.getProfile(id)),
+    });
+    const updated = store.updateProjectMergePolicy(targetId, policy);
+    if (!updated) throw new OperationError(404, 'project_not_found', 'project_not_found');
+    if (updated.event) broadcast(updated.event);
     return updated.project;
   });
 
@@ -4468,6 +4562,21 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      const projectMergePolicyMatch = pathname.match(/^\/api\/projects\/([^/]+)\/merge-policy$/);
+      if (req.method === 'PATCH' && projectMergePolicyMatch) {
+        const projectId = decodeURIComponent(projectMergePolicyMatch[1]);
+        const body = await readJsonBody<UpdateProjectMergePolicyInput>(req);
+        const opRes = await operationEngine.execute<Project>({
+          caller: humanCaller!,
+          operationId: 'project.update_merge_policy',
+          targetId: projectId,
+          params: { githubMergePolicy: body.githubMergePolicy },
+          secretsToRedact: [token, initialBootstrapCode],
+        });
+        sendJson(res, 200, opRes.result);
+        return;
+      }
+
       const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
       if (projectItemMatch) {
         const projectId = decodeURIComponent(projectItemMatch[1]);
@@ -4964,6 +5073,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         liveHandles.get(key)?.stop();
         liveHandles.delete(key);
         liveHandleCwds.delete(key);
+        liveHandleGitIdentityFingerprints.delete(key);
         revokeAgentToolToken(taskId, role.id);
 
         session.externalSessionId = undefined;
@@ -6297,6 +6407,7 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
       for (const handle of liveHandles.values()) handle.stop();
       liveHandles.clear();
       liveHandleCwds.clear();
+      liveHandleGitIdentityFingerprints.clear();
       assistantService.stopAll();
       for (const ws of sockets) ws.close();
       wss.close();

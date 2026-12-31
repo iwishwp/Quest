@@ -209,12 +209,22 @@ export interface Artifact {
   createdAt: number;
 }
 
+export type GitHubMergeIdentityMode = 'human' | 'agent_profile';
+
+export interface ProjectGitHubMergePolicy {
+  mode: GitHubMergeIdentityMode;
+  executorProfileId?: string;
+}
+
 export interface Project {
   id: string;
   name: string;
   rootPath: string;
   isGitRepo: boolean;
   remoteUrl?: string;
+  githubMergePolicy?: ProjectGitHubMergePolicy;
+  /** Monotonic revision incremented only on substantive githubMergePolicy changes. */
+  githubMergePolicyRevision?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -446,6 +456,7 @@ export interface BindProjectInput {
   clientMsgId: string;
   rootPath: string;
   name?: string;
+  githubMergePolicy?: ProjectGitHubMergePolicy;
 }
 
 export interface CloneProjectInput {
@@ -453,10 +464,15 @@ export interface CloneProjectInput {
   remoteUrl: string;
   targetPath: string;
   name?: string;
+  githubMergePolicy?: ProjectGitHubMergePolicy;
 }
 
 export interface RenameProjectInput {
   name: string;
+}
+
+export interface UpdateProjectMergePolicyInput {
+  githubMergePolicy: ProjectGitHubMergePolicy;
 }
 
 export interface AssignTaskProjectInput {
@@ -746,6 +762,7 @@ export type OperationId =
   | 'project.bind'
   | 'project.clone'
   | 'project.rename'
+  | 'project.update_merge_policy'
   | 'project.remove'
   | 'task.list'
   | 'task.read_context'
@@ -1041,11 +1058,16 @@ export interface ChangeFacts extends ChangeRef {
   merged?: { by: string; at: number; sha: string; url: string };
 }
 
+export type ChangeApprovalAction = 'approve_and_merge' | 'approve_only';
+
 export interface ChangeApproval extends ChangeFacts {
   id: string;
   taskId: string;
   executorProfileId: string;
   executorName: string;
+  mergeIdentityMode?: GitHubMergeIdentityMode;
+  mergePolicyRevision?: number;
+  mergeActorLabel?: string;
   status: 'pending' | 'confirming' | 'waiting_checks' | 'blocked' | 'merging' | 'merged' | 'stale';
   revision: number;
   reason?: string;
@@ -1062,6 +1084,9 @@ export interface ApproveChangeInput {
   expectedRevision: number;
   expectedHeadSha: string;
   clientMsgId: string;
+  action?: ChangeApprovalAction;
+  expectedMergeIdentityMode?: GitHubMergeIdentityMode;
+  expectedMergePolicyRevision?: number;
 }
 
 export interface AssistantState {

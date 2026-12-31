@@ -42,13 +42,18 @@ export function useChangeApprovals(
   const notice = !connected ? '连接中断，状态待核实。' : !api || !changes ? unavailable :
     !state.changeApprovalEnabled ? '变更审批未启用。请先接入隔离凭据服务并授权本人和执行者。' : '';
 
-  async function run(input: TrackChangeInput | ChangeApproval, action?: 'approve' | 'authorize') {
+  async function run(
+    input: TrackChangeInput | ChangeApproval,
+    action?: 'approve_and_merge' | 'approve_only' | 'authorize',
+  ) {
     const approve = action !== undefined;
     const item = 'revision' in input ? input : undefined;
     const key = item ? 'change:' + item.id : 'track:' + input.taskId;
     const task = tasks.find((t) => t.id === input.taskId);
     if (!api || notice || requests[key]?.busy || !task) return;
-    if (approve && (!item || !canApprove(item, task, action) || requests[key]?.revision === item.revision)) return;
+    const checkAction = action === 'authorize' ? 'authorize' : 'approve';
+    if (approve && (!item || !canApprove(item, task, checkAction) || requests[key]?.revision === item.revision)) return;
+    const wireAction = action === 'approve_only' ? 'approve_only' : 'approve_and_merge';
     const previous = requests[key];
     const uncertain = approve || (previous?.uncertain && previous.revision === item?.revision);
     const session = client.current;
@@ -62,9 +67,14 @@ export function useChangeApprovals(
       let reply: ChangeApproval;
       if ('revision' in input) {
         reply = await Promise.race([deadline, approve ? api.approveChange(input.id, {
-          expectedRevision: input.revision, expectedHeadSha: input.headSha, clientMsgId: messageId(),
+          expectedRevision: input.revision,
+          expectedHeadSha: input.headSha,
+          clientMsgId: messageId(),
+          action: wireAction,
+          expectedMergeIdentityMode: input.mergeIdentityMode ?? 'agent_profile',
+          expectedMergePolicyRevision: input.mergePolicyRevision ?? 0,
         }) : api.refreshChange(input.id)]);
-        if (!reply || !matchesResponse(input, reply, approve)) throw Error();
+        if (!reply || !matchesResponse(input, reply, approve, approve ? wireAction : undefined)) throw Error();
       } else {
         reply = await Promise.race([deadline, api.trackChange(input)]);
         if (!reply || reply.taskId !== input.taskId || reply.executorProfileId !== input.executorProfileId ||
@@ -150,6 +160,8 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
   const label = authorize ? '平台已批准，待本人授权合入' : labels[c.status];
   const eligible = valid && canApprove(c, task, action);
   const disabled = !!controls.notice || request?.busy;
+  const mergeMode = c.mergeIdentityMode ?? 'agent_profile';
+  const mergeActor = c.mergeActorLabel ?? c.executorName;
   return (
     <article className="grid min-w-0 gap-1.5 rounded-card border border-divider bg-surface-card p-2.5 [overflow-wrap:anywhere]">
       <p className="font-medium" aria-live="polite">
@@ -161,6 +173,9 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
         </a>
         <p>{c.title}</p>
         <p>目标 <code>{c.baseRef}</code> · 版本 <code>{c.headSha.slice(0, 12)}</code></p>
+        <p>
+          合入策略 · {mergeMode === 'human' ? '本人合入' : '指定智能体合入'} · 合入账号 {redact(mergeActor)}
+        </p>
         {!merged && <p>独立审查 {results[c.independentReview]} · 检查 {results[c.checks]}</p>}
         {!c.mergeable && !merged && <p>尚未满足平台合入条件</p>}
         {issue ? !merged && <p role="alert">{issue}</p> : <p>影响 · {c.impact}</p>}
@@ -174,15 +189,28 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
             {!issue && <p className="whitespace-pre-wrap">{c.review}</p>}
             <p>目标提交 <code>{c.baseSha}</code></p>
             <p>源提交 <code>{c.headSha}</code></p>
-            <p>执行者 {c.executorName} · {c.executorProfileId}</p>
+            <p>任务执行者 {c.executorName} · {c.executorProfileId}</p>
+            <p>合入账号 {redact(mergeActor)}（{mergeMode === 'human' ? '本人用户授权' : '指定智能体安装授权'}）</p>
             {eligible && <>
-              <p>{authorize ? '仅授权本次合入，不重复提交平台审批。' : '以本人身份批准后，'}
-                平台确认且检查与合入条件均满足时，将由 {c.executorName} 自动合入 {c.baseRef}。</p>
-              <button type="button" disabled={disabled || !!error}
-                className="rounded-btn bg-content-primary text-surface-bg px-3 py-1.5 disabled:opacity-50"
-                onClick={() => void controls.run(c, action)}>
-                {authorize ? '本人授权自动合入' : '本人 Approve'}
-              </button>
+              <p>
+                {authorize
+                  ? `仅授权本次合入，不重复提交平台审批。检查与门禁满足后，将由${mergeMode === 'human' ? `本人账号 ${redact(mergeActor)} 授权` : `指定智能体 ${redact(mergeActor)}`}自动合入 ${c.baseRef}。`
+                  : `点击「批准并合入」将以本人身份批准；平台确认且检查与门禁满足后，将由${mergeMode === 'human' ? `本人账号 ${redact(mergeActor)} 授权` : `指定智能体 ${redact(mergeActor)}`}自动合入 ${c.baseRef}。单独批准不会授予自动合入权限。`}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" disabled={disabled || !!error}
+                  className="rounded-btn bg-content-primary text-surface-bg px-3 py-1.5 disabled:opacity-50"
+                  onClick={() => void controls.run(c, authorize ? 'authorize' : 'approve_and_merge')}>
+                  {authorize ? '本人授权自动合入' : '批准并合入'}
+                </button>
+                {!authorize && (
+                  <button type="button" disabled={disabled || !!error}
+                    className={secondary}
+                    onClick={() => void controls.run(c, 'approve_only')}>
+                    仅批准（不自动合入）
+                  </button>
+                )}
+              </div>
             </>}
           </div>
         </details>

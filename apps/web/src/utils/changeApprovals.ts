@@ -11,15 +11,27 @@ export function sameTarget(a: ChangeApproval, b: ChangeApproval) {
     a.repository === b.repository && a.number === b.number && a.executorProfileId === b.executorProfileId;
 }
 
+function samePolicy(a: ChangeApproval, b: ChangeApproval) {
+  return (a.mergeIdentityMode ?? 'agent_profile') === (b.mergeIdentityMode ?? 'agent_profile') &&
+    (a.mergePolicyRevision ?? 0) === (b.mergePolicyRevision ?? 0);
+}
+
 function reconcile(old: ChangeApproval | undefined, next: ChangeApproval) {
   if (!old) return next;
   if (old.revision > next.revision && sameTarget(old, next)) return old;
-  const conflict = !sameTarget(old, next) || (old.revision === next.revision &&
+  const policyChanged = !samePolicy(old, next);
+  const validPolicyRetrack =
+    policyChanged &&
+    next.revision > old.revision &&
+    (old.status === 'blocked' || old.status === 'stale') &&
+    (next.status === 'pending' || next.status === 'merged');
+  const conflict = !sameTarget(old, next) || (policyChanged && !validPolicyRetrack) || (old.revision === next.revision &&
     (old.headSha !== next.headSha || old.baseSha !== next.baseSha || old.baseRef !== next.baseRef ||
       old.status !== next.status || old.checks !== next.checks || old.independentReview !== next.independentReview ||
       old.mergeable !== next.mergeable || old.approvedBy !== next.approvedBy ||
       old.title !== next.title || old.reason !== next.reason || !!old.merged !== !!next.merged ||
-      old.review !== next.review || old.impact !== next.impact || old.executorName !== next.executorName));
+      old.review !== next.review || old.impact !== next.impact || old.executorName !== next.executorName ||
+      old.mergeActorLabel !== next.mergeActorLabel));
   if (conflict) {
     return { ...old, revision: Math.max(old.revision, next.revision), status: 'blocked' as const, reason: '变更关联不一致，请重新核对。' };
   }
@@ -89,6 +101,9 @@ export function displayableChange(c: ChangeApproval) {
     changeLink(c.url)?.pathname === '/' + c.repository + '/' + path + '/' + c.number &&
     (c.reason === undefined || typeof c.reason === 'string') &&
     (c.approvedBy === undefined || complete(c.approvedBy)) &&
+    (c.mergeIdentityMode === undefined || c.mergeIdentityMode === 'human' || c.mergeIdentityMode === 'agent_profile') &&
+    (c.mergePolicyRevision === undefined || (Number.isSafeInteger(c.mergePolicyRevision) && c.mergePolicyRevision >= 0)) &&
+    (c.mergeActorLabel === undefined || complete(c.mergeActorLabel)) &&
     sha(c.headSha) && sha(c.baseSha) && typeof c.mergeable === 'boolean' &&
     ['pending', 'passed', 'failed', 'unknown'].includes(c.checks) &&
     ['passed', 'failed', 'unknown'].includes(c.independentReview);
@@ -111,11 +126,20 @@ export function receipt(c: ChangeApproval) {
   if (m.url === c.url || m.url === new URL(c.url).origin + '/' + c.repository + '/' + prefix + m.sha) return m;
 }
 
-export function matchesResponse(input: ChangeApproval, reply: ChangeApproval, approving: boolean) {
-  if (!sameTarget(input, reply) || reply.revision < input.revision) return false;
+export function matchesResponse(
+  input: ChangeApproval,
+  reply: ChangeApproval,
+  approving: boolean,
+  approveAction?: 'approve_and_merge' | 'approve_only',
+) {
+  if (!sameTarget(input, reply) || !samePolicy(input, reply) || reply.revision < input.revision) return false;
   if (!approving) return true;
-  if (reply.revision === input.revision || reply.status === 'pending' ||
+  if (reply.revision === input.revision ||
       reply.headSha !== input.headSha || reply.baseRef !== input.baseRef) return false;
+  if (approveAction === 'approve_only') {
+    return reply.status === 'merged' ? !!receipt(reply) : reply.baseSha === input.baseSha;
+  }
+  if (reply.status === 'pending') return false;
   // 平台完成合入后回读的目标分支可能已经前移。
   return reply.status === 'merged' ? !!receipt(reply) : reply.baseSha === input.baseSha;
 }

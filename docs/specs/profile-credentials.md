@@ -4,6 +4,8 @@ M3.6.6 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`
 
 ## 身份分离与交互边界
 
+下述本人授权仅用于批准的限制适用于首批实现。后续按[项目合入身份](change-approval.md)单独授权本人合入，已有批准权限不会自动升级。
+
 - **人类与智能体严格分离**。GitHub 首期采用独立应用边界：使用**专门的 Quest App** 通过 **Device Flow** 为人类账号授权（仅用于人工批准等必须代表真人的操作）；**公输、明鉴等 AgentProfile 各自绑定独立 GitHub App**，按角色授予最小仓库与权限范围，互不共用。
 - **真人来源核验与操作分级**。当隔离服务能够可靠验证请求来自真实人类会话与可信入口（不信任 Agent 文本、进程自报或前端标志）时，日常审批与授权支持**一次点击**完成。**高风险操作**（导入/轮换私钥、解绑或撤销外部授权、扩大仓库或权限范围、变更信任根与安全策略）必须经过**系统级验证**（如系统生物识别或锁屏认证）。
 - **无法隔离即禁用**。主进程、Daemon、Agent 与模型只能看到非秘密绑定引用与脱敏结果，绝不接触 PEM、安装令牌或用户访问令牌。同一 OS 用户下单靠文件权限或单独依赖 `safeStorage` 不能构成隔离；Windows、Linux、macOS 任一平台在隔离边界未验证或缺失时必须默认禁用该能力，并提示配置方式。
@@ -46,7 +48,7 @@ Quest 负责安全保存和使用私钥与令牌。AgentProfile 只保存绑定�
   1. 运行全量校验：`npm run build && npm run typecheck && npm run check:ui && npm test && npm run test:guards && npm run test:ci && npm run test:ui-check`。
   2. 在 Linux 临时 HOME/DB/动态端口与合成 GitHub 平台夹具下运行真实 Electron 主窗口 + `preload.cjs` + 真实协调器 + `desktop-client.js` + 真实 Unix socket 联合验收，验证生产默认禁用、首次 `connect`、提前刷新与重开设置保留取消控件、取消重试、4-4 真实账号（`DEMO-2026`）绑定、同账号重认证、会话撤销与跨会话隔离、普通 Web 禁用及明暗双主题无控制台错误与零秘密/短码/路径泄漏（脱敏截图存仓库外）。
 - **部署条件与三系统缺口**：
-  - **Linux**：已通过临时非特权真进程、Unix socket 双向内核 `SO_PEERCRED` 与真实 Electron 联合合成验收；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、配置 `0700` 凭据目录、预置受信任原生 helper、补齐 Electron 独立宿主证明（非单靠 helper `SO_PEERCRED`）并接入 Polkit/PAM 系统级真人核验。生产默认保持禁用。
+  - **Linux**：已通过临时非特权真进程、Unix socket 双向内核 `SO_PEERCRED` 与真实 Electron 联合合成验收；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、配置 `0700` 凭据目录、预置受信任原生 helper、补齐 Electron 独立宿主证明（非单靠 helper `SO_PEERCRED`）并接入 Polkit/PAM 系统级真人核验。生产默认保持禁用。部署步骤、同 UID 冒充风险评估与 B/C 线接口见[隔离凭据服务部署与接口指南](../engineering/credential-broker-deployment.md)。
   - **Windows**：已定义独立 Windows Service 命名管道 + 显式 DACL / `GetNamedPipeClientProcessId` / 客户端令牌 SID 与 Windows Hello 适配边界，尚未在真实 Windows 实机部署与核验，保守禁用（`service_missing` / `isolation_unverified`）。
   - **macOS**：已定义签名 XPC Service / LaunchAgent Mach Service + 内核 `audit_token_t` / Team ID / 独立 Keychain Access Group 与 LocalAuthentication 适配边界，尚未在真实 macOS 签名与实机核验，保守禁用（`service_missing` / `isolation_unverified`）。
 

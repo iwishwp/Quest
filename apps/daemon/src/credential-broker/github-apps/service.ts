@@ -40,6 +40,11 @@ export interface ImportAndBindRequest {
   readonly pemSource: unknown;
   readonly target: ExpectedGitHubAppTarget;
   readonly userConfirmedReplace?: boolean;
+  /**
+   * Optional synchronous pre-commit verification hook executed immediately before
+   * persisting the new binding (after all PEM/network awaits complete).
+   */
+  readonly assertBeforeCommit?: () => void | Promise<void>;
 }
 
 export interface RotateBindingKeyRequest {
@@ -47,6 +52,11 @@ export interface RotateBindingKeyRequest {
   readonly pemSource: unknown;
   readonly target: ExpectedGitHubAppTarget;
   readonly userConfirmedReplace: boolean;
+  /**
+   * Optional pre-commit verification hook executed immediately before
+   * committing the rotated key (after all PEM/network awaits complete).
+   */
+  readonly assertBeforeCommit?: () => void | Promise<void>;
 }
 
 export const INDEPENDENT_REVIEW_CHECK_NAME = 'Quest Independent Review';
@@ -234,6 +244,10 @@ export class GitHubAppsCredentialService {
         nowMs: this.#now(),
       });
 
+      // Re-verify isolation and caller authorization right before persisting.
+      assertIsolationBoundary(this.#isolation);
+      await request.assertBeforeCommit?.();
+
       const saved = this.#store.saveBinding({
         profileId: request.profileId,
         role: request.role,
@@ -286,6 +300,8 @@ export class GitHubAppsCredentialService {
       if (!existing || existing.status !== 'active') {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '仅可轮换活跃绑定的私钥');
       }
+      const pinnedVersion = existing.version;
+      const pinnedProfileId = existing.profileId;
 
       const imported = await importTrustedPem(request.pemSource);
       const snapshot = await verifyGitHubAppInstallation(this.#http, {
@@ -298,6 +314,19 @@ export class GitHubAppsCredentialService {
         },
         nowMs: this.#now(),
       });
+
+      // Re-verify isolation, caller authorization, and unchanged target binding before committing.
+      assertIsolationBoundary(this.#isolation);
+      await request.assertBeforeCommit?.();
+      const liveExisting = this.#store.getBinding(request.bindingId);
+      if (
+        !liveExisting
+        || liveExisting.status !== 'active'
+        || liveExisting.version !== pinnedVersion
+        || liveExisting.profileId !== pinnedProfileId
+      ) {
+        throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '目标绑定在核验期间已变更或失效，已阻止轮换');
+      }
 
       const rotated = this.#store.rotateKey({
         bindingId: request.bindingId,
@@ -350,7 +379,10 @@ export class GitHubAppsCredentialService {
     return binding;
   }
 
-  unbindBinding(bindingId: string): {
+  unbindBinding(
+    bindingId: string,
+    options?: { readonly assertBeforeCommit?: () => void },
+  ): {
     readonly binding: PublicGitHubAppBinding;
     readonly gitHubRevocationPrompt: string;
   } {
@@ -360,16 +392,29 @@ export class GitHubAppsCredentialService {
       profileId: existing?.profileId,
       role: existing?.role,
     });
-    const result = this.#store.unbindBinding(bindingId, new Date(this.#now()).toISOString());
-    this.#recordAudit({
-      action: 'unbind_binding',
-      outcome: 'allowed',
-      reasonCode: 'OK',
-      profileId: result.binding.profileId,
-      role: result.binding.role,
-      bindingId: result.binding.bindingId,
-    });
-    return result;
+    try {
+      options?.assertBeforeCommit?.();
+      const result = this.#store.unbindBinding(bindingId, new Date(this.#now()).toISOString());
+      this.#recordAudit({
+        action: 'unbind_binding',
+        outcome: 'allowed',
+        reasonCode: 'OK',
+        profileId: result.binding.profileId,
+        role: result.binding.role,
+        bindingId: result.binding.bindingId,
+      });
+      return result;
+    } catch (error) {
+      this.#recordAudit({
+        action: 'unbind_binding',
+        outcome: 'denied',
+        reasonCode: error instanceof GitHubAppSecurityError ? error.code : 'UNBIND_FAILED',
+        profileId: existing?.profileId,
+        role: existing?.role,
+        bindingId,
+      });
+      throw error;
+    }
   }
 
   /**

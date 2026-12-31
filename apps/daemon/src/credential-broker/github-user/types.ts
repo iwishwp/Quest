@@ -2,6 +2,7 @@ import type {
   Binding,
   ChangeFacts,
   ChangeRef,
+  GitHubMergeIdentityMode,
   GitHubMergeMethod,
   Request as ChangeProviderRequest,
   Scope as ChangeProviderScope,
@@ -19,6 +20,7 @@ export type {
   ChangeProviderTransport,
   ChangeProviderVersion,
   ChangeRef,
+  GitHubMergeIdentityMode,
   GitHubMergeMethod,
 };
 
@@ -217,7 +219,7 @@ export interface GitHubHttpResponse {
 
 export interface GitHubHttpRequest {
   readonly url: string;
-  readonly method: 'GET' | 'POST';
+  readonly method: 'GET' | 'POST' | 'PUT';
   readonly headers: Readonly<Record<string, string>>;
   readonly redirect: 'error';
   readonly cache: 'no-store';
@@ -245,6 +247,27 @@ export interface ScopedApprovalRequest {
     readonly executorId: string;
     readonly executorProfileId: string;
   });
+}
+
+export type GitHubUserMergeGrant = ChangeProviderScope
+  & { githubMergeMethod: GitHubMergeMethod }
+  & Pick<ChangeFacts, 'title' | 'review' | 'impact' | 'independentReview'>
+  & {
+    readonly operation: 'merge';
+    readonly humanId: string;
+  };
+
+export interface ScopedUserMergeRequest {
+  readonly bindingId: string;
+  readonly sessionId: string;
+  readonly initiatorId: string;
+  /** Must be explicitly 'human' — Bot-policy merges never fall back to user credentials. */
+  readonly policyMode: GitHubMergeIdentityMode;
+  /** Must be explicitly true — ordinary approval never grants user-authorized merge. */
+  readonly explicitHumanApproveAndMerge: boolean;
+  readonly grant: GitHubUserMergeGrant;
+  readonly assertSessionLive?: () => void;
+  readonly verifyBeforeSend?: () => Promise<void>;
 }
 
 export interface ScopedReadRequest {
@@ -279,6 +302,8 @@ export interface GitHubUserAuditEvent {
     | 'binding.unbind'
     | 'approval.authorize'
     | 'approval.execute'
+    | 'user_merge.authorize'
+    | 'user_merge.execute'
     | 'read.authorize';
   readonly outcome: 'allowed' | 'denied' | 'pending' | 'failed';
   readonly sessionId?: string;

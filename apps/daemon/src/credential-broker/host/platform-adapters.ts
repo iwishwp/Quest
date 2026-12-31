@@ -122,7 +122,20 @@ export function createLinuxUnixSocketHostAdapter(
 
       if (!parsed.ok) {
         if (parsed.code === 'human_verification_required') {
-          return { platform: 'linux', state: 'locked', reason: 'human_verification_required', repositories: [] };
+          return parsed.interactiveHumanVerificationAvailable === true
+            ? {
+              platform: 'linux',
+              state: 'locked',
+              reason: 'human_verification_required',
+              repositories: [],
+              interactiveHumanVerificationAvailable: true,
+            }
+            : {
+              platform: 'linux',
+              state: 'locked',
+              reason: 'human_verification_required',
+              repositories: [],
+            };
         }
         if (parsed.code === 'isolation_unverified' || parsed.code === 'peer_untrusted') {
           return { platform: 'linux', state: 'unavailable', reason: 'isolation_unverified', repositories: [] };

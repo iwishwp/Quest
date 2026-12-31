@@ -55,3 +55,20 @@ export {
   type ImportAndBindRequest,
   type RotateBindingKeyRequest,
 } from './service.js';
+
+export {
+  buildGitHubAppRegistrationGuide,
+  deriveGitHubBotCommitIdentity,
+  GitHubBotSetupService,
+  toGitHubBotBindingRef,
+  type ExistingAppImportInput,
+  type ExistingAppImportOutcome,
+  type GitHubAppInstallGuidance,
+  type GitHubAppRegistrationGuide,
+  type GitHubBotBindingRef,
+  type GitHubBotCommitIdentity,
+  type GitHubBotRepositoryRef,
+  type RotateBotKeyInput,
+  type RotateBotKeyOutcome,
+  type UnbindBotOutcome,
+} from './bot-setup.js';

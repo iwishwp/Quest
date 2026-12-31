@@ -140,3 +140,35 @@ for (const item of pending) {
     }
   });
 }
+
+test('项目合入身份策略字段校验、策略变更冲突阻断与仅批准响应核对', () => {
+  const humanCard: ChangeApproval = {
+    ...change,
+    mergeIdentityMode: 'human',
+    mergeActorLabel: 'owner-login',
+  };
+  assert.ok(displayableChange(humanCard));
+  assert.ok(canApprove(humanCard, task));
+  assert.equal(displayableChange({ ...humanCard, mergeActorLabel: '[已脱敏]' }), false);
+
+  // Switching mergeIdentityMode or mergePolicyRevision on an active card blocks reconciliation;
+  // deliberate re-track after blocked/stale with bumped revision and new policy revision is allowed.
+  const first = upsertChange(empty, { ...humanCard, mergePolicyRevision: 1 });
+  const switched = upsertChange(first, { ...humanCard, revision: 2, mergeIdentityMode: 'agent_profile' });
+  assert.equal(changesOf(switched)?.[0].status, 'blocked');
+  const abaSwitched = upsertChange(first, { ...humanCard, revision: 2, mergePolicyRevision: 3 });
+  assert.equal(changesOf(abaSwitched)?.[0].status, 'blocked');
+  const retracked = upsertChange(abaSwitched, {
+    ...humanCard,
+    revision: 3,
+    status: 'pending',
+    mergePolicyRevision: 3,
+  });
+  assert.equal(changesOf(retracked)?.[0].status, 'pending');
+  assert.equal(changesOf(retracked)?.[0].mergePolicyRevision, 3);
+
+  // approve_only response returning pending with approvedBy is accepted; approve_and_merge still rejects pending.
+  const approvedOnlyReply: ChangeApproval = { ...humanCard, revision: 2, status: 'pending', approvedBy: 'owner-login' };
+  assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_only'), true);
+  assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_and_merge'), false);
+});

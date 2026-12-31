@@ -2634,6 +2634,7 @@ export class QuestStore {
     rootPath: string;
     isGitRepo: boolean;
     remoteUrl?: string;
+    githubMergePolicy?: Project['githubMergePolicy'];
   }): { project: Project; event: QuestEvent } {
     const now = Date.now();
     const project: Project = {
@@ -2642,6 +2643,9 @@ export class QuestStore {
       rootPath: input.rootPath,
       isGitRepo: input.isGitRepo,
       ...(input.remoteUrl ? { remoteUrl: input.remoteUrl } : {}),
+      ...(input.githubMergePolicy
+        ? { githubMergePolicy: input.githubMergePolicy, githubMergePolicyRevision: 1 }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -2653,6 +2657,33 @@ export class QuestStore {
     const project = this.getProject(projectId);
     if (!project) return null;
     project.name = name;
+    const event = this.upsertProject(project);
+    return { project, event };
+  }
+
+  updateProjectMergePolicy(
+    projectId: string,
+    githubMergePolicy: NonNullable<Project['githubMergePolicy']>,
+  ): { project: Project; event?: QuestEvent } | null {
+    const project = this.getProject(projectId);
+    if (!project) return null;
+    const nextPolicy: NonNullable<Project['githubMergePolicy']> = {
+      mode: githubMergePolicy.mode,
+      ...(githubMergePolicy.mode === 'agent_profile' && githubMergePolicy.executorProfileId
+        ? { executorProfileId: githubMergePolicy.executorProfileId }
+        : {}),
+    };
+    const prev = project.githubMergePolicy;
+    const unchanged =
+      prev !== undefined
+      && prev.mode === nextPolicy.mode
+      && (prev.executorProfileId ?? undefined) === (nextPolicy.executorProfileId ?? undefined);
+    if (unchanged) {
+      // Idempotent same-value save does not bump policy revision or invalidate active approvals.
+      return { project };
+    }
+    project.githubMergePolicy = nextPolicy;
+    project.githubMergePolicyRevision = (project.githubMergePolicyRevision ?? 0) + 1;
     const event = this.upsertProject(project);
     return { project, event };
   }

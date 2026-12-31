@@ -1,4 +1,4 @@
-import type { ChangeApproval, ChangeFacts, ChangeRef } from '@quest/protocol';
+import type { ChangeApproval, ChangeFacts, ChangeRef, GitHubMergeIdentityMode } from '@quest/protocol';
 
 // Both approve and merge must throw this exact class only for a definitive non-write.
 // Generic errors, timeouts and lost responses always require read-only reconciliation.
@@ -20,6 +20,9 @@ export interface ChangeAccess {
     executorProfileId: string;
     ref: ChangeRef;
     action: 'inspect' | 'approve' | 'merge';
+    mergeIdentityMode?: GitHubMergeIdentityMode;
+    mergePolicyRevision?: number;
+    humanMergeAuthorized?: boolean;
     assertCurrent: () => void;
   }): { provider: ChangeProvider; humanLogin: string; bindingId: string } | undefined;
   pollMs?: number;
@@ -32,8 +35,12 @@ export interface StoredChange {
   projectId: string;
   humanLogin: string;
   bindingId: string;
+  /** Pinned project merge identity policy. Missing on legacy rows defaults to agent_profile (no silent escalation). */
+  mergeIdentityMode?: GitHubMergeIdentityMode;
+  /** Pinned monotonic project merge policy revision (0 for legacy unconfigured rows). */
+  mergePolicyRevision?: number;
   // Private journal. Public approval facts alone never authorize execution.
-  intent: 'none' | 'submitted' | 'confirmed' | 'merge_sent';
+  intent: 'none' | 'approve_only_submitted' | 'submitted' | 'confirmed' | 'merge_sent';
 }
 
 export interface ChangeRequest {

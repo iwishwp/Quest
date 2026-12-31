@@ -136,6 +136,8 @@ export function SettingsModal({
   };
 
   const githubPresentation = githubSnapshot ? describeGitHubAuthStatus(githubSnapshot) : null;
+  const isInteractiveLocked =
+    githubSnapshot?.status.state === 'locked' && githubPresentation?.canAuthorize === true;
   const githubBadgeDotClass =
     githubPresentation?.badgeTone === 'success'
       ? 'bg-success'
@@ -451,7 +453,7 @@ export function SettingsModal({
                   </div>
                   <div className="text-[11px] text-content-secondary">{githubPresentation.reasonSummary}</div>
                 </div>
-              ) : githubPresentation.canAuthorize ? (
+              ) : githubPresentation.canAuthorize && !githubPresentation.reasonTitle ? (
                 <div className="rounded-md bg-surface-bg border border-divider p-2.5 flex flex-col gap-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] text-content-secondary">当前绑定账号</span>
@@ -539,7 +541,13 @@ export function SettingsModal({
                   onClick={() => void handleGitHubAction('connect')}
                   className="bg-content-primary text-surface-bg rounded-btn px-3 py-1 text-xs font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-content-primary/25"
                 >
-                  {githubSubmittingAction === 'connect' ? '正在启动受保护窗口…' : '发起本人授权'}
+                  {githubSubmittingAction === 'connect'
+                    ? isInteractiveLocked
+                      ? '正在触发系统核验…'
+                      : '正在启动受保护窗口…'
+                    : isInteractiveLocked
+                      ? '核验身份并发起授权'
+                      : '发起本人授权'}
                 </button>
               )}
             </div>

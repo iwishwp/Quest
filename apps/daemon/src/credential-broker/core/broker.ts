@@ -13,6 +13,7 @@ import type {
   ChangeBroker,
   ChangeScopeInput,
   CredentialBindingRef,
+  GitHubMergeIdentityMode,
   HighRiskCheckRequest,
   IndependentReviewVerificationContext,
   LiveSessionRecord,
@@ -44,7 +45,10 @@ interface VerifiedLiveContext {
   readonly session: LiveSessionRecord;
   readonly task: LiveTaskRecord;
   readonly humanBinding: CredentialBindingRef;
-  readonly executorBinding: CredentialBindingRef;
+  readonly executorBinding?: CredentialBindingRef;
+  readonly mergeIdentityMode: GitHubMergeIdentityMode;
+  readonly mergePolicyRevision: number;
+  readonly effectiveExecutorId: string;
   readonly origin: string;
 }
 
@@ -193,12 +197,50 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
     }
 
     const origin = scope.ref.provider === 'github' ? 'https://github.com' : 'https://gitlab.com';
+    const mergeIdentityMode: GitHubMergeIdentityMode =
+      scope.ref.provider === 'github' ? (task.mergeIdentityMode ?? 'agent_profile') : 'agent_profile';
+    const mergePolicyRevision = scope.ref.provider === 'github' ? (task.mergePolicyRevision ?? 0) : 0;
+    if (scope.mergeIdentityMode !== undefined && scope.mergeIdentityMode !== mergeIdentityMode) {
+      return undefined;
+    }
+    if (scope.mergePolicyRevision !== undefined && scope.mergePolicyRevision !== mergePolicyRevision) {
+      return undefined;
+    }
+
     const humanBinding = options.stateProvider.getHumanBinding({
       sessionId: scope.sessionId,
       provider: scope.ref.provider,
       repository: scope.ref.repository,
       repositoryId: task.repositoryId,
     });
+
+    if (mergeIdentityMode === 'human') {
+      if (scope.ref.provider !== 'github') return undefined;
+      if (
+        !isBindingUsable(humanBinding, {
+          provider: scope.ref.provider,
+          origin,
+          repository: scope.ref.repository,
+          repositoryId: task.repositoryId,
+          principalKind: 'human',
+          principalId: session.humanId,
+          operation: requiredOp,
+        })
+      ) {
+        return undefined;
+      }
+      return {
+        session,
+        task,
+        humanBinding,
+        executorBinding: undefined,
+        mergeIdentityMode: 'human',
+        mergePolicyRevision,
+        effectiveExecutorId: session.humanId,
+        origin,
+      };
+    }
+
     const executorBinding = options.stateProvider.getExecutorBinding({
       profileId: scope.executorProfileId,
       provider: scope.ref.provider,
@@ -237,12 +279,21 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
       return undefined;
     }
 
-    // Strict principal separation: human account can NEVER act as executor (no personal token fallback).
+    // Strict principal separation: in agent_profile mode, human account can NEVER act as executor.
     if (humanBinding.principalId === executorBinding.principalId) {
       return undefined;
     }
 
-    return { session, task, humanBinding, executorBinding, origin };
+    return {
+      session,
+      task,
+      humanBinding,
+      executorBinding,
+      mergeIdentityMode: 'agent_profile',
+      mergePolicyRevision,
+      effectiveExecutorId: executorBinding.principalId,
+      origin,
+    };
   }
 
   async function verifyLiveReview(
@@ -313,6 +364,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         taskId: scope.taskId,
         operation: 'read',
         executorProfileId: scope.executorProfileId,
+        mergeIdentityMode: live.mergeIdentityMode,
       });
       const callerCheck = verifyCallerForOperation(caller, 'read', {
         sessionId: scope.sessionId,
@@ -361,9 +413,11 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           repositoryId: pinned.repositoryId,
           number: scope.ref.number,
           humanId: pinned.humanId,
-          executorId: live.executorBinding.principalId,
+          executorId: live.effectiveExecutorId,
           executorProfileId: scope.executorProfileId,
-          githubMergeMethod: live.executorBinding.githubMergeMethod,
+          mergeIdentityMode: live.mergeIdentityMode,
+          mergePolicyRevision: live.mergePolicyRevision,
+          githubMergeMethod: live.executorBinding?.githubMergeMethod ?? live.humanBinding.githubMergeMethod,
         },
         request,
       });
@@ -409,6 +463,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         taskId: scope.taskId,
         operation: requiredOp,
         executorProfileId: scope.executorProfileId,
+        mergeIdentityMode: live.mergeIdentityMode,
       });
       const callerCheck = verifyCallerForOperation(caller, requiredOp, {
         sessionId: scope.sessionId,
@@ -432,22 +487,26 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         return undefined;
       }
 
-      const { session, task, humanBinding, executorBinding, origin } = live;
+      const {
+        session, task, humanBinding, executorBinding, mergeIdentityMode, mergePolicyRevision, effectiveExecutorId, origin,
+      } = live;
       const githubMergeMethod = scope.ref.provider === 'github'
-        ? (executorBinding.githubMergeMethod ?? 'squash')
+        ? (executorBinding?.githubMergeMethod ?? humanBinding.githubMergeMethod ?? 'squash')
         : undefined;
 
-      // Non-secret bindingId changes whenever either principal binding rotates or rebinds.
+      // Non-secret bindingId changes whenever either principal binding or merge identity policy changes.
       const bindingId = createHash('sha256')
         .update(JSON.stringify([
           humanBinding.bindingRefId,
           humanBinding.revision,
-          executorBinding.bindingRefId,
-          executorBinding.revision,
+          executorBinding?.bindingRefId ?? null,
+          executorBinding?.revision ?? null,
           task.repositoryId,
           session.humanId,
-          executorBinding.principalId,
+          effectiveExecutorId,
           githubMergeMethod,
+          mergeIdentityMode,
+          mergePolicyRevision,
         ]))
         .digest('hex');
 
@@ -466,8 +525,9 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         repositoryId: task.repositoryId,
         gitlabOrigin: scope.ref.provider === 'gitlab' ? origin : undefined,
         githubMergeMethod,
+        mergeIdentityMode,
         humanId: session.humanId,
-        executorId: executorBinding.principalId,
+        executorId: effectiveExecutorId,
         executorProfileId: scope.executorProfileId,
         read: readTransport,
         review: async version => {
@@ -496,7 +556,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             projectId: scope.projectId,
             taskId: scope.taskId,
             executorProfileId: scope.executorProfileId,
-            executorId: executorBinding.principalId,
+            executorId: effectiveExecutorId,
             humanId: session.humanId,
           });
           if (!report || !sameReviewScope(report, version)) return undefined;
@@ -516,13 +576,14 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           });
           if (!authIso.allowed) return undefined;
 
-          // Verify exact scope & version match against pinned task binding.
+          // Verify exact scope, merge policy & version match against pinned task binding.
           if (
             grant.provider !== scope.ref.provider
             || grant.origin !== origin
             || grant.repository !== scope.ref.repository
             || grant.repositoryId !== task.repositoryId
             || grant.number !== scope.ref.number
+            || (grant.mergeIdentityMode !== undefined && grant.mergeIdentityMode !== mergeIdentityMode)
             || grant.independentReview !== 'passed'
             || !grant.title.trim()
             || !grant.review.trim()
@@ -549,7 +610,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           }
           if (
             grant.operation === 'merge'
-            && (grant.executorId !== executorBinding.principalId || grant.executorProfileId !== scope.executorProfileId)
+            && (grant.executorId !== effectiveExecutorId || grant.executorProfileId !== scope.executorProfileId)
           ) {
             return undefined;
           }
@@ -578,13 +639,20 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             }
 
             const liveNow = resolveLiveContext(scope, operation);
+            const executorStillValid = mergeIdentityMode === 'human'
+              ? liveNow?.mergeIdentityMode === 'human'
+              : (liveNow?.mergeIdentityMode === 'agent_profile'
+                && liveNow.executorBinding !== undefined
+                && executorBinding !== undefined
+                && liveNow.executorBinding.bindingRefId === executorBinding.bindingRefId
+                && liveNow.executorBinding.revision === executorBinding.revision);
             const bindingStillValid = liveNow !== undefined
               && liveNow.session.humanId === session.humanId
               && liveNow.task.repositoryId === task.repositoryId
+              && liveNow.mergePolicyRevision === mergePolicyRevision
               && liveNow.humanBinding.bindingRefId === humanBinding.bindingRefId
               && liveNow.humanBinding.revision === humanBinding.revision
-              && liveNow.executorBinding.bindingRefId === executorBinding.bindingRefId
-              && liveNow.executorBinding.revision === executorBinding.revision;
+              && executorStillValid;
             if (!bindingStillValid) {
               return {
                 ok: false,
@@ -605,11 +673,24 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               };
             }
 
+            if (
+              operation === 'merge'
+              && mergeIdentityMode === 'human'
+              && liveNow.task.humanMergeAuthorizedHeadSha !== grant.headSha
+            ) {
+              return {
+                ok: false,
+                reasonCode: 'missing_explicit_human_merge_authorization',
+                message: '缺少本人「批准并合入」明确授权，普通批准不扩大合入权限',
+              };
+            }
+
             const callerNow = options.callerVerifier.verifyCaller({
               sessionId: scope.sessionId,
               taskId: scope.taskId,
               operation,
               executorProfileId: scope.executorProfileId,
+              mergeIdentityMode,
             });
             const callerStillOk = verifyCallerForOperation(callerNow, operation, {
               sessionId: scope.sessionId,
@@ -663,7 +744,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             projectId: scope.projectId,
             taskId: scope.taskId,
             executorProfileId: scope.executorProfileId,
-            executorId: executorBinding.principalId,
+            executorId: effectiveExecutorId,
             humanId: session.humanId,
           };
           const liveReview = await verifyLiveReview(versionScope, reviewedContentHash, reviewContext);
@@ -709,7 +790,10 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
           }
           const currentLive = postAuthCheck.live;
 
-          const targetBinding = operation === 'approve' ? currentLive.humanBinding : currentLive.executorBinding;
+          const targetBinding =
+            operation === 'approve' || mergeIdentityMode === 'human'
+              ? currentLive.humanBinding
+              : currentLive.executorBinding!;
           const scopeKey = buildGrantScopeKey({
             taskId: scope.taskId,
             provider: grant.provider,
@@ -720,6 +804,8 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
             baseSha: grant.baseSha,
             headSha: grant.headSha,
             operation,
+            mergeIdentityMode,
+            mergePolicyRevision,
           });
 
           const createdAt = now();
@@ -742,8 +828,10 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               headSha: grant.headSha,
               reviewedContentHash,
               humanId: currentLive.session.humanId,
-              executorId: currentLive.executorBinding.principalId,
+              executorId: currentLive.effectiveExecutorId,
               executorProfileId: scope.executorProfileId,
+              mergeIdentityMode,
+              mergePolicyRevision,
               bindingRefId: targetBinding.bindingRefId,
               bindingRevision: targetBinding.revision,
               decisionTier: 'routine_one_click',
@@ -794,6 +882,7 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
               operation,
               headSha: grant.headSha,
               githubMergeMethod,
+              mergeIdentityMode,
             };
             const classified = classifyAndValidateRequest(request, allowlistCtx);
             const initialBodyJson = request.body !== undefined ? JSON.stringify(request.body) : undefined;
@@ -858,8 +947,10 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                 repositoryId: grant.repositoryId,
                 number: grant.number,
                 humanId: currentLive.session.humanId,
-                executorId: currentLive.executorBinding.principalId,
+                executorId: currentLive.effectiveExecutorId,
                 executorProfileId: scope.executorProfileId,
+                mergeIdentityMode,
+                mergePolicyRevision,
                 githubMergeMethod,
                 baseRef: grant.baseRef,
                 baseSha: grant.baseSha,
@@ -1027,8 +1118,10 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
                   humanId: currentLive.session.humanId,
                   humanBindingRefId: currentLive.humanBinding.bindingRefId,
                   humanBindingRevision: currentLive.humanBinding.revision,
-                  executorId: currentLive.executorBinding.principalId,
+                  executorId: currentLive.effectiveExecutorId,
                   executorProfileId: scope.executorProfileId,
+                  mergeIdentityMode,
+                  mergePolicyRevision,
                   githubMergeMethod,
                   baseRef: grant.baseRef,
                   baseSha: grant.baseSha,
@@ -1139,7 +1232,10 @@ export function createCredentialBrokerCore(options: BrokerCoreOptions): Credenti
         number: scope.ref.number,
         operation: requiredOp,
         executorProfileId: scope.executorProfileId,
-        bindingRefId: requiredOp === 'merge' ? executorBinding.bindingRefId : humanBinding.bindingRefId,
+        bindingRefId:
+          requiredOp === 'merge' && mergeIdentityMode === 'agent_profile'
+            ? executorBinding!.bindingRefId
+            : humanBinding.bindingRefId,
       });
 
       return {

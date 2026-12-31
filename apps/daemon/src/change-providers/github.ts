@@ -81,9 +81,11 @@ export function github(binding: Binding): Adapter {
       return facts;
     },
     async identify(send, operation) {
+      const mergeMode = binding.mergeIdentityMode ?? 'agent_profile';
       // Installation tokens cannot call /user. The isolated service must verify
-      // App and installation identity before issuing the merge capability.
-      if (operation === 'merge') return;
+      // App and installation identity before issuing the Bot merge capability.
+      // In human-merge mode, verify the authenticated GitHub User matches humanId before merging.
+      if (operation === 'merge' && mergeMode !== 'human') return;
       const user = record(await request(send, root + '/user'));
       requireFact(user.node_id === binding.humanId && user.type === 'User', '请重新核对本人账号');
     },

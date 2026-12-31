@@ -22,6 +22,7 @@ export interface GitHubAuthStatus {
   account?: string;
   repositories: string[];
   authorizationPending?: boolean;
+  interactiveHumanVerificationAvailable?: boolean;
 }
 
 export type GitHubAuthActionStatus = 'opened' | 'cancelled' | 'unavailable' | 'failed';
@@ -342,12 +343,16 @@ export function sanitizeGitHubAuthStatus(
         repositories: [],
       };
     }
-    return {
+    const sanitizedLocked: GitHubAuthStatus = {
       platform,
       state: 'locked',
       reason: 'human_verification_required',
       repositories: [],
     };
+    if (hasLiveSession && raw.interactiveHumanVerificationAvailable === true) {
+      sanitizedLocked.interactiveHumanVerificationAvailable = true;
+    }
+    return sanitizedLocked;
   }
 
   // rawState === 'ready'
@@ -975,9 +980,15 @@ export class DesktopGitHubAuthCoordinator {
         && effectiveTrackedFlow !== null
         && raw.activeFlowRequestId === effectiveTrackedFlow.requestId
         && raw.activeFlowState === 'pending';
+      const canSurfacePending =
+        (sanitized.state === 'ready' && sanitized.reason === 'ok')
+        || (
+          sanitized.state === 'locked'
+          && sanitized.reason === 'human_verification_required'
+          && sanitized.interactiveHumanVerificationAvailable === true
+        );
       if (
-        sanitized.state === 'ready'
-        && sanitized.reason === 'ok'
+        canSurfacePending
         && serviceConfirmedPending
         && effectiveTrackedFlow !== null
         && this.activeFlow === effectiveTrackedFlow

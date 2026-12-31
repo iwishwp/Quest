@@ -6,6 +6,7 @@ import type {
   GitHubHttpRequest,
   GitHubHttpResponse,
   GitHubHttpTransport,
+  GitHubMergeMethod,
   GitHubRepositoryAccess,
   GitHubUserIdentity,
 } from './types.js';
@@ -152,6 +153,17 @@ export interface GitHubUserTransportClient {
     consumeApproveToken: () => string;
     onAuthRejected?: (status: number) => void;
   }): ChangeProviderTransport;
+  createScopedUserMergeTransport(options: {
+    repository: string;
+    pullNumber: number;
+    expectedHeadSha: string;
+    expectedMergeMethod: GitHubMergeMethod;
+    getReadToken: () => string;
+    consumeMergeToken: () => string;
+    assertSessionLive?: () => void;
+    verifyBeforeSend?: () => Promise<void>;
+    onAuthRejected?: (status: number) => void;
+  }): ChangeProviderTransport;
 }
 
 export function createGitHubUserTransportClient(
@@ -162,7 +174,7 @@ export function createGitHubUserTransportClient(
 
   async function sendGitHubJson(
     url: string,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     headers: Record<string, string>,
     body?: string,
     signal?: AbortSignal,
@@ -513,6 +525,118 @@ export function createGitHubUserTransportClient(
           'POST',
           apiHeaders(token, true),
           JSON.stringify({ event: 'APPROVE', commit_id: expectedHeadSha }),
+          request.signal,
+        );
+        if (response.status === 401 || response.status === 403) {
+          onAuthRejected?.(response.status);
+        }
+        return response;
+      };
+    },
+
+    createScopedUserMergeTransport({
+      repository,
+      pullNumber,
+      expectedHeadSha,
+      expectedMergeMethod,
+      getReadToken,
+      consumeMergeToken,
+      assertSessionLive,
+      verifyBeforeSend,
+      onAuthRejected,
+    }): ChangeProviderTransport {
+      const { owner, name } = validateGitHubRepositoryName(repository);
+      if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) {
+        throw new GitHubUserCredentialError('invalid_pull_number', '无效的 PR 编号');
+      }
+      if (!/^[0-9a-f]{40}$/.test(expectedHeadSha) || /^0+$/.test(expectedHeadSha)) {
+        throw new GitHubUserCredentialError('invalid_commit_sha', '无效的 PR 提交哈希');
+      }
+      if (!['squash', 'merge', 'rebase'].includes(expectedMergeMethod)) {
+        throw new GitHubUserCredentialError('invalid_merge_method', '无效的 GitHub 合入方式');
+      }
+      const allowedUserUrl = `${GITHUB_API_ORIGIN}/user`;
+      const allowedMergeUrl = `${GITHUB_API_ORIGIN}/repos/${owner}/${name}/pulls/${pullNumber}/merge`;
+      let mergeConsumed = false;
+
+      return async (request: ChangeProviderRequest) => {
+        if (request.redirect !== 'error' || request.cache !== 'no-store') {
+          throw new ChangeWriteRejected('写入请求策略无效');
+        }
+        if (request.method === 'GET' && request.url === allowedUserUrl) {
+          if (request.body !== undefined) {
+            throw new ChangeWriteRejected('身份核对请求不允许请求体');
+          }
+          let token: string;
+          try {
+            token = getReadToken();
+          } catch {
+            throw new ChangeWriteRejected('用户授权已失效，请重新认证');
+          }
+          const response = await sendGitHubJson(
+            allowedUserUrl,
+            'GET',
+            apiHeaders(token),
+            undefined,
+            request.signal,
+          );
+          if (response.status === 401 || response.status === 403) {
+            onAuthRejected?.(response.status);
+          }
+          return response;
+        }
+        if (request.method !== 'PUT' || request.url !== allowedMergeUrl) {
+          throw new ChangeWriteRejected('超出受限本人 PR 合入能力范围');
+        }
+        if (mergeConsumed) {
+          throw new ChangeWriteRejected('一次性本人合入授权已被消费');
+        }
+        const body = request.body;
+        const bodyKeys = body ? Object.keys(body) : [];
+        if (
+          !body
+          || bodyKeys.length !== 2
+          || body.sha !== expectedHeadSha
+          || body.merge_method !== expectedMergeMethod
+        ) {
+          throw new ChangeWriteRejected('PR 合入载荷与已核准版本或合入方式不一致');
+        }
+        if (request.signal.aborted) {
+          throw new ChangeWriteRejected('合入准备超时，已取消发送');
+        }
+        if (verifyBeforeSend) {
+          try {
+            await verifyBeforeSend();
+          } catch (error) {
+            if (error instanceof ChangeWriteRejected) throw error;
+            throw new ChangeWriteRejected('合入前平台复验未通过，已阻止合入');
+          }
+        }
+        if (request.signal.aborted) {
+          throw new ChangeWriteRejected('合入准备超时，已取消发送');
+        }
+        if (assertSessionLive) {
+          try {
+            assertSessionLive();
+          } catch (error) {
+            if (error instanceof ChangeWriteRejected) throw error;
+            throw new ChangeWriteRejected('实时会话、策略或授权已失效，已阻止合入');
+          }
+        }
+        // Atomically check & consume before sending PUT /merge.
+        let token: string;
+        try {
+          token = consumeMergeToken();
+        } catch (error) {
+          if (error instanceof ChangeWriteRejected) throw error;
+          throw new ChangeWriteRejected('本人合入授权已失效，请重新认证');
+        }
+        mergeConsumed = true;
+        const response = await sendGitHubJson(
+          allowedMergeUrl,
+          'PUT',
+          apiHeaders(token, true),
+          JSON.stringify({ sha: expectedHeadSha, merge_method: expectedMergeMethod }),
           request.signal,
         );
         if (response.status === 401 || response.status === 403) {

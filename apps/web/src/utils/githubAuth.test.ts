@@ -397,7 +397,7 @@ test('preserves authorizationPending boolean only on ready/ok and allows 4-4 rea
   assert.equal(view.bound, true);
   assert.equal(view.canAuthorize, true);
 
-  // Non-ready states must never keep authorizationPending
+  // Non-ready states must never keep authorizationPending unless explicitly interactive-locked
   const lockedPending = normalizeGitHubAuthStatus({
     platform: 'linux',
     state: 'locked',
@@ -407,4 +407,153 @@ test('preserves authorizationPending boolean only on ready/ok and allows 4-4 rea
   });
   assert.equal(lockedPending.valid, true);
   assert.equal('authorizationPending' in lockedPending.status, false);
+  assert.equal('interactiveHumanVerificationAvailable' in lockedPending.status, false);
+});
+
+test('interactive human verification on locked/human_verification_required is enabled ONLY with explicit trusted capability flag', async () => {
+  // 1. Desktop bridge returning locked + human_verification_required + interactiveHumanVerificationAvailable: true
+  let requestCalls = 0;
+  for (const [platform, expectedKeyword] of [
+    ['linux', 'Polkit'],
+    ['darwin', 'Touch ID'],
+    ['win32', 'Windows Hello'],
+  ] as const) {
+    const bridge: QuestDesktopBridge = {
+      isDesktop: true,
+      platform,
+      getGitHubAuthStatus: async () => ({
+        platform,
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      }),
+      requestGitHubAuthorization: async () => {
+        requestCalls += 1;
+        return { status: 'opened' };
+      },
+    };
+    const snap = await readGitHubAuthStatus(bridge);
+    // Passive read must never invoke requestGitHubAuthorization
+    assert.equal(requestCalls, 0);
+    assert.equal(snap.readFailed, false);
+    assert.equal(snap.status.state, 'locked');
+    assert.equal(snap.status.reason, 'human_verification_required');
+    assert.equal(snap.status.interactiveHumanVerificationAvailable, true);
+    assert.equal(canStartGitHubAuthorization(snap), true);
+    assert.equal(isGitHubAuthBound(snap.status), false);
+
+    const view = describeGitHubAuthStatus(snap);
+    assert.equal(view.canAuthorize, true);
+    assert.equal(view.bound, false);
+    assert.equal(view.badgeLabel, '需真人核验');
+    assert.equal(view.badgeTone, 'accent');
+    assert.ok(view.reasonTitle);
+    assert.match(view.reasonSummary, /被动状态刷新不会主动弹出/);
+    assert.match(view.nextSteps.join(' '), new RegExp(expectedKeyword));
+  }
+
+  // 2. Preserves authorizationPending on interactive-locked state so cancel remains available
+  const interactivePending = normalizeGitHubAuthStatus({
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    interactiveHumanVerificationAvailable: true,
+    authorizationPending: true,
+  });
+  assert.equal(interactivePending.valid, true);
+  assert.equal(interactivePending.status.interactiveHumanVerificationAvailable, true);
+  assert.equal(interactivePending.status.authorizationPending, true);
+
+  // 3. Plain locked (no flag / false / non-boolean) stays disabled
+  for (const flag of [undefined, false, 'true', 1]) {
+    const snap = {
+      bridgeKind: 'desktop' as const,
+      readFailed: false,
+      status: {
+        platform: 'linux',
+        state: 'locked' as const,
+        reason: 'human_verification_required' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: flag as unknown as boolean,
+      },
+    };
+    assert.equal(canStartGitHubAuthorization(snap), false);
+    assert.equal(describeGitHubAuthStatus(snap).canAuthorize, false);
+  }
+
+  // 4. Ordinary Web, legacy_bridge, readFailed, unknown platform, and unavailable states MUST stay disabled even if flag is injected
+  const blockedSnapshots = [
+    {
+      bridgeKind: 'web' as const,
+      readFailed: false,
+      status: {
+        platform: 'linux',
+        state: 'locked' as const,
+        reason: 'human_verification_required' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+    },
+    {
+      bridgeKind: 'legacy_bridge' as const,
+      readFailed: false,
+      status: {
+        platform: 'linux',
+        state: 'locked' as const,
+        reason: 'human_verification_required' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+    },
+    {
+      bridgeKind: 'desktop' as const,
+      readFailed: true,
+      status: {
+        platform: 'linux',
+        state: 'locked' as const,
+        reason: 'human_verification_required' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+    },
+    {
+      bridgeKind: 'desktop' as const,
+      readFailed: false,
+      status: {
+        platform: 'unknown',
+        state: 'locked' as const,
+        reason: 'human_verification_required' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+    },
+    {
+      bridgeKind: 'desktop' as const,
+      readFailed: false,
+      status: {
+        platform: 'linux',
+        state: 'unavailable' as const,
+        reason: 'service_missing' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+    },
+    {
+      bridgeKind: 'desktop' as const,
+      readFailed: false,
+      status: {
+        platform: 'linux',
+        state: 'unavailable' as const,
+        reason: 'isolation_unverified' as const,
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      },
+    },
+  ];
+  for (const blocked of blockedSnapshots) {
+    assert.equal(canStartGitHubAuthorization(blocked), false);
+    assert.equal(describeGitHubAuthStatus(blocked).canAuthorize, false);
+  }
 });

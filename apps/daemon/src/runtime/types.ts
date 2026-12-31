@@ -1,6 +1,7 @@
 import type { AgentModelOption, AgentRole, AgentSessionStatus, ApprovalRequest, Task } from '@quest/protocol';
 import type { McpServerCommandSpec } from '../channel/mcp-server.js';
 import type { ChannelToolClient } from '../channel/tool-adapter.js';
+import type { TaskGitCommitIdentityEnv } from './commit-identity.js';
 
 export interface AgentModelConfig {
   model?: string;
@@ -13,6 +14,8 @@ export type AgentExecutionPolicy = 'standard' | 'assistant_restricted';
 
 export interface AgentRuntimeStartOptions {
   executionPolicy?: AgentExecutionPolicy;
+  /** Task-scoped Git author/committer env resolved exclusively from trusted host Bot bindings. */
+  gitCommitIdentityEnv?: TaskGitCommitIdentityEnv;
 }
 
 export interface AgentChannelToolContext {

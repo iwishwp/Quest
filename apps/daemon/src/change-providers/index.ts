@@ -15,7 +15,14 @@ function validate(binding: Binding) {
   const ids = [binding.repositoryId, binding.humanId, binding.executorId];
   ids.forEach(string);
   string(binding.executorProfileId);
-  requireFact(binding.humanId !== binding.executorId);
+  const mergeMode = binding.mergeIdentityMode ?? 'agent_profile';
+  requireFact(mergeMode === 'human' || mergeMode === 'agent_profile', '不支持的合入身份策略');
+  if (mergeMode === 'human') {
+    requireFact(binding.provider === 'github', '仅 GitHub 支持本人合入策略');
+    requireFact(binding.humanId === binding.executorId, '本人合入策略必须绑定本人账号');
+  } else {
+    requireFact(binding.humanId !== binding.executorId);
+  }
   if (binding.provider === 'github') {
     requireFact(binding.githubMergeMethod === undefined || ['squash', 'merge', 'rebase'].includes(binding.githubMergeMethod),
       '不支持的 GitHub 合入方式');
@@ -99,7 +106,8 @@ export function createChangeProvider(
       checkWrite(facts, operation);
       const { baseRef, baseSha, headSha, title, review, impact, independentReview } = facts;
       const decision = { ...scope, baseRef, baseSha, headSha, title, review, impact, independentReview,
-        githubMergeMethod: binding.githubMergeMethod };
+        githubMergeMethod: binding.githubMergeMethod,
+        mergeIdentityMode: binding.mergeIdentityMode ?? 'agent_profile' };
       let send;
       try {
         send = await binding.authorize(operation === 'approve'

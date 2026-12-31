@@ -206,6 +206,13 @@ export function normalizeGitHubAuthStatus(
 
   // Never expose stale account/repository bindings unless ready + ok.
   if (rawState !== 'ready' || rawReason !== 'ok') {
+    const canInteractiveHumanVerify =
+      rawState === 'locked' &&
+      rawReason === 'human_verification_required' &&
+      isSupportedPlatform(platform) &&
+      candidate.interactiveHumanVerificationAvailable === true;
+    const authorizationPending =
+      canInteractiveHumanVerify && candidate.authorizationPending === true ? true : undefined;
     return {
       valid: true,
       status: {
@@ -213,6 +220,8 @@ export function normalizeGitHubAuthStatus(
         state: rawState,
         reason: rawReason,
         repositories: [],
+        ...(canInteractiveHumanVerify ? { interactiveHumanVerificationAvailable: true } : {}),
+        ...(authorizationPending ? { authorizationPending: true } : {}),
       },
     };
   }
@@ -360,16 +369,50 @@ export function isGitHubAuthBound(
   );
 }
 
+export function isInteractiveHumanVerificationReady(status: GitHubAuthStatus): boolean {
+  return (
+    status.state === 'locked' &&
+    status.reason === 'human_verification_required' &&
+    isSupportedPlatform(normalizePlatform(status.platform)) &&
+    status.interactiveHumanVerificationAvailable === true
+  );
+}
+
 export function canStartGitHubAuthorization(snapshot: GitHubAuthSnapshot): boolean {
   if (snapshot.bridgeKind !== 'desktop' || snapshot.readFailed) return false;
   const normalized = normalizeGitHubAuthStatus(snapshot.status, undefined, {
     allowVerifiedShortCodeShape: snapshot.verifiedAccountProvenance === true,
   });
+  if (!normalized.valid) return false;
   return (
-    normalized.valid &&
-    normalized.status.state === 'ready' &&
-    normalized.status.reason === 'ok'
+    (normalized.status.state === 'ready' && normalized.status.reason === 'ok') ||
+    isInteractiveHumanVerificationReady(normalized.status)
   );
+}
+
+function getInteractiveHumanVerificationSteps(platform: NormalizedPlatform): string[] {
+  if (platform === 'win32') {
+    return [
+      '点击下方「核验身份并发起授权」，按系统提示完成 Windows Hello 或系统认证。',
+      '核验通过后，在受保护窗口中完成 GitHub 授权，返回此处点击「刷新状态」确认。',
+    ];
+  }
+  if (platform === 'darwin') {
+    return [
+      '点击下方「核验身份并发起授权」，按系统提示完成 Touch ID 或系统密码认证。',
+      '核验通过后，在受保护窗口中完成 GitHub 授权，返回此处点击「刷新状态」确认。',
+    ];
+  }
+  if (platform === 'linux') {
+    return [
+      '点击下方「核验身份并发起授权」，按系统提示完成 Polkit 真人认证。',
+      '核验通过后，在受保护窗口中完成 GitHub 授权，返回此处点击「刷新状态」确认。',
+    ];
+  }
+  return [
+    '点击下方「核验身份并发起授权」，按系统提示完成系统级真人核验。',
+    '核验通过后，在受保护窗口中完成 GitHub 授权，返回此处点击「刷新状态」确认。',
+  ];
 }
 
 function getPlatformNextSteps(
@@ -534,6 +577,19 @@ export function describeGitHubAuthStatus(snapshot: GitHubAuthSnapshot): GitHubAu
 
   if (state === 'locked') {
     const isHumanVerification = reason === 'human_verification_required';
+    if (isInteractiveHumanVerificationReady(effectiveStatus)) {
+      return {
+        badgeLabel: '需真人核验',
+        badgeTone: 'accent',
+        platformLabel,
+        bound: false,
+        canAuthorize: true,
+        reasonTitle: '需要系统级真人核验，可点击下方按钮发起',
+        reasonSummary:
+          '被动状态刷新不会主动弹出系统认证窗口。点击下方按钮将先触发本机系统级真人核验，核验通过后在受保护窗口中完成 GitHub 授权。',
+        nextSteps: getInteractiveHumanVerificationSteps(platform),
+      };
+    }
     return {
       badgeLabel: isHumanVerification ? '需真人核验' : '已锁定',
       badgeTone: 'accent',

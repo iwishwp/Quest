@@ -20,12 +20,16 @@ export function createChangeAccess(broker: ChangeBroker): ChangeAccess {
       if (!grant || typeof grant.bindingId !== 'string' || !grant.bindingId.trim()) return;
       const { binding, humanLogin } = grant;
       const { ref, executorProfileId } = scope;
+      const resolvedMergeMode = binding.mergeIdentityMode ?? 'agent_profile';
       if (binding.provider !== ref.provider || binding.repository !== ref.repository ||
           binding.number !== ref.number || binding.executorProfileId !== executorProfileId ||
+          (scope.mergeIdentityMode !== undefined && resolvedMergeMode !== scope.mergeIdentityMode) ||
+          (resolvedMergeMode === 'human' && ref.provider !== 'github') ||
           (binding.gitlabOrigin !== undefined && binding.gitlabOrigin !== 'https://gitlab.com')) return;
       // Pin immutable platform IDs and merge policy even if the host reuses a grant label.
       const bindingId = createHash('sha256').update(JSON.stringify([
-        grant.bindingId, binding.repositoryId, binding.humanId, binding.executorId, binding.githubMergeMethod,
+        grant.bindingId, binding.repositoryId, binding.humanId, binding.executorId,
+        binding.githubMergeMethod, resolvedMergeMode, scope.mergePolicyRevision ?? 0,
       ])).digest('hex');
       const provider = createChangeProvider(binding, operation => {
         if (operation !== scope.action) throw new Error('wrong operation');

@@ -135,11 +135,30 @@ export function createGitHubIntegratedBroker(
     readonly transport: Transport;
   }>();
 
+  // Per-grant single-use Track B user-merge transports (human-merge policy only) so
+  // GET /user (identify) and PUT /merge share the exact same single-use capability.
+  const userMergeTransports = new Map<string, {
+    readonly sessionId: string;
+    readonly bindingRefId: string;
+    readonly taskId: string;
+    readonly expiresAtMs: number;
+    readonly timer?: ReturnType<typeof setTimeout>;
+    readonly transport: Transport;
+  }>();
+
   function deleteApproveTransport(grantId: string): boolean {
     const entry = approveTransports.get(grantId);
     if (!entry) return false;
     if (entry.timer) clearTimeout(entry.timer);
     approveTransports.delete(grantId);
+    return true;
+  }
+
+  function deleteUserMergeTransport(grantId: string): boolean {
+    const entry = userMergeTransports.get(grantId);
+    if (!entry) return false;
+    if (entry.timer) clearTimeout(entry.timer);
+    userMergeTransports.delete(grantId);
     return true;
   }
 
@@ -150,6 +169,12 @@ export function createGitHubIntegratedBroker(
       const record = options.grantJournal.get(grantId);
       if (currentMs > entry.expiresAtMs || !record || record.state !== 'active') {
         if (deleteApproveTransport(grantId)) pruned += 1;
+      }
+    }
+    for (const [grantId, entry] of userMergeTransports.entries()) {
+      const record = options.grantJournal.get(grantId);
+      if (currentMs > entry.expiresAtMs || !record || record.state !== 'active') {
+        if (deleteUserMergeTransport(grantId)) pruned += 1;
       }
     }
     return pruned;
@@ -194,7 +219,9 @@ export function createGitHubIntegratedBroker(
         principalLogin: activeRef.humanLogin,
         repository,
         repositoryId,
-        allowedOperations: ['read', 'approve'],
+        // User-merge is strictly gated by task mergeIdentityMode === 'human' AND
+        // explicit humanMergeAuthorizedHeadSha in broker core + githubUserService.
+        allowedOperations: ['read', 'approve', 'merge'],
         revision: `${activeRef.bindingId}:${activeRef.boundAt}`,
         status: 'active',
       };
@@ -355,7 +382,8 @@ export function createGitHubIntegratedBroker(
           }
         }
 
-        // Merge path: strictly delegated to Track C executor service, never Track B user credentials.
+        // Merge path: strictly routed by project/task mergeIdentityMode.
+        // Never fall back between human credentials and Bot credentials.
         if (
           !input.grantId
           || !ctx.baseRef
@@ -369,11 +397,12 @@ export function createGitHubIntegratedBroker(
           throw new ChangeWriteRejected('合入上下文不完整，已拒绝派发');
         }
 
+        const mergeMode = ctx.mergeIdentityMode ?? 'agent_profile';
+
         // Per-merge-invocation immutable reviewer verification closure (never globally shared).
         let verifiedReviewerCheck: (() => void) | undefined = ctx.assertVerifiedReviewerLive;
 
-        // Live pre-send assertion invoked by Track C before & after fetching an installation token
-        // and immediately before dispatching PUT /merge (blocks revocation/expiry during token fetch).
+        // Live pre-send assertion invoked immediately before dispatching PUT /merge.
         const assertSessionLive = () => {
           options.grantJournal.assertInFlightNotRevokedOrExpired(input.grantId!, core.brokerEpochId, now());
           const iso = isolationGuard.verify();
@@ -385,14 +414,19 @@ export function createGitHubIntegratedBroker(
             throw new Error('session_revoked');
           }
           const liveTask = options.taskProvider.getTask(ctx.projectId, ctx.taskId);
+          const liveTaskMergeMode = liveTask?.mergeIdentityMode ?? 'agent_profile';
+          const liveTaskPolicyRevision = liveTask?.mergePolicyRevision ?? 0;
           if (
             !liveTask
             || !liveTask.active
             || liveTask.repository !== ctx.repository
             || liveTask.repositoryId !== ctx.repositoryId
             || liveTask.pinnedExecutorProfileId !== ctx.executorProfileId
+            || liveTaskMergeMode !== mergeMode
+            || liveTaskPolicyRevision !== (ctx.mergePolicyRevision ?? 0)
             || liveTask.humanDecisionRevoked === true
             || liveTask.humanDecisionApprovedHeadSha !== ctx.headSha
+            || (mergeMode === 'human' && liveTask.humanMergeAuthorizedHeadSha !== ctx.headSha)
           ) {
             throw new Error('task_or_decision_revoked');
           }
@@ -411,25 +445,32 @@ export function createGitHubIntegratedBroker(
           ) {
             throw new Error('human_binding_revoked');
           }
-          const liveExecutorBinding = executorProvider.getExecutorBinding({
-            profileId: ctx.executorProfileId,
-            repository: ctx.repository,
-            repositoryId: ctx.repositoryId,
-          });
-          if (
-            !liveExecutorBinding
-            || liveExecutorBinding.status !== 'active'
-            || liveExecutorBinding.bindingRefId !== input.bindingRefId
-            || liveExecutorBinding.revision !== input.bindingRevision
-            || liveExecutorBinding.principalId !== ctx.executorId
-          ) {
-            throw new Error('executor_binding_revoked');
+          if (mergeMode === 'human') {
+            if (liveHumanBinding.bindingRefId !== input.bindingRefId || liveHumanBinding.revision !== input.bindingRevision) {
+              throw new Error('human_merge_binding_revoked');
+            }
+          } else {
+            const liveExecutorBinding = executorProvider.getExecutorBinding({
+              profileId: ctx.executorProfileId,
+              repository: ctx.repository,
+              repositoryId: ctx.repositoryId,
+            });
+            if (
+              !liveExecutorBinding
+              || liveExecutorBinding.status !== 'active'
+              || liveExecutorBinding.bindingRefId !== input.bindingRefId
+              || liveExecutorBinding.revision !== input.bindingRevision
+              || liveExecutorBinding.principalId !== ctx.executorId
+            ) {
+              throw new Error('executor_binding_revoked');
+            }
           }
           const caller = options.callerVerifier.verifyCaller({
             sessionId: ctx.sessionId,
             taskId: ctx.taskId,
             operation: 'merge',
             executorProfileId: ctx.executorProfileId,
+            mergeIdentityMode: mergeMode,
           });
           if (
             !caller
@@ -458,8 +499,7 @@ export function createGitHubIntegratedBroker(
         };
 
         // Re-verify live platform facts (approval, checks, mergeable, version, title) and live
-        // independent review (including active reviewer binding) AFTER installation token fetch
-        // and BEFORE dispatching PUT /merge, using only controlled read channels (no recursion/token leak).
+        // independent review (including active reviewer binding) BEFORE dispatching PUT /merge.
         const verifyBeforeSend = async () => {
           const initiatorId = options.resolveHumanInitiatorId(ctx.sessionId);
           if (!initiatorId) {
@@ -487,6 +527,7 @@ export function createGitHubIntegratedBroker(
             number: ctx.number,
             repositoryId: ctx.repositoryId,
             githubMergeMethod: ctx.githubMergeMethod ?? 'squash',
+            mergeIdentityMode: mergeMode,
             humanId: ctx.humanId,
             executorId: ctx.executorId,
             executorProfileId: ctx.executorProfileId,
@@ -541,6 +582,76 @@ export function createGitHubIntegratedBroker(
           }
         };
 
+        if (mergeMode === 'human') {
+          const initiatorId = options.resolveHumanInitiatorId(ctx.sessionId);
+          if (!initiatorId) {
+            throw new ChangeWriteRejected('缺少可信人类会话');
+          }
+          let entry = userMergeTransports.get(input.grantId);
+          if (!entry) {
+            const userMergeTransport = options.githubUserService.authorizePullRequestUserMerge({
+              bindingId: input.bindingRefId,
+              sessionId: ctx.sessionId,
+              initiatorId,
+              policyMode: 'human',
+              explicitHumanApproveAndMerge: true,
+              grant: {
+                provider: 'github',
+                origin: 'https://github.com',
+                repository: ctx.repository,
+                repositoryId: ctx.repositoryId,
+                number: ctx.number,
+                baseRef: ctx.baseRef,
+                baseSha: ctx.baseSha,
+                headSha: ctx.headSha,
+                githubMergeMethod: ctx.githubMergeMethod ?? 'squash',
+                title: ctx.title,
+                review: ctx.review,
+                impact: ctx.impact,
+                independentReview: 'passed',
+                operation: 'merge',
+                humanId: ctx.humanId,
+              },
+              assertSessionLive,
+              verifyBeforeSend,
+            });
+            if (!userMergeTransport) {
+              throw new ChangeWriteRejected('GitHub 用户凭据服务拒绝签发本人合入能力');
+            }
+            const grantRecord = options.grantJournal.get(input.grantId);
+            const expiresAtMs = grantRecord?.expiresAtMs ?? (now() + grantTtlMs);
+            const remainingMs = Math.max(1, expiresAtMs - now());
+            const timer = setTimeout(() => {
+              deleteUserMergeTransport(input.grantId!);
+            }, remainingMs);
+            timer.unref?.();
+            entry = {
+              sessionId: ctx.sessionId,
+              bindingRefId: input.bindingRefId,
+              taskId: ctx.taskId,
+              expiresAtMs,
+              timer,
+              transport: userMergeTransport,
+            };
+            userMergeTransports.set(input.grantId, entry);
+          }
+          const isWritePut = input.request.method === 'PUT';
+          try {
+            const response = await entry.transport(input.request);
+            if (!isWritePut && (response.redirected || response.status !== 200)) {
+              deleteUserMergeTransport(input.grantId);
+            }
+            return response;
+          } catch (error) {
+            deleteUserMergeTransport(input.grantId);
+            throw error;
+          } finally {
+            if (isWritePut) {
+              deleteUserMergeTransport(input.grantId);
+            }
+          }
+        }
+
         const mergeTransport = executorProvider.authorizePullRequestMerge({
           bindingRefId: input.bindingRefId,
           bindingRevision: input.bindingRevision,
@@ -579,6 +690,11 @@ export function createGitHubIntegratedBroker(
         deleteApproveTransport(grantId);
       }
     }
+    for (const [grantId, entry] of userMergeTransports.entries()) {
+      if (predicate(entry)) {
+        deleteUserMergeTransport(grantId);
+      }
+    }
   }
 
   return {
@@ -603,6 +719,9 @@ export function createGitHubIntegratedBroker(
     dispose(): void {
       for (const grantId of Array.from(approveTransports.keys())) {
         deleteApproveTransport(grantId);
+      }
+      for (const grantId of Array.from(userMergeTransports.keys())) {
+        deleteUserMergeTransport(grantId);
       }
     },
   };

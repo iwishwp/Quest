@@ -2047,6 +2047,7 @@ export function App() {
               allTasksCount={tasks.length}
               links={links}
               roles={roles}
+              profiles={agentProfiles}
               agentAvailability={agentAvailability}
               recheckingAvailability={recheckingAvailability}
               onRecheckAvailability={handleRecheckAvailability}
@@ -2063,6 +2064,10 @@ export function App() {
               onRenameProject={async (projectId, name) => {
                 if (!clientRef.current) return;
                 await clientRef.current.renameProject(projectId, { name });
+              }}
+              onUpdateProjectMergePolicy={async (projectId, githubMergePolicy) => {
+                if (!clientRef.current) return;
+                await clientRef.current.updateProjectMergePolicy(projectId, { githubMergePolicy });
               }}
               onRemoveProject={async (projectId) => {
                 if (!clientRef.current) return;

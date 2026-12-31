@@ -51,6 +51,15 @@ export interface DeviceFlowManagerConfig {
   readonly promptChannel: ProtectedPromptChannel;
   readonly transport: GitHubUserTransportClient;
   readonly tokenStore: ProtectedTokenStore;
+  /**
+   * Optional async liveness hook invoked after upstream HTTP awaits and before
+   * committing a token binding (e.g. re-checking stable Linux desktop subject
+   * and logind session state).
+   */
+  readonly verifyLiveSessionBeforeCommit?: (
+    sessionId: string,
+    initiatorId: string,
+  ) => Promise<boolean>;
   readonly clock?: Clock;
   readonly audit?: AuditSink;
 }
@@ -210,6 +219,29 @@ export function createDeviceFlowManager(config: DeviceFlowManagerConfig): Device
         reasonCode: 'session_revoked',
       });
       return finalizeFlow(flow, 'cancelled', '原人类会话已失效，授权结果已丢弃');
+    }
+    if (config.verifyLiveSessionBeforeCommit) {
+      let live = false;
+      try {
+        live = await config.verifyLiveSessionBeforeCommit(flow.sessionId, flow.initiatorId);
+      } catch {
+        live = false;
+      }
+      if (flow.state !== 'pending') {
+        return toStatusView(flow);
+      }
+      if (!live) {
+        emitAudit({
+          at: clock(),
+          action: auditAction,
+          outcome: 'denied',
+          sessionId: flow.sessionId,
+          initiatorId: flow.initiatorId,
+          flowId: flow.flowId,
+          reasonCode: 'session_revoked',
+        });
+        return finalizeFlow(flow, 'cancelled', '桌面会话或隔离边界已失效，授权结果已丢弃');
+      }
     }
     if (clock() >= flow.expiresAt) {
       emitAudit({

@@ -8,15 +8,47 @@ import {
   MAX_CHANGE_IPC_FRAME_BYTES,
   parseChangeIpcRequest,
   parseChangeIpcResponse,
+  snapshotTrustedHumanDecisionRecord,
   type TrustedHumanDecisionRecord,
 } from './index.js';
 
 const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
 const BINDING_ID = 'f'.repeat(64);
+const ALT_BINDING_ID = 'e'.repeat(64);
+
+function makeValidDecision(
+  overrides: Partial<TrustedHumanDecisionRecord> = {},
+): TrustedHumanDecisionRecord {
+  return {
+    decisionId: 'dec-1',
+    source: 'trusted-host-channel',
+    sessionId: 'sess-1',
+    humanId: 'U_alice',
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    executorProfileId: 'gongshu',
+    executorId: 'U_alice',
+    bindingId: BINDING_ID,
+    repository: 'org/repo',
+    number: 42,
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    title: 'Original PR Title',
+    review: 'Independent review passed',
+    impact: 'Scoped to change-ipc',
+    independentReview: 'passed',
+    mergeIdentityMode: 'human',
+    mergePolicyRevision: 2,
+    decisionKind: 'approve_only',
+    decidedAtMs: 1_000,
+    expiresAtMs: 5_000,
+    ...overrides,
+  };
+}
 
 test('protocol rejects non-allowlisted methods, self-reported human decisions, and secret material', () => {
-  // Reject arbitrary HTTP / unknown methods
   const httpAttempt = parseChangeIpcRequest(JSON.stringify({
     version: 1,
     method: 'http.request',
@@ -24,7 +56,6 @@ test('protocol rejects non-allowlisted methods, self-reported human decisions, a
   }));
   assert.deepEqual(httpAttempt, { ok: false, code: 'forbidden_method' });
 
-  // Reject client self-reported humanMergeAuthorized or extra fields in scope
   const selfReported = parseChangeIpcRequest(JSON.stringify({
     version: 1,
     method: 'change.resolve',
@@ -40,7 +71,6 @@ test('protocol rejects non-allowlisted methods, self-reported human decisions, a
   }));
   assert.deepEqual(selfReported, { ok: false, code: 'invalid_request' });
 
-  // Reject secret material embedded in expectedFacts
   const secretInReview = parseChangeIpcRequest(JSON.stringify({
     version: 1,
     method: 'change.approve',
@@ -73,7 +103,6 @@ test('protocol rejects non-allowlisted methods, self-reported human decisions, a
   }));
   assert.deepEqual(secretInReview, { ok: false, code: 'invalid_request' });
 
-  // Reject oversized frames exceeding linux-peercred-helper safety budget
   const oversized = JSON.stringify({
     version: 1,
     method: 'change.get_status',
@@ -81,7 +110,6 @@ test('protocol rejects non-allowlisted methods, self-reported human decisions, a
   });
   assert.deepEqual(parseChangeIpcRequest(oversized), { ok: false, code: 'invalid_request' });
 
-  // Reject malformed response or secret leakage in error message
   const leakedResp = parseChangeIpcResponse(JSON.stringify({
     version: 1,
     ok: false,
@@ -109,7 +137,6 @@ test('client fails closed on Windows, macOS, missing config, or same-UID broker'
     assert.equal(status.readyForWrite, false);
   }
 
-  // Missing changeSocketPath on Linux fails closed
   const missingSocket = createIsolatedChangeAccess({
     platform: 'linux',
     brokerUid: 99999,
@@ -117,7 +144,6 @@ test('client fails closed on Windows, macOS, missing config, or same-UID broker'
   });
   assert.equal(missingSocket, undefined);
 
-  // Same-UID broker on Linux fails closed by default (forbidSameUid: true)
   const selfUid = typeof process.getuid === 'function' ? process.getuid() : 1000;
   const sameUidClient = createIsolatedChangeClient({
     platform: 'linux',
@@ -130,7 +156,7 @@ test('client fails closed on Windows, macOS, missing config, or same-UID broker'
   assert.ok(sameUidClient.readiness.gaps.some((g) => g.code === 'same_uid_not_isolated'));
 });
 
-test('prerequisites and trusted human decision authority enforce policy separation and expiry', () => {
+test('prerequisites and trusted human decision authority enforce canonical fact binding, principals, timestamps, and immutability', () => {
   const report = evaluateChangeIpcHostPrerequisites({
     platform: 'linux',
     hasBroker: true,
@@ -142,96 +168,102 @@ test('prerequisites and trusted human decision authority enforce policy separati
   assert.equal(report.readyForWrite, false);
   assert.ok(report.gaps.some((g) => g.code === 'trusted_decision_source_missing'));
 
-  const baseDecision: TrustedHumanDecisionRecord = {
-    decisionId: 'dec-1',
-    source: 'trusted-host-channel',
+  const baseDecision = makeValidDecision();
+  const baseExpected = {
+    stage: 'write' as const,
     sessionId: 'sess-1',
-    humanId: 'U_alice',
     projectId: 'proj-1',
     taskId: 'task-1',
+    executorProfileId: 'gongshu',
+    humanId: 'U_alice',
+    executorId: 'U_alice',
+    bindingId: BINDING_ID,
     repository: 'org/repo',
     number: 42,
     baseRef: 'main',
     baseSha: BASE_SHA,
     headSha: HEAD_SHA,
-    mergeIdentityMode: 'human',
+    title: 'Original PR Title',
+    review: 'Independent review passed',
+    impact: 'Scoped to change-ipc',
+    independentReview: 'passed' as const,
+    mergeIdentityMode: 'human' as const,
     mergePolicyRevision: 2,
-    decisionKind: 'approve_only',
-    decidedAtMs: 1_000,
-    expiresAtMs: 5_000,
+    operation: 'approve' as const,
+    nowMs: 2_000,
   };
 
-  // approve_only allows approve
-  const approveOk = isTrustedHumanDecisionRecordValidForOperation(baseDecision, {
-    sessionId: 'sess-1',
-    projectId: 'proj-1',
-    taskId: 'task-1',
-    repository: 'org/repo',
-    number: 42,
-    baseRef: 'main',
-    baseSha: BASE_SHA,
-    headSha: HEAD_SHA,
-    mergeIdentityMode: 'human',
-    mergePolicyRevision: 2,
-    operation: 'approve',
-    nowMs: 2_000,
-  });
+  // Positive: approve_only allows approve
+  const approveOk = isTrustedHumanDecisionRecordValidForOperation(baseDecision, baseExpected);
   assert.equal(approveOk.ok, true);
+  if (approveOk.ok) {
+    assert.equal(Object.isFrozen(approveOk.record), true);
+  }
 
-  // approve_only MUST reject merge
-  const mergeDenied = isTrustedHumanDecisionRecordValidForOperation(baseDecision, {
-    sessionId: 'sess-1',
-    projectId: 'proj-1',
-    taskId: 'task-1',
-    repository: 'org/repo',
-    number: 42,
-    baseRef: 'main',
-    baseSha: BASE_SHA,
-    headSha: HEAD_SHA,
-    mergeIdentityMode: 'human',
-    mergePolicyRevision: 2,
-    operation: 'merge',
-    nowMs: 2_000,
-  });
-  assert.deepEqual(mergeDenied, { ok: false, reasonCode: 'approve_only_cannot_merge' });
-
-  // Expired decision MUST reject
-  const expired = isTrustedHumanDecisionRecordValidForOperation(
-    { ...baseDecision, decisionKind: 'approve_and_merge' },
-    {
-      sessionId: 'sess-1',
-      projectId: 'proj-1',
-      taskId: 'task-1',
-      repository: 'org/repo',
-      number: 42,
-      baseRef: 'main',
-      baseSha: BASE_SHA,
-      headSha: HEAD_SHA,
-      mergeIdentityMode: 'human',
-      mergePolicyRevision: 2,
-      operation: 'merge',
-      nowMs: 6_000,
-    },
+  // Negative: approve_only MUST reject merge
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(baseDecision, { ...baseExpected, operation: 'merge' }),
+    { ok: false, reasonCode: 'approve_only_cannot_merge' },
   );
-  assert.deepEqual(expired, { ok: false, reasonCode: 'human_decision_expired' });
 
-  // Policy revision mismatch MUST reject
-  const policyMismatch = isTrustedHumanDecisionRecordValidForOperation(
-    { ...baseDecision, decisionKind: 'approve_and_merge' },
-    {
-      sessionId: 'sess-1',
-      projectId: 'proj-1',
-      taskId: 'task-1',
-      repository: 'org/repo',
-      number: 42,
-      baseRef: 'main',
-      baseSha: BASE_SHA,
-      headSha: HEAD_SHA,
-      mergeIdentityMode: 'human',
-      mergePolicyRevision: 3,
-      operation: 'merge',
-      nowMs: 2_000,
-    },
+  // M1 Negative cases: empty decisionId, future decidedAtMs, expiresAtMs === nowMs, NaN timestamps
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(makeValidDecision({ decisionId: '' }), baseExpected),
+    { ok: false, reasonCode: 'invalid_decision_id' },
   );
-  assert.deepEqual(policyMismatch, { ok: false, reasonCode: 'human_decision_scope_or_version_mismatch' });
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(makeValidDecision({ decidedAtMs: 2_001 }), baseExpected),
+    { ok: false, reasonCode: 'invalid_or_future_decision_timestamp' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(makeValidDecision({ expiresAtMs: 2_000 }), baseExpected),
+    { ok: false, reasonCode: 'human_decision_expired' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(makeValidDecision({ expiresAtMs: Number.NaN }), baseExpected),
+    { ok: false, reasonCode: 'invalid_decision_expiry' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(makeValidDecision({ expiresAtMs: 1_000 }), baseExpected),
+    { ok: false, reasonCode: 'invalid_decision_expiry' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(baseDecision, { ...baseExpected, nowMs: Number.NaN }),
+    { ok: false, reasonCode: 'invalid_clock_now' },
+  );
+
+  // B1 Negative cases: same-SHA title drift, review/impact drift, executor/binding mismatch
+  const mergeDecision = makeValidDecision({ decisionKind: 'approve_and_merge' });
+  const mergeExpected = { ...baseExpected, operation: 'merge' as const };
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(mergeDecision, { ...mergeExpected, title: 'Changed Title Same SHA' }),
+    { ok: false, reasonCode: 'human_decision_content_mismatch' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(mergeDecision, { ...mergeExpected, review: 'Changed review text' }),
+    { ok: false, reasonCode: 'human_decision_content_mismatch' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(mergeDecision, { ...mergeExpected, impact: 'Changed impact text' }),
+    { ok: false, reasonCode: 'human_decision_content_mismatch' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(mergeDecision, { ...mergeExpected, bindingId: ALT_BINDING_ID }),
+    { ok: false, reasonCode: 'human_decision_binding_mismatch' },
+  );
+  assert.deepEqual(
+    isTrustedHumanDecisionRecordValidForOperation(
+      makeValidDecision({ mergeIdentityMode: 'agent_profile', executorId: 'U_alice', decisionKind: 'approve_and_merge' }),
+      { ...mergeExpected, mergeIdentityMode: 'agent_profile', executorId: 'BOT_gongshu' },
+    ),
+    { ok: false, reasonCode: 'agent_mode_principal_collision' },
+  );
+
+  // M1 Snapshot immutability: mutating the source object after snapshot MUST NOT alter frozen copy
+  const mutable: Record<string, unknown> = { ...mergeDecision };
+  const frozen = snapshotTrustedHumanDecisionRecord(mutable as unknown as TrustedHumanDecisionRecord);
+  mutable.title = 'Mutated In-Flight Title';
+  mutable.revoked = true;
+  assert.equal(frozen?.title, 'Original PR Title');
+  assert.equal(frozen?.revoked, undefined);
 });

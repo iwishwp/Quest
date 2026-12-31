@@ -240,7 +240,10 @@ test(
       });
       assert.equal(approveGrantPre, undefined);
 
-      // 3. Record trusted approve_and_merge decision on broker side, then approve as human
+      // 3. Record trusted approve_and_merge decision while checks are PENDING, then approve as human
+      await harness.sendCmd({ cmd: 'set_checks_state', state: 'PENDING' });
+      const pendingFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      assert.equal(pendingFacts.checks, 'pending');
       await harness.sendCmd({ cmd: 'record_decision', kind: 'approve_and_merge' });
       const approveGrant = client.changeAccess.authorize({
         sessionId: 'sess-human-ipc',
@@ -254,11 +257,13 @@ test(
         assertCurrent: () => {},
       });
       assert.ok(approveGrant);
-      await approveGrant.provider.approve(facts);
+      await approveGrant.provider.approve(pendingFacts);
 
-      // 4. Inspect after approval -> approvedBy is 'alice' and mergeable is true
+      // 4. Checks transition PENDING -> SUCCESS after approval; SAME decision remains valid for merge
+      await harness.sendCmd({ cmd: 'set_checks_state', state: 'SUCCESS' });
       const approvedFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
       assert.equal(approvedFacts.approvedBy, 'alice');
+      assert.equal(approvedFacts.checks, 'passed');
       assert.equal(approvedFacts.mergeable, true);
 
       // 5. Merge via Gongshu Bot installation token (agent_profile policy)
@@ -307,8 +312,9 @@ test(
         forbidSameUid: false,
       });
       assert.ok(client.changeAccess);
+      const changeAccess = client.changeAccess;
 
-      const inspectGrant = client.changeAccess.authorize({
+      const inspectGrant = changeAccess.authorize({
         sessionId: 'sess-human-ipc',
         projectId: 'proj-ipc',
         taskId: 'task-ipc',
@@ -418,8 +424,9 @@ test(
         forbidSameUid: false,
       });
       assert.ok(client.changeAccess);
+      const changeAccess = client.changeAccess;
 
-      const inspectGrant = client.changeAccess.authorize({
+      const inspectGrant = changeAccess.authorize({
         sessionId: 'sess-human-ipc',
         projectId: 'proj-ipc',
         taskId: 'task-ipc',
@@ -555,6 +562,178 @@ test(
       await harness.sendCmd({ cmd: 'revoke_reviewer_binding' });
       const afterRevokeFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
       assert.equal(afterRevokeFacts.independentReview, 'unknown');
+    } finally {
+      await harness.close();
+    }
+  },
+);
+
+test(
+  'B1 & M1 cross-process E2E: same-SHA title/review drift with updated caller facts causes zero writes, malformed decisions rejected, normal post-approval checks transition succeeds',
+  { skip: !compiled.ok },
+  async () => {
+    const harness = await startWorkerHarness(compiled.ok ? compiled.binaryPath : '');
+    try {
+      const client = createIsolatedChangeClient({
+        platform: 'linux',
+        changeSocketPath: harness.socketPath,
+        brokerUid: harness.brokerUid,
+        helperBinaryPath: harness.helperBinaryPath,
+        forbidSameUid: false,
+      });
+      assert.ok(client.changeAccess);
+      const changeAccess = client.changeAccess;
+
+      const inspectGrant = changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'inspect',
+        assertCurrent: () => {},
+      });
+      assert.ok(inspectGrant);
+
+      // M1: malformed decisions (empty decisionId, future decidedAtMs, expiresAtMs === now, NaN) rejected at resolve
+      for (const badCmd of [
+        { cmd: 'record_decision', kind: 'approve_and_merge', decisionId: '' },
+        { cmd: 'record_decision', kind: 'approve_and_merge', decidedAtMs: 1_900_000_000_000 },
+        { cmd: 'record_decision', kind: 'approve_and_merge', expiresAtMs: 1_700_000_006_000 },
+        { cmd: 'record_decision', kind: 'approve_and_merge', expiresAtMs: 'NaN' },
+      ]) {
+        await harness.sendCmd(badCmd);
+        const denied = changeAccess.authorize({
+          sessionId: 'sess-human-ipc',
+          projectId: 'proj-ipc',
+          taskId: 'task-ipc',
+          executorProfileId: 'gongshu',
+          ref: { provider: 'github', repository: 'org/repo', number: 42 },
+          action: 'approve',
+          assertCurrent: () => {},
+        });
+        assert.equal(denied, undefined);
+      }
+
+      // B1 Negative 1: same SHA, title changes AFTER decision recorded; caller fetches & sends NEW facts -> ZERO writes
+      await harness.sendCmd({ cmd: 'set_checks_state', state: 'PENDING' });
+      await harness.sendCmd({ cmd: 'record_decision', kind: 'approve_and_merge' });
+      await harness.sendCmd({ cmd: 'set_title', title: 'Tampered Title Same SHA' });
+      const updatedTitleFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      assert.equal(updatedTitleFacts.headSha, HEAD_SHA);
+      assert.equal(updatedTitleFacts.title, 'Tampered Title Same SHA');
+
+      const approveWithDriftedTitle = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'approve',
+        assertCurrent: () => {},
+      });
+      assert.ok(approveWithDriftedTitle);
+      await assert.rejects(
+        () => approveWithDriftedTitle.provider.approve(updatedTitleFacts),
+        (err: unknown) => err instanceof ChangeWriteRejected,
+      );
+      let stats = await harness.sendCmd({ cmd: 'get_counters' });
+      assert.equal((stats.counters as Record<string, number>).approvePosts, 0);
+
+      // B1 Positive: restore title matching decision while checks are PENDING -> approve succeeds,
+      // then checks transition PENDING -> SUCCESS and approvedBy appears -> merge succeeds with SAME decision!
+      await harness.sendCmd({ cmd: 'set_title', title: 'M3.6.8 Isolated Change IPC PR' });
+      const pendingFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      assert.equal(pendingFacts.checks, 'pending');
+      assert.equal(pendingFacts.approvedBy, undefined);
+
+      const approveOk = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'approve',
+        assertCurrent: () => {},
+      });
+      assert.ok(approveOk);
+      await approveOk.provider.approve(pendingFacts);
+
+      // Checks pass after approval (normal post-approval transition)
+      await harness.sendCmd({ cmd: 'set_checks_state', state: 'SUCCESS' });
+
+      // B1 Negative 2: same-SHA review/impact changes before merge, caller passes NEW facts -> ZERO merge writes
+      await harness.sendCmd({
+        cmd: 'republish_review',
+        review: '新独审文案（同 SHA 替换）',
+        impact: '新影响范围',
+      });
+      const driftedReviewFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      assert.equal(driftedReviewFacts.review, '新独审文案（同 SHA 替换）');
+      assert.equal(driftedReviewFacts.approvedBy, 'alice');
+      assert.equal(driftedReviewFacts.checks, 'passed');
+
+      const mergeWithDriftedReview = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'merge',
+        assertCurrent: () => {},
+      });
+      assert.ok(mergeWithDriftedReview);
+      await assert.rejects(
+        () => mergeWithDriftedReview.provider.merge(driftedReviewFacts, 'gongshu'),
+        (err: unknown) => err instanceof ChangeWriteRejected,
+      );
+      stats = await harness.sendCmd({ cmd: 'get_counters' });
+      assert.equal((stats.counters as Record<string, number>).mergePuts, 0);
+
+      // B1 Negative 3: decision bound to a different bindingId cannot be borrowed -> ZERO merge writes
+      await harness.sendCmd({
+        cmd: 'republish_review',
+        review: '明鉴独立审查通过：边界清晰无越权',
+        impact: '仅影响 Change IPC 隔离通道',
+      });
+      await harness.sendCmd({
+        cmd: 'record_decision',
+        kind: 'approve_and_merge',
+        bindingId: 'e'.repeat(64),
+      });
+      const restoredFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      const mergeWrongBinding = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'merge',
+        assertCurrent: () => {},
+      });
+      assert.ok(mergeWrongBinding);
+      await assert.rejects(
+        () => mergeWrongBinding.provider.merge(restoredFacts, 'gongshu'),
+        (err: unknown) => err instanceof ChangeWriteRejected,
+      );
+      stats = await harness.sendCmd({ cmd: 'get_counters' });
+      assert.equal((stats.counters as Record<string, number>).mergePuts, 0);
+
+      // Finally record valid decision matching canonical facts & live binding -> merge succeeds!
+      await harness.sendCmd({ cmd: 'record_decision', kind: 'approve_and_merge' });
+      const mergeOk = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'merge',
+        assertCurrent: () => {},
+      });
+      assert.ok(mergeOk);
+      await mergeOk.provider.merge(restoredFacts, 'gongshu');
+      const finalFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      assert.equal(finalFacts.merged?.by, 'quest-gongshu[bot]');
     } finally {
       await harness.close();
     }

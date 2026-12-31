@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import readline from 'node:readline';
 import type { GitHubMergeIdentityMode } from '@quest/protocol';
+import { createChangeAccess } from '../../change-providers/access.js';
 import { QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import {
   FileGrantJournal,
@@ -152,6 +153,8 @@ const taskState = {
   humanDecisionRevoked: false,
 };
 
+let currentReviewSummary = '明鉴独立审查通过：边界清晰无越权';
+let currentImpactSummary = '仅影响 Change IPC 隔离通道';
 let currentDecision: TrustedHumanDecisionRecord | undefined;
 
 const userHttp: GitHubHttpTransport = async (req) => {
@@ -556,8 +559,8 @@ async function main() {
       headSha: HEAD_SHA,
     },
     conclusion: 'success',
-    reviewSummary: '明鉴独立审查通过：边界清晰无越权',
-    impactSummary: '仅影响 Change IPC 隔离通道',
+    reviewSummary: currentReviewSummary,
+    impactSummary: currentImpactSummary,
     assertSessionLive: () => {
       if (!sessionState.active) throw new Error('session_inactive');
     },
@@ -574,7 +577,22 @@ async function main() {
     },
   };
 
-  const callerVerifier = createChangeIpcCallerVerifier({ now });
+  const baseCallerVerifier = createChangeIpcCallerVerifier({ now });
+  let inWorkerLocalLookup = false;
+  const callerVerifier = {
+    verifyCaller(ctx: Parameters<typeof baseCallerVerifier.verifyCaller>[0]) {
+      if (inWorkerLocalLookup && ctx.operation === 'read') {
+        return {
+          source: 'kernel-peer-cred' as const,
+          actorKind: 'daemon-executor' as const,
+          peerProcessId: process.pid,
+          executorProfileId: ctx.executorProfileId,
+          verifiedAtMs: now(),
+        };
+      }
+      return baseCallerVerifier.verifyCaller(ctx);
+    },
+  };
   const grantJournal = new FileGrantJournal(journalPath, 'epoch-change-ipc-test', now());
 
   const broker = createGitHubIntegratedBroker({
@@ -618,6 +636,8 @@ async function main() {
     }),
   });
 
+  const localChangeAccess = createChangeAccess(broker.changeBroker);
+
   process.stdout.write(`${JSON.stringify({ ready: true, pid: process.pid, uid: host.selfCred.uid })}\n`);
 
   const rl = readline.createInterface({ input: process.stdin });
@@ -636,28 +656,114 @@ async function main() {
       const headSha = (cmd.headSha as string) ?? platform.headSha;
       const mode = (cmd.mergeIdentityMode as GitHubMergeIdentityMode) ?? taskState.mergeIdentityMode;
       const rev = typeof cmd.mergePolicyRevision === 'number' ? cmd.mergePolicyRevision : taskState.mergePolicyRevision;
+      inWorkerLocalLookup = true;
+      let liveInspect;
+      try {
+        liveInspect = localChangeAccess.authorize({
+          sessionId: sessionState.sessionId,
+          projectId: taskState.projectId,
+          taskId: taskState.taskId,
+          executorProfileId: taskState.pinnedExecutorProfileId,
+          ref: { provider: 'github', repository: REPO, number: 42 },
+          action: 'inspect',
+          mergeIdentityMode: mode,
+          mergePolicyRevision: rev,
+          assertCurrent: () => {},
+        });
+      } finally {
+        inWorkerLocalLookup = false;
+      }
+      if (!liveInspect && typeof cmd.bindingId !== 'string') {
+        throw new Error('failed_to_resolve_live_binding_id');
+      }
+      const bindingId =
+        typeof cmd.bindingId === 'string'
+          ? cmd.bindingId
+          : liveInspect!.bindingId;
+      const executorId =
+        typeof cmd.executorId === 'string'
+          ? cmd.executorId
+          : (mode === 'human' ? sessionState.humanId : GONGSHU_APP.botNodeId);
+      const decidedAtMs = typeof cmd.decidedAtMs === 'number' ? cmd.decidedAtMs : now();
+      const expiresAtMs =
+        cmd.expiresAtMs === 'NaN'
+          ? Number.NaN
+          : typeof cmd.expiresAtMs === 'number'
+            ? cmd.expiresAtMs
+            : typeof cmd.ttlMs === 'number'
+              ? decidedAtMs + cmd.ttlMs
+              : decidedAtMs + 60_000;
       currentDecision = {
-        decisionId: `dec-${now()}-${Math.random().toString(16).slice(2, 8)}`,
+        decisionId: typeof cmd.decisionId === 'string' ? cmd.decisionId : `dec-${now()}-${Math.random().toString(16).slice(2, 8)}`,
         source: 'trusted-host-channel',
         sessionId: sessionState.sessionId,
         humanId: sessionState.humanId,
         projectId: taskState.projectId,
         taskId: taskState.taskId,
+        executorProfileId: taskState.pinnedExecutorProfileId,
+        executorId,
+        bindingId,
         repository: REPO,
         number: 42,
         baseRef: 'main',
         baseSha: BASE_SHA,
         headSha,
+        title: typeof cmd.title === 'string' ? cmd.title : platform.title,
+        review: typeof cmd.review === 'string' ? cmd.review : currentReviewSummary,
+        impact: typeof cmd.impact === 'string' ? cmd.impact : currentImpactSummary,
+        independentReview: 'passed',
         mergeIdentityMode: mode,
         mergePolicyRevision: rev,
         decisionKind: kind,
-        decidedAtMs: now(),
-        expiresAtMs: typeof cmd.ttlMs === 'number' ? now() + cmd.ttlMs : now() + 60_000,
+        decidedAtMs,
+        expiresAtMs,
       };
       taskState.humanDecisionRevoked = false;
       taskState.humanDecisionApprovedHeadSha = headSha;
       taskState.humanMergeAuthorizedHeadSha = kind === 'approve_and_merge' ? headSha : undefined;
-      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'record_decision' })}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'record_decision', bindingId })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'set_title') {
+      platform.title = String(cmd.title ?? '');
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'set_title' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'set_checks_state') {
+      platform.checksState = cmd.state as 'SUCCESS' | 'PENDING' | 'FAILURE';
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'set_checks_state' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'republish_review') {
+      currentReviewSummary = String(cmd.review ?? currentReviewSummary);
+      currentImpactSummary = String(cmd.impact ?? currentImpactSummary);
+      checkRuns.length = 0;
+      await appsAdapter.publishIndependentReview({
+        sessionId: sessionState.sessionId,
+        projectId: taskState.projectId,
+        taskId: taskState.taskId,
+        executorProfileId: taskState.pinnedExecutorProfileId,
+        version: {
+          provider: 'github',
+          origin: 'https://github.com',
+          repository: REPO,
+          repositoryId: REPO_NODE_ID,
+          number: 42,
+          baseRef: 'main',
+          baseSha: BASE_SHA,
+          headSha: platform.headSha,
+        },
+        conclusion: 'success',
+        reviewSummary: currentReviewSummary,
+        impactSummary: currentImpactSummary,
+        assertSessionLive: () => {
+          if (!sessionState.active) throw new Error('session_inactive');
+        },
+      });
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'republish_review' })}\n`);
       return;
     }
 

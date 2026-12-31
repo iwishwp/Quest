@@ -14,6 +14,7 @@ export {
 export {
   evaluateChangeIpcHostPrerequisites,
   isTrustedHumanDecisionRecordValidForOperation,
+  snapshotTrustedHumanDecisionRecord,
   type ChangeIpcPrerequisiteCode,
   type ChangeIpcPrerequisiteGap,
   type ChangeIpcReadinessReport,
@@ -23,6 +24,7 @@ export {
   type TrustedHumanDecisionQuery,
   type TrustedHumanDecisionRecord,
   type TrustedHumanDecisionSource,
+  type ValidateTrustedHumanDecisionExpected,
 } from './prerequisites.js';
 export {
   MAX_CHANGE_IPC_FRAME_BYTES,

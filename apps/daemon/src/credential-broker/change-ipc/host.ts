@@ -26,6 +26,7 @@ import {
   serializeChangeIpcMessage,
   type ChangeIpcErrorCode,
   type ChangeIpcResponse,
+  type ChangeIpcScopePayload,
 } from './protocol.js';
 
 interface ChangeIpcRequestContext {
@@ -37,7 +38,7 @@ const requestContextStorage = new AsyncLocalStorage<ChangeIpcRequestContext>();
 
 /**
  * Creates a `CallerAttestationVerifier` bound to the active Change IPC request's
- * kernel `SO_PEERCRED` peer and server-side `TrustedHumanDecisionAuthority` record.
+ * kernel `SO_PEERCRED` peer and server-side frozen `TrustedHumanDecisionRecord`.
  *
  * Designed to be passed into `createGitHubIntegratedBroker({ callerVerifier, ... })`
  * by Track A when composing the standalone isolated broker host.
@@ -45,7 +46,8 @@ const requestContextStorage = new AsyncLocalStorage<ChangeIpcRequestContext>();
  * Security invariants:
  * - Never trusts client IPC payload claims for human identity or approval clicks.
  * - For `approve`, returns an attested human caller ONLY when the host has verified
- *   a live, non-revoked, non-expired `TrustedHumanDecisionRecord` for the exact session.
+ *   a live, frozen, non-revoked, non-expired `TrustedHumanDecisionRecord` for the
+ *   exact session, task, and executor profile.
  * - For `read` and `merge`, attests `daemon-executor` from kernel `SO_PEERCRED`.
  */
 export function createChangeIpcCallerVerifier(
@@ -56,6 +58,8 @@ export function createChangeIpcCallerVerifier(
     verifyCaller(context): CallerAttestation | undefined {
       const active = requestContextStorage.getStore();
       if (!active) return undefined;
+      const nowMs = now();
+      if (!Number.isFinite(nowMs) || nowMs <= 0) return undefined;
 
       if (context.operation === 'approve') {
         const decision = active.decision;
@@ -64,7 +68,11 @@ export function createChangeIpcCallerVerifier(
           || decision.revoked === true
           || decision.sessionId !== context.sessionId
           || decision.taskId !== context.taskId
-          || (decision.expiresAtMs !== undefined && now() > decision.expiresAtMs)
+          || decision.executorProfileId !== context.executorProfileId
+          || !Number.isFinite(decision.decidedAtMs)
+          || decision.decidedAtMs <= 0
+          || decision.decidedAtMs > nowMs
+          || (decision.expiresAtMs !== undefined && (!Number.isFinite(decision.expiresAtMs) || nowMs >= decision.expiresAtMs))
         ) {
           return undefined;
         }
@@ -85,7 +93,7 @@ export function createChangeIpcCallerVerifier(
         actorKind: 'daemon-executor',
         peerProcessId: active.peerCred.pid,
         executorProfileId: context.executorProfileId,
-        verifiedAtMs: now(),
+        verifiedAtMs: nowMs,
       });
     },
   };
@@ -197,6 +205,30 @@ export async function startIsolatedChangeIpcHost(
     }).decision;
   }
 
+  function resolveLivePrincipals(
+    scope: ChangeIpcScopePayload,
+    action: 'inspect' | 'approve' | 'merge',
+    humanMergeAuthorized: boolean,
+  ): { readonly humanId: string; readonly executorId: string; readonly executorProfileId: string } | undefined {
+    const rawGrant = options.broker.changeBroker.resolve({
+      sessionId: scope.sessionId,
+      projectId: scope.projectId,
+      taskId: scope.taskId,
+      executorProfileId: scope.executorProfileId,
+      ref: scope.ref,
+      action,
+      mergeIdentityMode: scope.mergeIdentityMode,
+      mergePolicyRevision: scope.mergePolicyRevision,
+      humanMergeAuthorized,
+    });
+    if (!rawGrant) return undefined;
+    return Object.freeze({
+      humanId: rawGrant.binding.humanId,
+      executorId: rawGrant.binding.executorId,
+      executorProfileId: rawGrant.binding.executorProfileId,
+    });
+  }
+
   function computeReadiness(isolationVerified: boolean): ChangeIpcReadinessReport {
     return evaluateChangeIpcHostPrerequisites({
       platform: process.platform,
@@ -268,40 +300,45 @@ export async function startIsolatedChangeIpcHost(
           });
         }
 
+        const mergeMode: GitHubMergeIdentityMode = scope.mergeIdentityMode ?? 'agent_profile';
+        const mergePolicyRevision = scope.mergePolicyRevision ?? 0;
+
         let resolveDecision: TrustedHumanDecisionRecord | undefined;
         if (scope.action === 'approve') {
-          const mergeMode: GitHubMergeIdentityMode = scope.mergeIdentityMode ?? 'agent_profile';
-          const mergePolicyRevision = scope.mergePolicyRevision ?? 0;
-          const liveDecision = options.decisionAuthority!.getLiveDecision({
+          const rawDecision = options.decisionAuthority!.getLiveDecision({
             sessionId: scope.sessionId,
             projectId: scope.projectId,
             taskId: scope.taskId,
+            executorProfileId: scope.executorProfileId,
             repository: scope.ref.repository,
             number: scope.ref.number,
             mergeIdentityMode: mergeMode,
             mergePolicyRevision,
             operation: 'approve',
           });
-          if (
-            !liveDecision
-            || (liveDecision.source !== 'trusted-host-channel' && liveDecision.source !== 'os-human-verification')
-            || liveDecision.revoked === true
-            || (liveDecision.expiresAtMs !== undefined && now() > liveDecision.expiresAtMs)
-            || liveDecision.sessionId !== scope.sessionId
-            || liveDecision.projectId !== scope.projectId
-            || liveDecision.taskId !== scope.taskId
-            || liveDecision.repository !== scope.ref.repository
-            || liveDecision.number !== scope.ref.number
-            || liveDecision.mergeIdentityMode !== mergeMode
-            || liveDecision.mergePolicyRevision !== mergePolicyRevision
-          ) {
+          const preCheck = isTrustedHumanDecisionRecordValidForOperation(rawDecision, {
+            stage: 'resolve',
+            sessionId: scope.sessionId,
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            executorProfileId: scope.executorProfileId,
+            repository: scope.ref.repository,
+            number: scope.ref.number,
+            mergeIdentityMode: mergeMode,
+            mergePolicyRevision,
+            operation: 'approve',
+            nowMs: now(),
+          });
+          if (!preCheck.ok) {
             return respond({ version: 1, ok: false, code: 'unauthorized' });
           }
-          resolveDecision = liveDecision;
+          resolveDecision = preCheck.record;
         }
 
-        const resolved = requestContextStorage.run({ peerCred, decision: resolveDecision }, () =>
-          changeAccess.authorize({
+        const resolvedOutcome = requestContextStorage.run({ peerCred, decision: resolveDecision }, () => {
+          const principals = resolveLivePrincipals(scope, scope.action, false);
+          if (!principals) return undefined;
+          const resolved = changeAccess.authorize({
             sessionId: scope.sessionId,
             projectId: scope.projectId,
             taskId: scope.taskId,
@@ -315,17 +352,39 @@ export async function startIsolatedChangeIpcHost(
             assertCurrent: () => {
               throw new ChangeWriteRejected('resolve 阶段禁止触发写入');
             },
-          }),
-        );
-        if (!resolved) {
+          });
+          if (!resolved) return undefined;
+          if (scope.action === 'approve') {
+            const boundCheck = isTrustedHumanDecisionRecordValidForOperation(resolveDecision, {
+              stage: 'resolve',
+              sessionId: scope.sessionId,
+              projectId: scope.projectId,
+              taskId: scope.taskId,
+              executorProfileId: principals.executorProfileId,
+              humanId: principals.humanId,
+              executorId: principals.executorId,
+              bindingId: resolved.bindingId,
+              repository: scope.ref.repository,
+              number: scope.ref.number,
+              mergeIdentityMode: mergeMode,
+              mergePolicyRevision,
+              operation: 'approve',
+              nowMs: now(),
+            });
+            if (!boundCheck.ok) return undefined;
+          }
+          return resolved;
+        });
+
+        if (!resolvedOutcome) {
           return respond({ version: 1, ok: false, code: 'unauthorized' });
         }
         return respond({
           version: 1,
           ok: true,
           method: 'change.resolve',
-          humanLogin: resolved.humanLogin,
-          bindingId: resolved.bindingId,
+          humanLogin: resolvedOutcome.humanLogin,
+          bindingId: resolvedOutcome.bindingId,
         });
       }
 
@@ -406,13 +465,22 @@ export async function startIsolatedChangeIpcHost(
         });
       }
 
-      const verifyLiveDecision = ():
+      const fetchAndValidateDecision = (
+        stage: 'resolve' | 'write',
+        liveBound?: {
+          readonly humanId: string;
+          readonly executorId: string;
+          readonly executorProfileId: string;
+          readonly bindingId: string;
+        },
+      ):
         | { readonly ok: true; readonly record: TrustedHumanDecisionRecord }
         | { readonly ok: false; readonly reasonCode: string } => {
-        const record = options.decisionAuthority!.getLiveDecision({
+        const raw = options.decisionAuthority!.getLiveDecision({
           sessionId: scope.sessionId,
           projectId: scope.projectId,
           taskId: scope.taskId,
+          executorProfileId: scope.executorProfileId,
           repository: scope.ref.repository,
           number: scope.ref.number,
           baseRef: expectedFacts.baseRef,
@@ -422,15 +490,26 @@ export async function startIsolatedChangeIpcHost(
           mergePolicyRevision,
           operation,
         });
-        return isTrustedHumanDecisionRecordValidForOperation(record, {
+        return isTrustedHumanDecisionRecordValidForOperation(raw, {
+          stage,
           sessionId: scope.sessionId,
           projectId: scope.projectId,
           taskId: scope.taskId,
+          executorProfileId: liveBound?.executorProfileId ?? scope.executorProfileId,
+          ...(liveBound ? {
+            humanId: liveBound.humanId,
+            executorId: liveBound.executorId,
+            bindingId: liveBound.bindingId,
+          } : {}),
           repository: scope.ref.repository,
           number: scope.ref.number,
           baseRef: expectedFacts.baseRef,
           baseSha: expectedFacts.baseSha,
           headSha: expectedFacts.headSha,
+          title: expectedFacts.title,
+          review: expectedFacts.review,
+          impact: expectedFacts.impact,
+          independentReview: expectedFacts.independentReview,
           mergeIdentityMode: mergeMode,
           mergePolicyRevision,
           operation,
@@ -438,13 +517,14 @@ export async function startIsolatedChangeIpcHost(
         });
       };
 
-      const initialDecision = verifyLiveDecision();
-      if (!initialDecision.ok) {
+      // Stage 1: Snapshot & freeze initial decision before resolving broker principals.
+      const preDecision = fetchAndValidateDecision('resolve');
+      if (!preDecision.ok) {
         return respond({
           version: 1,
           ok: false,
           code: 'write_rejected',
-          message: `可信真人决定核验未通过（${initialDecision.reasonCode}），已拒绝写入`,
+          message: `可信真人决定核验未通过（${preDecision.reasonCode}），已拒绝写入`,
         });
       }
 
@@ -452,19 +532,66 @@ export async function startIsolatedChangeIpcHost(
       inFlightWrites.add(writeLockKey);
       try {
         return await requestContextStorage.run(
-          { peerCred, decision: initialDecision.record },
+          { peerCred, decision: preDecision.record },
           async () => {
+            const humanMergeAuthorized = operation === 'merge' && mergeMode === 'human';
+            const initialPrincipals = resolveLivePrincipals(scope, operation, humanMergeAuthorized);
+            if (!initialPrincipals) {
+              return respond({
+                version: 1,
+                ok: false,
+                code: 'write_rejected',
+                message: '无法核实实时真人或执行者身份绑定，已拒绝写入',
+              });
+            }
+
+            let pinnedDecision: TrustedHumanDecisionRecord | undefined;
+
             const assertCurrent = () => {
-              if (closed || now() >= deadlineMs) {
+              const nowMs = now();
+              if (closed || !Number.isFinite(nowMs) || nowMs >= deadlineMs) {
                 throw new ChangeWriteRejected('写入已超时或服务已关闭，已阻止派发');
               }
               const livePeer = evaluatePeer(selfCred, peerCred);
               if (!livePeer.allowed) {
                 throw new ChangeWriteRejected('隔离对端边界已失效，已阻止派发');
               }
-              const liveDecision = verifyLiveDecision();
-              if (!liveDecision.ok || liveDecision.record.decisionId !== initialDecision.record.decisionId) {
-                throw new ChangeWriteRejected('可信真人决定已撤销、过期或变更，已阻止派发');
+              const livePrincipals = resolveLivePrincipals(scope, operation, humanMergeAuthorized);
+              if (
+                !livePrincipals
+                || livePrincipals.humanId !== initialPrincipals.humanId
+                || livePrincipals.executorId !== initialPrincipals.executorId
+                || livePrincipals.executorProfileId !== initialPrincipals.executorProfileId
+              ) {
+                throw new ChangeWriteRejected('实时真人或执行者身份已变化，已阻止派发');
+              }
+              const liveResolved = changeAccess.authorize({
+                sessionId: scope.sessionId,
+                projectId: scope.projectId,
+                taskId: scope.taskId,
+                executorProfileId: scope.executorProfileId,
+                ref: scope.ref,
+                action: operation,
+                mergeIdentityMode: scope.mergeIdentityMode,
+                mergePolicyRevision: scope.mergePolicyRevision,
+                humanMergeAuthorized,
+                assertCurrent: () => {
+                  throw new ChangeWriteRejected('recheck 阶段禁止触发写入');
+                },
+              });
+              if (!liveResolved || liveResolved.bindingId !== expectedBindingId) {
+                throw new ChangeWriteRejected('实时授权绑定已失效或变化，已阻止派发');
+              }
+              const liveDecision = fetchAndValidateDecision('write', {
+                ...livePrincipals,
+                bindingId: liveResolved.bindingId,
+              });
+              if (
+                !liveDecision.ok
+                || !pinnedDecision
+                || liveDecision.record.decisionId !== pinnedDecision.decisionId
+              ) {
+                throw new ChangeWriteRejected('可信真人决定已撤销、过期、替换或内容不匹配，已阻止派发');
               }
             };
 
@@ -477,7 +604,7 @@ export async function startIsolatedChangeIpcHost(
               action: operation,
               mergeIdentityMode: scope.mergeIdentityMode,
               mergePolicyRevision: scope.mergePolicyRevision,
-              humanMergeAuthorized: operation === 'merge' && mergeMode === 'human',
+              humanMergeAuthorized,
               assertCurrent,
             });
             if (!resolved || resolved.bindingId !== expectedBindingId) {
@@ -488,6 +615,21 @@ export async function startIsolatedChangeIpcHost(
                 message: '授权绑定已失效或策略不匹配，已拒绝写入',
               });
             }
+
+            // Stage 2: Bind and strictly verify full canonical facts + live principals + bindingId.
+            const fullCheck = fetchAndValidateDecision('write', {
+              ...initialPrincipals,
+              bindingId: resolved.bindingId,
+            });
+            if (!fullCheck.ok || fullCheck.record.decisionId !== preDecision.record.decisionId) {
+              return respond({
+                version: 1,
+                ok: false,
+                code: 'write_rejected',
+                message: `可信真人决定与实时身份或审批内容不匹配（${fullCheck.ok ? 'decision_replaced' : fullCheck.reasonCode}），已拒绝写入`,
+              });
+            }
+            pinnedDecision = fullCheck.record;
 
             try {
               if (operation === 'approve') {

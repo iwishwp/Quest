@@ -49,7 +49,7 @@ M3.6.8 新增受限的独立凭据宿主↔Daemon 变更操作边界（`apps/dae
 
 - **协议与边界**：仅允许 `change.get_status`、`change.resolve`、`change.inspect`、`change.approve`、`change.merge` 五个纯数据方法，帧长受限并执行敏感信息净空。严禁跨 IPC 传递 JS 回调、OAuth 令牌、安装令牌、JWT、PEM 私钥或通用 HTTP 代理。
 - **平台与对端隔离**：Linux 通过预置受信任的原生 `SO_PEERCRED` helper 双向校验对端 UID（默认强制 `forbidSameUid: true` 且固定校验 `brokerUid`）。Windows 与 macOS 在未具备 OS 隔离通道前默认关闭，客户端工厂返回禁用并报告 `unsupported_platform`。
-- **服务端实时核验与策略分离**：客户端不得自报真人点击、本人合入授权或独立审查结论。服务端在独立宿主侧实时核验任务、会话、绑定、完整版本（`baseRef`/`baseSha`/`headSha`）、项目合入策略与修订号、独立审查来源（Reviewer App）以及独立于 Daemon 的可信真人决定来源（`TrustedHumanDecisionAuthority`）。`approve_only` 仅允许批准，绝不授予合入权限；`human` 模式与 `agent_profile` 模式严格按策略路由，绝不自动切换账号。
+- **服务端实时核验与策略分离**：客户端不得自报真人点击、本人合入授权或独立审查结论。服务端在独立宿主侧实时核验任务、会话、绑定、完整版本（`baseRef`/`baseSha`/`headSha`）、规范化审批内容（标题、独立审查通过结论、审查报告与影响说明）、实时真人与执行者身份及绑定 ID、项目合入策略与修订号、独立审查来源（Reviewer App）以及独立于 Daemon 的可信真人决定来源（`TrustedHumanDecisionAuthority`）。可信决定在 `resolve` 与写前统一校验（拒绝空 `decisionId`、未来 `decidedAtMs`、畸形或已到期时限）并立即冻结快照防在途改写；排除正常批准后变化的门禁状态（`approvedBy`/`checks`/`mergeable`），同 SHA 换标题/独审文案或替换绑定时一律阻断并零写入。`approve_only` 仅允许批准，绝不授予合入权限；`human` 模式与 `agent_profile` 模式严格按策略路由，绝不自动切换账号。
 - **写入错误与防重放**：仅在明确未发包时返回 `write_rejected` 并由客户端还原为 `ChangeWriteRejected`；发包后超时、断连或未知结果一律返回 `write_uncertain` / 普通错误，触发只读回读，且由宿主侧一次性 `GrantJournal` 防止重放。
 - **当前生产前置与待决项**：当独立宿主未接入独立于 Daemon 的可信真人决定来源（例如 Desktop Main 经 OS 核验直连 Broker 登记的实时决定通道）时，服务端状态显式报告 `trusted_decision_source_missing` 并对所有批准/合入请求 fail-closed 拒绝，不降级信任 Daemon 请求载荷。Linux 跨进程端到端验证见 [Change IPC 集成测试](../../apps/daemon/src/credential-broker/change-ipc/change-ipc.test.ts)（真实 Unix socket + 独立测试子进程 + 真实 broker/provider + 合成 GitHub 传输）；跨 OS 用户实机隔离与 Windows/macOS 隔离通道待验收。
 

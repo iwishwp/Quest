@@ -78,6 +78,8 @@ const LINUX_BOUNDARY: PlatformIsolationBoundary = Object.freeze({
     '同 UID Agent 可 ptrace 或替换桌面进程的风险只能通过独立 Agent UID/沙盒根治；未隔离时默认禁用。',
     '/proc 读取与 loginctl 查询存在 TOCTOU 窗口，依赖 pid+starttime 与轮询前复核缓解，未完全消除。',
     'hidepid=2 挂载下 broker 无法读取对端 /proc，此时一律拒绝（需将服务账号加入 proc gid）。',
+    '同 UID 进程可用桌面可执行文件本身（ELECTRON_RUN_AS_NODE / --inspect）通过父进程路径校验；必须关闭 Electron RunAsNode、NodeCliInspect、NodeOptions fuses，broker 无法读取他 UID 进程环境自行识别。',
+    'broker 以服务账号对他用户进程调用 pkcheck 的 Polkit 授权要求未经实机确认。',
   ]),
 });
 

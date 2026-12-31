@@ -46,7 +46,7 @@ Quest 负责安全保存和使用私钥与令牌。AgentProfile 只保存绑定�
   1. 运行全量校验：`npm run build && npm run typecheck && npm run check:ui && npm test && npm run test:guards && npm run test:ci && npm run test:ui-check`。
   2. 在 Linux 临时 HOME/DB/动态端口与合成 GitHub 平台夹具下运行真实 Electron 主窗口 + `preload.cjs` + 真实协调器 + `desktop-client.js` + 真实 Unix socket 联合验收，验证生产默认禁用、首次 `connect`、提前刷新与重开设置保留取消控件、取消重试、4-4 真实账号（`DEMO-2026`）绑定、同账号重认证、会话撤销与跨会话隔离、普通 Web 禁用及明暗双主题无控制台错误与零秘密/短码/路径泄漏（脱敏截图存仓库外）。
 - **部署条件与三系统缺口**：
-  - **Linux**：已通过临时非特权真进程、Unix socket 双向内核 `SO_PEERCRED` 与真实 Electron 联合合成验收；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、配置 `0700` 凭据目录、预置受信任原生 helper、补齐 Electron 独立宿主证明（非单靠 helper `SO_PEERCRED`）并接入 Polkit/PAM 系统级真人核验。生产默认保持禁用。
+  - **Linux**：已通过临时非特权真进程、Unix socket 双向内核 `SO_PEERCRED` 与真实 Electron 联合合成验收；真实启用仍需以独立系统服务账号（`serverUid !== clientUid`）部署 broker、配置 `0700` 凭据目录、预置受信任原生 helper、补齐 Electron 独立宿主证明（非单靠 helper `SO_PEERCRED`）并接入 Polkit/PAM 系统级真人核验。生产默认保持禁用。部署步骤、同 UID 冒充风险评估与 B/C 线接口见[隔离凭据服务部署与接口指南](../engineering/credential-broker-deployment.md)。
   - **Windows**：已定义独立 Windows Service 命名管道 + 显式 DACL / `GetNamedPipeClientProcessId` / 客户端令牌 SID 与 Windows Hello 适配边界，尚未在真实 Windows 实机部署与核验，保守禁用（`service_missing` / `isolation_unverified`）。
   - **macOS**：已定义签名 XPC Service / LaunchAgent Mach Service + 内核 `audit_token_t` / Team ID / 独立 Keychain Access Group 与 LocalAuthentication 适配边界，尚未在真实 macOS 签名与实机核验，保守禁用（`service_missing` / `isolation_unverified`）。
 

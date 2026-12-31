@@ -328,7 +328,12 @@ test(
       assert.ok(inspectGrant);
       const facts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
 
-      // Record approve_only decision -> human can approve, but merge MUST be rejected!
+      // Record approve_only decision while checks are PENDING -> human can approve,
+      // but merge resolve MUST fail closed (undefined) so ChangeFlow pre-authorization cannot pass!
+      await harness.sendCmd({ cmd: 'set_checks_state', state: 'PENDING' });
+      const pendingFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
+      assert.equal(pendingFacts.checks, 'pending');
+
       await harness.sendCmd({
         cmd: 'record_decision',
         kind: 'approve_only',
@@ -348,13 +353,16 @@ test(
         assertCurrent: () => {},
       });
       assert.ok(approveGrant);
-      await approveGrant.provider.approve(facts);
+      await approveGrant.provider.approve(pendingFacts);
 
+      // Checks pass after approval
+      await harness.sendCmd({ cmd: 'set_checks_state', state: 'SUCCESS' });
       const approvedFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
       assert.equal(approvedFacts.approvedBy, 'alice');
+      assert.equal(approvedFacts.checks, 'passed');
 
-      // Attempt merge with only approve_only decision -> MUST throw ChangeWriteRejected (no PUT /merge)
-      const mergeGrantDenied = client.changeAccess.authorize({
+      // With only approve_only decision, merge resolve MUST return undefined (zero PUT)
+      const mergeResolveDenied = client.changeAccess.authorize({
         sessionId: 'sess-human-ipc',
         projectId: 'proj-ipc',
         taskId: 'task-ipc',
@@ -366,9 +374,36 @@ test(
         humanMergeAuthorized: true, // client claim MUST NOT override server approve_only decision
         assertCurrent: () => {},
       });
-      assert.ok(mergeGrantDenied);
+      assert.equal(mergeResolveDenied, undefined);
+
+      // Now resolve legally with approve_and_merge, then downgrade to approve_only BEFORE write ->
+      // write-time check MUST throw ChangeWriteRejected with zero PUT /merge!
+      await harness.sendCmd({
+        cmd: 'record_decision',
+        kind: 'approve_and_merge',
+        mergeIdentityMode: 'human',
+        mergePolicyRevision: 1,
+      });
+      const mergeGrantDowngraded = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'merge',
+        mergeIdentityMode: 'human',
+        mergePolicyRevision: 1,
+        assertCurrent: () => {},
+      });
+      assert.ok(mergeGrantDowngraded);
+      await harness.sendCmd({
+        cmd: 'record_decision',
+        kind: 'approve_only',
+        mergeIdentityMode: 'human',
+        mergePolicyRevision: 1,
+      });
       await assert.rejects(
-        () => mergeGrantDenied.provider.merge(approvedFacts, 'gongshu'),
+        () => mergeGrantDowngraded.provider.merge(approvedFacts, 'gongshu'),
         (err: unknown) => err instanceof ChangeWriteRejected,
       );
 
@@ -453,9 +488,8 @@ test(
       await approveGrant.provider.approve(facts);
       const approvedFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
 
-      // 1. Revoked decision blocks merge with ChangeWriteRejected
-      await harness.sendCmd({ cmd: 'revoke_decision' });
-      const mergeGrant1 = client.changeAccess.authorize({
+      // 1a. Resolve legally while decision is active, then revoke BEFORE write -> ChangeWriteRejected & zero PUT
+      const mergeGrantPreRevoke = client.changeAccess.authorize({
         sessionId: 'sess-human-ipc',
         projectId: 'proj-ipc',
         taskId: 'task-ipc',
@@ -464,16 +498,15 @@ test(
         action: 'merge',
         assertCurrent: () => {},
       });
-      assert.ok(mergeGrant1);
+      assert.ok(mergeGrantPreRevoke);
+      await harness.sendCmd({ cmd: 'revoke_decision' });
       await assert.rejects(
-        () => mergeGrant1.provider.merge(approvedFacts, 'gongshu'),
+        () => mergeGrantPreRevoke.provider.merge(approvedFacts, 'gongshu'),
         (err: unknown) => err instanceof ChangeWriteRejected,
       );
 
-      // 2. Expired decision blocks merge with ChangeWriteRejected
-      await harness.sendCmd({ cmd: 'record_decision', kind: 'approve_and_merge', ttlMs: 1_000 });
-      await harness.sendCmd({ cmd: 'advance_clock', ms: 2_000 });
-      const mergeGrantExpired = client.changeAccess.authorize({
+      // 1b. After revocation, merge resolve itself MUST return undefined
+      const mergeResolveAfterRevoke = client.changeAccess.authorize({
         sessionId: 'sess-human-ipc',
         projectId: 'proj-ipc',
         taskId: 'task-ipc',
@@ -482,11 +515,37 @@ test(
         action: 'merge',
         assertCurrent: () => {},
       });
-      assert.ok(mergeGrantExpired);
+      assert.equal(mergeResolveAfterRevoke, undefined);
+
+      // 2a. Resolve legally while active, then expire BEFORE write -> ChangeWriteRejected & zero PUT
+      await harness.sendCmd({ cmd: 'record_decision', kind: 'approve_and_merge', ttlMs: 1_000 });
+      const mergeGrantPreExpire = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'merge',
+        assertCurrent: () => {},
+      });
+      assert.ok(mergeGrantPreExpire);
+      await harness.sendCmd({ cmd: 'advance_clock', ms: 2_000 });
       await assert.rejects(
-        () => mergeGrantExpired.provider.merge(approvedFacts, 'gongshu'),
+        () => mergeGrantPreExpire.provider.merge(approvedFacts, 'gongshu'),
         (err: unknown) => err instanceof ChangeWriteRejected,
       );
+
+      // 2b. After expiry, merge resolve itself MUST return undefined
+      const mergeResolveExpired = client.changeAccess.authorize({
+        sessionId: 'sess-human-ipc',
+        projectId: 'proj-ipc',
+        taskId: 'task-ipc',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        action: 'merge',
+        assertCurrent: () => {},
+      });
+      assert.equal(mergeResolveExpired, undefined);
 
       // 3. Policy revision mismatch fails closed at resolve/merge
       await harness.sendCmd({ cmd: 'record_decision', kind: 'approve_and_merge', ttlMs: 60_000 });
@@ -595,7 +654,7 @@ test(
       });
       assert.ok(inspectGrant);
 
-      // M1: malformed decisions (empty decisionId, future decidedAtMs, expiresAtMs === now, NaN) rejected at resolve
+      // M1: malformed decisions (empty decisionId, future decidedAtMs, expiresAtMs === now, NaN) rejected at BOTH approve & merge resolve
       for (const badCmd of [
         { cmd: 'record_decision', kind: 'approve_and_merge', decisionId: '' },
         { cmd: 'record_decision', kind: 'approve_and_merge', decidedAtMs: 1_900_000_000_000 },
@@ -603,7 +662,7 @@ test(
         { cmd: 'record_decision', kind: 'approve_and_merge', expiresAtMs: 'NaN' },
       ]) {
         await harness.sendCmd(badCmd);
-        const denied = changeAccess.authorize({
+        const deniedApprove = changeAccess.authorize({
           sessionId: 'sess-human-ipc',
           projectId: 'proj-ipc',
           taskId: 'task-ipc',
@@ -612,7 +671,17 @@ test(
           action: 'approve',
           assertCurrent: () => {},
         });
-        assert.equal(denied, undefined);
+        assert.equal(deniedApprove, undefined);
+        const deniedMerge = changeAccess.authorize({
+          sessionId: 'sess-human-ipc',
+          projectId: 'proj-ipc',
+          taskId: 'task-ipc',
+          executorProfileId: 'gongshu',
+          ref: { provider: 'github', repository: 'org/repo', number: 42 },
+          action: 'merge',
+          assertCurrent: () => {},
+        });
+        assert.equal(deniedMerge, undefined);
       }
 
       // B1 Negative 1: same SHA, title changes AFTER decision recorded; caller fetches & sends NEW facts -> ZERO writes
@@ -690,7 +759,7 @@ test(
       stats = await harness.sendCmd({ cmd: 'get_counters' });
       assert.equal((stats.counters as Record<string, number>).mergePuts, 0);
 
-      // B1 Negative 3: decision bound to a different bindingId cannot be borrowed -> ZERO merge writes
+      // B1 Negative 3: decision bound to a different bindingId MUST fail at merge resolve (undefined) -> ZERO merge writes
       await harness.sendCmd({
         cmd: 'republish_review',
         review: '明鉴独立审查通过：边界清晰无越权',
@@ -702,7 +771,7 @@ test(
         bindingId: 'e'.repeat(64),
       });
       const restoredFacts = await inspectGrant.provider.inspect({ provider: 'github', repository: 'org/repo', number: 42 });
-      const mergeWrongBinding = client.changeAccess.authorize({
+      const mergeWrongBinding = changeAccess.authorize({
         sessionId: 'sess-human-ipc',
         projectId: 'proj-ipc',
         taskId: 'task-ipc',
@@ -711,11 +780,7 @@ test(
         action: 'merge',
         assertCurrent: () => {},
       });
-      assert.ok(mergeWrongBinding);
-      await assert.rejects(
-        () => mergeWrongBinding.provider.merge(restoredFacts, 'gongshu'),
-        (err: unknown) => err instanceof ChangeWriteRejected,
-      );
+      assert.equal(mergeWrongBinding, undefined);
       stats = await harness.sendCmd({ cmd: 'get_counters' });
       assert.equal((stats.counters as Record<string, number>).mergePuts, 0);
 

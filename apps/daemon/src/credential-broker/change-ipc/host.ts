@@ -304,7 +304,7 @@ export async function startIsolatedChangeIpcHost(
         const mergePolicyRevision = scope.mergePolicyRevision ?? 0;
 
         let resolveDecision: TrustedHumanDecisionRecord | undefined;
-        if (scope.action === 'approve') {
+        if (scope.action === 'approve' || scope.action === 'merge') {
           const rawDecision = options.decisionAuthority!.getLiveDecision({
             sessionId: scope.sessionId,
             projectId: scope.projectId,
@@ -314,7 +314,7 @@ export async function startIsolatedChangeIpcHost(
             number: scope.ref.number,
             mergeIdentityMode: mergeMode,
             mergePolicyRevision,
-            operation: 'approve',
+            operation: scope.action,
           });
           const preCheck = isTrustedHumanDecisionRecordValidForOperation(rawDecision, {
             stage: 'resolve',
@@ -326,7 +326,7 @@ export async function startIsolatedChangeIpcHost(
             number: scope.ref.number,
             mergeIdentityMode: mergeMode,
             mergePolicyRevision,
-            operation: 'approve',
+            operation: scope.action,
             nowMs: now(),
           });
           if (!preCheck.ok) {
@@ -354,7 +354,7 @@ export async function startIsolatedChangeIpcHost(
             },
           });
           if (!resolved) return undefined;
-          if (scope.action === 'approve') {
+          if (scope.action === 'approve' || scope.action === 'merge') {
             const boundCheck = isTrustedHumanDecisionRecordValidForOperation(resolveDecision, {
               stage: 'resolve',
               sessionId: scope.sessionId,
@@ -368,7 +368,7 @@ export async function startIsolatedChangeIpcHost(
               number: scope.ref.number,
               mergeIdentityMode: mergeMode,
               mergePolicyRevision,
-              operation: 'approve',
+              operation: scope.action,
               nowMs: now(),
             });
             if (!boundCheck.ok) return undefined;

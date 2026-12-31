@@ -862,3 +862,146 @@ test('desktop system-auth narrow status reports platform availability without ex
   assert.equal(linuxUnavailable.encryptionAvailable, false);
   assert.match(linuxUnavailable.detail, /Secret Service|libsecret/);
 });
+
+test('Linux display launch helper defaults Wayland sessions to ozone-platform-hint=auto while respecting X11, user overrides, and GPU/sandbox safety', async () => {
+  const pkgPath = path.resolve(process.cwd(), 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> };
+  assert.ok(pkg.scripts?.start);
+  assert.equal(/^[A-Z0-9_]+=/.test(pkg.scripts.start.trim()), false);
+
+  const launchUtilsUrl = new URL('../scripts/launch-utils.mjs', import.meta.url);
+  const { isLinuxWaylandSession, buildElectronDisplayArgs, buildElectronLaunchArgs } = (await import(
+    launchUtilsUrl.href,
+  )) as {
+    isLinuxWaylandSession: (platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv) => boolean;
+    buildElectronDisplayArgs: (opts?: {
+      platform?: NodeJS.Platform;
+      env?: NodeJS.ProcessEnv;
+      extraArgs?: string[];
+    }) => string[];
+    buildElectronLaunchArgs: (opts?: {
+      baseArgs?: string[];
+      platform?: NodeJS.Platform;
+      env?: NodeJS.ProcessEnv;
+      extraArgs?: string[];
+    }) => string[];
+  };
+
+  // Linux Wayland session (niri / sway / GNOME Wayland) with XWayland DISPLAY also set:
+  const niriWaylandEnv: NodeJS.ProcessEnv = {
+    XDG_SESSION_TYPE: 'wayland',
+    WAYLAND_DISPLAY: 'wayland-1',
+    DISPLAY: ':0',
+  };
+  assert.equal(isLinuxWaylandSession('linux', niriWaylandEnv), true);
+  assert.deepEqual(
+    buildElectronDisplayArgs({ platform: 'linux', env: niriWaylandEnv, extraArgs: [] }),
+    ['--ozone-platform-hint=auto'],
+  );
+
+  // Wayland session without XDG_SESSION_TYPE (minimal compositor) still detects WAYLAND_DISPLAY.
+  assert.equal(isLinuxWaylandSession('linux', { WAYLAND_DISPLAY: 'wayland-0' }), true);
+
+  // Pure X11 session (even if stale WAYLAND_DISPLAY exists) is left untouched.
+  const x11Env: NodeJS.ProcessEnv = {
+    XDG_SESSION_TYPE: 'x11',
+    DISPLAY: ':0',
+    WAYLAND_DISPLAY: 'wayland-1',
+  };
+  assert.equal(isLinuxWaylandSession('linux', x11Env), false);
+  assert.deepEqual(buildElectronDisplayArgs({ platform: 'linux', env: x11Env, extraArgs: [] }), []);
+
+  // Windows and macOS are never given Linux Ozone flags or unconditional --disable-gpu.
+  assert.deepEqual(
+    buildElectronDisplayArgs({ platform: 'win32', env: niriWaylandEnv, extraArgs: [] }),
+    [],
+  );
+  assert.deepEqual(
+    buildElectronDisplayArgs({ platform: 'darwin', env: niriWaylandEnv, extraArgs: [] }),
+    [],
+  );
+
+  // Explicit user CLI overrides (--ozone-platform / --ozone-platform-hint) are respected.
+  assert.deepEqual(
+    buildElectronLaunchArgs({
+      baseArgs: ['.', '--dev'],
+      platform: 'linux',
+      env: niriWaylandEnv,
+      extraArgs: ['--ozone-platform=x11'],
+    }),
+    ['.', '--dev', '--ozone-platform=x11'],
+  );
+  assert.deepEqual(
+    buildElectronLaunchArgs({
+      baseArgs: ['.'],
+      platform: 'linux',
+      env: niriWaylandEnv,
+      extraArgs: ['--ozone-platform', 'x11'],
+    }),
+    ['.', '--ozone-platform', 'x11'],
+  );
+  assert.deepEqual(
+    buildElectronLaunchArgs({
+      baseArgs: ['.', '--dev'],
+      platform: 'linux',
+      env: niriWaylandEnv,
+      extraArgs: ['--ozone-platform-hint=x11'],
+    }),
+    ['.', '--dev', '--ozone-platform-hint=x11'],
+  );
+
+  // Explicit user ELECTRON_OZONE_PLATFORM_HINT env var is respected without injecting duplicates.
+  assert.deepEqual(
+    buildElectronDisplayArgs({
+      platform: 'linux',
+      env: { ...niriWaylandEnv, ELECTRON_OZONE_PLATFORM_HINT: 'x11' },
+      extraArgs: [],
+    }),
+    [],
+  );
+
+  // Explicit GPU disable fallback is opt-in only, deduplicated, and never disables sandbox.
+  const gpuFallbackArgs = buildElectronDisplayArgs({
+    platform: 'linux',
+    env: { ...niriWaylandEnv, QUEST_DESKTOP_DISABLE_GPU: '1' },
+    extraArgs: [],
+  });
+  assert.deepEqual(gpuFallbackArgs, ['--ozone-platform-hint=auto', '--disable-gpu']);
+  assert.equal(gpuFallbackArgs.includes('--no-sandbox'), false);
+
+  const dedupGpuArgs = buildElectronLaunchArgs({
+    baseArgs: ['.', '--dev'],
+    platform: 'linux',
+    env: { ...niriWaylandEnv, QUEST_DESKTOP_DISABLE_GPU: '1' },
+    extraArgs: ['--disable-gpu'],
+  });
+  assert.deepEqual(dedupGpuArgs, ['.', '--dev', '--ozone-platform-hint=auto', '--disable-gpu']);
+
+  // resolveDesktopConfig parses disableGpu opt-in without enabling it by default.
+  const defaultCfg = resolveDesktopConfig({
+    platform: 'linux',
+    env: niriWaylandEnv,
+    argv: ['electron', '.'],
+    homeDir: '/tmp/fake-home-dir',
+    repoRoot: '/tmp/fake-repo',
+  });
+  assert.equal(defaultCfg.disableGpu, false);
+
+  const envGpuCfg = resolveDesktopConfig({
+    platform: 'linux',
+    env: { ...niriWaylandEnv, QUEST_DESKTOP_DISABLE_GPU: '1' },
+    argv: ['electron', '.'],
+    homeDir: '/tmp/fake-home-dir',
+    repoRoot: '/tmp/fake-repo',
+  });
+  assert.equal(envGpuCfg.disableGpu, true);
+
+  const cliGpuCfg = resolveDesktopConfig({
+    platform: 'linux',
+    env: niriWaylandEnv,
+    argv: ['electron', '.', '--disable-gpu'],
+    homeDir: '/tmp/fake-home-dir',
+    repoRoot: '/tmp/fake-repo',
+  });
+  assert.equal(cliGpuCfg.disableGpu, true);
+});

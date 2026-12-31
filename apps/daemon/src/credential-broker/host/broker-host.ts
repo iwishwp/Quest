@@ -74,6 +74,12 @@ export interface IsolatedBrokerHostOptions {
    */
   readonly humanVerificationProvider?: LinuxHumanVerificationProvider;
   /**
+   * Optional explicit readiness flag for `connect`/`reauthenticate` prerequisites
+   * (e.g. upstream GitHub transport enabled + protected prompt configured).
+   * When `false`, passive `get_status` MUST NOT advertise `interactiveHumanVerificationAvailable: true`.
+   */
+  readonly interactiveAuthReady?: boolean;
+  /**
    * Test-only directory stat hook forwarded to `evaluateLinuxPeerIsolation`.
    */
   readonly statSecretStoreDir?: (dir: string) => SecretStoreDirStat | undefined;
@@ -123,6 +129,17 @@ interface ActiveFlowBinding extends BoundPeerContext {
 }
 
 const MAX_TERMINAL_FLOWS_PER_SESSION = 32;
+const PLACEHOLDER_CLIENT_IDS = new Set([
+  '',
+  'quest-unconfigured-client',
+  'changeme',
+  'placeholder',
+]);
+
+function isConfiguredAppClientId(clientId: string | undefined): boolean {
+  const trimmed = clientId?.trim() ?? '';
+  return trimmed.length >= 6 && !PLACEHOLDER_CLIENT_IDS.has(trimmed.toLowerCase());
+}
 
 function mapDeviceFlowStateToLifecycle(
   state: 'pending' | 'completed' | 'denied' | 'expired' | 'cancelled' | 'failed',
@@ -622,22 +639,32 @@ export async function startIsolatedBrokerHost(
     markRequestIdUsed(ctx.sessionId, ctx.initiatorId, requestId);
     startingFlow = true;
     try {
+      // Inspect existing active/reauth_required bindings owned by this verified principal.
+      // When locked, UI hides account and sends `connect`; if a single binding already exists,
+      // route safely through `startReauthentication` (pinning expectedHumanId/expectedLogin and
+      // atomically replacing on match; rejecting account switches and preserving the old binding).
+      // Multiple bindings for one principal are ambiguous -> fail closed.
+      const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
+      const existingBindings = refs.filter(
+        (ref) => ref.status === 'active' || ref.status === 'reauth_required',
+      );
+      if (existingBindings.length > 1) {
+        recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, requestId, 'failed');
+        return {
+          version: 1,
+          ok: true,
+          method: 'github_auth.request_authorization',
+          result: { status: 'failed' },
+        };
+      }
+
       let flow;
-      if (action === 'reauthenticate') {
-        const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
-        const existing = refs.find((ref) => ref.status === 'active' || ref.status === 'reauth_required');
-        if (existing) {
-          flow = await userService.startReauthentication({
-            bindingId: existing.bindingId,
-            sessionId: ctx.sessionId,
-            initiatorId: ctx.initiatorId,
-          });
-        } else {
-          flow = await userService.startAuthorization({
-            sessionId: ctx.sessionId,
-            initiatorId: ctx.initiatorId,
-          });
-        }
+      if (existingBindings.length === 1) {
+        flow = await userService.startReauthentication({
+          bindingId: existingBindings[0]!.bindingId,
+          sessionId: ctx.sessionId,
+          initiatorId: ctx.initiatorId,
+        });
       } else {
         flow = await userService.startAuthorization({
           sessionId: ctx.sessionId,
@@ -751,6 +778,7 @@ export async function startIsolatedBrokerHost(
             : `github_auth.${parsed.request.action}`;
 
         let humanVerified = false;
+        let interactiveHumanVerificationNeededOnly = false;
         if (options.humanVerificationProvider) {
           const hvResult = await options.humanVerificationProvider.verify({
             tier: 'routine',
@@ -762,8 +790,13 @@ export async function startIsolatedBrokerHost(
             allowUserInteraction: isInteractiveAuthRequest,
           });
           humanVerified = hvResult.verified === true;
+          interactiveHumanVerificationNeededOnly =
+            !humanVerified
+            && parsed.request.method === 'github_auth.get_status'
+            && options.humanVerificationProvider.backend !== 'disabled'
+            && hvResult.reason === 'interaction_required';
           // Re-verify stable desktop subject, logind session, and revocation after OS auth await.
-          if (humanVerified) {
+          if (humanVerified || interactiveHumanVerificationNeededOnly) {
             if (closed || revokedSessions.has(attestation.session.sessionId)) {
               return serializeBrokerIpcMessage({
                 version: 1,
@@ -799,32 +832,7 @@ export async function startIsolatedBrokerHost(
           humanVerified = options.isHumanVerificationVerified(peerCred) === true;
         }
 
-        const decision = evaluatePeer(selfCred, peerCred, {
-          trustedHostAttested: true,
-          humanVerified,
-        });
-        if (!decision.allowed) {
-          const code =
-            decision.reason === 'human_verification_required'
-              ? 'human_verification_required'
-              : decision.reason === 'peer_untrusted'
-                ? 'peer_untrusted'
-                : 'isolation_unverified';
-          return serializeBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code,
-          });
-        }
-        if (!humanVerified || !decision.humanVerified) {
-          return serializeBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code: 'human_verification_required',
-          });
-        }
-
-        ctx = {
+        const candidateCtx: BoundPeerContext = {
           sessionId: attestation.session.sessionId,
           initiatorId: attestation.session.initiatorId,
           peerCred,
@@ -837,6 +845,58 @@ export async function startIsolatedBrokerHost(
           requiresOsHumanVerification: attestation.assessment.requiresOsHumanVerification,
           humanVerifiedAtRequest: humanVerified,
         };
+        const sessionLiveForHint = !options.isSessionLive || options.isSessionLive(candidateCtx);
+        const canAdvertiseInteractiveHint =
+          interactiveHumanVerificationNeededOnly
+          && sessionLiveForHint
+          && Boolean(options.promptChannel)
+          && isConfiguredAppClientId(options.appClientId)
+          && options.interactiveAuthReady !== false;
+
+        const decision = evaluatePeer(selfCred, peerCred, {
+          trustedHostAttested: true,
+          humanVerified,
+        });
+        if (!decision.allowed) {
+          const code =
+            decision.reason === 'human_verification_required'
+              ? 'human_verification_required'
+              : decision.reason === 'peer_untrusted'
+                ? 'peer_untrusted'
+                : 'isolation_unverified';
+          return serializeBrokerIpcMessage(
+            code === 'human_verification_required' && canAdvertiseInteractiveHint
+              ? {
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+                interactiveHumanVerificationAvailable: true,
+              }
+              : {
+                version: 1,
+                ok: false,
+                code,
+              },
+          );
+        }
+        if (!humanVerified || !decision.humanVerified) {
+          return serializeBrokerIpcMessage(
+            canAdvertiseInteractiveHint
+              ? {
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+                interactiveHumanVerificationAvailable: true,
+              }
+              : {
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+              },
+          );
+        }
+
+        ctx = candidateCtx;
         if (options.isSessionLive && !options.isSessionLive(ctx)) {
           return serializeBrokerIpcMessage({
             version: 1,

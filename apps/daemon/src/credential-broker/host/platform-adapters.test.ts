@@ -110,6 +110,46 @@ test('Linux adapter maps missing socket, same-UID rejection, and human verificat
     reason: 'human_verification_required',
     repositories: [],
   });
+
+  const lockedInteractive = createLinuxUnixSocketHostAdapter({
+    socketPath: '/tmp/synthetic-broker.sock',
+    transport: async () => ({
+      ok: true,
+      response: JSON.stringify({
+        version: 1,
+        ok: false,
+        code: 'human_verification_required',
+        interactiveHumanVerificationAvailable: true,
+      }),
+    }),
+  });
+  assert.deepEqual(await lockedInteractive.getGitHubAuthStatus(), {
+    platform: 'linux',
+    state: 'locked',
+    reason: 'human_verification_required',
+    repositories: [],
+    interactiveHumanVerificationAvailable: true,
+  });
+
+  // Non-locked error codes MUST strip any forged interactiveHumanVerificationAvailable flag
+  const forgedUntrusted = createLinuxUnixSocketHostAdapter({
+    socketPath: '/tmp/synthetic-broker.sock',
+    transport: async () => ({
+      ok: true,
+      response: JSON.stringify({
+        version: 1,
+        ok: false,
+        code: 'isolation_unverified',
+        interactiveHumanVerificationAvailable: true,
+      }),
+    }),
+  });
+  assert.deepEqual(await forgedUntrusted.getGitHubAuthStatus(), {
+    platform: 'linux',
+    state: 'unavailable',
+    reason: 'isolation_unverified',
+    repositories: [],
+  });
 });
 
 test('unsupported platform adapter fails closed and platform boundaries cover all three OSes', async () => {

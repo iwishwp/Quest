@@ -296,7 +296,7 @@ export function createLinuxHumanVerificationProvider(
       }
       if (res.exitCode === 0) {
         try {
-          const parsed = JSON.parse(res.stdout.trim()) as { verified?: unknown };
+          const parsed = JSON.parse(res.stdout.trim()) as { verified?: unknown; reason?: unknown };
           if (parsed.verified === true) {
             const nowMs = clock();
             writeCachedRoutine(request, nowMs);
@@ -309,9 +309,25 @@ export function createLinuxHumanVerificationProvider(
               verifiedAt: nowMs,
             };
           }
+          if (parsed.reason === 'interaction_required') {
+            return {
+              verified: false,
+              backend: 'pam',
+              tier: request.tier,
+              reason: 'interaction_required',
+            };
+          }
         } catch {
           // Malformed stdout fails closed
         }
+      }
+      if (res.exitCode === 3) {
+        return {
+          verified: false,
+          backend: 'pam',
+          tier: request.tier,
+          reason: 'interaction_required',
+        };
       }
       if (res.exitCode === 2) {
         return {

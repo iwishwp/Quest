@@ -38,6 +38,13 @@ export interface GitHubAuthStatus {
   readonly reason: GitHubAuthReason;
   readonly account?: string;
   readonly repositories: string[];
+  /**
+   * Non-secret hint surfaced ONLY when `state === 'locked' && reason === 'human_verification_required'`
+   * AND trusted OS isolation, active desktop session, interactive OS verification backend,
+   * and connect/reauthenticate runtime prerequisites are all verified ready.
+   * Never grants authorization; active clicks still require live OS verification.
+   */
+  readonly interactiveHumanVerificationAvailable?: boolean;
 }
 
 /**
@@ -158,6 +165,7 @@ export type BrokerIpcResponse =
       | 'human_verification_required'
       | 'service_unavailable'
       | 'failed';
+    readonly interactiveHumanVerificationAvailable?: boolean;
   };
 
 export interface PeerIsolationDecision {

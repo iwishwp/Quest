@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { startIsolatedBrokerHost } from './broker-host.js';
+import { createDesktopGitHubAuthServiceAdapter } from './desktop-client.js';
 import {
   buildLinuxBrokerHostRuntime,
   createBotIsolationGate,
@@ -20,6 +21,7 @@ import {
   type ProcFileReader,
 } from './linux-session-attestation.js';
 import { createLinuxUnixSocketHostAdapter } from './platform-adapters.js';
+import { createFileProtectedTokenStore } from './protected-token-store.js';
 
 function makeTemp0700Dir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -63,6 +65,7 @@ test('end-to-end Linux deployable path: Unix socket + desktop session attestatio
     t.skip(`C compiler unavailable in test environment: ${compiled.reason}`);
     return;
   }
+  const helperBin = compiled.binaryPath;
 
   const sandboxDir = makeTemp0700Dir('quest-linux-deploy-e2e-');
   const secretDir = path.join(sandboxDir, 'secrets');
@@ -687,6 +690,7 @@ test('B3: broker host re-verifies desktop liveness after Polkit, before prompt, 
     t.skip(`C compiler unavailable in test environment: ${compiled.reason}`);
     return;
   }
+  const helperBin = compiled.binaryPath;
 
   const sandboxDir = makeTemp0700Dir('quest-linux-b3-e2e-');
   const secretDir = mkdtempSync(path.join(sandboxDir, 'store-'));
@@ -934,6 +938,511 @@ test('B3: broker host re-verifies desktop liveness after Polkit, before prompt, 
     assert.equal(repoAllowed, true);
     const statusAfterAllowedRepo = await client.getGitHubAuthStatus();
     assert.deepEqual(statusAfterAllowedRepo.repositories, ['acme/quest']);
+  } finally {
+    await host.close();
+    rmSync(sandboxDir, { recursive: true, force: true });
+    cleanupCachedLinuxPeerCredHelper();
+  }
+});
+
+test('interactiveHumanVerificationAvailable: Unix socket to desktop-client positive, negative, missing-config, and non-authorizing checks', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux-only real Unix socket SO_PEERCRED integration test');
+    return;
+  }
+  const compiled = compileLinuxPeerCredHelperForTest();
+  if (!compiled.ok) {
+    t.skip(`C compiler unavailable in test environment: ${compiled.reason}`);
+    return;
+  }
+  const helperBin = compiled.binaryPath;
+
+  const sandboxDir = makeTemp0700Dir('quest-linux-interactive-hint-');
+  const secretDir = mkdtempSync(path.join(sandboxDir, 'store-'));
+  chmodSync(secretDir, 0o700);
+  const masterKeyFile = path.join(sandboxDir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
+
+  const syntheticBrokerUid = typeof process.getuid === 'function' ? process.getuid() : 998;
+  const syntheticClientUid = syntheticBrokerUid + 1;
+
+  let sessionLocked = false;
+  let passivePkcheckExitCode = 2; // 2 = interaction_required
+  let interactivePkcheckExitCode = 1; // 1 = denied (proves hint does NOT authorize!)
+  let interactiveCalls = 0;
+
+  const procReader: ProcFileReader = {
+    readFile(filePath: string): string | undefined {
+      if (filePath === '/proc/2000/stat') {
+        return '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
+      }
+      if (filePath === '/proc/2000/status') {
+        return `PPid:\t1\nTracerPid:\t0\nUid:\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\n`;
+      }
+      if (filePath.endsWith('/stat')) {
+        return '2222 (helper) S 2000 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777888 0 0';
+      }
+      if (filePath.endsWith('/status')) {
+        return `PPid:\t2000\nTracerPid:\t0\nUid:\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\n`;
+      }
+      if (filePath.endsWith('/cgroup')) {
+        return `0::/user.slice/user-${syntheticClientUid}.slice/session-2.scope\n`;
+      }
+      return undefined;
+    },
+    readLink(filePath: string): string | undefined {
+      if (filePath === '/proc/2000/exe') return '/usr/lib/quest/quest-desktop';
+      if (filePath.endsWith('/exe')) return compiled.binaryPath;
+      return undefined;
+    },
+  };
+
+  const commandRunner = async (binary: string, args: readonly string[]) => {
+    if (binary === '/usr/bin/loginctl') {
+      return {
+        exitCode: 0,
+        stdout: [
+          'Id=2',
+          `User=${syntheticClientUid}`,
+          'Name=alice',
+          'State=active',
+          'Type=wayland',
+          'Class=user',
+          'Remote=no',
+          'Active=yes',
+          `LockedHint=${sessionLocked ? 'yes' : 'no'}`,
+          'Seat=seat0',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (binary === '/usr/bin/pkcheck') {
+      if (args.includes('--allow-user-interaction')) {
+        interactiveCalls += 1;
+        return { exitCode: interactivePkcheckExitCode, stdout: '', stderr: '' };
+      }
+      return { exitCode: passivePkcheckExitCode, stdout: '', stderr: '' };
+    }
+    return { exitCode: 127, stdout: '', stderr: 'unknown' };
+  };
+
+  async function runScenario(
+    name: string,
+    extraArgs: readonly string[],
+    opts?: { readonly omitPrompt?: boolean; readonly omitTransport?: boolean; readonly backend?: string },
+  ) {
+    const socketPath = path.join(sandboxDir, `${name}.sock`);
+    const baseArgs = [
+      '--socket', socketPath,
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--helper-bin', helperBin,
+      '--expected-broker-uid', String(syntheticBrokerUid),
+      '--trusted-client-uid', String(syntheticClientUid),
+      '--trusted-client-exe', helperBin,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--human-verify-backend', opts?.backend ?? 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--routine-cache-ttl-ms', '0',
+      '--allow-elevated-with-os-human-verify',
+      ...extraArgs,
+    ];
+    if (!opts?.omitPrompt) {
+      baseArgs.push('--prompt-helper-bin', '/usr/lib/quest/quest-protected-prompt');
+    }
+    if (!opts?.omitTransport) {
+      baseArgs.push('--app-client-id', 'Iv1.synthetic001', '--enable-github-transport');
+    }
+    const cliConfig = parseLinuxBrokerHostCliArgs(baseArgs);
+    const built = buildLinuxBrokerHostRuntime(cliConfig, {
+      procReader,
+      commandRunner,
+      deliverPromptFrame: async () => {},
+      statSecretStoreDir: () => ({
+        isDirectory: true,
+        isSymbolicLink: false,
+        mode: 0o40700,
+        uid: syntheticBrokerUid,
+      }),
+      evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+    });
+    const rawAttestor = built.sessionAttestor!;
+    const host = await startIsolatedBrokerHost({
+      ...built.options,
+      sessionAttestor: {
+        verifySubjectLive: rawAttestor.verifySubjectLive,
+        attestPeer(input) {
+          return rawAttestor.attestPeer({
+            selfCred: { ...input.selfCred, uid: syntheticBrokerUid },
+            peerCred: { ...input.peerCred, uid: syntheticClientUid, exe: helperBin },
+          });
+        },
+      },
+    });
+    const desktopClient = createDesktopGitHubAuthServiceAdapter({
+      platform: 'linux',
+      adapter: createLinuxUnixSocketHostAdapter({
+        socketPath,
+        helperBinaryPath: helperBin,
+        forbidSameUid: false,
+      }),
+    });
+    return { host, desktopClient };
+  }
+
+  try {
+    // 1. Positive case: trusted isolation + active session + Polkit interaction_required + full config
+    const s1 = await runScenario('pos', []);
+    try {
+      const st = await s1.desktopClient.getStatus({
+        platform: 'linux',
+        signal: AbortSignal.timeout(5_000),
+      });
+      assert.equal(st.state, 'locked');
+      assert.equal(st.reason, 'human_verification_required');
+      assert.equal(st.interactiveHumanVerificationAvailable, true);
+      assert.equal(interactiveCalls, 0); // Passive read NEVER prompts
+
+      // Hint does NOT grant authorization: active connect still runs live Polkit (denied here)
+      const connectDenied = await s1.desktopClient.requestAuthorization('connect', {
+        platform: 'linux',
+        requestId: 'req-hint-denied',
+        sessionId: 'desktop-session-1',
+        signal: AbortSignal.timeout(5_000),
+      });
+      assert.equal(connectDenied.status, 'unavailable');
+      assert.equal(interactiveCalls, 1);
+
+      // Backend error (127 unavailable) or policy denied (1) -> MUST NOT advertise true
+      passivePkcheckExitCode = 127;
+      const stErr = await s1.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(stErr.state, 'locked');
+      assert.equal(stErr.interactiveHumanVerificationAvailable, undefined);
+
+      passivePkcheckExitCode = 1;
+      const stDenied = await s1.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(stDenied.state, 'locked');
+      assert.equal(stDenied.interactiveHumanVerificationAvailable, undefined);
+      passivePkcheckExitCode = 2;
+
+      // Untrusted isolation (locked desktop) -> unavailable, no hint
+      sessionLocked = true;
+      const stUntrusted = await s1.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(stUntrusted.state, 'unavailable');
+      assert.equal(stUntrusted.interactiveHumanVerificationAvailable, undefined);
+      sessionLocked = false;
+
+      // Revoked session -> locked, no hint
+      s1.host.revokeSession(`linux-logind:${syntheticClientUid}:2`);
+      const stRevoked = await s1.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(stRevoked.state, 'locked');
+      assert.equal(stRevoked.interactiveHumanVerificationAvailable, undefined);
+    } finally {
+      await s1.host.close();
+    }
+
+    // 2. Disabled backend -> locked, no hint
+    const sDisabled = await runScenario('disabled', [], { backend: 'disabled' });
+    try {
+      const st = await sDisabled.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(st.state, 'locked');
+      assert.equal(st.interactiveHumanVerificationAvailable, undefined);
+    } finally {
+      await sDisabled.host.close();
+    }
+
+    // 3. Missing promptChannel -> locked, no hint
+    const sNoPrompt = await runScenario('no-prompt', [], { omitPrompt: true });
+    try {
+      const st = await sNoPrompt.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(st.state, 'locked');
+      assert.equal(st.interactiveHumanVerificationAvailable, undefined);
+    } finally {
+      await sNoPrompt.host.close();
+    }
+
+    // 4. Missing --enable-github-transport -> locked, no hint
+    const sNoTransport = await runScenario('no-transport', ['--app-client-id', 'Iv1.synthetic001'], { omitTransport: true });
+    try {
+      const st = await sNoTransport.desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+      assert.equal(st.state, 'locked');
+      assert.equal(st.interactiveHumanVerificationAvailable, undefined);
+    } finally {
+      await sNoTransport.host.close();
+    }
+  } finally {
+    rmSync(sandboxDir, { recursive: true, force: true });
+    cleanupCachedLinuxPeerCredHelper();
+  }
+});
+
+test('locked -> connect safely reauthenticates single existing binding (same-human keeps 1 binding, different-human rejected preserving old, >1 bindings rejected)', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux-only real Unix socket SO_PEERCRED integration test');
+    return;
+  }
+  const compiled = compileLinuxPeerCredHelperForTest();
+  if (!compiled.ok) {
+    t.skip(`C compiler unavailable in test environment: ${compiled.reason}`);
+    return;
+  }
+  const helperBin = compiled.binaryPath;
+
+  const sandboxDir = makeTemp0700Dir('quest-linux-locked-connect-');
+  const secretDir = mkdtempSync(path.join(sandboxDir, 'store-'));
+  chmodSync(secretDir, 0o700);
+  const socketPath = path.join(sandboxDir, 'broker.sock');
+  const masterKey = randomBytes(32);
+  const tokenStore = createFileProtectedTokenStore({
+    secretStoreDir: secretDir,
+    masterKey,
+  });
+
+  const syntheticBrokerUid = typeof process.getuid === 'function' ? process.getuid() : 998;
+  const syntheticClientUid = syntheticBrokerUid + 1;
+  let nowMs = 1_700_000_000_000;
+  let currentGitHubUser = { node_id: 'MDQ6VXNlcjEwMDE=', login: 'alice-synth' };
+  let tokenCounter = 0;
+  const promptFrames: string[] = [];
+
+  const procReader: ProcFileReader = {
+    readFile(filePath: string): string | undefined {
+      if (filePath === '/proc/2000/stat') {
+        return '2000 (quest-desktop) S 1 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 444333 0 0';
+      }
+      if (filePath === '/proc/2000/status') {
+        return `PPid:\t1\nTracerPid:\t0\nUid:\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\n`;
+      }
+      if (filePath.endsWith('/stat')) {
+        return '2222 (helper) S 2000 2000 2000 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777888 0 0';
+      }
+      if (filePath.endsWith('/status')) {
+        return `PPid:\t2000\nTracerPid:\t0\nUid:\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\t${syntheticClientUid}\n`;
+      }
+      if (filePath.endsWith('/cgroup')) {
+        return `0::/user.slice/user-${syntheticClientUid}.slice/session-2.scope\n`;
+      }
+      return undefined;
+    },
+    readLink(filePath: string): string | undefined {
+      if (filePath === '/proc/2000/exe') return '/usr/lib/quest/quest-desktop';
+      if (filePath.endsWith('/exe')) return compiled.binaryPath;
+      return undefined;
+    },
+  };
+
+  const commandRunner = async (binary: string, args: readonly string[]) => {
+    if (binary === '/usr/bin/loginctl') {
+      return {
+        exitCode: 0,
+        stdout: [
+          'Id=2',
+          `User=${syntheticClientUid}`,
+          'Name=alice',
+          'State=active',
+          'Type=wayland',
+          'Class=user',
+          'Remote=no',
+          'Active=yes',
+          'LockedHint=no',
+          'Seat=seat0',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (binary === '/usr/bin/pkcheck') {
+      return args.includes('--allow-user-interaction')
+        ? { exitCode: 0, stdout: '', stderr: '' }
+        : { exitCode: 2, stdout: '', stderr: 'Interaction required' };
+    }
+    return { exitCode: 127, stdout: '', stderr: 'unknown' };
+  };
+
+  const fetchImpl = async (url: string) => ({
+    status: 200,
+    redirected: false,
+    async text() {
+      if (url === 'https://github.com/login/device/code') {
+        return JSON.stringify({
+          device_code: `synth-dc-${tokenCounter}`,
+          user_code: 'SAFE-1234',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+          interval: 5,
+        });
+      }
+      if (url === 'https://github.com/login/oauth/access_token') {
+        tokenCounter += 1;
+        return JSON.stringify({
+          access_token: `synthetic-tok-${tokenCounter}-${randomBytes(8).toString('hex')}`,
+          token_type: 'bearer',
+          scope: '',
+        });
+      }
+      if (url === 'https://api.github.com/user') {
+        return JSON.stringify({ ...currentGitHubUser, type: 'User' });
+      }
+      return JSON.stringify({});
+    },
+  });
+
+  const cliConfig = parseLinuxBrokerHostCliArgs([
+    '--socket', socketPath,
+    '--secret-dir', secretDir,
+    '--helper-bin', compiled.binaryPath,
+    '--expected-broker-uid', String(syntheticBrokerUid),
+    '--trusted-client-uid', String(syntheticClientUid),
+    '--trusted-client-exe', compiled.binaryPath,
+    '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+    '--loginctl-bin', '/usr/bin/loginctl',
+    '--human-verify-backend', 'polkit',
+    '--human-verify-bin', '/usr/bin/pkcheck',
+    '--routine-cache-ttl-ms', '30000',
+    '--prompt-helper-bin', '/usr/lib/quest/quest-protected-prompt',
+    '--app-client-id', 'Iv1.synthetic001',
+    '--enable-github-transport',
+    '--allow-elevated-with-os-human-verify',
+  ]);
+
+  const built = buildLinuxBrokerHostRuntime(cliConfig, {
+    procReader,
+    commandRunner,
+    fetchImpl,
+    tokenStore,
+    clock: () => nowMs,
+    deliverPromptFrame: async (frame) => {
+      promptFrames.push(frame);
+    },
+    statSecretStoreDir: () => ({
+      isDirectory: true,
+      isSymbolicLink: false,
+      mode: 0o40700,
+      uid: syntheticBrokerUid,
+    }),
+    evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+  });
+
+  const rawAttestor = built.sessionAttestor!;
+  const host = await startIsolatedBrokerHost({
+    ...built.options,
+    sessionAttestor: {
+      verifySubjectLive: rawAttestor.verifySubjectLive,
+      attestPeer(input) {
+        return rawAttestor.attestPeer({
+          selfCred: { ...input.selfCred, uid: syntheticBrokerUid },
+          peerCred: { ...input.peerCred, uid: syntheticClientUid, exe: compiled.binaryPath },
+        });
+      },
+    },
+  });
+
+  const desktopClient = createDesktopGitHubAuthServiceAdapter({
+    platform: 'linux',
+    adapter: createLinuxUnixSocketHostAdapter({
+      socketPath,
+      helperBinaryPath: compiled.binaryPath,
+      forbidSameUid: false,
+    }),
+  });
+
+  try {
+    // 1. Initial connect -> creates first binding for alice-synth
+    const initConnect = await desktopClient.requestAuthorization('connect', {
+      platform: 'linux',
+      requestId: 'req-init-1',
+      sessionId: 'desktop-1',
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(initConnect.status, 'opened');
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+    const refsAfterInit = tokenStore.listRefs();
+    assert.equal(refsAfterInit.length, 1);
+    assert.equal(refsAfterInit[0]!.humanLogin, 'alice-synth');
+    const firstBindingId = refsAfterInit[0]!.bindingId;
+
+    // 2. Routine cache expires -> locked + interactiveHumanVerificationAvailable: true (account hidden)
+    nowMs += 60_000;
+    const locked1 = await desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+    assert.equal(locked1.state, 'locked');
+    assert.equal(locked1.account, undefined);
+    assert.equal(locked1.interactiveHumanVerificationAvailable, true);
+
+    // 3. SettingsModal sends `connect` while locked -> same human alice-synth -> atomically replaces (STILL 1 binding!)
+    const sameHumanConnect = await desktopClient.requestAuthorization('connect', {
+      platform: 'linux',
+      requestId: 'req-same-2',
+      sessionId: 'desktop-1',
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(sameHumanConnect.status, 'opened');
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+    const refsAfterSame = tokenStore.listRefs();
+    assert.equal(refsAfterSame.length, 1);
+    assert.equal(refsAfterSame[0]!.humanLogin, 'alice-synth');
+    assert.notEqual(refsAfterSame[0]!.bindingId, firstBindingId);
+    const secondBindingId = refsAfterSame[0]!.bindingId;
+    const secondToken = tokenStore.get(secondBindingId)!.accessToken;
+
+    // 4. Routine cache expires again -> locked -> SettingsModal sends `connect` -> DIFFERENT human bob-synth -> REJECTED & old binding preserved!
+    nowMs += 60_000;
+    const locked2 = await desktopClient.getStatus({ platform: 'linux', signal: AbortSignal.timeout(5_000) });
+    assert.equal(locked2.state, 'locked');
+    assert.equal(locked2.interactiveHumanVerificationAvailable, true);
+
+    currentGitHubUser = { node_id: 'MDQ6VXNlcjIwMDI=', login: 'bob-synth' };
+    const diffHumanConnect = await desktopClient.requestAuthorization('connect', {
+      platform: 'linux',
+      requestId: 'req-diff-3',
+      sessionId: 'desktop-1',
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(diffHumanConnect.status, 'opened');
+    nowMs += 6_000;
+    await host.pollActiveFlowOnce();
+
+    const statusAfterDiff = await desktopClient.getStatus({
+      platform: 'linux',
+      activeRequestId: 'req-diff-3',
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(statusAfterDiff.state, 'ready');
+    assert.equal(statusAfterDiff.account, 'alice-synth');
+    assert.equal(statusAfterDiff.activeFlowState, 'failed');
+
+    const refsAfterDiff = tokenStore.listRefs();
+    assert.equal(refsAfterDiff.length, 1);
+    assert.equal(refsAfterDiff[0]!.bindingId, secondBindingId);
+    assert.equal(refsAfterDiff[0]!.humanLogin, 'alice-synth');
+    assert.equal(tokenStore.get(secondBindingId)!.accessToken, secondToken);
+
+    // 5. Ambiguous multiple bindings for the same principal -> connect fails closed without opening prompt
+    tokenStore.put({
+      bindingId: 'bind-ambiguous-dup',
+      appClientId: 'Iv1.synthetic001',
+      sessionId: `linux-logind:${syntheticClientUid}:2`,
+      initiatorId: `linux-user:${syntheticClientUid}:alice`,
+      humanId: 'MDQ6VXNlcjEwMDE=',
+      humanLogin: 'alice-synth',
+      accessToken: `synthetic-dup-${randomBytes(8).toString('hex')}`,
+      tokenType: 'bearer',
+      scope: '',
+      boundAt: nowMs,
+      status: 'active',
+      authorizedRepositories: [],
+    });
+    const promptsBeforeAmbig = promptFrames.length;
+    const ambigRes = await desktopClient.requestAuthorization('connect', {
+      platform: 'linux',
+      requestId: 'req-ambig-4',
+      sessionId: 'desktop-1',
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(ambigRes.status, 'failed');
+    assert.equal(promptFrames.length, promptsBeforeAmbig);
   } finally {
     await host.close();
     rmSync(sandboxDir, { recursive: true, force: true });

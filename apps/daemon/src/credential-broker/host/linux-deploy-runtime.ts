@@ -300,6 +300,11 @@ export function buildLinuxBrokerHostRuntime(
     fetchImpl: overrides.fetchImpl,
   });
 
+  const upstreamGitHubTransportEnabled = Boolean(
+    overrides.httpTransport
+    || (config.enableGitHubTransport && config.appClientId !== DEFAULT_APP_CLIENT_ID),
+  );
+
   const options: IsolatedBrokerHostOptions = {
     socketPath: config.socketPath,
     socketModeOctal: config.socketModeOctal ?? '0600',
@@ -314,6 +319,7 @@ export function buildLinuxBrokerHostRuntime(
     trustedClientExePaths: config.trustedClientExePaths,
     sessionAttestor,
     humanVerificationProvider,
+    interactiveAuthReady: promptChannel !== undefined && upstreamGitHubTransportEnabled,
     statSecretStoreDir: overrides.statSecretStoreDir,
     evaluatePeerPolicy: overrides.evaluatePeerPolicy,
     autoPollIntervalMs: config.autoPollIntervalMs,

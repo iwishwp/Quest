@@ -74,8 +74,8 @@
 
 ### 5. 请求时的行为
 
-- `get_status` 属于被动查询：调用 Polkit 时不允许交互，绝不弹窗。没有有效授权时返回 `locked / human_verification_required`。
-- `connect` / `reauthenticate` 属于交互操作：允许弹出 Polkit 认证。通过后只把短码交给受保护提示程序。
+- `get_status` 属于被动查询：调用 Polkit 时不允许交互，绝不弹窗。没有有效授权时返回 `locked / human_verification_required`。仅当受信隔离与活跃桌面会话核验通过、可交互后端可用且仅欠交互认证（如 `pkcheck` 返回 2）、且受保护提示与上游传输等 `connect`/`reauthenticate` 必要配置齐全时，才会额外返回非秘密提示 `interactiveHumanVerificationAvailable: true`；后端禁用/错误、会话失效、隔离不可信或缺少必要配置时一律不返回。该标志绝不授予权限，主动点击仍实时执行系统级核验。
+- `connect` / `reauthenticate` 属于交互操作：允许弹出 Polkit 认证。通过后检查当前主体已有的 `active` / `reauth_required` 绑定：若存在唯一旧绑定（包括 `locked` 隐藏账号后界面发送 `connect` 的场景），一律按原绑定走安全重认证（固定 `expectedHumanId` / `expectedLogin`，同人原子替换仅留一条绑定，换人拒绝并保留旧绑定）；若存在多条歧义绑定直接拒绝；仅无旧绑定时才发起首次连接。短码只交给受保护提示程序。
 - 日常授权按 `会话 + UID + 桌面父进程 pid + starttime` 缓存（默认 60 秒，最长 5 分钟）。高风险操作不缓存。
 - 在系统认证返回后、受保护提示交付短码前、轮询与令牌落盘前、仓库扩权前，以及 Bot gate 的系统认证返回后，都会复核稳定桌面主体（starttime 一致、未被 ptrace、路径固定）、logind 活跃未锁屏图形会话及撤销状态；复核失败即中止且不写入凭据或仓库授权。
 - 撤销会话或关闭服务时，清理日常授权缓存，在途授权记为 cancelled。
@@ -144,8 +144,8 @@ if (!d.allowed) { /* 拒绝；只把 d.decision.reason 返回给调用方 */ }
 
 - 对外契约不变：桌面主进程仍通过 `dist/credential-broker/host/desktop-client.js` 的 `createDesktopGitHubAuthServiceAdapter({ linux: { socketPath, expectServerUid, helperBinaryPath } })` 接入。生产环境固定 `forbidSameUid: true`。
 - 新的状态语义：
-  - `locked / human_verification_required`：系统级认证尚未完成或已过期。用户点击连接或重新认证时会触发 Polkit 弹窗，被动刷新不弹窗。
-  - `unavailable / isolation_unverified`：锁屏、远程会话、父进程不受信或冒充被拦截。界面只提示需要在本机受信桌面中操作，不显示原因细节。
+  - `locked / human_verification_required`：系统级认证尚未完成或已过期。被动刷新绝不弹窗；仅在所有隔离与交互前置条件就绪时透传可选 `interactiveHumanVerificationAvailable: true` 供桌面/前端决定是否展示可点击引导（该标志不授权）。用户点击连接（此时前端发送 `connect`）会实时触发 Polkit 弹窗，并在核验后对已有唯一绑定自动走同人安全重认证（绝不重复建绑定或隐式换人）。
+  - `unavailable / isolation_unverified`：锁屏、远程会话、父进程不受信或冒充被拦截。界面只提示需要在本机受信桌面中操作，不显示原因细节，且绝不带 `interactiveHumanVerificationAvailable`。
 - helper 必须由桌面主进程**直接** spawn，父进程路径要与 `--trusted-parent-exe` 一致。不要经 Shell、npm 脚本或 Daemon 中转。
 - 打包时必须关闭第三节列出的 Electron fuses，否则同 UID 冒充风险无法收敛。
 - 渲染层仍然只能拿到 `state / reason / account / repositories / authorizationPending`。短码只出现在受保护提示程序中。

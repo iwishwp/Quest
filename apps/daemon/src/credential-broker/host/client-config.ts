@@ -554,11 +554,12 @@ export function loadLinuxBrokerClientConfig(
   const statPath = options.statPath ?? defaultStatPath;
   const useRealFs = !options.statPath && !options.readConfigFile;
 
-  // 1. Walk ancestors first to detect missing directory tree or symlink substitution.
-  //    Strict ownership/mode checks run once we confirm the config file actually exists,
-  //    so user-namespace containers (where `/etc` appears as uid 65534) still report
-  //    `missing` when `/etc/quest/broker-client.json` is absent, while any existing
-  //    config file still enforces strict root ownership on all ancestors.
+  // 1. Walk ancestors first to detect missing directory tree, symlink substitution,
+  //    or an untrusted dedicated config directory (e.g. `/etc/quest` existing with 0777
+  //    or non-root ownership). Upper system ancestors (`/`, `/etc`) defer UID/mode
+  //    enforcement until a config file is observed so user-namespace containers where
+  //    `/etc/quest` is absent still report `missing`.
+  const dedicatedParentDir = path.posix.dirname(configPath);
   const ancestorStats: BrokerClientPathStat[] = [];
   for (const ancestor of listAncestorDirs(configPath)) {
     const res = statPath(ancestor);
@@ -586,10 +587,22 @@ export function loadLinuxBrokerClientConfig(
         reason: 'untrusted_config_parent_dir',
       });
     }
+    if (
+      ancestor === dedicatedParentDir
+      && dedicatedParentDir !== '/'
+      && (!trustedConfigOwnerUids.includes(res.stat.uid) || (res.stat.mode & 0o022) !== 0)
+    ) {
+      return Object.freeze({
+        status: 'invalid',
+        platform: 'linux',
+        configPath,
+        reason: 'untrusted_config_parent_dir',
+      });
+    }
     ancestorStats.push(res.stat);
   }
 
-  // 2. Check whether the config file itself exists before enforcing ancestor UID/mode.
+  // 2. Check whether the config file itself exists before enforcing upper-ancestor UID/mode.
   const initialFileStat = statPath(configPath);
   if (!initialFileStat.ok) {
     if (initialFileStat.code === 'ENOENT') {
@@ -628,6 +641,8 @@ export function loadLinuxBrokerClientConfig(
   }
 
   // 3. Validate and read the config file itself (NOFOLLOW on real FS to prevent TOCTOU).
+  //    Because step 2 already observed `configPath` existing, any subsequent disappearance
+  //    (ENOENT) is treated as `invalid` (`config_read_failed`), NEVER `missing`.
   let rawText: string;
   if (useRealFs) {
     const readRes = readRealConfigFileNoFollow(
@@ -636,41 +651,16 @@ export function loadLinuxBrokerClientConfig(
       trustedConfigOwnerUids,
     );
     if (!readRes.ok) {
-      if (readRes.reason === 'config_missing') {
-        return Object.freeze({
-          status: 'missing',
-          platform: 'linux',
-          configPath,
-          reason: 'config_missing',
-        });
-      }
       return Object.freeze({
         status: 'invalid',
         platform: 'linux',
         configPath,
-        reason: readRes.reason,
+        reason: readRes.reason === 'config_missing' ? 'config_read_failed' : readRes.reason,
       });
     }
     rawText = readRes.content;
   } else {
-    const fileStatRes = statPath(configPath);
-    if (!fileStatRes.ok) {
-      if (fileStatRes.code === 'ENOENT') {
-        return Object.freeze({
-          status: 'missing',
-          platform: 'linux',
-          configPath,
-          reason: 'config_missing',
-        });
-      }
-      return Object.freeze({
-        status: 'invalid',
-        platform: 'linux',
-        configPath,
-        reason: 'untrusted_config_file',
-      });
-    }
-    const st = fileStatRes.stat;
+    const st = initialFileStat.stat;
     if (
       st.isSymbolicLink
       || !st.isFile
@@ -697,14 +687,6 @@ export function loadLinuxBrokerClientConfig(
           }
         })();
     if (!readRes.ok) {
-      if (readRes.code === 'ENOENT') {
-        return Object.freeze({
-          status: 'missing',
-          platform: 'linux',
-          configPath,
-          reason: 'config_missing',
-        });
-      }
       return Object.freeze({
         status: 'invalid',
         platform: 'linux',

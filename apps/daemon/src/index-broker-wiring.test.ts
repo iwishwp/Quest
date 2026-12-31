@@ -68,6 +68,53 @@ test('daemon broker wiring: keeps pre-broker behavior on non-Linux and when Linu
   assert.equal(resolved.mode, 'unconfigured');
 });
 
+test('daemon broker wiring (M1): fails closed with blocked_no_fallback when observed config disappears on read or /etc/quest is untrusted', async () => {
+  // M1 Scenario 1: Initial stat sees /etc/quest/broker-client.json, subsequent read returns ENOENT
+  const disappearedWiring = resolveDaemonBrokerClientWiring({
+    platform: 'linux',
+    currentUid: 1000,
+    statPath: (p) => {
+      if (p === '/' || p === '/etc' || p === '/etc/quest') return { ok: true, stat: dirStat(0, 0o755) };
+      if (p === DEFAULT_LINUX_BROKER_CLIENT_CONFIG_PATH) return { ok: true, stat: fileStat(0, 0o644, 128) };
+      return { ok: false, code: 'ENOENT' };
+    },
+    readConfigFile: () => ({ ok: false, code: 'ENOENT' }),
+  });
+  assert.equal(disappearedWiring.configResult.status, 'invalid');
+  assert.equal(disappearedWiring.configResult.reason, 'config_read_failed');
+  assert.ok(disappearedWiring.trustedBotIdentitySource);
+
+  const disappearedIdentity = await resolveTaskGitCommitIdentityAsync({
+    profileId: 'gongshu',
+    project: GITHUB_PROJECT,
+    trustedBotIdentitySource: disappearedWiring.trustedBotIdentitySource,
+  });
+  assert.equal(disappearedIdentity.mode, 'blocked_no_fallback');
+
+  // M1 Scenario 2: /etc/quest exists with 0777 (or non-root owner) while broker-client.json is missing
+  for (const untrustedDir of [dirStat(0, 0o777), dirStat(1000, 0o755)]) {
+    const untrustedDirWiring = resolveDaemonBrokerClientWiring({
+      platform: 'linux',
+      currentUid: 1000,
+      statPath: (p) => {
+        if (p === '/' || p === '/etc') return { ok: true, stat: dirStat(0, 0o755) };
+        if (p === '/etc/quest') return { ok: true, stat: untrustedDir };
+        return { ok: false, code: 'ENOENT' };
+      },
+    });
+    assert.equal(untrustedDirWiring.configResult.status, 'invalid');
+    assert.equal(untrustedDirWiring.configResult.reason, 'untrusted_config_parent_dir');
+    assert.ok(untrustedDirWiring.trustedBotIdentitySource);
+
+    const identity = await resolveTaskGitCommitIdentityAsync({
+      profileId: 'gongshu',
+      project: GITHUB_PROJECT,
+      trustedBotIdentitySource: untrustedDirWiring.trustedBotIdentitySource,
+    });
+    assert.equal(identity.mode, 'blocked_no_fallback');
+  }
+});
+
 test('daemon broker wiring: fails closed without personal identity fallback when config is invalid or broker is unreachable', async () => {
   // 1. Present but tampered config (same UID) -> blocked_no_fallback
   const tamperedRaw = JSON.stringify({

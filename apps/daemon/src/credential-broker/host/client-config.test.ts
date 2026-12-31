@@ -138,6 +138,40 @@ test('client-config: returns missing when /etc/quest or /etc/quest/broker-client
   assert.equal(missingDir.reason, 'config_missing');
 });
 
+test('client-config (M1): treats file disappearing after stat and untrusted /etc/quest with missing file as invalid (never missing)', () => {
+  // Scenario 1: Initial stat observes /etc/quest/broker-client.json, subsequent read returns ENOENT
+  const disappeared = loadLinuxBrokerClientConfig({
+    ...createValidMockFs(),
+    readConfigFile: () => ({ ok: false, code: 'ENOENT' }),
+  });
+  assert.equal(disappeared.status, 'invalid');
+  assert.equal(disappeared.reason, 'config_read_failed');
+
+  // Scenario 2a: /etc/quest exists with 0777 mode and config file is absent
+  const writableDedicatedDir = loadLinuxBrokerClientConfig(
+    createValidMockFs({
+      stats: {
+        '/etc/quest': dirStat(0, 0o777),
+        '/etc/quest/broker-client.json': { missing: true },
+      },
+    }),
+  );
+  assert.equal(writableDedicatedDir.status, 'invalid');
+  assert.equal(writableDedicatedDir.reason, 'untrusted_config_parent_dir');
+
+  // Scenario 2b: /etc/quest exists with non-root owner and config file is absent
+  const nonRootDedicatedDir = loadLinuxBrokerClientConfig(
+    createValidMockFs({
+      stats: {
+        '/etc/quest': dirStat(1000, 0o755),
+        '/etc/quest/broker-client.json': { missing: true },
+      },
+    }),
+  );
+  assert.equal(nonRootDedicatedDir.status, 'invalid');
+  assert.equal(nonRootDedicatedDir.reason, 'untrusted_config_parent_dir');
+});
+
 test('client-config: accepts valid admin-provisioned Linux config with and without optional changeSocketPath', () => {
   const withChange = loadLinuxBrokerClientConfig(createValidMockFs());
   assert.equal(withChange.status, 'enabled');

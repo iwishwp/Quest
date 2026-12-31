@@ -43,6 +43,20 @@
 - [集成测试](../../apps/daemon/src/change-providers/integration.test.ts)使用临时 SQLite、随机端口和真实 QuestClient。GitHub、GitLab 适配器使用合成平台响应和受信授权夹具。覆盖检查等待、授权期间变更、明确拒绝、超时、重启和回执防重。
 - 未接入服务时，界面提示缺少隔离授权，服务端拒绝请求。禁止用个人令牌替代执行者身份。真实服务还须验证签名、身份隔离和授权的原子消费，不能仅依赖本地复核。
 
+## 独立宿主↔Daemon 变更操作边界（Change IPC）
+
+M3.6.8 新增受限的独立凭据宿主↔Daemon 变更操作边界（`apps/daemon/src/credential-broker/change-ipc/`），用于将真实 `createGitHubIntegratedBroker`、已有 `createChangeAccess` 与 GitHub Provider 通过独立 Unix Domain Socket（配置项 `changeSocketPath`）向 Daemon 暴露，不改变既有 `ChangeAccess` 契约。
+
+- **协议与边界**：仅允许 `change.get_status`、`change.resolve`、`change.inspect`、`change.approve`、`change.merge` 五个纯数据方法，帧长受限并执行敏感信息净空。严禁跨 IPC 传递 JS 回调、OAuth 令牌、安装令牌、JWT、PEM 私钥或通用 HTTP 代理。
+- **平台与对端隔离**：Linux 通过预置受信任的原生 `SO_PEERCRED` helper 双向校验对端 UID（默认强制 `forbidSameUid: true` 且固定校验 `brokerUid`）。Windows 与 macOS 在未具备 OS 隔离通道前默认关闭，客户端工厂返回禁用并报告 `unsupported_platform`。
+- **服务端实时核验与策略分离**：客户端不得自报真人点击、本人合入授权或独立审查结论。服务端在独立宿主侧实时核验任务、会话、绑定、完整版本（`baseRef`/`baseSha`/`headSha`）、规范化审批内容（标题、独立审查通过结论、审查报告与影响说明）、实时真人与执行者身份及绑定 ID、项目合入策略与修订号、独立审查来源（Reviewer App）以及独立于 Daemon 的可信真人决定来源（`TrustedHumanDecisionAuthority`）。可信决定在 `resolve` 与写前统一校验（拒绝空 `decisionId`、未来 `decidedAtMs`、畸形或已到期时限）并立即冻结快照防在途改写；排除正常批准后变化的门禁状态（`approvedBy`/`checks`/`mergeable`），同 SHA 换标题/独审文案或替换绑定时一律阻断并零写入。`approve_only` 仅允许批准，绝不授予合入权限；`human` 模式与 `agent_profile` 模式严格按策略路由，绝不自动切换账号。
+- **写入错误与防重放**：仅在明确未发包时返回 `write_rejected` 并由客户端还原为 `ChangeWriteRejected`；发包后超时、断连或未知结果一律返回 `write_uncertain` / 普通错误，触发只读回读，且由宿主侧一次性 `GrantJournal` 防止重放。
+- **独立可信真人决定来源（`TrustedHumanDecisionAuthority` 与独立登记通道）**：Broker 侧通过内存且按 `brokerEpochId` 隔离的 `createBrokerTrustedHumanDecisionAuthority` 维护实时真人决定，并通过独立于 Daemon `changeSocketPath` 的专用 Unix Domain Socket（`startIsolatedChangeDecisionHost` ↔ Desktop Main `createIsolatedChangeDecisionClient`）接受登记与撤销。
+  - **严格主体隔离**：登记通道强制依赖 Linux 桌面主进程 OS 会话证明与新鲜的 OS 级高风险真人核验（`isolationGate`），拒绝 Daemon、渲染层与普通进程自行登记、冒认会话或升级 `approve_only`。缺少 OS 门禁或非 Linux 平台时保持禁用（fail-closed）。
+  - **Broker 侧重读绑定**：客户端仅传入目标范围、用户明确选择（`approve_only` / `approve_and_merge`）与期望快照；Broker 必须自行重读实时 PR 事实、独立审查结论、实时真人与执行者身份、固定 `bindingId` 及项目合入策略，逐项核对一致后才签发不可变冻结决定并撤销旧 `decisionId`。
+  - **生命周期与防重放**：撤销、桌面锁屏/会话失效、TTL 到期或 Broker 重启（新 `brokerEpochId`）后禁止无依据重放；`approve_and_merge` 决定在批准后等待 CI（`pending -> passed`）期间于有效期内同版本可续办合入。
+- **当前生产前置与待决项**：独立宿主未接入独立可信决定来源或未提供 OS 桌面会话/真人核验门禁时，服务端明确拒绝写入并报告 `trusted_decision_source_missing` / `isolation_unverified`。A/C 线后续接线需在独立宿主侧接入 `decisionSocketPath`（独立于 `changeSocketPath`）、桌面会话到 Quest `sessionId` 的服务端映射及任务策略实时镜像源；Linux 跨进程端到端验证见 [Change IPC 集成测试](../../apps/daemon/src/credential-broker/change-ipc/change-ipc.test.ts) 与 [决定来源端到端测试](../../apps/daemon/src/credential-broker/change-ipc/decision.test.ts)，跨 OS 用户实机隔离与 Windows/macOS 隔离通道待验收。
+
 ## 浏览器复验
 
 Linux Chrome 双窗已验证任务追踪、助理侧栏批准、已有平台审批的单独授权、自动合入和原任务回执。等待检查时可以批准。版本失效、撤回批准、审批期间检查失败或独立审查撤回时禁止继续写入。明确拒绝后可刷新核对并重新点击，结果不明时保留待核实。断网重启后回执只出现一次，任务切换不串卡片，草稿保留。

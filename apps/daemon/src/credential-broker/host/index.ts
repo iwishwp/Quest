@@ -181,6 +181,8 @@ export {
   buildLinuxBrokerHostRuntime,
   createBotIsolationGate,
   parseLinuxBrokerHostCliArgs,
+  type BotGateLiveRecheckRequest,
+  type BotGateLiveRecheckResult,
   type BotIsolationGate,
   type BotIsolationGateOptions,
   type BotOperationGateDecision,

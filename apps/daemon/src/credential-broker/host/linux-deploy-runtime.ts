@@ -372,10 +372,35 @@ export interface BotOperationGateDecision {
   readonly assessment: SameUidSpoofingAssessment;
   readonly attestation: LinuxDesktopSessionAttestationResult;
   readonly humanVerification?: LinuxHumanVerificationResult;
+  readonly invalidationEpoch: number;
+}
+
+export interface BotGateLiveRecheckRequest {
+  readonly selfCred: KernelPeerCredentials;
+  readonly peerCred: KernelPeerCredentials;
+  readonly subjectPid: number;
+  readonly subjectStartTimeTicks: string;
+  readonly uid: number;
+  readonly desktopSessionId: string;
+  readonly sessionId: string;
+  readonly invalidationEpoch: number;
+}
+
+export interface BotGateLiveRecheckResult {
+  readonly allowed: boolean;
+  readonly reason: 'ok' | 'human_verification_required' | 'isolation_unverified';
 }
 
 export interface BotIsolationGate {
   verifyPeerForBotOperation(request: BotOperationGateRequest): Promise<BotOperationGateDecision>;
+  /**
+   * Non-interactive OS liveness, isolation, and session-invalidation re-check executed
+   * before reading sensitive PEM material and right before committing a verified Bot write.
+   * Never triggers a second Polkit/PAM prompt.
+   */
+  reverifyLiveSubjectForBotWrite?(
+    request: BotGateLiveRecheckRequest,
+  ): Promise<BotGateLiveRecheckResult>;
   invalidateSession(sessionId: string): void;
 }
 
@@ -433,6 +458,7 @@ export function createBotIsolationGate(
           coreCheck: evaluated.coreCheck,
           assessment: attestation.assessment,
           attestation,
+          invalidationEpoch: startSeq,
         });
       }
 
@@ -460,6 +486,7 @@ export function createBotIsolationGate(
           coreCheck: evaluated.coreCheck,
           assessment: attestation.assessment,
           attestation,
+          invalidationEpoch: startSeq,
         });
       }
 
@@ -521,7 +548,57 @@ export function createBotIsolationGate(
         assessment: attestation.assessment,
         attestation,
         humanVerification,
+        invalidationEpoch: startSeq,
       });
+    },
+
+    async reverifyLiveSubjectForBotWrite(
+      request: BotGateLiveRecheckRequest,
+    ): Promise<BotGateLiveRecheckResult> {
+      if (wasSessionInvalidatedSince(request.sessionId, request.invalidationEpoch)) {
+        return Object.freeze({ allowed: false, reason: 'human_verification_required' });
+      }
+
+      const subjectStillLive = await options.sessionAttestor.verifySubjectLive({
+        subjectPid: request.subjectPid,
+        subjectStartTimeTicks: request.subjectStartTimeTicks,
+        uid: request.uid,
+        desktopSessionId: request.desktopSessionId,
+      });
+
+      if (wasSessionInvalidatedSince(request.sessionId, request.invalidationEpoch)) {
+        return Object.freeze({ allowed: false, reason: 'human_verification_required' });
+      }
+
+      if (!subjectStillLive) {
+        return Object.freeze({ allowed: false, reason: 'human_verification_required' });
+      }
+
+      const evaluated = evaluateLinuxPeerIsolation({
+        platform: 'linux',
+        selfCred: request.selfCred,
+        peerCred: request.peerCred,
+        expectedBrokerUid: options.expectedBrokerUid,
+        trustedClientUids: options.trustedClientUids,
+        trustedClientExePaths: options.trustedClientExePaths,
+        secretStoreDir: options.secretStoreDir,
+        trustedHostAttested: true,
+        humanVerificationVerified: true,
+        highRiskOsAuthVerified: true,
+        statSecretStoreDir: options.statSecretStoreDir,
+      });
+
+      if (!evaluated.decision.allowed) {
+        return Object.freeze({
+          allowed: false,
+          reason:
+            evaluated.decision.reason === 'human_verification_required'
+              ? 'human_verification_required'
+              : 'isolation_unverified',
+        });
+      }
+
+      return Object.freeze({ allowed: true, reason: 'ok' });
     },
 
     invalidateSession(sessionId: string): void {

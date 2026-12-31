@@ -11,6 +11,7 @@ import type { Project, Task } from '@quest/protocol';
 import { resolveTaskGitCommitIdentityAsync } from '../../runtime/commit-identity.js';
 import type { AgentRuntime, AgentRuntimeStartOptions, LiveAgentHandle } from '../../runtime/types.js';
 import { QuestStore } from '../../store.js';
+import type { ChangeAccess, ChangeProvider } from '../../change-flow/contracts.js';
 import { startTestDaemonServer } from '../../test-helpers.js';
 import type { GitHubHttpClient } from '../github-apps/types.js';
 import { createDesktopGitHubBotServiceAdapter } from '../host/bot-desktop-client.js';
@@ -592,15 +593,35 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
   let passivePkcheckCalls = 0;
   let highRiskPkcheckCalls = 0;
   let routinePkcheckAllow = false;
-  let revokeDuringLookup = false;
+  let sessionLocked = false;
+  let desktopProcessAlive = true;
+  let secretDirMode = 0o40700;
+  let onLookupAction: (() => void) | undefined;
+  let onHighRiskVerifyAction: (() => void) | undefined;
   let capturedSessionId: string | undefined;
+
+  const baseProc = makeSyntheticProcReader(compiled.binaryPath, currentUid);
+  const dynamicProcReader: ProcFileReader = {
+    readFile(filePath: string): string | undefined {
+      if (!desktopProcessAlive && filePath.startsWith('/proc/2000/')) {
+        return undefined;
+      }
+      return baseProc.readFile(filePath);
+    },
+    readLink(filePath: string): string | undefined {
+      if (!desktopProcessAlive && filePath.startsWith('/proc/2000/')) {
+        return undefined;
+      }
+      return baseProc.readLink(filePath);
+    },
+  };
 
   const sessionAttestor = createLinuxDesktopSessionAttestor({
     trustedClientExePaths: [compiled.binaryPath],
     trustedParentExePaths: ['/usr/lib/quest/quest-desktop'],
     loginctlPath: '/usr/bin/loginctl',
     agentsRunUnderSeparateUid: true,
-    procReader: makeSyntheticProcReader(compiled.binaryPath, currentUid),
+    procReader: dynamicProcReader,
     commandRunner: async (binary) => {
       if (binary === '/usr/bin/loginctl') {
         return {
@@ -614,7 +635,7 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
             'Class=user',
             'Remote=no',
             'Active=yes',
-            'LockedHint=no',
+            `LockedHint=${sessionLocked ? 'yes' : 'no'}`,
             'Seat=seat0',
           ].join('\n'),
           stderr: '',
@@ -638,6 +659,11 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
           : { exitCode: 2, stdout: '', stderr: 'authorization_required' };
       }
       if (actionId.includes('high-risk')) {
+        if (onHighRiskVerifyAction) {
+          const fn = onHighRiskVerifyAction;
+          onHighRiskVerifyAction = undefined;
+          fn();
+        }
         highRiskPkcheckCalls += 1;
         return { exitCode: 0, stdout: '', stderr: '' };
       }
@@ -655,7 +681,7 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
     statSecretStoreDir: () => ({
       isDirectory: true,
       isSymbolicLink: false,
-      mode: 0o40700,
+      mode: secretDirMode,
       uid: syntheticBrokerUid,
     }),
   });
@@ -673,6 +699,15 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
       }
       return decision;
     },
+    reverifyLiveSubjectForBotWrite(
+      req: Parameters<NonNullable<typeof baseGate.reverifyLiveSubjectForBotWrite>>[0],
+    ) {
+      return baseGate.reverifyLiveSubjectForBotWrite!({
+        ...req,
+        selfCred: { ...req.selfCred, uid: syntheticBrokerUid },
+        peerCred: { ...req.peerCred, exe: compiled.binaryPath },
+      });
+    },
     invalidateSession(sessionId: string) {
       baseGate.invalidateSession(sessionId);
     },
@@ -684,9 +719,7 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
     helperBinaryPath: compiled.binaryPath,
     http: createFakeBotGitHubHttp({
       onInstallationsLookup: () => {
-        if (revokeDuringLookup && capturedSessionId) {
-          botHost.revokeSession(capturedSessionId);
-        }
+        onLookupAction?.();
       },
     }),
     isolationGate,
@@ -710,7 +743,27 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
     assert.equal(passivePkcheckCalls, 1);
     assert.equal(highRiskPkcheckCalls, 0);
 
-    // 2. High-risk import_bind triggers fresh high-risk Polkit verification ONCE
+    // 2. B1-import: Desktop process exits mid-flight during import_bind -> blocked with ZERO writes (1 Polkit prompt only)
+    onLookupAction = () => {
+      desktopProcessAlive = false;
+    };
+    const deadDesktopImport = await botClient.importAndBind(
+      {
+        profileId: 'gongshu',
+        role: 'executor',
+        appId: 5001,
+        repositories: ['acme/quest'],
+        hostSelectedPemPath: pem1,
+      },
+      { platform: 'linux' },
+    );
+    onLookupAction = undefined;
+    desktopProcessAlive = true;
+    assert.equal(deadDesktopImport.status, 'locked');
+    assert.equal(highRiskPkcheckCalls, 1);
+    assert.equal(botHost.getBindingRefForProfile('gongshu'), undefined);
+
+    // 3. Normal high-risk import_bind triggers fresh high-risk Polkit verification ONCE
     const imported = await botClient.importAndBind(
       {
         profileId: 'gongshu',
@@ -722,9 +775,9 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
       { platform: 'linux' },
     );
     assert.equal(imported.status, 'bound', JSON.stringify(imported));
-    assert.equal(highRiskPkcheckCalls, 1);
+    assert.equal(highRiskPkcheckCalls, 2);
 
-    // 3. High-risk rotate_key triggers a SECOND fresh high-risk verification (never reuses cache)
+    // 4. Normal high-risk rotate_key triggers fresh high-risk verification ONCE (never reuses cache)
     const rotated = await botClient.rotateKey(
       {
         bindingId: imported.binding.bindingId,
@@ -735,11 +788,13 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
       { platform: 'linux' },
     );
     assert.equal(rotated.status, 'rotated');
-    assert.equal(highRiskPkcheckCalls, 2);
+    assert.equal(highRiskPkcheckCalls, 3);
 
-    // 4. Mid-flight session invalidation during rotate blocks commit & preserves version 2!
-    revokeDuringLookup = true;
-    const blockedRotate = await botClient.rotateKey(
+    // 5. B1-lock: Screen locks (LockedHint=yes) mid-flight during rotate_key -> blocked with ZERO writes & preserves v2!
+    onLookupAction = () => {
+      sessionLocked = true;
+    };
+    const lockedRotate = await botClient.rotateKey(
       {
         bindingId: rotated.binding.bindingId,
         profileId: 'gongshu',
@@ -748,12 +803,74 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
       },
       { platform: 'linux' },
     );
-    revokeDuringLookup = false;
-    assert.equal(blockedRotate.status, 'locked');
-    assert.equal(highRiskPkcheckCalls, 3);
+    onLookupAction = undefined;
+    sessionLocked = false;
+    assert.equal(lockedRotate.status, 'locked');
+    assert.equal(highRiskPkcheckCalls, 4);
     assert.equal(botHost.getBindingRefForProfile('gongshu')?.version, 2);
 
-    // 5. After session revocation, even routine getStatus stays locked (no stale session reuse)
+    // 6. B1-isolation: Secret dir permissions degrade mid-flight during rotate_key -> unavailable with ZERO writes & preserves v2!
+    onLookupAction = () => {
+      secretDirMode = 0o40777;
+    };
+    const brokenIsoRotate = await botClient.rotateKey(
+      {
+        bindingId: rotated.binding.bindingId,
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pem1,
+      },
+      { platform: 'linux' },
+    );
+    onLookupAction = undefined;
+    secretDirMode = 0o40700;
+    assert.equal(brokenIsoRotate.status, 'unavailable');
+    assert.equal(highRiskPkcheckCalls, 5);
+    assert.equal(botHost.getBindingRefForProfile('gongshu')?.version, 2);
+
+    // 7. B1-target-snapshot: Target binding/version is snapshotted BEFORE awaiting Polkit;
+    // if target is unbound while awaiting Polkit, op1 MUST fail with BINDING_NOT_ACTIVE (0 writes)
+    onHighRiskVerifyAction = () => {
+      botHost.appsService.unbindBinding(rotated.binding.bindingId);
+    };
+    const mutatedDuringPolkit = await botClient.rotateKey(
+      {
+        bindingId: rotated.binding.bindingId,
+        profileId: 'gongshu',
+        userConfirmedReplace: true,
+        hostSelectedPemPath: pem1,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(mutatedDuringPolkit.status, 'rejected');
+    assert.equal(mutatedDuringPolkit.code, 'BINDING_NOT_ACTIVE');
+    assert.equal(highRiskPkcheckCalls, 6);
+    assert.equal(botHost.getBindingRefForProfile('gongshu'), undefined);
+
+    // Re-import clean binding so step 8 can verify explicit session revocation on unbind
+    const rebound = await botClient.importAndBind(
+      {
+        profileId: 'gongshu',
+        role: 'executor',
+        appId: 5001,
+        repositories: ['acme/quest'],
+        hostSelectedPemPath: pem1,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(rebound.status, 'bound');
+    assert.equal(highRiskPkcheckCalls, 7);
+
+    // 8. B1-unbind-revoke: Explicit session revocation blocks unbind & post-revoke routine getStatus
+    assert.ok(capturedSessionId);
+    botHost.revokeSession(capturedSessionId);
+    const revokedUnbind = await botClient.unbind(
+      { bindingId: rebound.binding.bindingId, profileId: 'gongshu' },
+      { platform: 'linux' },
+    );
+    assert.equal(revokedUnbind.status, 'locked');
+    assert.equal(botHost.getBindingRefForProfile('gongshu')?.bindingId, rebound.binding.bindingId);
+
     routinePkcheckAllow = true;
     const postRevokeStatus = await botClient.getStatus({ platform: 'linux' });
     assert.equal(postRevokeStatus.state, 'locked');
@@ -766,7 +883,7 @@ test('B+C+D-2: Bot host wired to real Track-D createBotIsolationGate enforces pe
   }
 });
 
-test('B+C+D-3: real cross-process createCrossProcessBotIdentitySource over Unix socket drives real Git commit author, Mingjian review, policy-bound merge, and fail-closed unbind', async (t) => {
+test('B+C+D-3: test-hosted Unix socket SO_PEERCRED createCrossProcessBotIdentitySource drives real Git commit author and fail-closed unbind (zero in-process host passed to Daemon)', async (t) => {
   if (process.platform !== 'linux') {
     t.skip('Linux-only real Unix socket SO_PEERCRED test');
     return;
@@ -858,6 +975,12 @@ test('B+C+D-3: real cross-process createCrossProcessBotIdentitySource over Unix 
     isolationGate: {
       verifyPeerForBotOperation: (req) =>
         baseGate.verifyPeerForBotOperation({
+          ...req,
+          selfCred: { ...req.selfCred, uid: syntheticBrokerUid },
+          peerCred: { ...req.peerCred, exe: compiled.binaryPath },
+        }),
+      reverifyLiveSubjectForBotWrite: (req) =>
+        baseGate.reverifyLiveSubjectForBotWrite!({
           ...req,
           selfCred: { ...req.selfCred, uid: syntheticBrokerUid },
           peerCred: { ...req.peerCred, exe: compiled.binaryPath },
@@ -1056,5 +1179,222 @@ test('B+C+D-3: real cross-process createCrossProcessBotIdentitySource over Unix 
     rmSync(secretDir, { recursive: true, force: true });
     rmSync(repoDir, { recursive: true, force: true });
     cleanupCachedLinuxPeerCredHelper();
+  }
+});
+
+test('B+C+D-4: isolated trusted changeBroker entrypoint verifies independent review, approve_only, human vs bot merge policy routing, and revoked-session zero-write', async () => {
+  const repoDir = makeTemp0700Dir('quest-bcd-policy-repo-');
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Personal Fallback'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'personal@example.test'], { cwd: repoDir });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/quest.git'], { cwd: repoDir });
+  writeFileSync(path.join(repoDir, 'README.md'), '# Policy test\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-m', 'Init'], { cwd: repoDir });
+
+  const store = new QuestStore({ dbPath: ':memory:' });
+  const headSha = 'a'.repeat(40);
+  const baseSha = 'b'.repeat(40);
+  const mergeSha = 'c'.repeat(40);
+
+  let sessionLive = true;
+  let botBindingActive = true;
+  const approveWrites: number[] = [];
+  const mergeWrites: Array<{ number: number; actor: 'human' | 'bot'; executorProfileId?: string }> = [];
+  const prState = new Map<
+    number,
+    {
+      independentReview: 'passed' | 'failed' | 'unknown';
+      approvedBy?: string;
+      merged?: { by: string; at: number; sha: string; url: string };
+    }
+  >([
+    [100, { independentReview: 'unknown' }],
+    [101, { independentReview: 'passed' }],
+    [102, { independentReview: 'passed' }],
+    [103, { independentReview: 'passed' }],
+  ]);
+
+  // Narrow trusted ChangeAccess seam (zero PEMs, zero tokens, zero host objects exposed to Daemon)
+  const changeAccess: ChangeAccess = {
+    authorize(scope) {
+      if (!sessionLive) return undefined;
+      const mode = scope.mergeIdentityMode ?? 'agent_profile';
+      if (mode === 'agent_profile' && !botBindingActive && scope.action === 'merge') {
+        return undefined;
+      }
+      const provider: ChangeProvider = {
+        async inspect(ref) {
+          const st = prState.get(ref.number)!;
+          return {
+            ...ref,
+            title: `PR #${ref.number}`,
+            url: `https://github.com/acme/quest/pull/${ref.number}`,
+            baseRef: 'main',
+            baseSha,
+            headSha,
+            review: st.independentReview === 'passed' ? '明鉴独立审查通过' : '',
+            impact: 'B+C+D 策略与门禁验证',
+            checks: 'passed',
+            independentReview: st.independentReview,
+            approvedBy: st.approvedBy,
+            mergeable: !st.merged,
+            merged: st.merged,
+          };
+        },
+        async approve(change) {
+          scope.assertCurrent();
+          const st = prState.get(change.number)!;
+          approveWrites.push(change.number);
+          st.approvedBy = 'synth-human';
+        },
+        async merge(change, executorProfileId) {
+          scope.assertCurrent();
+          const st = prState.get(change.number)!;
+          const actor: 'human' | 'bot' = mode === 'human' ? 'human' : 'bot';
+          mergeWrites.push({
+            number: change.number,
+            actor,
+            executorProfileId: actor === 'bot' ? executorProfileId : undefined,
+          });
+          st.merged = {
+            by: actor === 'bot' ? 'quest-gongshu[bot]' : 'synth-human',
+            at: Date.now(),
+            sha: mergeSha,
+            url: `https://github.com/acme/quest/pull/${change.number}`,
+          };
+        },
+      };
+      return {
+        humanLogin: 'synth-human',
+        bindingId: `trusted-grant:${scope.ref.number}:${mode}:${scope.mergePolicyRevision ?? 0}`,
+        provider,
+      };
+    },
+  };
+
+  let daemon: Awaited<ReturnType<typeof startTestDaemonServer>> | undefined;
+  let client: QuestClient | undefined;
+  try {
+    daemon = await startTestDaemonServer({
+      store,
+      port: 0,
+      changeAccess,
+    });
+    client = new QuestClient({ baseUrl: daemon.baseUrl, token: daemon.token });
+    await client.connect();
+
+    const project = await client.bindProject({ rootPath: repoDir, name: 'quest' });
+    const gongshu = await client.createProfile({ name: '公输', runtimeKind: 'codex' });
+    const task = await client.createTask({
+      projectId: project.id,
+      title: 'Verify review + merge identity policy routing',
+      description: 'M1 isolated trusted changeAccess verification',
+      members: [{ roleId: gongshu.id }],
+    });
+
+    // 0. Unreviewed PR (#100, missing Mingjian independent review) cannot be approved (0 writes)
+    await client.updateProjectMergePolicy(project.id, { githubMergePolicy: { mode: 'human' } });
+    const c100 = await client.trackChange({
+      taskId: task.id,
+      url: 'https://github.com/acme/quest/pull/100',
+      executorProfileId: gongshu.id,
+      clientMsgId: 'bcd4-track-100',
+    });
+    const unreviewedRes = await client.approveChange(c100.id, {
+      expectedRevision: c100.revision,
+      expectedHeadSha: headSha,
+      expectedMergeIdentityMode: 'human',
+      expectedMergePolicyRevision: c100.mergePolicyRevision,
+      action: 'approve_and_merge',
+      clientMsgId: 'bcd4-unreviewed-100',
+    });
+    assert.equal(unreviewedRes.status, 'blocked');
+    assert.equal(approveWrites.length, 0);
+    assert.equal(mergeWrites.length, 0);
+
+    // 1. Human merge policy: approve_only -> 1 approve, 0 merges; approve_and_merge -> human merges once
+    const c101 = await client.trackChange({
+      taskId: task.id,
+      url: 'https://github.com/acme/quest/pull/101',
+      executorProfileId: gongshu.id,
+      clientMsgId: 'bcd4-track-101',
+    });
+    const approvedOnly = await client.approveChange(c101.id, {
+      expectedRevision: c101.revision,
+      expectedHeadSha: headSha,
+      expectedMergeIdentityMode: 'human',
+      expectedMergePolicyRevision: c101.mergePolicyRevision,
+      action: 'approve_only',
+      clientMsgId: 'bcd4-approve-only-101',
+    });
+    assert.deepEqual(approveWrites, [101]);
+    assert.equal(mergeWrites.length, 0);
+
+    await client.approveChange(c101.id, {
+      expectedRevision: approvedOnly.revision,
+      expectedHeadSha: headSha,
+      expectedMergeIdentityMode: 'human',
+      expectedMergePolicyRevision: approvedOnly.mergePolicyRevision,
+      action: 'approve_and_merge',
+      clientMsgId: 'bcd4-merge-human-101',
+    });
+    for (let i = 0; i < 40 && store.getChange(c101.id)?.change.status !== 'merged'; i += 1) {
+      await delay(20);
+    }
+    assert.equal(store.getChange(c101.id)?.change.status, 'merged');
+    assert.deepEqual(mergeWrites, [{ number: 101, actor: 'human', executorProfileId: undefined }]);
+
+    // 2. Specified Bot merge policy: approve_and_merge routes to Gongshu Bot
+    await client.updateProjectMergePolicy(project.id, {
+      githubMergePolicy: { mode: 'agent_profile', executorProfileId: gongshu.id },
+    });
+    const c102 = await client.trackChange({
+      taskId: task.id,
+      url: 'https://github.com/acme/quest/pull/102',
+      executorProfileId: gongshu.id,
+      clientMsgId: 'bcd4-track-102',
+    });
+    await client.approveChange(c102.id, {
+      expectedRevision: c102.revision,
+      expectedHeadSha: headSha,
+      expectedMergeIdentityMode: 'agent_profile',
+      expectedMergePolicyRevision: c102.mergePolicyRevision,
+      action: 'approve_and_merge',
+      clientMsgId: 'bcd4-merge-bot-102',
+    });
+    for (let i = 0; i < 40 && store.getChange(c102.id)?.change.status !== 'merged'; i += 1) {
+      await delay(20);
+    }
+    assert.equal(store.getChange(c102.id)?.change.status, 'merged');
+    assert.deepEqual(mergeWrites, [
+      { number: 101, actor: 'human', executorProfileId: undefined },
+      { number: 102, actor: 'bot', executorProfileId: gongshu.id },
+    ]);
+
+    // 3. Revoked session -> approve_and_merge fails with ZERO writes!
+    const c103 = await client.trackChange({
+      taskId: task.id,
+      url: 'https://github.com/acme/quest/pull/103',
+      executorProfileId: gongshu.id,
+      clientMsgId: 'bcd4-track-103',
+    });
+    sessionLive = false;
+    await assert.rejects(() =>
+      client!.approveChange(c103.id, {
+        expectedRevision: c103.revision,
+        expectedHeadSha: headSha,
+        expectedMergeIdentityMode: 'agent_profile',
+        expectedMergePolicyRevision: c103.mergePolicyRevision,
+        action: 'approve_and_merge',
+        clientMsgId: 'bcd4-revoked-103',
+      }),
+    );
+    assert.deepEqual(approveWrites, [101, 102]);
+    assert.equal(mergeWrites.length, 2);
+  } finally {
+    client?.disconnect();
+    await daemon?.close();
+    rmSync(repoDir, { recursive: true, force: true });
   }
 });

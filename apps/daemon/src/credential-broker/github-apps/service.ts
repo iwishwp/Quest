@@ -44,7 +44,7 @@ export interface ImportAndBindRequest {
    * Optional synchronous pre-commit verification hook executed immediately before
    * persisting the new binding (after all PEM/network awaits complete).
    */
-  readonly assertBeforeCommit?: () => void;
+  readonly assertBeforeCommit?: () => void | Promise<void>;
 }
 
 export interface RotateBindingKeyRequest {
@@ -53,10 +53,10 @@ export interface RotateBindingKeyRequest {
   readonly target: ExpectedGitHubAppTarget;
   readonly userConfirmedReplace: boolean;
   /**
-   * Optional synchronous pre-commit verification hook executed immediately before
+   * Optional pre-commit verification hook executed immediately before
    * committing the rotated key (after all PEM/network awaits complete).
    */
-  readonly assertBeforeCommit?: () => void;
+  readonly assertBeforeCommit?: () => void | Promise<void>;
 }
 
 export const INDEPENDENT_REVIEW_CHECK_NAME = 'Quest Independent Review';
@@ -244,9 +244,9 @@ export class GitHubAppsCredentialService {
         nowMs: this.#now(),
       });
 
-      // Synchronously re-verify isolation and caller authorization right before persisting.
+      // Re-verify isolation and caller authorization right before persisting.
       assertIsolationBoundary(this.#isolation);
-      request.assertBeforeCommit?.();
+      await request.assertBeforeCommit?.();
 
       const saved = this.#store.saveBinding({
         profileId: request.profileId,
@@ -315,9 +315,9 @@ export class GitHubAppsCredentialService {
         nowMs: this.#now(),
       });
 
-      // Synchronously re-verify isolation, caller authorization, and unchanged target binding before committing.
+      // Re-verify isolation, caller authorization, and unchanged target binding before committing.
       assertIsolationBoundary(this.#isolation);
-      request.assertBeforeCommit?.();
+      await request.assertBeforeCommit?.();
       const liveExisting = this.#store.getBinding(request.bindingId);
       if (
         !liveExisting

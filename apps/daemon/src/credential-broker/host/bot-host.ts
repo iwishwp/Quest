@@ -20,7 +20,7 @@ import {
   type BotBrokerIpcErrorCode,
   type GitHubBotOperationResult,
 } from './bot-protocol.js';
-import type { BotIsolationGate } from './linux-deploy-runtime.js';
+import type { BotGateLiveRecheckRequest, BotIsolationGate } from './linux-deploy-runtime.js';
 import {
   evaluateLinuxPeerIsolation,
   startLinuxPeerCredServer,
@@ -455,90 +455,8 @@ export async function startIsolatedGitHubBotHost(
       const targetBindingId =
         req.method === 'github_bot.import_bind' ? undefined : req.payload.bindingId;
 
-      let pinnedSession: TrustedBotPeerSession;
-      let verifiedByIsolationGate = false;
-
-      if (options.isolationGate) {
-        const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
-          selfCred,
-          peerCred,
-          tier: 'high_risk',
-          action: `bot.${operation}`,
-          highRiskOperation: mapHighRiskBotOpToCore(operation),
-          allowUserInteraction: true,
-        });
-        if (
-          !gateDecision.allowed
-          || !gateDecision.coreCheck.allowed
-          || !gateDecision.coreCheck.highRiskVerified
-          || !gateDecision.attestation.session
-        ) {
-          return serializeBotBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code: mapDecisionToIpcError(gateDecision.decision),
-          });
-        }
-        if (revokedSessions.has(gateDecision.attestation.session.sessionId)) {
-          return serializeBotBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code: 'human_verification_required',
-          });
-        }
-        pinnedSession = Object.freeze({
-          sessionId: gateDecision.attestation.session.sessionId,
-          initiatorId: gateDecision.attestation.session.initiatorId,
-        });
-        verifiedByIsolationGate = true;
-      } else {
-        const decision = evaluatePeer(selfCred, peerCred);
-        if (!decision.allowed) {
-          return serializeBotBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code: mapDecisionToIpcError(decision),
-          });
-        }
-        const session = resolveLiveSession(peerCred);
-        if (!session) {
-          return serializeBotBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code: 'human_verification_required',
-          });
-        }
-        pinnedSession = Object.freeze({
-          sessionId: session.sessionId,
-          initiatorId: session.initiatorId,
-        });
-      }
-
-      const highRiskContext: HighRiskVerificationContext = Object.freeze({
-        operation,
-        sessionId: pinnedSession.sessionId,
-        initiatorId: pinnedSession.initiatorId,
-        profileId: targetProfileId,
-        ...(targetBindingId ? { bindingId: targetBindingId } : {}),
-      });
-
-      // B1: High-risk operations require explicit positive per-operation system verification.
-      // When Track-D `isolationGate` is not attached, omitting `isHighRiskHumanVerified`
-      // ALWAYS fails closed (`human_verification_required`).
-      if (!verifiedByIsolationGate) {
-        const highRiskVerified =
-          typeof options.isHighRiskHumanVerified === 'function'
-          && options.isHighRiskHumanVerified(peerCred, highRiskContext) === true;
-        if (!highRiskVerified) {
-          return serializeBotBrokerIpcMessage({
-            version: 1,
-            ok: false,
-            code: 'human_verification_required',
-          });
-        }
-      }
-
-      // Serialize mutations per profile to prevent concurrent async re-entrancy changing the target.
+      // Serialize mutations per profile BEFORE awaiting high-risk OS verification
+      // so concurrent operations cannot mutate or replace the target while waiting on Polkit/PAM.
       if (inFlightProfiles.has(targetProfileId)) {
         return serializeBotBrokerIpcMessage({
           version: 1,
@@ -554,41 +472,189 @@ export async function startIsolatedGitHubBotHost(
 
       inFlightProfiles.add(targetProfileId);
       try {
+        // Snapshot target binding and version BEFORE awaiting OS verification.
+        let expectedExistingImport:
+          | { readonly bindingId: string; readonly version: number; readonly profileId: string }
+          | undefined;
+        let expectedExistingTarget:
+          | { readonly bindingId: string; readonly version: number; readonly profileId: string }
+          | undefined;
+
         if (req.method === 'github_bot.import_bind') {
           const initialActive = appsService.getActiveBindingByProfile(targetProfileId);
-          const expectedExisting = initialActive
+          expectedExistingImport = initialActive
             ? {
               bindingId: initialActive.bindingId,
               version: initialActive.version,
               profileId: initialActive.profileId,
             }
             : undefined;
-          const assertLive = () => {
+        } else {
+          const existing = appsService.getBinding(req.payload.bindingId);
+          expectedExistingTarget =
+            existing && existing.status === 'active' && existing.profileId === targetProfileId
+              ? {
+                bindingId: existing.bindingId,
+                version: existing.version,
+                profileId: existing.profileId,
+              }
+              : undefined;
+        }
+
+        let pinnedSession: TrustedBotPeerSession;
+        let verifiedByIsolationGate = false;
+        let pinnedGateRecheck: Omit<BotGateLiveRecheckRequest, 'selfCred' | 'peerCred'> | undefined;
+
+        if (options.isolationGate) {
+          const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+            selfCred,
+            peerCred,
+            tier: 'high_risk',
+            action: `bot.${operation}`,
+            highRiskOperation: mapHighRiskBotOpToCore(operation),
+            allowUserInteraction: true,
+          });
+          if (
+            !gateDecision.allowed
+            || !gateDecision.coreCheck.allowed
+            || !gateDecision.coreCheck.highRiskVerified
+            || !gateDecision.attestation.session
+          ) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: mapDecisionToIpcError(gateDecision.decision),
+            });
+          }
+          if (revokedSessions.has(gateDecision.attestation.session.sessionId)) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: 'human_verification_required',
+            });
+          }
+          pinnedSession = Object.freeze({
+            sessionId: gateDecision.attestation.session.sessionId,
+            initiatorId: gateDecision.attestation.session.initiatorId,
+          });
+          pinnedGateRecheck = Object.freeze({
+            subjectPid: gateDecision.attestation.session.subjectPid,
+            subjectStartTimeTicks: gateDecision.attestation.session.subjectStartTimeTicks,
+            uid: gateDecision.attestation.desktopSession?.uid ?? peerCred.uid,
+            desktopSessionId: gateDecision.attestation.session.desktopSessionId,
+            sessionId: gateDecision.attestation.session.sessionId,
+            invalidationEpoch: gateDecision.invalidationEpoch,
+          });
+          verifiedByIsolationGate = true;
+        } else {
+          const decision = evaluatePeer(selfCred, peerCred);
+          if (!decision.allowed) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: mapDecisionToIpcError(decision),
+            });
+          }
+          const session = resolveLiveSession(peerCred);
+          if (!session) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: 'human_verification_required',
+            });
+          }
+          pinnedSession = Object.freeze({
+            sessionId: session.sessionId,
+            initiatorId: session.initiatorId,
+          });
+        }
+
+        const highRiskContext: HighRiskVerificationContext = Object.freeze({
+          operation,
+          sessionId: pinnedSession.sessionId,
+          initiatorId: pinnedSession.initiatorId,
+          profileId: targetProfileId,
+          ...(targetBindingId ? { bindingId: targetBindingId } : {}),
+        });
+
+        // B1: High-risk operations require explicit positive per-operation system verification.
+        // When Track-D `isolationGate` is not attached, omitting `isHighRiskHumanVerified`
+        // ALWAYS fails closed (`human_verification_required`).
+        if (!verifiedByIsolationGate) {
+          const highRiskVerified =
+            typeof options.isHighRiskHumanVerified === 'function'
+            && options.isHighRiskHumanVerified(peerCred, highRiskContext) === true;
+          if (!highRiskVerified) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: false,
+              code: 'human_verification_required',
+            });
+          }
+        }
+
+        const reverifyGateNonInteractive = async (): Promise<void> => {
+          if (!verifiedByIsolationGate) return;
+          if (
+            !options.isolationGate
+            || typeof options.isolationGate.reverifyLiveSubjectForBotWrite !== 'function'
+            || !pinnedGateRecheck
+          ) {
+            throw new GitHubAppSecurityError(
+              'ISOLATION_UNAVAILABLE',
+              '隔离核验复查接口不可用，已阻止写入',
+            );
+          }
+          const liveCheck = await options.isolationGate.reverifyLiveSubjectForBotWrite({
+            selfCred,
+            peerCred,
+            ...pinnedGateRecheck,
+          });
+          if (!liveCheck.allowed) {
+            if (liveCheck.reason === 'human_verification_required') {
+              throw new GitHubAppSecurityError(
+                'SESSION_INVALID',
+                '桌面会话已锁屏、失活或已撤销，已阻止写入',
+              );
+            }
+            throw new GitHubAppSecurityError(
+              'ISOLATION_UNAVAILABLE',
+              '隔离边界在写前复查中失效，已阻止写入',
+            );
+          }
+        };
+
+        if (req.method === 'github_bot.import_bind') {
+          const assertLiveSync = () => {
             assertHighRiskWriteLive({
               selfCred,
               peerCred,
               pinnedSession,
               context: highRiskContext,
               verifiedByIsolationGate,
-              expectedTargetBinding: expectedExisting,
+              expectedTargetBinding: expectedExistingImport,
             });
             // If there was no active binding at start, ensure none was created concurrently.
-            if (!expectedExisting && appsService.getActiveBindingByProfile(targetProfileId)) {
+            if (!expectedExistingImport && appsService.getActiveBindingByProfile(targetProfileId)) {
               throw new GitHubAppSecurityError(
                 'PROFILE_CONFLICT',
                 '该 AgentProfile 在核验期间产生了新绑定，已阻止覆盖',
               );
             }
           };
+          const assertLiveAsync = async () => {
+            await reverifyGateNonInteractive();
+            assertLiveSync();
+          };
 
           try {
-            // Re-verify synchronously BEFORE reading sensitive PEM file.
-            assertLive();
+            // Re-verify non-interactively BEFORE reading sensitive PEM file.
+            await assertLiveAsync();
             const pemSource = await createTrustedPemImportFromHostSelectedFile(
               req.payload.hostSelectedPemPath,
             );
-            // Re-verify synchronously after PEM read and again right before saveBinding.
-            assertLive();
+            // Re-verify non-interactively after PEM read and again right before saveBinding.
+            await assertLiveAsync();
             const outcome = await setupService.importAndBindExistingApp({
               profileId: targetProfileId,
               role: req.payload.role,
@@ -598,7 +664,7 @@ export async function startIsolatedGitHubBotHost(
               installationId: req.payload.installationId,
               repositories: req.payload.repositories.map((fullName) => ({ fullName })),
               userConfirmedReplace: req.payload.userConfirmedReplace,
-              assertBeforeCommit: assertLive,
+              assertBeforeCommit: assertLiveAsync,
             });
             return serializeBotBrokerIpcMessage({
               version: 1,
@@ -617,47 +683,45 @@ export async function startIsolatedGitHubBotHost(
         }
 
         if (req.method === 'github_bot.rotate_key') {
+          if (!expectedExistingTarget) {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: true,
+              method: 'github_bot.rotate_key',
+              result: {
+                status: 'rejected',
+                code: 'IDENTITY_MISMATCH',
+                message: '绑定记录与目标 AgentProfile 不匹配或未启用',
+              },
+            });
+          }
           try {
-            const existing = appsService.getBinding(req.payload.bindingId);
-            if (!existing || existing.status !== 'active' || existing.profileId !== targetProfileId) {
-              return serializeBotBrokerIpcMessage({
-                version: 1,
-                ok: true,
-                method: 'github_bot.rotate_key',
-                result: {
-                  status: 'rejected',
-                  code: 'IDENTITY_MISMATCH',
-                  message: '绑定记录与目标 AgentProfile 不匹配或未启用',
-                },
-              });
-            }
-            const expectedTarget = {
-              bindingId: existing.bindingId,
-              version: existing.version,
-              profileId: existing.profileId,
-            };
-            const assertLive = () =>
+            const assertLiveSync = () =>
               assertHighRiskWriteLive({
                 selfCred,
                 peerCred,
                 pinnedSession,
                 context: highRiskContext,
                 verifiedByIsolationGate,
-                expectedTargetBinding: expectedTarget,
+                expectedTargetBinding: expectedExistingTarget,
               });
+            const assertLiveAsync = async () => {
+              await reverifyGateNonInteractive();
+              assertLiveSync();
+            };
 
-            assertLive();
+            await assertLiveAsync();
             const pemSource = await createTrustedPemImportFromHostSelectedFile(
               req.payload.hostSelectedPemPath,
             );
-            assertLive();
+            await assertLiveAsync();
             const outcome = await setupService.rotateBindingKey({
               bindingId: req.payload.bindingId,
               pemSource,
               installationId: req.payload.installationId,
               repositories: req.payload.repositories?.map((fullName) => ({ fullName })),
               userConfirmedReplace: req.payload.userConfirmedReplace,
-              assertBeforeCommit: assertLive,
+              assertBeforeCommit: assertLiveAsync,
             });
             return serializeBotBrokerIpcMessage({
               version: 1,
@@ -676,36 +740,32 @@ export async function startIsolatedGitHubBotHost(
         }
 
         // github_bot.unbind
+        if (!expectedExistingTarget) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: true,
+            method: 'github_bot.unbind',
+            result: {
+              status: 'rejected',
+              code: 'IDENTITY_MISMATCH',
+              message: '绑定记录与目标 AgentProfile 不匹配或未启用',
+            },
+          });
+        }
         try {
-          const existing = appsService.getBinding(req.payload.bindingId);
-          if (!existing || existing.status !== 'active' || existing.profileId !== targetProfileId) {
-            return serializeBotBrokerIpcMessage({
-              version: 1,
-              ok: true,
-              method: 'github_bot.unbind',
-              result: {
-                status: 'rejected',
-                code: 'IDENTITY_MISMATCH',
-                message: '绑定记录与目标 AgentProfile 不匹配或未启用',
-              },
-            });
-          }
-          const expectedTarget = {
-            bindingId: existing.bindingId,
-            version: existing.version,
-            profileId: existing.profileId,
-          };
-          const assertLive = () =>
+          const assertLiveSync = () =>
             assertHighRiskWriteLive({
               selfCred,
               peerCred,
               pinnedSession,
               context: highRiskContext,
               verifiedByIsolationGate,
-              expectedTargetBinding: expectedTarget,
+              expectedTargetBinding: expectedExistingTarget,
             });
+          await reverifyGateNonInteractive();
+          assertLiveSync();
           const outcome = setupService.unbindBinding(req.payload.bindingId, {
-            assertBeforeCommit: assertLive,
+            assertBeforeCommit: assertLiveSync,
           });
           return serializeBotBrokerIpcMessage({
             version: 1,

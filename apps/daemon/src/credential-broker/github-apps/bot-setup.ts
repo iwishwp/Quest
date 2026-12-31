@@ -119,7 +119,7 @@ export interface ExistingAppImportInput {
     readonly nodeId?: string;
   }[];
   readonly userConfirmedReplace?: boolean;
-  readonly assertBeforeCommit?: () => void;
+  readonly assertBeforeCommit?: () => void | Promise<void>;
 }
 
 export type ExistingAppImportOutcome =
@@ -144,7 +144,7 @@ export interface RotateBotKeyInput {
     readonly nodeId?: string;
   }[];
   readonly userConfirmedReplace: boolean;
-  readonly assertBeforeCommit?: () => void;
+  readonly assertBeforeCommit?: () => void | Promise<void>;
 }
 
 export interface RotateBotKeyOutcome {
@@ -404,11 +404,11 @@ export class GitHubBotSetupService {
       );
     }
 
-    input.assertBeforeCommit?.();
+    await input.assertBeforeCommit?.();
 
     const rawBytes = await input.pemSource.readBytes();
     try {
-      input.assertBeforeCommit?.();
+      await input.assertBeforeCommit?.();
       const probeSource = createTrustedPemImportFromBytes(rawBytes, {
         sourceKind: input.pemSource.sourceKind,
         fileNameHint: input.pemSource.fileNameHint,
@@ -563,7 +563,7 @@ export class GitHubBotSetupService {
 
   async rotateBindingKey(input: RotateBotKeyInput): Promise<RotateBotKeyOutcome> {
     assertIsolationBoundary(this.#appsService.getIsolationContext());
-    input.assertBeforeCommit?.();
+    await input.assertBeforeCommit?.();
     const existing = this.#appsService.getBinding(input.bindingId);
     if (!existing || existing.status !== 'active') {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '仅可轮换处于活跃状态的绑定密钥');

@@ -13,9 +13,15 @@ export interface TrustedLinuxBrokerClientConfig {
   readonly authSocketPath: string;
   readonly botSocketPath: string;
   /**
-   * Optional reserved socket endpoint for Track D's `changeAccess` client wiring.
+   * Optional socket endpoint for Daemon's `createIsolatedChangeAccess` client wiring.
    */
   readonly changeSocketPath?: string;
+  /**
+   * Optional socket endpoint exclusively for Desktop Main's `createIsolatedChangeDecisionClient`.
+   * Must be distinct from authSocketPath, botSocketPath, and changeSocketPath.
+   * Omitting this keeps decision registration disabled (fail-closed).
+   */
+  readonly decisionSocketPath?: string;
 }
 
 export type LinuxBrokerClientConfigRejectionReason =
@@ -109,6 +115,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set<string>([
   'authSocketPath',
   'botSocketPath',
   'changeSocketPath',
+  'decisionSocketPath',
 ]);
 
 const FORBIDDEN_PATH_PREFIXES: readonly string[] = Object.freeze([
@@ -849,6 +856,26 @@ export function loadLinuxBrokerClientConfig(
     changeSocketPath = changeSockRes.value;
   }
 
+  let decisionSocketPath: string | undefined;
+  if (parsed.decisionSocketPath !== undefined) {
+    const decisionSockRes = validateSocketPath(
+      parsed.decisionSocketPath,
+      parsed.brokerUid,
+      currentUid,
+      trustedConfigOwnerUids,
+      statPath,
+    );
+    if (!decisionSockRes.ok) {
+      return Object.freeze({
+        status: 'invalid',
+        platform: 'linux',
+        configPath,
+        reason: decisionSockRes.reason,
+      });
+    }
+    decisionSocketPath = decisionSockRes.value;
+  }
+
   const socketSet = new Set<string>([authSockRes.value, botSockRes.value]);
   if (socketSet.size < 2) {
     return Object.freeze({
@@ -858,7 +885,18 @@ export function loadLinuxBrokerClientConfig(
       reason: 'duplicate_socket_path',
     });
   }
-  if (changeSocketPath !== undefined && socketSet.has(changeSocketPath)) {
+  if (changeSocketPath !== undefined) {
+    if (socketSet.has(changeSocketPath)) {
+      return Object.freeze({
+        status: 'invalid',
+        platform: 'linux',
+        configPath,
+        reason: 'duplicate_socket_path',
+      });
+    }
+    socketSet.add(changeSocketPath);
+  }
+  if (decisionSocketPath !== undefined && socketSet.has(decisionSocketPath)) {
     return Object.freeze({
       status: 'invalid',
       platform: 'linux',
@@ -874,6 +912,7 @@ export function loadLinuxBrokerClientConfig(
     authSocketPath: authSockRes.value,
     botSocketPath: botSockRes.value,
     ...(changeSocketPath !== undefined ? { changeSocketPath } : {}),
+    ...(decisionSocketPath !== undefined ? { decisionSocketPath } : {}),
   });
 
   return Object.freeze({
@@ -898,6 +937,6 @@ export function describeLinuxBrokerClientConfigStatus(
     case 'invalid':
       return `rejected (${result.configPath} failed trust validation: ${result.reason}; failing closed without fallback)`;
     case 'enabled':
-      return `enabled (brokerUid=${result.config.brokerUid}, changeSocket=${result.config.changeSocketPath ? 'configured' : 'unconfigured'})`;
+      return `enabled (brokerUid=${result.config.brokerUid}, changeSocket=${result.config.changeSocketPath ? 'configured' : 'unconfigured'}, decisionSocket=${result.config.decisionSocketPath ? 'configured' : 'unconfigured'})`;
   }
 }

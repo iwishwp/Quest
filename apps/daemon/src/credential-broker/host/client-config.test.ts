@@ -63,6 +63,7 @@ function createValidMockFs(overrides?: {
     authSocketPath: '/run/quest-broker/auth.sock',
     botSocketPath: '/run/quest-broker/bot.sock',
     changeSocketPath: '/run/quest-broker/change.sock',
+    decisionSocketPath: '/run/quest-broker/decision.sock',
   };
   const rawConfig = overrides?.rawConfig ?? JSON.stringify(configObj);
   const baseStats: Record<string, BrokerClientPathStat | { readonly missing: true }> = {
@@ -79,6 +80,7 @@ function createValidMockFs(overrides?: {
     '/run/quest-broker/auth.sock': sockStat(998, 0o660),
     '/run/quest-broker/bot.sock': sockStat(998, 0o660),
     '/run/quest-broker/change.sock': sockStat(998, 0o660),
+    '/run/quest-broker/decision.sock': sockStat(998, 0o660),
     ...overrides?.stats,
   };
 
@@ -181,9 +183,10 @@ test('client-config: accepts valid admin-provisioned Linux config with and witho
   assert.equal(withChange.config.authSocketPath, '/run/quest-broker/auth.sock');
   assert.equal(withChange.config.botSocketPath, '/run/quest-broker/bot.sock');
   assert.equal(withChange.config.changeSocketPath, '/run/quest-broker/change.sock');
+  assert.equal(withChange.config.decisionSocketPath, '/run/quest-broker/decision.sock');
   assert.match(describeLinuxBrokerClientConfigStatus(withChange), /enabled/);
 
-  const withoutChange = loadLinuxBrokerClientConfig(
+  const withoutOptional = loadLinuxBrokerClientConfig(
     createValidMockFs({
       configObj: {
         version: 1,
@@ -194,8 +197,9 @@ test('client-config: accepts valid admin-provisioned Linux config with and witho
       },
     }),
   );
-  assert.equal(withoutChange.status, 'enabled');
-  assert.equal(withoutChange.config.changeSocketPath, undefined);
+  assert.equal(withoutOptional.status, 'enabled');
+  assert.equal(withoutOptional.config.changeSocketPath, undefined);
+  assert.equal(withoutOptional.config.decisionSocketPath, undefined);
 });
 
 test('client-config: stays enabled when broker sockets or RuntimeDirectory are temporarily absent (stopped service must not fall back)', () => {
@@ -369,6 +373,29 @@ test('client-config: rejects untrusted, symlinked, duplicate, traversal, or over
   );
   assert.equal(dup.status, 'invalid');
   assert.equal(dup.reason, 'duplicate_socket_path');
+
+  // decisionSocketPath colliding with changeSocketPath / authSocketPath / botSocketPath
+  for (const collidePath of [
+    '/run/quest-broker/change.sock',
+    '/run/quest-broker/auth.sock',
+    '/run/quest-broker/bot.sock',
+  ]) {
+    const dupDecision = loadLinuxBrokerClientConfig(
+      createValidMockFs({
+        configObj: {
+          version: 1,
+          brokerUid: 998,
+          helperBinaryPath: '/usr/libexec/quest/linux-peercred-helper',
+          authSocketPath: '/run/quest-broker/auth.sock',
+          botSocketPath: '/run/quest-broker/bot.sock',
+          changeSocketPath: '/run/quest-broker/change.sock',
+          decisionSocketPath: collidePath,
+        },
+      }),
+    );
+    assert.equal(dupDecision.status, 'invalid');
+    assert.equal(dupDecision.reason, 'duplicate_socket_path');
+  }
 
   // Path traversal
   const traversal = loadLinuxBrokerClientConfig(

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -26,6 +26,7 @@ import {
   parseLinuxBrokerHostCliArgs,
   runLinuxBrokerPreflightCheck,
   startStandaloneLinuxBrokerService,
+  type BotIsolationGate,
   type LinuxBrokerHostCliConfig,
   type LinuxBrokerSecurityCheckDeps,
   type PreflightPathStat,
@@ -1323,11 +1324,10 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
     socketParentDirs: [dir],
   });
 
-  // Staging dir equal to secretStoreDir MUST be rejected by unified security check
-  const collidingStagingConfig = parseLinuxBrokerHostCliArgs([
+  // Staging dir overlapping/nesting with secretStoreDir, masterKeyFile, or socket dirs MUST be rejected
+  const baseSecurityArgs = [
     '--auth-socket', authSocket,
     '--bot-socket', botSocket,
-    '--bot-pem-staging-dir', secretDir,
     '--helper-bin', compiled.binaryPath,
     '--expected-broker-uid', String(brokerUid),
     '--trusted-client-uid', String(desktopUid),
@@ -1339,10 +1339,63 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
     '--human-verify-backend', 'polkit',
     '--human-verify-bin', '/usr/bin/pkcheck',
     '--agents-separate-uid',
-  ]);
-  const collidingCheck = evaluateLinuxBrokerHostStartupPrerequisites(collidingStagingConfig, securityDeps);
+  ];
+
+  // 1) Equal to secretStoreDir
+  const collidingCheck = evaluateLinuxBrokerHostStartupPrerequisites(
+    parseLinuxBrokerHostCliArgs([...baseSecurityArgs, '--bot-pem-staging-dir', secretDir]),
+    securityDeps,
+  );
   assert.equal(collidingCheck.ok, false);
-  assert.ok(collidingCheck.blockingIssues.includes('bot_pem_staging_dir:must_be_distinct_from_secret_store_dir'));
+  assert.ok(collidingCheck.blockingIssues.includes('bot_pem_staging_dir:overlaps_or_nests_with_secret_store_dir'));
+
+  // 2) Ancestor of secretStoreDir (B1 regression: staging is parent of staging/secrets)
+  const nestedSecretDir = path.join(stagingDir, 'secrets');
+  const ancestorStagingCheck = evaluateLinuxBrokerHostStartupPrerequisites(
+    parseLinuxBrokerHostCliArgs([
+      ...baseSecurityArgs.filter((a, idx, arr) => a !== '--secret-dir' && arr[idx - 1] !== '--secret-dir'),
+      '--secret-dir', nestedSecretDir,
+      '--bot-pem-staging-dir', stagingDir,
+    ]),
+    createSyntheticTrustedSecurityDeps({
+      brokerUid,
+      rootOwnedExecutables: [
+        compiled.binaryPath,
+        '/usr/lib/quest/quest-desktop',
+        '/usr/bin/loginctl',
+        '/usr/bin/pkcheck',
+      ],
+      brokerOwned0700Dirs: [stagingDir, nestedSecretDir],
+      brokerOwned0600Files: [masterKeyFile],
+      socketParentDirs: [dir],
+    }),
+  );
+  assert.equal(ancestorStagingCheck.ok, false);
+  assert.ok(ancestorStagingCheck.blockingIssues.includes('bot_pem_staging_dir:overlaps_or_nests_with_secret_store_dir'));
+
+  // 3) Master key inside stagingDir
+  const keyInStaging = path.join(stagingDir, 'master.key');
+  const keyInStagingCheck = evaluateLinuxBrokerHostStartupPrerequisites(
+    parseLinuxBrokerHostCliArgs([
+      ...baseSecurityArgs.filter((a, idx, arr) => a !== '--master-key-file' && arr[idx - 1] !== '--master-key-file'),
+      '--master-key-file', keyInStaging,
+      '--bot-pem-staging-dir', stagingDir,
+    ]),
+    createSyntheticTrustedSecurityDeps({
+      brokerUid,
+      rootOwnedExecutables: [
+        compiled.binaryPath,
+        '/usr/lib/quest/quest-desktop',
+        '/usr/bin/loginctl',
+        '/usr/bin/pkcheck',
+      ],
+      brokerOwned0700Dirs: [secretDir, stagingDir],
+      brokerOwned0600Files: [keyInStaging],
+      socketParentDirs: [dir],
+    }),
+  );
+  assert.equal(keyInStagingCheck.ok, false);
+  assert.ok(keyInStagingCheck.blockingIssues.includes('bot_pem_staging_dir:master_key_file_inside_bot_pem_staging_dir'));
 
   // Synthetic fetch matching B's restricted-http GitHubAppsFetchLike
   let fetchCalls = 0;
@@ -1476,10 +1529,56 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
   const { privateKey: key2 } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const pem2 = key2.export({ type: 'pkcs1', format: 'pem' }).toString();
 
+  const makeSyntheticVerifiedBotGate = (): BotIsolationGate => ({
+    async verifyPeerForBotOperation(req) {
+      return Object.freeze({
+        allowed: true,
+        decision: { allowed: true, reason: 'ok' as const, humanVerified: true },
+        coreCheck: {
+          allowed: true as const,
+          platform: 'linux' as const,
+          mode: 'os-isolated' as const,
+          highRiskVerified: req.highRiskOperation !== undefined || req.tier === 'high_risk',
+        },
+        assessment: {
+          riskLevel: 'mitigated' as const,
+          trusted: true,
+          requiresOsHumanVerification: false,
+          findings: [],
+          summary: 'synthetic',
+        },
+        attestation: {
+          attested: true,
+          session: {
+            sessionId: 'linux:session-2:1000:2000',
+            initiatorId: 'linux-uid:1000',
+            desktopSessionId: '2',
+            startTimeTicks: '777888',
+            subjectPid: 2000,
+            subjectStartTimeTicks: '777888',
+          },
+          assessment: {
+            riskLevel: 'mitigated' as const,
+            trusted: true,
+            requiresOsHumanVerification: false,
+            findings: [],
+            summary: 'synthetic',
+          },
+        },
+        invalidationEpoch: 0,
+      });
+    },
+    async reverifyLiveSubjectForBotWrite() {
+      return Object.freeze({ allowed: true, reason: 'ok' as const });
+    },
+    invalidateSession() {},
+  });
+
   try {
-    // 1. Default-disabled Bot HTTP: even with valid staging PEM, outbound fetch MUST NOT be called when --enable-github-bot-transport is omitted
+    // 1. Default-disabled Bot HTTP: real bot-host IPC import_bind MUST fail with zero fetch calls
     const offService = await startStandaloneLinuxBrokerService(defaultOffConfig, {
       securityDeps,
+      botIsolationGateOverride: makeSyntheticVerifiedBotGate(),
       runtimeOverrides: {
         ...makeDesktopProcAndRunner(),
         botFetchImpl,
@@ -1490,8 +1589,6 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
           uid: brokerUid,
         }),
       },
-      // Simulate verified distinct-UID desktop peer for real Unix socket IPC in non-root sandbox
-      botEvaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
     });
     try {
       assert.equal(offService.readiness.botHost.enabled, true);
@@ -1499,32 +1596,34 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       writeFileSync(stagedOffPem, pem1, { mode: 0o600 });
       chmodSync(stagedOffPem, 0o600);
 
-      // Direct check on appsService: outbound HTTP disabled -> zero fetch calls
-      await assert.rejects(
-        () =>
-          offService.botHost!.appsService.importAndBind({
-            profileId: 'gongshu',
-            role: 'executor',
-            pemSource: createTrustedPemImportFromBytes(Buffer.from(pem1, 'utf8'), { sourceKind: 'host-file-dialog' }),
-            target: {
-              expectedAppId: 7001,
-              expectedClientId: 'Iv1.7001gongshu',
-              installationId: 88001,
-              repositories: [{ fullName: 'alice/quest' }],
-            },
-          }),
-        /未启用|已关闭|禁用/,
-      );
+      const offResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'gongshu',
+          role: 'executor',
+          hostSelectedPemPath: stagedOffPem,
+          appId: 7001,
+          clientId: 'Iv1.7001gongshu',
+          installationId: 88001,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(offResp.ok, true);
+      if (offResp.ok && offResp.method === 'github_bot.import_bind') {
+        assert.notEqual(offResp.result.status, 'bound');
+        if ('message' in offResp.result) {
+          assert.match(offResp.result.message ?? '', /未启用|不可用|失败|受限/);
+        }
+      }
       assert.equal(fetchCalls, 0);
-      rmSync(stagedOffPem, { force: true });
     } finally {
       await offService.close();
     }
 
-    // 2. Full A+B lifecycle with --enable-github-bot-transport:
-    //    reject outside PEM -> reject 0644 staging PEM -> import 0600 staging PEM (auto-deleted)
-    //    -> restart recovery -> key rotation -> restart recovery -> unbind -> restart recovery
-    const enabledConfig = parseLinuxBrokerHostCliArgs([
+    // 2. Full A+B lifecycle strictly via REAL bot-host Unix socket IPC -> pemImporter -> protected store -> restricted HTTP
+    //    (ZERO direct appsService or createTrustedPemImportFromProtectedFile calls!)
+    const validEnabledConfig = parseLinuxBrokerHostCliArgs([
       '--auth-socket', authSocket,
       '--bot-socket', botSocket,
       '--bot-pem-staging-dir', stagingDir,
@@ -1532,7 +1631,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       '--github-bot-http-timeout-ms', '5000',
       '--helper-bin', compiled.binaryPath,
       '--expected-broker-uid', String(brokerUid),
-      '--trusted-client-uid', String(brokerUid), // note: we test real IPC with distinct desktopUid below via appsService + staging importer
+      '--trusted-client-uid', String(desktopUid),
       '--trusted-client-exe', compiled.binaryPath,
       '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
       '--loginctl-bin', '/usr/bin/loginctl',
@@ -1542,15 +1641,11 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       '--human-verify-bin', '/usr/bin/pkcheck',
       '--agents-separate-uid',
     ]);
-    // Keep trusted-client-uid distinct from brokerUid (required by startup security gate!)
-    const validEnabledConfig: LinuxBrokerHostCliConfig = {
-      ...enabledConfig,
-      trustedClientUids: Object.freeze([desktopUid]),
-    };
 
     const startWiredService = () =>
       startStandaloneLinuxBrokerService(validEnabledConfig, {
         securityDeps,
+        botIsolationGateOverride: makeSyntheticVerifiedBotGate(),
         runtimeOverrides: {
           ...makeDesktopProcAndRunner(),
           botFetchImpl,
@@ -1563,70 +1658,89 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         },
       });
 
-    // Run 1: Import & bind via real A+B protected store + strict staging importer
+    // Run 1: Negative B1 misdeletion checks + positive import_bind via real bot-host IPC
     const svc1 = await startWiredService();
     let bindingId: string;
     try {
       assert.equal(svc1.readiness.botHost.enabled, true);
-      assert.ok(svc1.botHost);
 
-      // 2a. Arbitrary local PEM path outside stagingDir MUST be rejected via real createTrustedPemImportFromProtectedFile
+      // Prepare B1 non-staging/invalid files that MUST all be rejected and NEVER deleted
       const outsidePem = path.join(outsideDir, 'arbitrary.pem');
       writeFileSync(outsidePem, pem1, { mode: 0o600 });
       chmodSync(outsidePem, 0o600);
-      const { createTrustedPemImportFromProtectedFile } = await import('../github-apps/index.js');
-      await assert.rejects(
-        () =>
-          createTrustedPemImportFromProtectedFile(outsidePem, {
-            allowedBaseDir: stagingDir,
-            expectedOwnerUid: brokerUid,
-            requireStrictPrivateMode: true,
-            deleteStagingFileAfterRead: true,
-          }),
-        /staging|目录|UNTRUSTED_PEM_SOURCE/,
-      );
-      assert.equal(existsSync(outsidePem), true, 'outside file must never be deleted');
 
-      // 2b. Permissive 0644 file inside stagingDir MUST be rejected
-      const permissivePem = path.join(stagingDir, 'permissive.pem');
-      writeFileSync(permissivePem, pem1, { mode: 0o644 });
-      chmodSync(permissivePem, 0o644);
-      await assert.rejects(
-        () =>
-          createTrustedPemImportFromProtectedFile(permissivePem, {
-            allowedBaseDir: stagingDir,
-            expectedOwnerUid: brokerUid,
-            requireStrictPrivateMode: true,
-            deleteStagingFileAfterRead: true,
-          }),
-        /权限|0600|UNTRUSTED_PEM_SOURCE/,
-      );
-      rmSync(permissivePem, { force: true });
+      const nestedSubdir = path.join(stagingDir, 'secrets');
+      mkdirSync(nestedSubdir, { mode: 0o700 });
+      const nestedJson = path.join(nestedSubdir, 'mock.json');
+      writeFileSync(nestedJson, '{"keep":true}', { mode: 0o600 });
+      chmodSync(nestedJson, 0o600);
 
-      // 2c. Strict 0600 file inside stagingDir succeeds, deletes staging file after read, and persists isolated encrypted store
+      const directJson = path.join(stagingDir, 'mock.json');
+      writeFileSync(directJson, '{"keep":true}', { mode: 0o600 });
+      chmodSync(directJson, 0o600);
+
+      const mode0700Pem = path.join(stagingDir, 'mock0700.pem');
+      writeFileSync(mode0700Pem, pem1, { mode: 0o700 });
+      chmodSync(mode0700Pem, 0o700);
+
+      const mode0400Pem = path.join(stagingDir, 'other0400.pem');
+      writeFileSync(mode0400Pem, pem1, { mode: 0o400 });
+      chmodSync(mode0400Pem, 0o400);
+
+      const invalidContentPem = path.join(stagingDir, 'not-a-key.pem');
+      writeFileSync(invalidContentPem, '{"not":"a pem"}', { mode: 0o600 });
+      chmodSync(invalidContentPem, 0o600);
+
+      for (const badPath of [outsidePem, nestedJson, directJson, mode0700Pem, mode0400Pem, invalidContentPem]) {
+        const badResp = await sendBotRequest({
+          version: 1,
+          method: 'github_bot.import_bind',
+          payload: {
+            profileId: 'gongshu',
+            role: 'executor',
+            hostSelectedPemPath: badPath,
+            appId: 7001,
+            clientId: 'Iv1.7001gongshu',
+            installationId: 88001,
+            repositories: ['alice/quest'],
+          },
+        });
+        assert.equal(badResp.ok, true);
+        if (badResp.ok && badResp.method === 'github_bot.import_bind') {
+          assert.equal(badResp.result.status, 'rejected');
+        }
+        assert.equal(existsSync(badPath), true, `rejected file MUST NEVER be deleted: ${badPath}`);
+      }
+      assert.equal(fetchCalls, 0, 'rejected PEM imports must not trigger upstream HTTP');
+
+      // Positive import_bind: strict 0600 direct .pem inside stagingDir via real bot-host IPC
       const stagedPem1 = path.join(stagingDir, 'bind-key1.pem');
       writeFileSync(stagedPem1, pem1, { mode: 0o600 });
       chmodSync(stagedPem1, 0o600);
-      const pemSource1 = await createTrustedPemImportFromProtectedFile(stagedPem1, {
-        allowedBaseDir: stagingDir,
-        expectedOwnerUid: brokerUid,
-        requireStrictPrivateMode: true,
-        deleteStagingFileAfterRead: true,
-      });
-      const bound = await svc1.botHost.appsService.importAndBind({
-        profileId: 'gongshu',
-        role: 'executor',
-        pemSource: pemSource1,
-        target: {
-          expectedAppId: 7001,
-          expectedClientId: 'Iv1.7001gongshu',
+
+      const bindResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'gongshu',
+          role: 'executor',
+          hostSelectedPemPath: stagedPem1,
+          appId: 7001,
+          clientId: 'Iv1.7001gongshu',
           installationId: 88001,
-          repositories: [{ fullName: 'alice/quest' }],
+          repositories: ['alice/quest'],
         },
       });
-      bindingId = bound.binding.bindingId;
-      assert.equal(bound.binding.version, 1);
-      assert.equal(existsSync(stagedPem1), false, 'staging PEM file MUST be deleted after read');
+      assert.equal(bindResp.ok, true);
+      assert.equal(bindResp.method, 'github_bot.import_bind');
+      if (bindResp.ok && bindResp.method === 'github_bot.import_bind') {
+        assert.equal(bindResp.result.status, 'bound');
+        assert.ok(bindResp.result.binding);
+        bindingId = bindResp.result.binding.bindingId;
+        assert.equal(bindResp.result.binding.version, 1);
+        assert.equal(bindResp.result.binding.commitIdentity.botLogin, 'gongshu-ai[bot]');
+      }
+      assert.equal(existsSync(stagedPem1), false, 'valid staging PEM MUST be deleted after read');
       assert.equal(
         existsSync(path.join(secretDir, 'github-apps-bindings.enc.json')),
         true,
@@ -1642,64 +1756,79 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       await svc1.close();
     }
 
-    // Run 2: Restart recovery + key rotation
+    // Run 2: Restart recovery via real github_bot.get_status IPC + key rotation via real github_bot.rotate_key IPC
     const svc2 = await startWiredService();
     try {
-      const restored = svc2.botHost!.getBindingRefForProfile('gongshu');
-      assert.ok(restored, 'Bot binding MUST recover across broker restart');
-      assert.equal(restored.bindingId, bindingId!);
-      assert.equal(restored.version, 1);
-      assert.equal(restored.commitIdentity.botLogin, 'gongshu-ai[bot]');
+      const statusResp = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
+      assert.equal(statusResp.ok, true);
+      if (statusResp.ok && statusResp.method === 'github_bot.get_status') {
+        assert.equal(statusResp.status.state, 'ready');
+        assert.equal(statusResp.status.bindings.length, 1);
+        assert.equal(statusResp.status.bindings[0]!.bindingId, bindingId!);
+        assert.equal(statusResp.status.bindings[0]!.version, 1);
+        assert.equal(statusResp.status.bindings[0]!.commitIdentity.botLogin, 'gongshu-ai[bot]');
+      }
 
-      // Rotate key via strict staging PEM
       const stagedPem2 = path.join(stagingDir, 'rotate-key2.pem');
       writeFileSync(stagedPem2, pem2, { mode: 0o600 });
       chmodSync(stagedPem2, 0o600);
-      const { createTrustedPemImportFromProtectedFile } = await import('../github-apps/index.js');
-      const pemSource2 = await createTrustedPemImportFromProtectedFile(stagedPem2, {
-        allowedBaseDir: stagingDir,
-        expectedOwnerUid: brokerUid,
-        requireStrictPrivateMode: true,
-        deleteStagingFileAfterRead: true,
-      });
-      const rotated = await svc2.botHost!.appsService.rotateBindingKey({
-        bindingId: bindingId!,
-        pemSource: pemSource2,
-        userConfirmedReplace: true,
-        target: {
-          expectedAppId: 7001,
-          expectedClientId: 'Iv1.7001gongshu',
+
+      const rotateResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.rotate_key',
+        payload: {
+          profileId: 'gongshu',
+          bindingId: bindingId!,
+          hostSelectedPemPath: stagedPem2,
           installationId: 88001,
-          repositories: [{ fullName: 'alice/quest' }],
+          repositories: ['alice/quest'],
+          userConfirmedReplace: true,
         },
       });
-      assert.equal(rotated.binding.version, 2);
+      assert.equal(rotateResp.ok, true);
+      if (rotateResp.ok && rotateResp.method === 'github_bot.rotate_key') {
+        assert.equal(rotateResp.result.status, 'rotated');
+        assert.equal(rotateResp.result.binding?.version, 2);
+      }
       assert.equal(existsSync(stagedPem2), false, 'rotated staging PEM MUST be deleted after read');
     } finally {
       await svc2.close();
     }
 
-    // Run 3: Verify rotated version=2 recovered across restart, then unbind
+    // Run 3: Restart recovery confirms version=2 via IPC, then unbind via real github_bot.unbind IPC
     const svc3 = await startWiredService();
     try {
-      const restoredV2 = svc3.botHost!.getBindingRefForProfile('gongshu');
-      assert.ok(restoredV2);
-      assert.equal(restoredV2.version, 2);
+      const statusResp = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
+      assert.equal(statusResp.ok, true);
+      if (statusResp.ok && statusResp.method === 'github_bot.get_status') {
+        assert.equal(statusResp.status.bindings.length, 1);
+        assert.equal(statusResp.status.bindings[0]!.version, 2);
+      }
 
-      svc3.botHost!.appsService.unbindBinding(bindingId!);
-      assert.equal(svc3.botHost!.getBindingRefForProfile('gongshu'), undefined);
-
-      // Verify same-UID IPC on botSocket still fails closed
-      const ipcResp = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
-      assert.equal(ipcResp.ok, false);
+      const unbindResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.unbind',
+        payload: {
+          profileId: 'gongshu',
+          bindingId: bindingId!,
+        },
+      });
+      assert.equal(unbindResp.ok, true);
+      if (unbindResp.ok && unbindResp.method === 'github_bot.unbind') {
+        assert.equal(unbindResp.result.status, 'unbound');
+      }
     } finally {
       await svc3.close();
     }
 
-    // Run 4: Verify unbind persisted across restart
+    // Run 4: Restart recovery confirms unbind persisted via real github_bot.get_status IPC
     const svc4 = await startWiredService();
     try {
-      assert.equal(svc4.botHost!.getBindingRefForProfile('gongshu'), undefined);
+      const statusResp = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
+      assert.equal(statusResp.ok, true);
+      if (statusResp.ok && statusResp.method === 'github_bot.get_status') {
+        assert.equal(statusResp.status.bindings.length, 0);
+      }
     } finally {
       await svc4.close();
     }

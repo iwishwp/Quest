@@ -65,7 +65,7 @@
 | `--auth-socket`（别名 `--socket`） / `--helper-bin` | 本人授权套接字路径、预置 helper | 必需，否则退出（退出码 2） |
 | `--socket-mode` | 本人授权套接字权限（八进制） | `0600` |
 | `--bot-socket` / `--bot-socket-mode` | Bot 宿主套接字路径与权限 | Bot 宿主不启用 |
-| `--bot-pem-staging-dir` | broker 独占 `0700` 专用 PEM 暂存目录（必须与 `--secret-dir` 不同；读后自动删除暂存副本，绝不回退任意本地路径） | Bot 宿主保持禁用 |
+| `--bot-pem-staging-dir` | broker 独占 `0700` 专用 PEM 暂存目录（严禁与 `--secret-dir`、主密钥或套接字目录重合/嵌套；仅允许直属合规 `0600` `.pem` 副本，校验内容且核对同 inode 后删除，绝不删除无关文件或回退任意本地路径） | Bot 宿主保持禁用 |
 | `--enable-github-bot-transport` / `--github-bot-http-timeout-ms` | Bot 专用受控 GitHub API HTTP 显式开关与超时（独立于个人 `--enable-github-transport`） | 默认关闭（`false`） |
 | `--change-socket` / `--change-socket-mode` | 变更 IPC 套接字路径与权限（可选） | 变更 IPC 不启用 |
 | `--expected-broker-uid` | 服务账号 UID | 启动门禁拒绝 |

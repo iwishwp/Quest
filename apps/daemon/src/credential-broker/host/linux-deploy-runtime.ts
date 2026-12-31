@@ -807,6 +807,10 @@ function isValidUidNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
+function pathsOverlapOrNest(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
 function isNormalizedAbsolutePosixPath(value: unknown): value is string {
   return (
     typeof value === 'string'
@@ -1123,8 +1127,27 @@ function evaluateLinuxBrokerSecurity(
   if (config.botPemStagingDir !== undefined) {
     if (!isNormalizedAbsolutePosixPath(config.botPemStagingDir)) {
       record('bot_pem_staging_dir', 'fail', 'not_normalized_absolute_path');
-    } else if (config.botPemStagingDir === config.secretStoreDir) {
-      record('bot_pem_staging_dir', 'fail', 'must_be_distinct_from_secret_store_dir');
+    } else if (
+      isNormalizedAbsolutePosixPath(config.secretStoreDir)
+      && pathsOverlapOrNest(config.botPemStagingDir, config.secretStoreDir)
+    ) {
+      record('bot_pem_staging_dir', 'fail', 'overlaps_or_nests_with_secret_store_dir');
+    } else if (
+      isNormalizedAbsolutePosixPath(config.masterKeyFile)
+      && pathsOverlapOrNest(config.botPemStagingDir, config.masterKeyFile)
+    ) {
+      record('bot_pem_staging_dir', 'fail', 'master_key_file_inside_bot_pem_staging_dir');
+    } else if (
+      [config.socketPath, config.botSocketPath, config.changeSocketPath].some(
+        (sockPath) =>
+          isNormalizedAbsolutePosixPath(sockPath)
+          && (
+            pathsOverlapOrNest(config.botPemStagingDir!, sockPath)
+            || pathsOverlapOrNest(config.botPemStagingDir!, path.posix.dirname(sockPath))
+          ),
+      )
+    ) {
+      record('bot_pem_staging_dir', 'fail', 'socket_path_overlaps_bot_pem_staging_dir');
     } else {
       const chain = verifyLinuxTrustedPathChain(config.botPemStagingDir, {
         statPath,
@@ -1614,6 +1637,12 @@ export interface StandaloneLinuxBrokerServiceOptions {
    */
   readonly botEvaluatePeerPolicy?: IsolatedGitHubBotHostOptions['evaluatePeerPolicy'];
   /**
+   * Programmatic test-only BotIsolationGate override for verifying real Unix socket IPC ->
+   * bot-host -> pemImporter -> protected store wiring in non-root sandboxes.
+   * Production entrypoints MUST leave this undefined.
+   */
+  readonly botIsolationGateOverride?: BotIsolationGate;
+  /**
    * Programmatic test-only filesystem/UID probe overrides for startup security checks.
    * Production entrypoints MUST leave this undefined so real OS stat/UID rules apply.
    */
@@ -1676,15 +1705,17 @@ export async function startStandaloneLinuxBrokerService(
     ]);
   }
 
-  const botIsolationGate = createBotIsolationGate({
-    expectedBrokerUid: config.expectedBrokerUid!,
-    trustedClientUids: config.trustedClientUids!,
-    trustedClientExePaths: config.trustedClientExePaths!,
-    secretStoreDir: config.secretStoreDir!,
-    sessionAttestor: runtime.sessionAttestor,
-    humanVerificationProvider: runtime.humanVerificationProvider,
-    statSecretStoreDir: options.runtimeOverrides?.statSecretStoreDir,
-  });
+  const botIsolationGate =
+    options.botIsolationGateOverride
+    ?? createBotIsolationGate({
+      expectedBrokerUid: config.expectedBrokerUid!,
+      trustedClientUids: config.trustedClientUids!,
+      trustedClientExePaths: config.trustedClientExePaths!,
+      secretStoreDir: config.secretStoreDir!,
+      sessionAttestor: runtime.sessionAttestor,
+      humanVerificationProvider: runtime.humanVerificationProvider,
+      statSecretStoreDir: options.runtimeOverrides?.statSecretStoreDir,
+    });
 
   const daemonProjectionEvaluator = createLinuxDaemonProjectionPeerEvaluator(config, {
     platform: options.platform,

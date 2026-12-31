@@ -8,6 +8,7 @@ import { verifyGitHubAppJwt } from './jwt.js';
 import { createTrustedPemImportFromBytes } from './pem-import.js';
 import { createProtectedGitHubAppsCredentialService } from './protected-store.js';
 import {
+  assertAllowedGitHubAppsApiRequest,
   createRestrictedGitHubHttpClient,
   type GitHubAppsFetchLike,
 } from './restricted-http.js';
@@ -172,11 +173,84 @@ test('createRestrictedGitHubHttpClient rejects non-official origins, redirects, 
       method: 'PUT',
       body: JSON.stringify({ sha, merge_method: 'force' }),
     }),
-    // Access token body without explicit repository scoping
+    // Access token body without explicit repository scoping or with invalid/unrecognized/mixed permissions
     makeRequest({
       url: 'https://api.github.com/app/installations/1/access_tokens',
       method: 'POST',
-      body: JSON.stringify({ permissions: { contents: 'write' } }),
+      body: JSON.stringify({ permissions: { contents: 'write', pull_requests: 'write' } }),
+    }),
+    makeRequest({
+      url: 'https://api.github.com/app/installations/1/access_tokens',
+      method: 'POST',
+      body: JSON.stringify({
+        permissions: { unrecognized_permission: 'invalid' },
+        repository_ids: [1],
+      }),
+    }),
+    makeRequest({
+      url: 'https://api.github.com/app/installations/1/access_tokens',
+      method: 'POST',
+      body: JSON.stringify({
+        permissions: { contents: 'write', pull_requests: 'write', checks: 'write' },
+        repository_ids: [1],
+      }),
+    }),
+    makeRequest({
+      url: 'https://api.github.com/app/installations/1/access_tokens',
+      method: 'POST',
+      body: JSON.stringify({
+        permissions: { contents: 'admin', pull_requests: 'write' },
+        repository_ids: [1],
+      }),
+    }),
+    // Check-run POST with arbitrary name, bad external_id, wrong output.title, or extra output key
+    makeRequest({
+      url: 'https://api.github.com/repos/acme/quest/check-runs',
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Arbitrary Check',
+        head_sha: sha,
+        external_id: 'quest-review-v1:0123456789abcdef:' + 'f'.repeat(64),
+        status: 'completed',
+        conclusion: 'success',
+        output: { title: INDEPENDENT_REVIEW_CHECK_NAME, summary: 'ok', text: 'ok' },
+      }),
+    }),
+    makeRequest({
+      url: 'https://api.github.com/repos/acme/quest/check-runs',
+      method: 'POST',
+      body: JSON.stringify({
+        name: INDEPENDENT_REVIEW_CHECK_NAME,
+        head_sha: sha,
+        external_id: 'arbitrary-external-id',
+        status: 'completed',
+        conclusion: 'success',
+        output: { title: INDEPENDENT_REVIEW_CHECK_NAME, summary: 'ok', text: 'ok' },
+      }),
+    }),
+    makeRequest({
+      url: 'https://api.github.com/repos/acme/quest/check-runs',
+      method: 'POST',
+      body: JSON.stringify({
+        name: INDEPENDENT_REVIEW_CHECK_NAME,
+        head_sha: sha,
+        external_id: 'quest-review-v1:0123456789abcdef:' + 'f'.repeat(64),
+        status: 'completed',
+        conclusion: 'success',
+        output: {
+          title: INDEPENDENT_REVIEW_CHECK_NAME,
+          summary: 'ok',
+          text: 'ok',
+          extra: 'disallowed',
+        },
+      }),
+    }),
+    // Duplicate query params or non-fixed check_name on check-runs GET
+    makeRequest({
+      url: `https://api.github.com/repos/acme/quest/commits/${sha}/check-runs?check_name=${encodeURIComponent(INDEPENDENT_REVIEW_CHECK_NAME)}&check_name=other`,
+    }),
+    makeRequest({
+      url: `https://api.github.com/repos/acme/quest/commits/${sha}/check-runs?check_name=OtherCheck&per_page=10`,
     }),
     // Oversized request body (> maxRequestBytes=256)
     makeRequest({
@@ -185,11 +259,18 @@ test('createRestrictedGitHubHttpClient rejects non-official origins, redirects, 
       body: JSON.stringify({
         name: INDEPENDENT_REVIEW_CHECK_NAME,
         head_sha: sha,
-        external_id: 'id',
+        external_id: 'quest-review-v1:0123456789abcdef:' + 'f'.repeat(64),
         status: 'completed',
         conclusion: 'success',
-        output: { title: 't', summary: 'x'.repeat(300), text: 'y' },
+        output: { title: INDEPENDENT_REVIEW_CHECK_NAME, summary: 'x'.repeat(300), text: 'y' },
       }),
+    }),
+    // Duplicate case-insensitive header
+    makeRequest({
+      headers: {
+        ...makeRequest().headers,
+        authorization: 'Bearer duplicate',
+      },
     }),
     // Forbidden header / CRLF injection / missing auth
     makeRequest({
@@ -401,4 +482,127 @@ test('createProtectedGitHubAppsCredentialService composes cleanly with createRes
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('M1: direct assertAllowedGitHubAppsApiRequest rejects unknown permissions/output.extra and unknown header names are never echoed', async () => {
+  // Direct offline call matches review repro
+  assert.throws(
+    () =>
+      assertAllowedGitHubAppsApiRequest({
+        url: 'https://api.github.com/app/installations/1/access_tokens',
+        method: 'POST',
+        body: JSON.stringify({
+          permissions: { unrecognized_permission: 'invalid' },
+          repository_ids: [1],
+        }),
+        redirect: 'error',
+        cache: 'no-store',
+      }),
+    (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'REQUEST_FORBIDDEN',
+  );
+
+  // Unknown header name must NOT be interpolated into error message
+  const client = createRestrictedGitHubHttpClient({
+    enabled: true,
+    fetchImpl: async () => ({ status: 200, redirected: false, text: async () => '{}' }),
+  });
+  await assert.rejects(
+    () =>
+      client(
+        makeRequest({
+          headers: {
+            ...makeRequest().headers,
+            'X-Sensitive-Custom-Header': 'secret',
+          },
+        }),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof GitHubAppSecurityError);
+      assert.equal(err.code, 'REQUEST_FORBIDDEN');
+      assert.ok(!err.message.toLowerCase().includes('x-sensitive-custom-header'));
+      return true;
+    },
+  );
+});
+
+test('M1: streaming response byte cap cancels stream, aborts request, and leaks zero sensitive body content', async () => {
+  const secretToken = ['ghs', 'StreamSecretToken12345678'].join('_');
+  let pulls = 0;
+  let streamCancelled = false;
+  let signalAborted = false;
+
+  const client = createRestrictedGitHubHttpClient({
+    enabled: true,
+    maxResponseBytes: 64,
+    fetchImpl: async (_url, init) => {
+      init.signal.addEventListener('abort', () => {
+        signalAborted = true;
+      });
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(
+            new TextEncoder().encode(`{"chunk":${pulls},"leak":"${secretToken}_padding_bytes"}`),
+          );
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return {
+        status: 200,
+        redirected: false,
+        body,
+        text: async () => {
+          throw new Error('text() should not be called when streaming body is present');
+        },
+      };
+    },
+  });
+
+  await assert.rejects(
+    () => client(makeRequest()),
+    (err: unknown) => {
+      assert.ok(err instanceof GitHubAppSecurityError);
+      assert.equal(err.code, 'UPSTREAM_ERROR');
+      assert.ok(!err.message.includes(secretToken));
+      assert.ok(err.message.includes('大小上限'));
+      return true;
+    },
+  );
+  assert.equal(streamCancelled, true);
+  assert.equal(signalAborted, true);
+  assert.ok(pulls <= 3, `Expected streaming to abort early, got ${pulls} pulls`);
+
+  // Content-Length exceeding maxResponseBytes rejects before pulling any chunk
+  let clPulls = 0;
+  let clCancelled = false;
+  const clClient = createRestrictedGitHubHttpClient({
+    enabled: true,
+    maxResponseBytes: 64,
+    fetchImpl: async () => ({
+      status: 200,
+      redirected: false,
+      headers: { get: (name) => (name.toLowerCase() === 'content-length' ? '99999' : null) },
+      body: new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            clPulls += 1;
+            controller.enqueue(new Uint8Array(100));
+          },
+          cancel() {
+            clCancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      text: async () => '{}',
+    }),
+  });
+  await assert.rejects(
+    () => clClient(makeRequest()),
+    (err: unknown) => err instanceof GitHubAppSecurityError && err.code === 'UPSTREAM_ERROR',
+  );
+  assert.equal(clPulls, 0);
+  assert.equal(clCancelled, true);
 });

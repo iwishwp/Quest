@@ -1,4 +1,6 @@
 import { GITHUB_API_ORIGIN } from './github-api.js';
+import { validatePermissionsForRole } from './policy.js';
+import { INDEPENDENT_REVIEW_CHECK_NAME } from './service.js';
 import {
   GitHubAppSecurityError,
   type GitHubHttpClient,
@@ -39,6 +41,16 @@ const ALLOWED_HEADER_NAMES = new Set([
 
 const VALID_MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
 const VALID_CHECK_CONCLUSIONS = new Set(['success', 'failure']);
+const REVIEW_EXTERNAL_ID_PATTERN = /^quest-review-v1:[0-9a-f]{16}:[0-9a-f]{64}$/;
+const ALLOWED_CHECK_RUN_OUTPUT_KEYS = new Set(['title', 'summary', 'text']);
+
+export interface GitHubAppsFetchResponseLike {
+  readonly status: number;
+  readonly redirected: boolean;
+  readonly headers?: { get(name: string): string | null };
+  readonly body?: ReadableStream<Uint8Array> | null;
+  text(): Promise<string>;
+}
 
 export type GitHubAppsFetchLike = (
   input: string,
@@ -50,11 +62,7 @@ export type GitHubAppsFetchLike = (
     readonly cache: 'no-store';
     readonly signal: AbortSignal;
   },
-) => Promise<{
-  readonly status: number;
-  readonly redirected: boolean;
-  text(): Promise<string>;
-}>;
+) => Promise<GitHubAppsFetchResponseLike>;
 
 export interface RestrictedGitHubHttpClientOptions {
   /**
@@ -104,6 +112,21 @@ function parseJsonObjectBody(body: string | undefined, maxRequestBytes: number):
   return parsed;
 }
 
+function isAllowedBotRolePermissions(permissions: Record<string, unknown>): boolean {
+  try {
+    validatePermissionsForRole('executor', permissions);
+    return true;
+  } catch {
+    // Fall through and check reviewer minimal permissions.
+  }
+  try {
+    validatePermissionsForRole('reviewer', permissions, { requireCheckWrite: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function validateAccessTokenBody(body: Record<string, unknown>): void {
   const keys = Object.keys(body);
   if (keys.length !== 2 || !('permissions' in body)) {
@@ -111,6 +134,12 @@ function validateAccessTokenBody(body: Record<string, unknown>): void {
   }
   if (!isPlainRecord(body.permissions) || Object.keys(body.permissions).length === 0) {
     throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '安装令牌请求必须显式限定 permissions');
+  }
+  if (!isAllowedBotRolePermissions(body.permissions)) {
+    throw new GitHubAppSecurityError(
+      'REQUEST_FORBIDDEN',
+      '安装令牌权限组合不符合公输或明鉴最小权限边界',
+    );
   }
   const hasIds = Array.isArray(body.repository_ids)
     && body.repository_ids.length > 0
@@ -144,22 +173,30 @@ function validateCreateCheckRunBody(body: Record<string, unknown>): void {
     throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '独立审查检查请求体字段不符合约束');
   }
   if (
-    typeof body.name !== 'string'
-    || !body.name.trim()
+    body.name !== INDEPENDENT_REVIEW_CHECK_NAME
     || typeof body.head_sha !== 'string'
     || !/^[0-9a-f]{40}$/.test(body.head_sha)
     || /^0+$/.test(body.head_sha)
     || typeof body.external_id !== 'string'
-    || !body.external_id.trim()
+    || !REVIEW_EXTERNAL_ID_PATTERN.test(body.external_id)
     || body.status !== 'completed'
     || typeof body.conclusion !== 'string'
     || !VALID_CHECK_CONCLUSIONS.has(body.conclusion)
     || !isPlainRecord(body.output)
-    || typeof body.output.title !== 'string'
-    || typeof body.output.summary !== 'string'
-    || typeof body.output.text !== 'string'
   ) {
     throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '独立审查检查请求体参数无效');
+  }
+  const outputKeys = Object.keys(body.output);
+  if (
+    outputKeys.length !== ALLOWED_CHECK_RUN_OUTPUT_KEYS.size
+    || !outputKeys.every((k) => ALLOWED_CHECK_RUN_OUTPUT_KEYS.has(k))
+    || body.output.title !== INDEPENDENT_REVIEW_CHECK_NAME
+    || typeof body.output.summary !== 'string'
+    || !body.output.summary.trim()
+    || typeof body.output.text !== 'string'
+    || !body.output.text.trim()
+  ) {
+    throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '独立审查检查 output 字段不符合约束');
   }
 }
 
@@ -168,11 +205,16 @@ function validateHeaders(headers: Readonly<Record<string, string>>): Record<stri
     throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '请求头无效');
   }
   const normalized: Record<string, string> = {};
+  const seenLower = new Set<string>();
   let hasAuth = false;
   for (const [key, value] of Object.entries(headers)) {
     const lower = key.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '禁止发送重复请求头');
+    }
+    seenLower.add(lower);
     if (!ALLOWED_HEADER_NAMES.has(lower)) {
-      throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', `禁止发送非白名单请求头: ${lower}`);
+      throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '禁止发送非白名单请求头');
     }
     if (typeof value !== 'string' || /[\r\n\0]/.test(value)) {
       throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '请求头包含非法控制字符');
@@ -196,14 +238,17 @@ function validateCheckRunsQuery(searchParams: URLSearchParams): void {
   if (keys.length === 0 || keys.length > 2) {
     throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', 'check-runs 查询参数不符合白名单约束');
   }
+  if (new Set(keys).size !== keys.length) {
+    throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', 'check-runs 禁止重复查询参数');
+  }
   for (const key of keys) {
     if (key !== 'check_name' && key !== 'per_page') {
       throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', 'check-runs 包含未授权查询参数');
     }
   }
   const checkName = searchParams.get('check_name');
-  if (!checkName || !checkName.trim() || checkName.length > 128) {
-    throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', 'check_name 查询参数无效');
+  if (checkName !== INDEPENDENT_REVIEW_CHECK_NAME) {
+    throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', 'check_name 查询参数必须为固定独立审查检查名');
   }
   const perPageRaw = searchParams.get('per_page');
   if (perPageRaw !== null) {
@@ -309,6 +354,82 @@ export function assertAllowedGitHubAppsApiRequest(
   throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', '不支持的 HTTP 方法');
 }
 
+async function readResponseTextBounded(
+  response: GitHubAppsFetchResponseLike,
+  maxResponseBytes: number,
+  timeoutController: AbortController,
+  combinedSignal: AbortSignal,
+): Promise<string> {
+  const contentLengthRaw = response.headers?.get('content-length');
+  if (contentLengthRaw && /^\d+$/.test(contentLengthRaw.trim())) {
+    const declaredBytes = Number.parseInt(contentLengthRaw.trim(), 10);
+    if (declaredBytes > maxResponseBytes) {
+      timeoutController.abort();
+      if (response.body) {
+        try {
+          await response.body.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      throw new GitHubAppSecurityError('UPSTREAM_ERROR', 'GitHub API 响应超出安全大小上限');
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxResponseBytes) {
+            chunks.length = 0;
+            timeoutController.abort();
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            throw new GitHubAppSecurityError('UPSTREAM_ERROR', 'GitHub API 响应超出安全大小上限');
+          }
+          chunks.push(value);
+        }
+      }
+      return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+    } catch (error) {
+      if (error instanceof GitHubAppSecurityError) throw error;
+      if (isAbortError(error, combinedSignal)) {
+        throw new GitHubAppSecurityError('UPSTREAM_ERROR', '读取 GitHub API 响应超时，请稍后重试');
+      }
+      throw new GitHubAppSecurityError('UPSTREAM_ERROR', '读取 GitHub API 响应失败，请稍后重试');
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  let bodyText: string;
+  try {
+    bodyText = await response.text();
+  } catch (error) {
+    if (isAbortError(error, combinedSignal)) {
+      throw new GitHubAppSecurityError('UPSTREAM_ERROR', '读取 GitHub API 响应超时，请稍后重试');
+    }
+    throw new GitHubAppSecurityError('UPSTREAM_ERROR', '读取 GitHub API 响应失败，请稍后重试');
+  }
+  if (Buffer.byteLength(bodyText, 'utf8') > maxResponseBytes) {
+    throw new GitHubAppSecurityError('UPSTREAM_ERROR', 'GitHub API 响应超出安全大小上限');
+  }
+  return bodyText;
+}
+
 function isAbortError(error: unknown, combinedSignal: AbortSignal): boolean {
   if (combinedSignal.aborted) return true;
   if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
@@ -369,7 +490,7 @@ export function createRestrictedGitHubHttpClient(
       ? AbortSignal.any([request.signal, timeoutController.signal])
       : timeoutController.signal;
 
-    let response: { readonly status: number; readonly redirected: boolean; text(): Promise<string> };
+    let response: GitHubAppsFetchResponseLike;
     let bodyText: string;
     try {
       try {
@@ -389,23 +510,25 @@ export function createRestrictedGitHubHttpClient(
       }
 
       if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        timeoutController.abort();
+        if (response.body) {
+          try {
+            await response.body.cancel();
+          } catch {
+            // ignore
+          }
+        }
         throw new GitHubAppSecurityError('REQUEST_FORBIDDEN', 'GitHub API 返回了不允许的重定向');
       }
 
-      try {
-        bodyText = await response.text();
-      } catch (error) {
-        if (isAbortError(error, combinedSignal)) {
-          throw new GitHubAppSecurityError('UPSTREAM_ERROR', '读取 GitHub API 响应超时，请稍后重试');
-        }
-        throw new GitHubAppSecurityError('UPSTREAM_ERROR', '读取 GitHub API 响应失败，请稍后重试');
-      }
+      bodyText = await readResponseTextBounded(
+        response,
+        maxResponseBytes,
+        timeoutController,
+        combinedSignal,
+      );
     } finally {
       clearTimeout(timeoutHandle);
-    }
-
-    if (Buffer.byteLength(bodyText, 'utf8') > maxResponseBytes) {
-      throw new GitHubAppSecurityError('UPSTREAM_ERROR', 'GitHub API 响应超出安全大小上限');
     }
 
     return {

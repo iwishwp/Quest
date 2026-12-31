@@ -75,6 +75,7 @@ export {
   assertAllowedGitHubAppsApiRequest,
   createRestrictedGitHubHttpClient,
   type GitHubAppsFetchLike,
+  type GitHubAppsFetchResponseLike,
   type RestrictedGitHubHttpClientOptions,
 } from './restricted-http.js';
 

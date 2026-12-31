@@ -161,20 +161,30 @@ export function sanitizeGitHubAuthStatus(
   fallbackPlatform: string = process.platform,
 ): GitHubAuthStatus {
   const flowStatus = sanitizeGitHubAuthFlowStatus(input, fallbackPlatform);
-  return flowStatus.account !== undefined
-    ? {
-      platform: flowStatus.platform,
-      state: flowStatus.state,
-      reason: flowStatus.reason,
-      account: flowStatus.account,
-      repositories: flowStatus.repositories,
-    }
-    : {
-      platform: flowStatus.platform,
-      state: flowStatus.state,
-      reason: flowStatus.reason,
-      repositories: flowStatus.repositories,
-    };
+  const base: {
+    platform: string;
+    state: GitHubAuthState;
+    reason: GitHubAuthReason;
+    account?: string;
+    repositories: string[];
+    interactiveHumanVerificationAvailable?: boolean;
+  } = {
+    platform: flowStatus.platform,
+    state: flowStatus.state,
+    reason: flowStatus.reason,
+    repositories: flowStatus.repositories,
+  };
+  if (flowStatus.account !== undefined) {
+    base.account = flowStatus.account;
+  }
+  if (
+    flowStatus.state === 'locked'
+    && flowStatus.reason === 'human_verification_required'
+    && flowStatus.interactiveHumanVerificationAvailable === true
+  ) {
+    base.interactiveHumanVerificationAvailable = true;
+  }
+  return base;
 }
 
 export function sanitizeGitHubAuthFlowStatus(
@@ -205,11 +215,27 @@ export function sanitizeGitHubAuthFlowStatus(
     : 'unreachable';
 
   // Enforce consistency: only `ready` + `ok` may surface account, repositories, and flow correlation.
+  // Only `locked` + `human_verification_required` may surface `interactiveHumanVerificationAvailable: true`.
   if (state !== 'ready' || reason !== 'ok') {
+    const nextState: 'locked' | 'unavailable' = state === 'locked' ? 'locked' : 'unavailable';
+    const nextReason: GitHubAuthReason = reason === 'ok' ? 'isolation_unverified' : reason;
+    if (
+      nextState === 'locked'
+      && nextReason === 'human_verification_required'
+      && input.interactiveHumanVerificationAvailable === true
+    ) {
+      return {
+        platform,
+        state: 'locked',
+        reason: 'human_verification_required',
+        repositories: [],
+        interactiveHumanVerificationAvailable: true,
+      };
+    }
     return {
       platform,
-      state: state === 'locked' ? 'locked' : 'unavailable',
-      reason: reason === 'ok' ? 'isolation_unverified' : reason,
+      state: nextState,
+      reason: nextReason,
       repositories: [],
     };
   }
@@ -304,11 +330,19 @@ export function parseBrokerIpcResponse(rawLine: string): BrokerIpcResponse | und
   if (parsed.ok === false) {
     const code = typeof parsed.code === 'string' ? parsed.code : 'failed';
     switch (code) {
+      case 'human_verification_required':
+        return parsed.interactiveHumanVerificationAvailable === true
+          ? {
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+            interactiveHumanVerificationAvailable: true,
+          }
+          : { version: 1, ok: false, code: 'human_verification_required' };
       case 'invalid_request':
       case 'forbidden_method':
       case 'isolation_unverified':
       case 'peer_untrusted':
-      case 'human_verification_required':
       case 'service_unavailable':
       case 'failed':
         return { version: 1, ok: false, code };

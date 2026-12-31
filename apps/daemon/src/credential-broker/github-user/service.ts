@@ -46,6 +46,14 @@ export interface GitHubUserCredentialServiceConfig {
   readonly promptChannel: ProtectedPromptChannel;
   readonly httpTransport: GitHubHttpTransport;
   readonly tokenStore?: ProtectedTokenStore;
+  /**
+   * Optional async liveness hook invoked after upstream HTTP awaits and before
+   * committing a token binding or expanding authorized repositories.
+   */
+  readonly verifyLiveSessionBeforeCommit?: (
+    sessionId: string,
+    initiatorId: string,
+  ) => Promise<boolean>;
   readonly clock?: Clock;
   readonly audit?: AuditSink;
   readonly timeoutMs?: number;
@@ -192,6 +200,7 @@ export function createGitHubUserCredentialService(
     promptChannel: config.promptChannel,
     transport,
     tokenStore,
+    verifyLiveSessionBeforeCommit: config.verifyLiveSessionBeforeCommit,
     clock,
     audit: config.audit,
   });
@@ -254,7 +263,23 @@ export function createGitHubUserCredentialService(
       try {
         const access = await transport.fetchRepositoryAccess(record.accessToken, canonical);
 
-        // Re-verify isolation, live session, active binding, and per-(binding, repo) sequence before committing.
+        // Re-verify isolation, live session, OS desktop liveness, active binding, and per-(binding, repo) sequence before committing.
+        assertIsolationVerified(isolationGuard);
+        verifyLiveHumanSession(sessionId, initiatorId);
+        if (config.verifyLiveSessionBeforeCommit) {
+          let live = false;
+          try {
+            live = await config.verifyLiveSessionBeforeCommit(sessionId, initiatorId);
+          } catch {
+            live = false;
+          }
+          if (!live) {
+            throw new GitHubUserCredentialError(
+              'untrusted_session',
+              '桌面会话或隔离边界已失效，已拒绝写入仓库授权',
+            );
+          }
+        }
         assertIsolationVerified(isolationGuard);
         verifyLiveHumanSession(sessionId, initiatorId);
         requireOwnedActiveBinding(bindingId, sessionId, initiatorId);

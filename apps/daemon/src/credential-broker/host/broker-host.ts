@@ -5,14 +5,22 @@ import {
   type GitHubHttpTransport,
   type GitHubUserCredentialService,
   type ProtectedPromptChannel,
+  type ProtectedTokenStore,
   type TrustedHumanSession,
   type TrustedSessionVerifier,
 } from '../github-user/index.js';
+import type {
+  LinuxHumanVerificationProvider,
+} from './linux-human-verification.js';
 import {
   evaluateLinuxPeerIsolation,
   startLinuxPeerCredServer,
   type LinuxPeerCredServerHandle,
+  type SecretStoreDirStat,
 } from './linux-peercred.js';
+import type {
+  LinuxDesktopSessionAttestor,
+} from './linux-session-attestation.js';
 import {
   parseBrokerIpcRequest,
   sanitizeGitHubAuthFlowStatus,
@@ -44,10 +52,37 @@ export interface IsolatedBrokerHostOptions {
    * and MUST NEVER falsely report `opened`.
    */
   readonly promptChannel?: ProtectedPromptChannel;
+  /**
+   * Optional encrypted persistent token store (e.g. `createFileProtectedTokenStore`).
+   * Falls back to in-memory store when omitted.
+   */
+  readonly tokenStore?: ProtectedTokenStore;
   readonly secretStoreDir?: string;
   readonly expectedBrokerUid?: number;
   readonly trustedClientUids?: readonly number[];
   readonly trustedClientExePaths?: readonly string[];
+  /**
+   * Optional Linux desktop session & same-UID spoofing attestor (`/proc` + `systemd-logind`).
+   * When provided, peer session identity and `trustedHostAttested` are derived strictly
+   * from kernel/OS attestation rather than static callbacks.
+   */
+  readonly sessionAttestor?: LinuxDesktopSessionAttestor;
+  /**
+   * Optional Linux OS-level human verification provider (Polkit / PAM).
+   * Passive status queries use `allowUserInteraction: false`; interactive connect/reauth
+   * actions use `allowUserInteraction: true`.
+   */
+  readonly humanVerificationProvider?: LinuxHumanVerificationProvider;
+  /**
+   * Optional explicit readiness flag for `connect`/`reauthenticate` prerequisites
+   * (e.g. upstream GitHub transport enabled + protected prompt configured).
+   * When `false`, passive `get_status` MUST NOT advertise `interactiveHumanVerificationAvailable: true`.
+   */
+  readonly interactiveAuthReady?: boolean;
+  /**
+   * Test-only directory stat hook forwarded to `evaluateLinuxPeerIsolation`.
+   */
+  readonly statSecretStoreDir?: (dir: string) => SecretStoreDirStat | undefined;
   readonly isTrustedHostAttested?: (peerCred: KernelPeerCredentials) => boolean;
   readonly isHumanVerificationVerified?: (peerCred: KernelPeerCredentials) => boolean;
   readonly resolvePeerSession?: (peerCred: KernelPeerCredentials) => TrustedPeerSessionIdentity | undefined;
@@ -78,6 +113,14 @@ interface BoundPeerContext {
   readonly sessionId: string;
   readonly initiatorId: string;
   readonly peerCred: KernelPeerCredentials;
+  readonly attestedByOs?: boolean;
+  readonly startTimeTicks?: string;
+  readonly subjectPid?: number;
+  readonly subjectStartTimeTicks?: string;
+  readonly desktopSessionId?: string;
+  readonly sessionUid?: number;
+  readonly requiresOsHumanVerification?: boolean;
+  readonly humanVerifiedAtRequest?: boolean;
 }
 
 interface ActiveFlowBinding extends BoundPeerContext {
@@ -86,6 +129,17 @@ interface ActiveFlowBinding extends BoundPeerContext {
 }
 
 const MAX_TERMINAL_FLOWS_PER_SESSION = 32;
+const PLACEHOLDER_CLIENT_IDS = new Set([
+  '',
+  'quest-unconfigured-client',
+  'changeme',
+  'placeholder',
+]);
+
+function isConfiguredAppClientId(clientId: string | undefined): boolean {
+  const trimmed = clientId?.trim() ?? '';
+  return trimmed.length >= 6 && !PLACEHOLDER_CLIENT_IDS.has(trimmed.toLowerCase());
+}
 
 function mapDeviceFlowStateToLifecycle(
   state: 'pending' | 'completed' | 'denied' | 'expired' | 'cancelled' | 'failed',
@@ -171,16 +225,24 @@ export async function startIsolatedBrokerHost(
   function evaluatePeer(
     selfCred: KernelPeerCredentials,
     peerCred: KernelPeerCredentials,
+    overrides?: {
+      readonly trustedHostAttested?: boolean;
+      readonly humanVerified?: boolean;
+    },
   ): PeerIsolationDecision {
     if (options.evaluatePeerPolicy) {
       return options.evaluatePeerPolicy({ selfCred, peerCred });
     }
-    const trustedHostAttested = options.isTrustedHostAttested
-      ? options.isTrustedHostAttested(peerCred) === true
-      : false;
-    const humanVerified = options.isHumanVerificationVerified
-      ? options.isHumanVerificationVerified(peerCred) === true
-      : false;
+    const trustedHostAttested = overrides?.trustedHostAttested !== undefined
+      ? overrides.trustedHostAttested
+      : options.isTrustedHostAttested
+        ? options.isTrustedHostAttested(peerCred) === true
+        : false;
+    const humanVerified = overrides?.humanVerified !== undefined
+      ? overrides.humanVerified
+      : options.isHumanVerificationVerified
+        ? options.isHumanVerificationVerified(peerCred) === true
+        : false;
     return evaluateLinuxPeerIsolation({
       platform: process.platform,
       selfCred,
@@ -191,11 +253,13 @@ export async function startIsolatedBrokerHost(
       secretStoreDir: options.secretStoreDir,
       trustedHostAttested,
       humanVerificationVerified: humanVerified,
+      statSecretStoreDir: options.statSecretStoreDir,
     }).decision;
   }
 
   // Never derive a Quest human session from OS UID alone.
-  // Production must explicitly supply both a trusted session resolver and liveness verifier.
+  // Production must explicitly supply either `sessionAttestor` or both a trusted
+  // session resolver and liveness verifier.
   function resolveSessionForPeer(peerCred: KernelPeerCredentials): TrustedPeerSessionIdentity | undefined {
     if (closed || !options.resolvePeerSession || !options.isSessionLive) {
       return undefined;
@@ -217,7 +281,7 @@ export async function startIsolatedBrokerHost(
   }
 
   function isLiveBoundContext(ctx: BoundPeerContext | undefined): boolean {
-    if (closed || !ctx || !serverSelfCred || !options.resolvePeerSession || !options.isSessionLive) {
+    if (closed || !ctx || !serverSelfCred) {
       return false;
     }
     if (revokedSessions.has(ctx.sessionId)) {
@@ -227,11 +291,46 @@ export async function startIsolatedBrokerHost(
     if (!bound || bound.initiatorId !== ctx.initiatorId) {
       return false;
     }
+    if (ctx.attestedByOs) {
+      if (options.isSessionLive && !options.isSessionLive(ctx)) {
+        return false;
+      }
+      const decision = evaluatePeer(serverSelfCred, ctx.peerCred, {
+        trustedHostAttested: true,
+        humanVerified: ctx.humanVerifiedAtRequest === true,
+      });
+      return decision.allowed && decision.humanVerified;
+    }
+    if (!options.resolvePeerSession || !options.isSessionLive) {
+      return false;
+    }
     if (!options.isSessionLive(ctx)) {
       return false;
     }
     const decision = evaluatePeer(serverSelfCred, ctx.peerCred);
     return decision.allowed && decision.humanVerified;
+  }
+
+  async function reverifyAttestedContextIfConfigured(ctx: BoundPeerContext): Promise<boolean> {
+    if (!isLiveBoundContext(ctx)) return false;
+    if (!ctx.attestedByOs || !options.sessionAttestor) return true;
+    if (
+      ctx.subjectPid === undefined
+      || ctx.subjectStartTimeTicks === undefined
+      || ctx.desktopSessionId === undefined
+      || ctx.sessionUid === undefined
+    ) {
+      return false;
+    }
+    // The per-request client helper has already exited; re-verify the stable desktop
+    // subject (PID+start time) and the logind session instead of the helper PID.
+    const live = await options.sessionAttestor.verifySubjectLive({
+      subjectPid: ctx.subjectPid,
+      subjectStartTimeTicks: ctx.subjectStartTimeTicks,
+      uid: ctx.sessionUid,
+      desktopSessionId: ctx.desktopSessionId,
+    });
+    return live && !closed && !revokedSessions.has(ctx.sessionId);
   }
 
   // Dynamically re-evaluates live isolation & revocation on every check (including after awaits).
@@ -269,11 +368,16 @@ export async function startIsolatedBrokerHost(
     },
   };
 
-  // Internal guarded channel that fails closed if no real promptChannel was configured.
+  // Internal guarded channel that fails closed if no real promptChannel was configured
+  // or if the desktop session became inactive/locked/revoked during upstream HTTP awaits.
   const guardedPromptChannel: ProtectedPromptChannel = {
     async open(prompt) {
       if (!options.promptChannel) {
         throw new Error('protected_prompt_channel_missing');
+      }
+      const ctx = sessionContextStorage.getStore();
+      if (!ctx || !(await reverifyAttestedContextIfConfigured(ctx))) {
+        throw new Error('session_no_longer_live');
       }
       await options.promptChannel.open(prompt);
     },
@@ -291,6 +395,14 @@ export async function startIsolatedBrokerHost(
     sessionVerifier,
     promptChannel: guardedPromptChannel,
     httpTransport: options.httpTransport,
+    tokenStore: options.tokenStore,
+    verifyLiveSessionBeforeCommit: async (sessionId, initiatorId) => {
+      const ctx = sessionContextStorage.getStore();
+      if (!ctx || ctx.sessionId !== sessionId || ctx.initiatorId !== initiatorId) {
+        return false;
+      }
+      return reverifyAttestedContextIfConfigured(ctx);
+    },
     clock,
   });
 
@@ -306,8 +418,8 @@ export async function startIsolatedBrokerHost(
     if (!target) return;
 
     await sessionContextStorage.run(target, async () => {
-      // Re-verify live session, isolation, and human verification before polling.
-      if (!isLiveBoundContext(target)) {
+      // Re-verify live session, OS desktop attestation, isolation, and revocation before polling.
+      if (!(await reverifyAttestedContextIfConfigured(target))) {
         if (activeFlow?.flowId === target.flowId) {
           recordTerminalFlowState(target.sessionId, target.initiatorId, target.requestId, 'failed');
           activeFlow = undefined;
@@ -527,22 +639,32 @@ export async function startIsolatedBrokerHost(
     markRequestIdUsed(ctx.sessionId, ctx.initiatorId, requestId);
     startingFlow = true;
     try {
+      // Inspect existing active/reauth_required bindings owned by this verified principal.
+      // When locked, UI hides account and sends `connect`; if a single binding already exists,
+      // route safely through `startReauthentication` (pinning expectedHumanId/expectedLogin and
+      // atomically replacing on match; rejecting account switches and preserving the old binding).
+      // Multiple bindings for one principal are ambiguous -> fail closed.
+      const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
+      const existingBindings = refs.filter(
+        (ref) => ref.status === 'active' || ref.status === 'reauth_required',
+      );
+      if (existingBindings.length > 1) {
+        recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, requestId, 'failed');
+        return {
+          version: 1,
+          ok: true,
+          method: 'github_auth.request_authorization',
+          result: { status: 'failed' },
+        };
+      }
+
       let flow;
-      if (action === 'reauthenticate') {
-        const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
-        const existing = refs.find((ref) => ref.status === 'active' || ref.status === 'reauth_required');
-        if (existing) {
-          flow = await userService.startReauthentication({
-            bindingId: existing.bindingId,
-            sessionId: ctx.sessionId,
-            initiatorId: ctx.initiatorId,
-          });
-        } else {
-          flow = await userService.startAuthorization({
-            sessionId: ctx.sessionId,
-            initiatorId: ctx.initiatorId,
-          });
-        }
+      if (existingBindings.length === 1) {
+        flow = await userService.startReauthentication({
+          bindingId: existingBindings[0]!.bindingId,
+          sessionId: ctx.sessionId,
+          initiatorId: ctx.initiatorId,
+        });
       } else {
         flow = await userService.startAuthorization({
           sessionId: ctx.sessionId,
@@ -550,8 +672,8 @@ export async function startIsolatedBrokerHost(
         });
       }
 
-      // Re-check live session & isolation after await before activating flow.
-      if (!isLiveBoundContext(ctx)) {
+      // Re-check live session, OS desktop subject & logind, and isolation after await before activating flow.
+      if (!(await reverifyAttestedContextIfConfigured(ctx))) {
         recordTerminalFlowState(ctx.sessionId, ctx.initiatorId, requestId, 'failed');
         try {
           await userService.cancelAuthorization({
@@ -571,11 +693,9 @@ export async function startIsolatedBrokerHost(
       }
 
       activeFlow = {
+        ...ctx,
         flowId: flow.flowId,
         requestId,
-        sessionId: ctx.sessionId,
-        initiatorId: ctx.initiatorId,
-        peerCred: ctx.peerCred,
       };
       startAutoPollIfConfigured();
       return {
@@ -619,41 +739,208 @@ export async function startIsolatedBrokerHost(
         });
       }
 
-      const decision = evaluatePeer(selfCred, peerCred);
-      if (!decision.allowed) {
-        const code =
-          decision.reason === 'human_verification_required'
-            ? 'human_verification_required'
-            : decision.reason === 'peer_untrusted'
-              ? 'peer_untrusted'
-              : 'isolation_unverified';
-        return serializeBrokerIpcMessage({
-          version: 1,
-          ok: false,
-          code,
-        });
-      }
+      let ctx: BoundPeerContext;
+      if (options.sessionAttestor) {
+        const attestation = await options.sessionAttestor.attestPeer({ selfCred, peerCred });
+        if (!attestation.attested || !attestation.session) {
+          const findings = attestation.assessment.findings;
+          const isPeerUntrusted =
+            !findings.includes('same_uid_as_broker')
+            && !findings.includes('proc_unreadable')
+            && (
+              findings.includes('untrusted_peer_exe')
+              || findings.includes('untrusted_parent_exe')
+              || findings.includes('shell_parent_detected')
+              || findings.includes('process_traced')
+              || findings.includes('forbidden_cgroup_slice')
+            );
+          return serializeBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: isPeerUntrusted ? 'peer_untrusted' : 'isolation_unverified',
+          });
+        }
 
-      const sessionIdentity = resolveSessionForPeer(peerCred);
-      if (!sessionIdentity || revokedSessions.has(sessionIdentity.sessionId)) {
-        return serializeBrokerIpcMessage({
-          version: 1,
-          ok: false,
-          code: 'human_verification_required',
-        });
-      }
+        if (revokedSessions.has(attestation.session.sessionId)) {
+          return serializeBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
 
-      const ctx: BoundPeerContext = {
-        sessionId: sessionIdentity.sessionId,
-        initiatorId: sessionIdentity.initiatorId,
-        peerCred,
-      };
-      if (!options.isSessionLive?.(ctx)) {
-        return serializeBrokerIpcMessage({
-          version: 1,
-          ok: false,
-          code: 'human_verification_required',
+        const isInteractiveAuthRequest =
+          parsed.request.method === 'github_auth.request_authorization'
+          && (parsed.request.action === 'connect' || parsed.request.action === 'reauthenticate');
+        const verifyActionName =
+          parsed.request.method === 'github_auth.get_status'
+            ? 'github_auth.get_status'
+            : `github_auth.${parsed.request.action}`;
+
+        let humanVerified = false;
+        let interactiveHumanVerificationNeededOnly = false;
+        if (options.humanVerificationProvider) {
+          const hvResult = await options.humanVerificationProvider.verify({
+            tier: 'routine',
+            action: verifyActionName,
+            // Bind OS verification to the stable trusted desktop parent, never the ephemeral helper.
+            peerCred: { ...peerCred, pid: attestation.session.subjectPid },
+            startTimeTicks: attestation.session.subjectStartTimeTicks,
+            sessionId: attestation.session.sessionId,
+            allowUserInteraction: isInteractiveAuthRequest,
+          });
+          humanVerified = hvResult.verified === true;
+          interactiveHumanVerificationNeededOnly =
+            !humanVerified
+            && parsed.request.method === 'github_auth.get_status'
+            && options.humanVerificationProvider.backend !== 'disabled'
+            && hvResult.reason === 'interaction_required';
+          // Re-verify stable desktop subject, logind session, and revocation after OS auth await.
+          if (humanVerified || interactiveHumanVerificationNeededOnly) {
+            if (closed || revokedSessions.has(attestation.session.sessionId)) {
+              return serializeBrokerIpcMessage({
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+              });
+            }
+            const subjectStillLive = await options.sessionAttestor.verifySubjectLive({
+              subjectPid: attestation.session.subjectPid,
+              subjectStartTimeTicks: attestation.session.subjectStartTimeTicks,
+              uid: attestation.desktopSession?.uid ?? peerCred.uid,
+              desktopSessionId: attestation.session.desktopSessionId,
+            });
+            if (!subjectStillLive) {
+              return serializeBrokerIpcMessage({
+                version: 1,
+                ok: false,
+                code: 'isolation_unverified',
+              });
+            }
+            if (closed || revokedSessions.has(attestation.session.sessionId)) {
+              return serializeBrokerIpcMessage({
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+              });
+            }
+          }
+        } else if (attestation.assessment.requiresOsHumanVerification) {
+          // Same-UID agent residual risk requires OS-level Polkit/PAM verification; fail closed.
+          humanVerified = false;
+        } else if (options.isHumanVerificationVerified) {
+          humanVerified = options.isHumanVerificationVerified(peerCred) === true;
+        }
+
+        const candidateCtx: BoundPeerContext = {
+          sessionId: attestation.session.sessionId,
+          initiatorId: attestation.session.initiatorId,
+          peerCred,
+          attestedByOs: true,
+          startTimeTicks: attestation.session.startTimeTicks,
+          subjectPid: attestation.session.subjectPid,
+          subjectStartTimeTicks: attestation.session.subjectStartTimeTicks,
+          desktopSessionId: attestation.session.desktopSessionId,
+          sessionUid: attestation.desktopSession?.uid,
+          requiresOsHumanVerification: attestation.assessment.requiresOsHumanVerification,
+          humanVerifiedAtRequest: humanVerified,
+        };
+        const sessionLiveForHint = !options.isSessionLive || options.isSessionLive(candidateCtx);
+        const canAdvertiseInteractiveHint =
+          interactiveHumanVerificationNeededOnly
+          && sessionLiveForHint
+          && Boolean(options.promptChannel)
+          && isConfiguredAppClientId(options.appClientId)
+          && options.interactiveAuthReady !== false;
+
+        const decision = evaluatePeer(selfCred, peerCred, {
+          trustedHostAttested: true,
+          humanVerified,
         });
+        if (!decision.allowed) {
+          const code =
+            decision.reason === 'human_verification_required'
+              ? 'human_verification_required'
+              : decision.reason === 'peer_untrusted'
+                ? 'peer_untrusted'
+                : 'isolation_unverified';
+          return serializeBrokerIpcMessage(
+            code === 'human_verification_required' && canAdvertiseInteractiveHint
+              ? {
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+                interactiveHumanVerificationAvailable: true,
+              }
+              : {
+                version: 1,
+                ok: false,
+                code,
+              },
+          );
+        }
+        if (!humanVerified || !decision.humanVerified) {
+          return serializeBrokerIpcMessage(
+            canAdvertiseInteractiveHint
+              ? {
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+                interactiveHumanVerificationAvailable: true,
+              }
+              : {
+                version: 1,
+                ok: false,
+                code: 'human_verification_required',
+              },
+          );
+        }
+
+        ctx = candidateCtx;
+        if (options.isSessionLive && !options.isSessionLive(ctx)) {
+          return serializeBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+      } else {
+        const decision = evaluatePeer(selfCred, peerCred);
+        if (!decision.allowed) {
+          const code =
+            decision.reason === 'human_verification_required'
+              ? 'human_verification_required'
+              : decision.reason === 'peer_untrusted'
+                ? 'peer_untrusted'
+                : 'isolation_unverified';
+          return serializeBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code,
+          });
+        }
+
+        const sessionIdentity = resolveSessionForPeer(peerCred);
+        if (!sessionIdentity || revokedSessions.has(sessionIdentity.sessionId)) {
+          return serializeBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+
+        ctx = {
+          sessionId: sessionIdentity.sessionId,
+          initiatorId: sessionIdentity.initiatorId,
+          peerCred,
+        };
+        if (!options.isSessionLive?.(ctx)) {
+          return serializeBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
       }
       boundSessions.set(ctx.sessionId, ctx);
 
@@ -699,7 +986,7 @@ export async function startIsolatedBrokerHost(
         return false;
       }
       const ctx = boundSessions.get(session.sessionId);
-      if (!ctx || ctx.initiatorId !== session.initiatorId || !isLiveBoundContext(ctx)) {
+      if (!ctx || ctx.initiatorId !== session.initiatorId || !(await reverifyAttestedContextIfConfigured(ctx))) {
         return false;
       }
       return sessionContextStorage.run(ctx, async () => {
@@ -723,6 +1010,7 @@ export async function startIsolatedBrokerHost(
       if (typeof sessionId !== 'string' || sessionId.length === 0) return;
       revokedSessions.add(sessionId);
       boundSessions.delete(sessionId);
+      options.humanVerificationProvider?.invalidateSession(sessionId);
       if (activeFlow?.sessionId === sessionId) {
         recordTerminalFlowState(sessionId, activeFlow.initiatorId, activeFlow.requestId, 'cancelled');
         activeFlow = undefined;
@@ -735,6 +1023,7 @@ export async function startIsolatedBrokerHost(
       if (!closed) {
         closed = true;
         stopAutoPoll();
+        options.humanVerificationProvider?.clear();
         if (activeFlow) {
           recordTerminalFlowState(activeFlow.sessionId, activeFlow.initiatorId, activeFlow.requestId, 'cancelled');
           activeFlow = undefined;

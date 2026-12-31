@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, type KeyObject } from 'node:crypto';
-import { lstat, open } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, realpath, unlink } from 'node:fs/promises';
+import path, { basename } from 'node:path';
 import { GitHubAppSecurityError } from './types.js';
 
 const TRUSTED_PEM_BRAND = Symbol('quest.github-app.trusted-pem-source');
@@ -74,45 +75,192 @@ export function createTrustedPemImportFromBytes(
   });
 }
 
+export interface ProtectedPemImportFileOptions {
+  /**
+   * Optional absolute path to a broker-owned `0700` staging directory.
+   * When set, `filePath` MUST reside inside this directory (no symlink or `..` escape).
+   */
+  readonly allowedBaseDir?: string;
+  /**
+   * Expected POSIX UID owning the protected import file (and `allowedBaseDir` if set).
+   * Defaults to `process.getuid()` on POSIX platforms.
+   */
+  readonly expectedOwnerUid?: number;
+  /**
+   * When `true` (default), rejects any group/other permission bits (`(mode & 0o077) !== 0`)
+   * on POSIX so overly permissive or world-readable PEM files are never accepted.
+   */
+  readonly requireStrictPrivateMode?: boolean;
+  /**
+   * Optional cleanup flag for one-time broker-owned staging copies. Defaults to `false`.
+   * Never deletes the user's original downloaded file; only allowed when `allowedBaseDir` is set.
+   */
+  readonly deleteStagingFileAfterRead?: boolean;
+}
+
+async function readRegularPemFileNoFollow(
+  filePath: string,
+  options?: {
+    readonly expectedOwnerUid?: number;
+    readonly requireStrictPrivateMode?: boolean;
+  },
+): Promise<TrustedPemSource> {
+  if (typeof filePath !== 'string' || !filePath.trim() || !path.isAbsolute(filePath)) {
+    throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '导入的 PEM 文件路径必须为绝对路径');
+  }
+
+  // Pre-check with lstat for platforms where O_NOFOLLOW is unavailable (e.g. Windows).
+  let preStat;
+  try {
+    preStat = await lstat(filePath);
+  } catch {
+    throw new GitHubAppSecurityError('INVALID_PEM', '无法读取所选 PEM 文件');
+  }
+  if (preStat.isSymbolicLink() || !preStat.isFile()) {
+    throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '拒绝导入符号链接或非普通文件');
+  }
+
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle;
+  try {
+    handle = await open(filePath, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '拒绝导入符号链接或非普通文件');
+    }
+    throw new GitHubAppSecurityError('INVALID_PEM', '无法读取所选 PEM 文件');
+  }
+
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '拒绝导入符号链接或非普通文件');
+    }
+    if (process.platform !== 'win32') {
+      if (options?.requireStrictPrivateMode && (stats.mode & 0o077) !== 0) {
+        throw new GitHubAppSecurityError(
+          'UNTRUSTED_PEM_SOURCE',
+          '受保护 PEM 导入源权限过于宽松（仅允许 0600/0400，禁止放宽原文件可读权限）',
+        );
+      }
+      if (options?.expectedOwnerUid !== undefined && stats.uid !== options.expectedOwnerUid) {
+        throw new GitHubAppSecurityError(
+          'UNTRUSTED_PEM_SOURCE',
+          '受保护 PEM 导入源属主与受信服务账号不一致，已拒绝读取',
+        );
+      }
+    }
+    if (stats.size <= 0 || stats.size > MAX_PEM_BYTES) {
+      throw new GitHubAppSecurityError('INVALID_PEM', 'PEM 文件大小超出允许范围');
+    }
+
+    const buffer = Buffer.alloc(stats.size);
+    try {
+      const { bytesRead } = await handle.read(buffer, 0, stats.size, 0);
+      const slice = buffer.subarray(0, bytesRead);
+      return createTrustedPemImportFromBytes(slice, {
+        sourceKind: 'host-file-dialog',
+        fileNameHint: basename(filePath),
+      });
+    } finally {
+      buffer.fill(0);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Reads a user-chosen PEM file exclusively from a trusted host file picker.
- * Rejects symlinks, non-regular files, and oversized files. Never deletes or modifies the source file.
+ * Rejects relative paths, symlinks (with O_NOFOLLOW + fstat), non-regular files,
+ * and oversized files. Never deletes or modifies the source file.
  */
 export async function createTrustedPemImportFromHostSelectedFile(
   filePath: string,
 ): Promise<TrustedPemSource> {
-  if (typeof filePath !== 'string' || !filePath.trim()) {
-    throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '缺少宿主选择的文件路径');
+  return readRegularPemFileNoFollow(filePath);
+}
+
+/**
+ * Reads a broker-protected PEM import source strictly inside the trusted isolated service.
+ * Enforces:
+ * - Absolute path, non-symlink (`O_NOFOLLOW` + `fstat`), regular file, size limit.
+ * - On POSIX: strict private permissions (`0600`/`0400`) and broker UID ownership
+ *   so importing never requires broadening the original `.pem` file's permissions.
+ * - Optional `allowedBaseDir` confinement (must itself be a non-symlink `0700` dir
+ *   owned by `expectedOwnerUid`).
+ */
+export async function createTrustedPemImportFromProtectedFile(
+  filePath: string,
+  options: ProtectedPemImportFileOptions = {},
+): Promise<TrustedPemSource> {
+  const expectedOwnerUid =
+    options.expectedOwnerUid
+    ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  const requireStrictPrivateMode = options.requireStrictPrivateMode ?? true;
+
+  if (options.deleteStagingFileAfterRead && !options.allowedBaseDir) {
+    throw new GitHubAppSecurityError(
+      'UNTRUSTED_PEM_SOURCE',
+      '仅允许在受限 staging 目录内启用读取后清理，禁止删除原文件',
+    );
   }
 
-  let stats;
-  try {
-    stats = await lstat(filePath);
-  } catch {
-    throw new GitHubAppSecurityError('INVALID_PEM', '无法读取所选 PEM 文件');
+  if (typeof filePath !== 'string' || !filePath.trim() || !path.isAbsolute(filePath)) {
+    throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护 PEM 导入路径必须为绝对路径');
   }
 
-  if (stats.isSymbolicLink() || !stats.isFile()) {
-    throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '拒绝导入符号链接或非普通文件');
-  }
-  if (stats.size <= 0 || stats.size > MAX_PEM_BYTES) {
-    throw new GitHubAppSecurityError('INVALID_PEM', 'PEM 文件大小超出允许范围');
+  if (options.allowedBaseDir !== undefined) {
+    if (!path.isAbsolute(options.allowedBaseDir)) {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入目录必须为绝对路径');
+    }
+    let dirStat;
+    try {
+      dirStat = await lstat(options.allowedBaseDir);
+    } catch {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入目录不存在或不可访问');
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入目录不得为符号链接或非目录');
+    }
+    if (process.platform !== 'win32') {
+      if ((dirStat.mode & 0o077) !== 0) {
+        throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入目录权限必须为 0700');
+      }
+      if (expectedOwnerUid !== undefined && dirStat.uid !== expectedOwnerUid) {
+        throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入目录属主与受信服务账号不一致');
+      }
+    }
+
+    const canonicalBase = await realpath(options.allowedBaseDir);
+    const parentDir = path.dirname(filePath);
+    let canonicalParent: string;
+    try {
+      canonicalParent = await realpath(parentDir);
+    } catch {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入文件父目录不可访问');
+    }
+    const relative = path.relative(canonicalBase, canonicalParent);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new GitHubAppSecurityError('UNTRUSTED_PEM_SOURCE', '受保护导入文件超出允许的导入目录边界');
+    }
   }
 
-  const handle = await open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(stats.size);
-    const { bytesRead } = await handle.read(buffer, 0, stats.size, 0);
-    const slice = buffer.subarray(0, bytesRead);
-    const source = createTrustedPemImportFromBytes(slice, {
-      sourceKind: 'host-file-dialog',
-      fileNameHint: basename(filePath),
-    });
-    buffer.fill(0);
-    return source;
-  } finally {
-    await handle.close();
+  const source = await readRegularPemFileNoFollow(filePath, {
+    expectedOwnerUid,
+    requireStrictPrivateMode,
+  });
+
+  if (options.deleteStagingFileAfterRead) {
+    try {
+      await unlink(filePath);
+    } catch {
+      // Best-effort cleanup of one-time broker staging copy; bytes are already in memory.
+    }
   }
+
+  return source;
 }
 
 export async function importTrustedPem(source: unknown): Promise<ImportedPrivateKey> {

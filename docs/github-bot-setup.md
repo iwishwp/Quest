@@ -40,7 +40,38 @@
 - **本地解绑**：点击 **本地解绑** 会从隔离服务清除本地私钥并失效绑定引用；不会自动删除磁盘原 `.pem` 文件，也不会自动撤销 GitHub 端密钥或卸载 App，请按需在 GitHub 端完成撤销。
 - **更换默认 BaseAgent 保留绑定**：GitHub Bot 绑定按稳定的 `AgentProfile.id` 关联。更换公输或明鉴的默认 BaseAgent（如 `codex` <-> `acp` <-> `pi-rpc`）时，已有 GitHub Bot 绑定引用与提交身份会自动保留，且不会扩大或转移权限。
 
-## 4. 输出契约（供 C 线合入/审查消费）
+## 4. 独立服务账号安全导入 PEM 与受保护持久化
+
+### 4.1 独立服务账号如何导入 `.pem`（严禁扩大原文件可读权限）
+
+生产模式下隔离凭据服务以独立系统账号（例如 `quest-broker`）运行，通常无法直接读取用户家目录下 `0600` 权限的 `.pem` 文件。**严禁**为迁就读取而对原 `.pem` 执行 `chmod o+r`、`chmod 644` 或将其复制到 `/tmp` 等共享目录；受保护导入校验（`createTrustedPemImportFromProtectedFile`）在 POSIX 上会直接拒绝任何 group/other 可读写的导入源与符号链接。
+
+以下明确区分**当前已实现**与**仍为部署设想（未落地）**的导入及清理方式：
+
+- **已实现（当前代码可用）：受控一次性 Staging 文件导入**
+  - 在独立服务专属的 `0700` 导入目录（`allowedBaseDir`，属主为 `quest-broker`）中由管理员或受控部署脚本创建 `0600` 一次性副本：
+    ```text
+    install -m 0600 -o quest-broker -g quest-broker \
+      /path/to/downloaded-app.pem \
+      /var/lib/quest-broker/inbox/import-once.pem
+    ```
+  - 隔离服务通过 `createTrustedPemImportFromProtectedFile(filePath, { allowedBaseDir, expectedOwnerUid, requireStrictPrivateMode: true, deleteStagingFileAfterRead })` 读取：
+    - 默认 `deleteStagingFileAfterRead: false`，保留该副本不删除；
+    - 仅当显式指定 `allowedBaseDir` 且开启 `deleteStagingFileAfterRead: true` 时，读取入内存后尽力删除该一次性 staging 副本；未设置 `allowedBaseDir` 时禁止开启该选项，绝不删除用户原下载文件。
+- **已实现（当前代码可用）：受保护主密钥加载**
+  - 支持直接传入 32 字节 `masterKey`（如由 `systemd` `LoadCredential` 读取后注入）或 `0600` 属主 `quest-broker` 的 `masterKeyFile`。
+- **仍为部署设想（尚未在桌面端/IPC 落地）：Unix Socket `SCM_RIGHTS` 文件句柄传递**
+  - 未来桌面端文件选择器可在当前用户上下文打开只读文件描述符并经 `SCM_RIGHTS` 传给独立服务，使原 `.pem` 无需任何副本即可被读取；当前版本尚未实现 `SCM_RIGHTS` 句柄传递，生产独立账号部署前仍需采用上述 `0700` 专属 staging 目录方案。
+
+### 4.2 受保护持久化存储、跨进程锁、受限传输与重启行为
+
+- **加密落盘**：绑定元数据与活跃私钥沿用项目 AES-256-GCM + AAD 方案加密写入 `0700` 凭据目录中的 `0600` 文件（原子临时文件 + `fsync` + `rename`），磁盘不留明文私钥或 PEM。
+- **跨进程原子互斥与保守崩溃恢复**：写入全程持有 `O_CREAT | O_EXCL | O_NOFOLLOW` 锁文件（`.<store>.lock`，`0600`），覆盖读修订号校验到原子替换完成。并发锁冲突或残留未清理锁一律 fail-closed 返回 `VERSION_CONFLICT`，**绝不按超时偷锁**；正常失败/版本冲突在 `finally` 自动释放自身锁，进程异常崩溃残留锁需人工核查确认后再清理恢复。
+- **不持久化短期票据**：GitHub App JWT 与短期安装令牌（`ghs_*`）仅驻留内存并在轮换、停用、解绑或重启时失效，绝不写入磁盘。
+- **故障隔离与回滚**：目录/文件权限漂移、符号链接替换、密文损坏、主密钥不匹配或并发版本冲突均 fail-closed 拒绝；绑定/轮换写入失败时自动回滚内存状态，不留半状态。
+- **真实受限传输**：`createRestrictedGitHubHttpClient` 默认关闭，仅在显式启用后访问固定官方 `https://api.github.com`，禁用重定向与缓存，严格按公输/明鉴最小权限组合、固定独立审查检查名与摘要格式校验方法/路径/查询参数/JSON 请求体及唯一请求头，支持流式响应字节上限中止并对超时和网络异常脱敏。
+
+## 5. 输出契约（供 C 线合入/审查消费）
 
 隔离服务对外及下游消费者（C 线）仅输出**非秘密绑定引用**与 **GitHub Bot 提交身份**：
 
@@ -50,10 +81,10 @@
   - `email`: `<botId>+<appSlug>[bot]@users.noreply.github.com`
   - `botId` / `botNodeId` / `botLogin`
 
-## 5. 三平台隔离边界与当前限制
+## 6. 三平台隔离边界与当前限制
 
 | 平台 | 隔离机制 | 当前状态 |
 |---|---|---|
-| **Linux** | 独立服务进程 + Unix socket 双向内核 `SO_PEERCRED` + `0700` 凭据目录 + 系统级真人核验（Polkit/PAM） | 临时非特权合成验收通过；生产默认保守关闭，需独立服务账号部署后启用 |
+| **Linux** | 独立服务进程 + Unix socket 双向内核 `SO_PEERCRED` + `0700` 加密凭据目录 + 系统级真人核验（Polkit/PAM） | 加密持久化存储、受限传输工厂与合成验收已通过；生产默认保守关闭，需独立服务账号部署并完成真实 GitHub App 验收后启用 |
 | **Windows** | 独立 Windows Service 命名管道 + DACL + 客户端令牌 SID + Windows Hello | 边界已定义，实机未验证，默认保守禁用 (`service_missing`) |
 | **macOS** | 签名 XPC / Mach Service + `audit_token_t` + 独立 Keychain + LocalAuthentication | 边界已定义，实机未验证，默认保守禁用 (`service_missing`) |

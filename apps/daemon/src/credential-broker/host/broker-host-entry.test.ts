@@ -26,7 +26,9 @@ import {
   runLinuxBrokerPreflightCheck,
   startStandaloneLinuxBrokerService,
   type LinuxBrokerHostCliConfig,
+  type LinuxBrokerSecurityCheckDeps,
   type PreflightPathStat,
+  verifyLinuxTrustedPathChain,
 } from './linux-deploy-runtime.js';
 import {
   cleanupCachedLinuxPeerCredHelper,
@@ -49,6 +51,102 @@ function makeTemp0700Dir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
   chmodSync(dir, 0o700);
   return dir;
+}
+
+/**
+ * Programmatic test-only security stat map simulating a root-provisioned Linux
+ * host layout for isolated non-root sandbox tests. Production `broker-host-entry`
+ * NEVER uses this; it always stats the real OS filesystem and checks `process.getuid()`.
+ */
+function createSyntheticTrustedSecurityDeps(params: {
+  readonly brokerUid: number;
+  readonly rootOwnedExecutables: readonly string[];
+  readonly brokerOwned0700Dirs: readonly string[];
+  readonly brokerOwned0600Files: readonly string[];
+  readonly socketParentDirs: readonly string[];
+  readonly rootOwnedClientConfigs?: Readonly<Record<string, string>>;
+}): LinuxBrokerSecurityCheckDeps {
+  const stats = new Map<string, PreflightPathStat>();
+  const executables = new Set<string>();
+
+  const registerAncestors = (targetPath: string, ownerUid = 0) => {
+    let cur = path.posix.dirname(targetPath);
+    while (true) {
+      if (!stats.has(cur)) {
+        stats.set(cur, {
+          isFile: false,
+          isDirectory: true,
+          isSymbolicLink: false,
+          mode: 0o040755,
+          uid: ownerUid,
+        });
+      }
+      if (cur === '/') break;
+      const next = path.posix.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  };
+
+  for (const exe of params.rootOwnedExecutables) {
+    registerAncestors(exe, 0);
+    stats.set(exe, {
+      isFile: true,
+      isDirectory: false,
+      isSymbolicLink: false,
+      mode: 0o100755,
+      uid: 0,
+    });
+    executables.add(exe);
+  }
+  for (const dir of params.brokerOwned0700Dirs) {
+    registerAncestors(dir, 0);
+    stats.set(dir, {
+      isFile: false,
+      isDirectory: true,
+      isSymbolicLink: false,
+      mode: 0o040700,
+      uid: params.brokerUid,
+    });
+  }
+  for (const file of params.brokerOwned0600Files) {
+    registerAncestors(file, 0);
+    stats.set(file, {
+      isFile: true,
+      isDirectory: false,
+      isSymbolicLink: false,
+      mode: 0o100600,
+      uid: params.brokerUid,
+    });
+  }
+  for (const dir of params.socketParentDirs) {
+    registerAncestors(dir, 0);
+    stats.set(dir, {
+      isFile: false,
+      isDirectory: true,
+      isSymbolicLink: false,
+      mode: 0o040750,
+      uid: params.brokerUid,
+    });
+  }
+  for (const cfgPath of Object.keys(params.rootOwnedClientConfigs ?? {})) {
+    registerAncestors(cfgPath, 0);
+    stats.set(cfgPath, {
+      isFile: true,
+      isDirectory: false,
+      isSymbolicLink: false,
+      mode: 0o100644,
+      uid: 0,
+    });
+  }
+
+  return {
+    platform: 'linux',
+    currentUid: params.brokerUid,
+    statPath: (p) => stats.get(p),
+    isExecutable: (p) => executables.has(p),
+    readTextFile: (p) => params.rootOwnedClientConfigs?.[p],
+  };
 }
 
 function runCompiledEntryOnce(
@@ -175,11 +273,61 @@ test('compiled broker-host-entry subprocess rejects missing config and untrusted
     };
     assert.equal(partialJson.ready, false);
     assert.equal(partialJson.reason, 'untrusted_or_incomplete_prerequisites');
-    assert.ok(partialJson.blockingIssues.includes('broker_uid_matches_trusted_client_uid'));
-    assert.ok(partialJson.blockingIssues.includes('generic_interpreter_parent_exe_forbidden'));
-    assert.ok(partialJson.blockingIssues.includes('human_verification_backend_disabled'));
-    assert.ok(partialJson.blockingIssues.includes('same_uid_agent_isolation_unverified'));
+    assert.ok(partialJson.blockingIssues.includes('trusted_client_uids:broker_uid_matches_trusted_client_uid'));
+    assert.ok(partialJson.blockingIssues.includes('trusted_parent_exe_paths:generic_interpreter_parent_exe_forbidden'));
+    assert.ok(partialJson.blockingIssues.includes('human_verify_backend:human_verification_backend_disabled'));
+    assert.ok(partialJson.blockingIssues.includes('same_uid_agent_policy:same_uid_agent_isolation_unverified'));
     assert.equal(existsSync(authSocket), false);
+
+    // 3. Codex review regression: chmod 0777 temp canary helper/loginctl/pkcheck + mismatched expectedBrokerUid
+    //    MUST be rejected BEFORE reading masterKeyFile, spawning helper, or opening any socket.
+    const canaryMarker = path.join(dir, 'helper-was-spawned.marker');
+    const fakeHelper = path.join(dir, 'fake-helper');
+    const fakeLoginctl = path.join(dir, 'fake-loginctl');
+    const fakePkcheck = path.join(dir, 'fake-pkcheck');
+    const fakeDesktop = path.join(dir, 'fake-desktop');
+    const invalidMasterKey = path.join(dir, 'not-a-valid-key.key');
+    writeFileSync(fakeHelper, `#!/bin/sh\necho spawned > ${JSON.stringify(canaryMarker)}\n`, { mode: 0o777 });
+    chmodSync(fakeHelper, 0o777);
+    writeFileSync(fakeLoginctl, '#!/bin/sh\nexit 0\n', { mode: 0o777 });
+    chmodSync(fakeLoginctl, 0o777);
+    writeFileSync(fakePkcheck, '#!/bin/sh\nexit 0\n', { mode: 0o777 });
+    chmodSync(fakePkcheck, 0o777);
+    writeFileSync(fakeDesktop, '#!/bin/sh\nexit 0\n', { mode: 0o777 });
+    chmodSync(fakeDesktop, 0o777);
+    writeFileSync(invalidMasterKey, 'not-a-valid-32-byte-key', { mode: 0o644 });
+    chmodSync(invalidMasterKey, 0o644);
+
+    const currentUid = process.getuid!();
+    const spoofRes = await runCompiledEntryOnce([
+      '--auth-socket', authSocket,
+      '--helper-bin', fakeHelper,
+      '--expected-broker-uid', String(currentUid + 55),
+      '--trusted-client-uid', String(currentUid + 56),
+      '--trusted-client-exe', fakeHelper,
+      '--trusted-parent-exe', fakeDesktop,
+      '--loginctl-bin', fakeLoginctl,
+      '--secret-dir', dir,
+      '--master-key-file', invalidMasterKey,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', fakePkcheck,
+      '--agents-separate-uid',
+    ]);
+    assert.equal(spoofRes.exitCode, 2);
+    const spoofJson = JSON.parse(spoofRes.stdout.trim()) as {
+      ready: boolean;
+      reason: string;
+      blockingIssues: string[];
+    };
+    assert.equal(spoofJson.ready, false);
+    assert.equal(spoofJson.reason, 'untrusted_or_incomplete_prerequisites');
+    assert.ok(spoofJson.blockingIssues.includes('broker_principal:current_uid_mismatch_expected_broker_uid'));
+    assert.ok(spoofJson.blockingIssues.some((i) => i.startsWith('helper_binary:')));
+    assert.ok(spoofJson.blockingIssues.some((i) => i.startsWith('loginctl_binary:')));
+    assert.ok(spoofJson.blockingIssues.some((i) => i.startsWith('human_verify_binary:')));
+    assert.ok(spoofJson.blockingIssues.some((i) => i.startsWith('master_key_file:')));
+    assert.equal(existsSync(canaryMarker), false, 'untrusted helper MUST NEVER be spawned');
+    assert.equal(existsSync(authSocket), false, 'no socket may be opened on rejection');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -364,7 +512,7 @@ test('Daemon projection evaluator strictly separates Daemon from Desktop and blo
   );
 });
 
-test('read-only preflight validates permissions, trust roots, and /etc/quest/broker-client.json consistency without mutating disk', async () => {
+test('read-only preflight and formal startup share identical security rules: non-root UID, root-owned path chains, key/store modes, and zero-side-effect rejection', async () => {
   const config: LinuxBrokerHostCliConfig = parseLinuxBrokerHostCliArgs([
     '--auth-socket', '/run/quest-broker/auth.sock',
     '--bot-socket', '/run/quest-broker/bot.sock',
@@ -387,15 +535,6 @@ test('read-only preflight validates permissions, trust roots, and /etc/quest/bro
     '--preflight',
   ]);
 
-  const goodStats: Record<string, PreflightPathStat> = {
-    '/usr/lib/quest/linux-peercred-helper': { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 },
-    '/usr/bin/loginctl': { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 },
-    '/usr/bin/pkcheck': { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 },
-    '/var/lib/quest-broker/secrets': { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: 998 },
-    '/run/credentials/quest-broker.service/master.key': { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100600, uid: 998 },
-    '/run/quest-broker': { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040750, uid: 998 },
-    '/etc/quest/broker-client.json': { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100644, uid: 0 },
-  };
   const goodClientJson = JSON.stringify({
     version: 1,
     brokerUid: 998,
@@ -405,29 +544,137 @@ test('read-only preflight validates permissions, trust roots, and /etc/quest/bro
     changeSocketPath: '/run/quest-broker/change.sock',
   });
 
-  const passReport = runLinuxBrokerPreflightCheck(config, {
-    platform: 'linux',
-    currentUid: 998,
-    statPath: (p) => goodStats[p],
-    isExecutable: (p) => Boolean(goodStats[p]?.isFile),
-    readTextFile: (p) => (p === '/etc/quest/broker-client.json' ? goodClientJson : undefined),
+  const baseDeps = createSyntheticTrustedSecurityDeps({
+    brokerUid: 998,
+    rootOwnedExecutables: [
+      '/usr/lib/quest/linux-peercred-helper',
+      '/usr/lib/quest/quest-desktop',
+      '/usr/lib/quest/quest-daemon',
+      '/usr/bin/loginctl',
+      '/usr/bin/pkcheck',
+    ],
+    brokerOwned0700Dirs: ['/var/lib/quest-broker/secrets'],
+    brokerOwned0600Files: ['/run/credentials/quest-broker.service/master.key'],
+    socketParentDirs: ['/run/quest-broker'],
+    rootOwnedClientConfigs: { '/etc/quest/broker-client.json': goodClientJson },
   });
+
+  const assertSameVerdict = (deps: LinuxBrokerSecurityCheckDeps) => {
+    const preflight = runLinuxBrokerPreflightCheck(config, deps);
+    const startup = evaluateLinuxBrokerHostStartupPrerequisites(config, deps);
+    assert.equal(preflight.ok, startup.ok);
+    assert.deepEqual(preflight.blockingIssues, startup.blockingIssues);
+    return { preflight, startup };
+  };
+
+  // Positive control: both preflight and startup pass
+  const { preflight: passReport } = assertSameVerdict(baseDeps);
   assert.equal(passReport.ok, true);
   assert.deepEqual(passReport.blockingIssues, []);
 
-  // Tampered client config (wrong brokerUid or non-root owner) MUST fail preflight
-  const tamperedReport = runLinuxBrokerPreflightCheck(config, {
-    platform: 'linux',
-    currentUid: 998,
+  // Negative 1: running as root (currentUid === 0) MUST fail
+  const rootRun = assertSameVerdict({ ...baseDeps, currentUid: 0 });
+  assert.equal(rootRun.preflight.ok, false);
+  assert.ok(rootRun.preflight.blockingIssues.includes('broker_principal:broker_running_as_root_forbidden'));
+
+  // Negative 2: currentUid !== expectedBrokerUid MUST fail
+  const wrongUid = assertSameVerdict({ ...baseDeps, currentUid: 1000 });
+  assert.equal(wrongUid.preflight.ok, false);
+  assert.ok(wrongUid.preflight.blockingIssues.includes('broker_principal:current_uid_mismatch_expected_broker_uid'));
+
+  // Negative 3: chmod 0777 helper binary MUST fail
+  const worldWritableHelper = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/usr/lib/quest/linux-peercred-helper'
+        ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100777, uid: 0 }
+        : baseDeps.statPath!(p),
+  });
+  assert.equal(worldWritableHelper.preflight.ok, false);
+  assert.ok(worldWritableHelper.preflight.blockingIssues.includes('helper_binary:group_or_world_writable'));
+
+  // Negative 4: non-root owned helper binary MUST fail
+  const nonRootHelper = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/usr/lib/quest/linux-peercred-helper'
+        ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 1000 }
+        : baseDeps.statPath!(p),
+  });
+  assert.equal(nonRootHelper.preflight.ok, false);
+  assert.ok(nonRootHelper.preflight.blockingIssues.includes('helper_binary:not_owned_by_root'));
+
+  // Negative 5: group/world-writable ancestor directory in path chain (/usr/lib/quest) MUST fail
+  const writableAncestor = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/usr/lib/quest'
+        ? { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040775, uid: 0 }
+        : baseDeps.statPath!(p),
+  });
+  assert.equal(writableAncestor.preflight.ok, false);
+  assert.ok(writableAncestor.preflight.blockingIssues.includes('helper_binary:path_chain_ancestor_group_or_world_writable'));
+  assert.equal(
+    verifyLinuxTrustedPathChain('/usr/lib/quest/linux-peercred-helper', {
+      statPath: (p) =>
+        p === '/usr/lib/quest'
+          ? { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040755, uid: 1000 }
+          : baseDeps.statPath!(p),
+      allowedOwnerUids: new Set([0]),
+    }).ok,
+    false,
+  );
+
+  // Negative 6: symlink ancestor directory in path chain MUST fail
+  const symlinkAncestor = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/usr/lib/quest'
+        ? { isFile: false, isDirectory: true, isSymbolicLink: true, mode: 0o120777, uid: 0 }
+        : baseDeps.statPath!(p),
+  });
+  assert.equal(symlinkAncestor.preflight.ok, false);
+  assert.ok(symlinkAncestor.preflight.blockingIssues.includes('helper_binary:path_chain_ancestor_symlink_or_not_dir'));
+
+  // Negative 7: permissive secretStoreDir (0755) or masterKeyFile (0644) MUST fail
+  const permissiveSecrets = assertSameVerdict({
+    ...baseDeps,
+    statPath: (p) =>
+      p === '/var/lib/quest-broker/secrets'
+        ? { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040755, uid: 998 }
+        : p === '/run/credentials/quest-broker.service/master.key'
+          ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100644, uid: 998 }
+          : baseDeps.statPath!(p),
+  });
+  assert.equal(permissiveSecrets.preflight.ok, false);
+  assert.ok(permissiveSecrets.preflight.blockingIssues.includes('secret_store_dir:permissions_not_0700'));
+  assert.ok(permissiveSecrets.preflight.blockingIssues.includes('master_key_file:permissions_not_0600'));
+
+  // Negative 8: tampered client config (non-root owner) MUST fail
+  const tamperedReport = assertSameVerdict({
+    ...baseDeps,
     statPath: (p) =>
       p === '/etc/quest/broker-client.json'
         ? { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100644, uid: 1000 }
-        : goodStats[p],
-    isExecutable: (p) => Boolean(goodStats[p]?.isFile),
-    readTextFile: (p) => (p === '/etc/quest/broker-client.json' ? goodClientJson : undefined),
+        : baseDeps.statPath!(p),
   });
-  assert.equal(tamperedReport.ok, false);
-  assert.ok(tamperedReport.blockingIssues.includes('client_config:not_owned_by_root'));
+  assert.equal(tamperedReport.preflight.ok, false);
+  assert.ok(tamperedReport.preflight.blockingIssues.includes('client_config:not_owned_by_root'));
+
+  // Negative 9: startStandaloneLinuxBrokerService rejects BEFORE invoking factories, reading keys, or opening sockets
+  let factoryCalled = false;
+  await assert.rejects(
+    () =>
+      startStandaloneLinuxBrokerService(config, {
+        securityDeps: { ...baseDeps, currentUid: 1000 },
+        botHostDependenciesFactory: () => {
+          factoryCalled = true;
+          return undefined;
+        },
+      }),
+    /linux_broker_startup_rejected:untrusted_or_incomplete_prerequisites/,
+  );
+  assert.equal(factoryCalled, false);
 
   // Compiled entrypoint subprocess `--preflight` with missing config exits 2 and writes no files
   if (process.platform === 'linux') {
@@ -471,9 +718,22 @@ test('missing B/D factories stay disabled (no fake success) and partial startup 
     '--agents-separate-uid',
   ]);
 
+  const securityDeps = createSyntheticTrustedSecurityDeps({
+    brokerUid,
+    rootOwnedExecutables: [
+      compiled.binaryPath,
+      '/usr/lib/quest/quest-desktop',
+      '/usr/bin/loginctl',
+      '/usr/bin/pkcheck',
+    ],
+    brokerOwned0700Dirs: [secretDir],
+    brokerOwned0600Files: [masterKeyFile],
+    socketParentDirs: [dir],
+  });
+
   try {
     // 1. Without B/D factories, Auth starts while Bot and Change remain disabled (sockets NOT created)
-    const noFactoriesService = await startStandaloneLinuxBrokerService(config);
+    const noFactoriesService = await startStandaloneLinuxBrokerService(config, { securityDeps });
     try {
       assert.equal(existsSync(authSocket), true);
       assert.equal(existsSync(botSocket), false);
@@ -500,6 +760,7 @@ test('missing B/D factories stay disabled (no fake success) and partial startup 
     await assert.rejects(
       () =>
         startStandaloneLinuxBrokerService(config, {
+          securityDeps,
           botHostDependenciesFactory: () => ({
             http: createSyntheticBotHttp(),
           }),
@@ -650,6 +911,41 @@ const procReader = {
 
 const result = await runBrokerHostEntry(process.argv.slice(2), {
   serviceOptions: {
+    securityDeps: {
+      platform: 'linux',
+      currentUid: brokerUid,
+      statPath(targetPath) {
+        const rootFiles = new Set([
+          helperBin,
+          '/usr/lib/quest/quest-desktop',
+          '/usr/lib/quest/quest-daemon',
+          '/usr/bin/loginctl',
+          '/usr/bin/pkcheck',
+        ]);
+        if (rootFiles.has(targetPath)) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 };
+        }
+        if (targetPath === ${JSON.stringify(secretDir)}) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid };
+        }
+        if (targetPath === ${JSON.stringify(masterKeyFile)}) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100600, uid: brokerUid };
+        }
+        if (targetPath === ${JSON.stringify(dir)}) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040750, uid: brokerUid };
+        }
+        return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040755, uid: 0 };
+      },
+      isExecutable(targetPath) {
+        return new Set([
+          helperBin,
+          '/usr/lib/quest/quest-desktop',
+          '/usr/lib/quest/quest-daemon',
+          '/usr/bin/loginctl',
+          '/usr/bin/pkcheck',
+        ]).has(targetPath);
+      },
+    },
     runtimeOverrides: {
       procReader,
       statSecretStoreDir: () => ({ isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid }),
@@ -861,8 +1157,23 @@ test('standalone service unified revokeSession invalidates both Auth and Bot ses
     },
   };
 
+  const securityDeps = createSyntheticTrustedSecurityDeps({
+    brokerUid,
+    rootOwnedExecutables: [
+      compiled.binaryPath,
+      '/usr/lib/quest/quest-desktop',
+      '/usr/lib/quest/quest-daemon',
+      '/usr/bin/loginctl',
+      '/usr/bin/pkcheck',
+    ],
+    brokerOwned0700Dirs: [secretDir],
+    brokerOwned0600Files: [masterKeyFile],
+    socketParentDirs: [dir],
+  });
+
   let changeRevokedSession: string | undefined;
   const service = await startStandaloneLinuxBrokerService(config, {
+    securityDeps,
     runtimeOverrides: {
       procReader,
       statSecretStoreDir: () => ({

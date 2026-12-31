@@ -26,7 +26,6 @@ import {
 } from './linux-human-verification.js';
 import {
   evaluateLinuxPeerIsolation,
-  isUsableHelperBinary,
   type SecretStoreDirStat,
 } from './linux-peercred.js';
 import {
@@ -735,124 +734,396 @@ export type LinuxBrokerStartupRejectReason =
   | 'missing_required_config'
   | 'untrusted_or_incomplete_prerequisites';
 
-export interface LinuxBrokerStartupPrerequisiteResult {
+export interface PreflightPathStat {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly isSymbolicLink: boolean;
+  readonly mode: number;
+  readonly uid: number;
+}
+
+export interface LinuxBrokerSecurityCheckDeps {
+  readonly platform?: string;
+  readonly currentUid?: number;
+  readonly statPath?: (targetPath: string) => PreflightPathStat | undefined;
+  readonly isExecutable?: (targetPath: string) => boolean;
+  readonly readTextFile?: (targetPath: string) => string | undefined;
+  readonly hasInjectedTokenStoreOrMasterKey?: boolean;
+}
+
+export type LinuxBrokerStartupPrerequisiteDeps = LinuxBrokerSecurityCheckDeps;
+export type LinuxBrokerPreflightDeps = LinuxBrokerSecurityCheckDeps;
+
+export interface LinuxBrokerPreflightCheckItem {
+  readonly id: string;
+  readonly status: 'pass' | 'warn' | 'fail';
+  readonly reason: string;
+}
+
+export interface LinuxBrokerPreflightReport {
   readonly ok: boolean;
-  readonly reason: LinuxBrokerStartupRejectReason;
+  readonly platform: string;
+  readonly checks: readonly LinuxBrokerPreflightCheckItem[];
   readonly blockingIssues: readonly string[];
   readonly warnings: readonly string[];
 }
 
-export interface LinuxBrokerStartupPrerequisiteDeps {
-  readonly platform?: string;
-  readonly isHelperUsable?: (binaryPath: string | undefined) => boolean;
-  readonly hasInjectedTokenStoreOrMasterKey?: boolean;
+export interface LinuxBrokerStartupPrerequisiteResult {
+  readonly ok: boolean;
+  readonly reason: LinuxBrokerStartupRejectReason;
+  readonly checks: readonly LinuxBrokerPreflightCheckItem[];
+  readonly blockingIssues: readonly string[];
+  readonly warnings: readonly string[];
 }
 
 function isValidUidNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
-function isNonEmptyAbsolutePath(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && path.isAbsolute(value);
+function isNormalizedAbsolutePosixPath(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value.length > 1
+    && value.startsWith('/')
+    && !value.includes('\0')
+    && !value.endsWith('/')
+    && path.posix.normalize(value) === value
+  );
+}
+
+function defaultSecurityStat(targetPath: string): PreflightPathStat | undefined {
+  try {
+    const st = lstatSync(targetPath);
+    return {
+      isFile: st.isFile(),
+      isDirectory: st.isDirectory(),
+      isSymbolicLink: st.isSymbolicLink(),
+      mode: st.mode,
+      uid: st.uid,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function defaultSecurityIsExecutable(targetPath: string): boolean {
+  try {
+    accessSync(targetPath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultSecurityReadText(targetPath: string): string | undefined {
+  try {
+    return readFileSync(targetPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function listAncestorDirectories(targetPath: string): readonly string[] {
+  const ancestors: string[] = [];
+  let current = path.posix.dirname(targetPath);
+  while (true) {
+    ancestors.push(current);
+    if (current === '/') break;
+    const parent = path.posix.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  ancestors.reverse();
+  return ancestors;
 }
 
 /**
- * Fail-closed prerequisite gate for starting the standalone Linux broker service.
- * Production startup MUST refuse to bind any socket unless all trust roots,
- * session attestation, OS human verification, and isolation prerequisites are configured.
+ * Verifies every ancestor directory in `targetPath` from `/` down to `dirname(targetPath)`
+ * is a real non-symlink directory, not group/world-writable, and owned by an allowed UID.
+ * Prevents unprivileged users from swapping or replacing directories along the path chain.
  */
-export function evaluateLinuxBrokerHostStartupPrerequisites(
+export function verifyLinuxTrustedPathChain(
+  targetPath: string,
+  options: {
+    readonly statPath?: (targetPath: string) => PreflightPathStat | undefined;
+    readonly allowedOwnerUids: ReadonlySet<number>;
+  },
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (!isNormalizedAbsolutePosixPath(targetPath)) {
+    return { ok: false, reason: 'not_normalized_absolute_path' };
+  }
+  const statPath = options.statPath ?? defaultSecurityStat;
+  for (const dir of listAncestorDirectories(targetPath)) {
+    const st = statPath(dir);
+    if (!st) {
+      return { ok: false, reason: 'path_chain_ancestor_missing' };
+    }
+    if (st.isSymbolicLink || !st.isDirectory) {
+      return { ok: false, reason: 'path_chain_ancestor_symlink_or_not_dir' };
+    }
+    if ((st.mode & 0o022) !== 0) {
+      return { ok: false, reason: 'path_chain_ancestor_group_or_world_writable' };
+    }
+    if (!options.allowedOwnerUids.has(st.uid)) {
+      return { ok: false, reason: 'path_chain_ancestor_untrusted_owner' };
+    }
+  }
+  return { ok: true };
+}
+
+function verifyTrustedExecutableFile(
+  binPath: string,
+  statPath: (targetPath: string) => PreflightPathStat | undefined,
+  isExecutable: (targetPath: string) => boolean,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (!isNormalizedAbsolutePosixPath(binPath)) {
+    return { ok: false, reason: 'not_normalized_absolute_path' };
+  }
+  const chain = verifyLinuxTrustedPathChain(binPath, {
+    statPath,
+    allowedOwnerUids: new Set([0]),
+  });
+  if (!chain.ok) {
+    return chain;
+  }
+  const st = statPath(binPath);
+  if (!st) {
+    return { ok: false, reason: 'not_found' };
+  }
+  if (st.isSymbolicLink || !st.isFile) {
+    return { ok: false, reason: 'not_regular_non_symlink_file' };
+  }
+  if (st.uid !== 0) {
+    return { ok: false, reason: 'not_owned_by_root' };
+  }
+  if ((st.mode & 0o022) !== 0) {
+    return { ok: false, reason: 'group_or_world_writable' };
+  }
+  if (!isExecutable(binPath)) {
+    return { ok: false, reason: 'not_executable' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Unified, strictly read-only, fail-closed security validator shared by BOTH
+ * formal startup (`startStandaloneLinuxBrokerService` / `broker-host-entry`) and
+ * read-only preflight (`--preflight` / `runLinuxBrokerPreflightCheck`).
+ *
+ * Enforces BEFORE reading any key file, spawning any helper/child, or opening any socket:
+ * - Linux platform only.
+ * - Actual runtime UID is non-root (`!== 0`) and matches `expectedBrokerUid`, distinct from client/Daemon UIDs.
+ * - Trusted executable files (`helperBinaryPath`, `loginctlPath`, `humanVerifyBinaryPath`,
+ *   optional `promptHelperBinaryPath`, `trustedClientExePaths`, `trustedParentExePaths`,
+ *   and enabled `trustedDaemonExePaths`) are root-owned, non-symlink, non-group/world-writable,
+ *   executable, and every ancestor directory in their path chain is root-owned, non-symlink,
+ *   and not group/world-writable.
+ * - `secretStoreDir` (`0700`) and `masterKeyFile` (`0600`) are non-symlink, owned by `expectedBrokerUid`,
+ *   with non-writable ancestor chains owned by root or `expectedBrokerUid`.
+ * - Socket parent directories are non-symlink, non-group/world-writable, owned by root or `expectedBrokerUid`.
+ * - Optional `/etc/quest/broker-client.json` is root-owned, non-symlink, non-group/world-writable,
+ *   and schema/path consistent.
+ */
+function evaluateLinuxBrokerSecurity(
   config: LinuxBrokerHostCliConfig,
-  deps: LinuxBrokerStartupPrerequisiteDeps = {},
+  deps: LinuxBrokerSecurityCheckDeps = {},
 ): LinuxBrokerStartupPrerequisiteResult {
   const platform = deps.platform ?? process.platform;
-  if (platform !== 'linux') {
-    return Object.freeze({
-      ok: false,
-      reason: 'unsupported',
-      blockingIssues: Object.freeze(['platform_not_linux']),
-      warnings: Object.freeze([]),
-    });
-  }
-
-  if (!isNonEmptyAbsolutePath(config.socketPath) || !isNonEmptyAbsolutePath(config.helperBinaryPath)) {
-    return Object.freeze({
-      ok: false,
-      reason: 'missing_required_config',
-      blockingIssues: Object.freeze(['missing_auth_socket_or_helper_binary']),
-      warnings: Object.freeze([]),
-    });
-  }
-
+  const checks: LinuxBrokerPreflightCheckItem[] = [];
   const blockingIssues: string[] = [];
   const warnings: string[] = [];
 
-  const helperUsable = deps.isHelperUsable ?? isUsableHelperBinary;
-  if (!helperUsable(config.helperBinaryPath)) {
-    blockingIssues.push('helper_binary_unusable');
-  }
+  const record = (id: string, status: 'pass' | 'warn' | 'fail', reason: string) => {
+    checks.push(Object.freeze({ id, status, reason }));
+    if (status === 'fail') blockingIssues.push(`${id}:${reason}`);
+    if (status === 'warn') warnings.push(`${id}:${reason}`);
+  };
 
+  if (platform !== 'linux') {
+    record('platform', 'fail', 'unsupported_platform');
+    return Object.freeze({
+      ok: false,
+      reason: 'unsupported',
+      checks: Object.freeze(checks),
+      blockingIssues: Object.freeze(blockingIssues),
+      warnings: Object.freeze(warnings),
+    });
+  }
+  record('platform', 'pass', 'linux');
+
+  if (!isNormalizedAbsolutePosixPath(config.socketPath) || !isNormalizedAbsolutePosixPath(config.helperBinaryPath)) {
+    record('required_config', 'fail', 'missing_auth_socket_or_helper_binary');
+    return Object.freeze({
+      ok: false,
+      reason: 'missing_required_config',
+      checks: Object.freeze(checks),
+      blockingIssues: Object.freeze(blockingIssues),
+      warnings: Object.freeze(warnings),
+    });
+  }
+  record('required_config', 'pass', 'ok');
+
+  const statPath = deps.statPath ?? defaultSecurityStat;
+  const isExecutable = deps.isExecutable ?? defaultSecurityIsExecutable;
+  const readTextFile = deps.readTextFile ?? defaultSecurityReadText;
+
+  // 1. Non-root dedicated broker principal & runtime UID match
+  const currentUid = deps.currentUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
   if (!isValidUidNumber(config.expectedBrokerUid)) {
-    blockingIssues.push('missing_expected_broker_uid');
+    record('broker_principal', 'fail', 'missing_expected_broker_uid');
+  } else if (config.expectedBrokerUid === 0) {
+    record('broker_principal', 'fail', 'expected_broker_uid_root_forbidden');
+  } else if (currentUid === undefined) {
+    record('broker_principal', 'fail', 'current_uid_unavailable');
+  } else if (currentUid === 0) {
+    record('broker_principal', 'fail', 'broker_running_as_root_forbidden');
+  } else if (currentUid !== config.expectedBrokerUid) {
+    record('broker_principal', 'fail', 'current_uid_mismatch_expected_broker_uid');
+  } else {
+    record('broker_principal', 'pass', 'ok');
   }
 
+  // 2. Desktop client UID separation
   if (!config.trustedClientUids || config.trustedClientUids.length === 0) {
-    blockingIssues.push('missing_trusted_client_uids');
+    record('trusted_client_uids', 'fail', 'missing_trusted_client_uids');
   } else if (
     isValidUidNumber(config.expectedBrokerUid)
     && config.trustedClientUids.includes(config.expectedBrokerUid)
   ) {
-    blockingIssues.push('broker_uid_matches_trusted_client_uid');
+    record('trusted_client_uids', 'fail', 'broker_uid_matches_trusted_client_uid');
+  } else {
+    record('trusted_client_uids', 'pass', 'ok');
   }
+
+  // 3. Trusted executable binaries & full root-owned path chains
+  const checkBin = (id: string, binPath: string | undefined, required: boolean) => {
+    if (!binPath) {
+      if (required) record(id, 'fail', 'missing');
+      return;
+    }
+    const res = verifyTrustedExecutableFile(binPath, statPath, isExecutable);
+    if (!res.ok) {
+      record(id, 'fail', res.reason);
+    } else {
+      record(id, 'pass', 'ok');
+    }
+  };
+
+  checkBin('helper_binary', config.helperBinaryPath, true);
+  checkBin('loginctl_binary', config.loginctlPath, true);
+  if (config.humanVerifyBackend === 'disabled') {
+    record('human_verify_backend', 'fail', 'human_verification_backend_disabled');
+  } else {
+    record('human_verify_backend', 'pass', config.humanVerifyBackend);
+  }
+  checkBin('human_verify_binary', config.humanVerifyBinaryPath, true);
+  checkBin('prompt_helper_binary', config.promptHelperBinaryPath, false);
 
   if (
     !config.trustedClientExePaths
     || config.trustedClientExePaths.length === 0
-    || !config.trustedClientExePaths.every(isNonEmptyAbsolutePath)
   ) {
-    blockingIssues.push('missing_trusted_client_exe_paths');
+    record('trusted_client_exe_paths', 'fail', 'missing_trusted_client_exe_paths');
+  } else {
+    let allOk = true;
+    for (const exePath of config.trustedClientExePaths) {
+      const res = verifyTrustedExecutableFile(exePath, statPath, isExecutable);
+      if (!res.ok) {
+        record('trusted_client_exe_paths', 'fail', res.reason);
+        allOk = false;
+      }
+    }
+    if (allOk) record('trusted_client_exe_paths', 'pass', 'ok');
   }
 
   if (
     !config.trustedParentExePaths
     || config.trustedParentExePaths.length === 0
-    || !config.trustedParentExePaths.every(isNonEmptyAbsolutePath)
   ) {
-    blockingIssues.push('missing_trusted_parent_exe_paths');
+    record('trusted_parent_exe_paths', 'fail', 'missing_trusted_parent_exe_paths');
   } else if (config.trustedParentExePaths.some((p) => isGenericInterpreterPath(p))) {
-    blockingIssues.push('generic_interpreter_parent_exe_forbidden');
+    record('trusted_parent_exe_paths', 'fail', 'generic_interpreter_parent_exe_forbidden');
+  } else {
+    let allOk = true;
+    for (const exePath of config.trustedParentExePaths) {
+      const res = verifyTrustedExecutableFile(exePath, statPath, isExecutable);
+      if (!res.ok) {
+        record('trusted_parent_exe_paths', 'fail', res.reason);
+        allOk = false;
+      }
+    }
+    if (allOk) record('trusted_parent_exe_paths', 'pass', 'ok');
   }
 
-  if (!isNonEmptyAbsolutePath(config.loginctlPath)) {
-    blockingIssues.push('missing_loginctl_path');
-  }
-
-  if (!isNonEmptyAbsolutePath(config.secretStoreDir)) {
-    blockingIssues.push('missing_secret_store_dir');
-  }
-
-  if (!deps.hasInjectedTokenStoreOrMasterKey && !isNonEmptyAbsolutePath(config.masterKeyFile)) {
-    blockingIssues.push('missing_master_key_file');
-  }
-
-  if (config.humanVerifyBackend === 'disabled') {
-    blockingIssues.push('human_verification_backend_disabled');
-  }
-  if (!isNonEmptyAbsolutePath(config.humanVerifyBinaryPath)) {
-    blockingIssues.push('missing_human_verify_binary_path');
-  }
-
+  // 4. Same-UID Agent isolation policy
   if (!config.agentsRunUnderSeparateUid && !config.allowElevatedWithOsHumanVerification) {
-    blockingIssues.push('same_uid_agent_isolation_unverified');
+    record('same_uid_agent_policy', 'fail', 'same_uid_agent_isolation_unverified');
   } else if (!config.agentsRunUnderSeparateUid && config.allowElevatedWithOsHumanVerification) {
-    warnings.push('same_uid_agent_residual_risk_accepted_with_os_human_verify');
+    record('same_uid_agent_policy', 'warn', 'same_uid_agent_residual_risk_accepted_with_os_human_verify');
+  } else {
+    record('same_uid_agent_policy', 'pass', 'agents_separate_uid');
   }
 
-  if (config.botSocketPath !== undefined && !isNonEmptyAbsolutePath(config.botSocketPath)) {
-    blockingIssues.push('invalid_bot_socket_path');
+  // 5. Secret store directory (0700, broker-owned, non-symlink, safe ancestor chain)
+  const brokerAllowedAncestors = isValidUidNumber(config.expectedBrokerUid)
+    ? new Set([0, config.expectedBrokerUid])
+    : new Set([0]);
+
+  if (!isNormalizedAbsolutePosixPath(config.secretStoreDir)) {
+    record('secret_store_dir', 'fail', 'missing_secret_store_dir');
+  } else {
+    const chain = verifyLinuxTrustedPathChain(config.secretStoreDir, {
+      statPath,
+      allowedOwnerUids: brokerAllowedAncestors,
+    });
+    if (!chain.ok) {
+      record('secret_store_dir', 'fail', chain.reason);
+    } else {
+      const st = statPath(config.secretStoreDir);
+      if (!st || !st.isDirectory || st.isSymbolicLink) {
+        record('secret_store_dir', 'fail', 'missing_or_not_directory');
+      } else if ((st.mode & 0o077) !== 0) {
+        record('secret_store_dir', 'fail', 'permissions_not_0700');
+      } else if (isValidUidNumber(config.expectedBrokerUid) && st.uid !== config.expectedBrokerUid) {
+        record('secret_store_dir', 'fail', 'owner_uid_mismatch');
+      } else {
+        record('secret_store_dir', 'pass', 'ok');
+      }
+    }
   }
-  if (config.changeSocketPath !== undefined && !isNonEmptyAbsolutePath(config.changeSocketPath)) {
-    blockingIssues.push('invalid_change_socket_path');
+
+  // 6. Master key file (0600, broker-owned, non-symlink, safe ancestor chain)
+  if (!deps.hasInjectedTokenStoreOrMasterKey) {
+    if (!isNormalizedAbsolutePosixPath(config.masterKeyFile)) {
+      record('master_key_file', 'fail', 'missing_master_key_file');
+    } else {
+      const chain = verifyLinuxTrustedPathChain(config.masterKeyFile, {
+        statPath,
+        allowedOwnerUids: brokerAllowedAncestors,
+      });
+      if (!chain.ok) {
+        record('master_key_file', 'fail', chain.reason);
+      } else {
+        const st = statPath(config.masterKeyFile);
+        if (!st || !st.isFile || st.isSymbolicLink) {
+          record('master_key_file', 'fail', 'missing_or_not_regular_file');
+        } else if ((st.mode & 0o077) !== 0) {
+          record('master_key_file', 'fail', 'permissions_not_0600');
+        } else if (isValidUidNumber(config.expectedBrokerUid) && st.uid !== config.expectedBrokerUid) {
+          record('master_key_file', 'fail', 'owner_uid_mismatch');
+        } else {
+          record('master_key_file', 'pass', 'ok');
+        }
+      }
+    }
+  }
+
+  // 7. Socket paths distinctness & parent directory safety
+  if (config.botSocketPath !== undefined && !isNormalizedAbsolutePosixPath(config.botSocketPath)) {
+    record('bot_socket', 'fail', 'invalid_bot_socket_path');
+  }
+  if (config.changeSocketPath !== undefined && !isNormalizedAbsolutePosixPath(config.changeSocketPath)) {
+    record('change_socket', 'fail', 'invalid_change_socket_path');
   }
 
   const configuredSockets = [
@@ -861,18 +1132,123 @@ export function evaluateLinuxBrokerHostStartupPrerequisites(
     config.changeSocketPath,
   ].filter((s): s is string => typeof s === 'string' && s.length > 0);
   if (new Set(configuredSockets).size !== configuredSockets.length) {
-    blockingIssues.push('duplicate_socket_paths');
+    record('socket_paths', 'fail', 'duplicate_socket_paths');
   }
 
-  const daemonEval = evaluateDaemonProjectionConfig(config);
-  if (daemonEval.partiallyConfigured && !daemonEval.enabled) {
-    warnings.push(...daemonEval.issues);
+  const socketEntries: Array<[string, string | undefined]> = [
+    ['auth_socket_parent_dir', config.socketPath],
+    ['bot_socket_parent_dir', config.botSocketPath],
+    ['change_socket_parent_dir', config.changeSocketPath],
+  ];
+  for (const [id, sockPath] of socketEntries) {
+    if (!sockPath || !isNormalizedAbsolutePosixPath(sockPath)) continue;
+    const parentDir = path.posix.dirname(sockPath);
+    const chain = verifyLinuxTrustedPathChain(sockPath, {
+      statPath,
+      allowedOwnerUids: brokerAllowedAncestors,
+    });
+    if (!chain.ok) {
+      record(id, 'fail', chain.reason);
+      continue;
+    }
+    const st = statPath(parentDir);
+    if (!st || !st.isDirectory || st.isSymbolicLink) {
+      record(id, 'fail', 'parent_dir_missing_or_symlink');
+    } else if ((st.mode & 0o022) !== 0) {
+      record(id, 'fail', 'parent_dir_group_or_world_writable');
+    } else if (!brokerAllowedAncestors.has(st.uid)) {
+      record(id, 'fail', 'parent_dir_untrusted_owner');
+    } else {
+      record(id, 'pass', 'ok');
+    }
+  }
+
+  // 8. Daemon projection (optional; if enabled, its trusted executables must also pass root path-chain checks)
+  const daemonCheck = evaluateDaemonProjectionConfig(config);
+  if (daemonCheck.enabled) {
+    let daemonBinOk = true;
+    for (const exePath of config.trustedDaemonExePaths ?? []) {
+      const res = verifyTrustedExecutableFile(exePath, statPath, isExecutable);
+      if (!res.ok) {
+        record('daemon_projection_exe', 'fail', res.reason);
+        daemonBinOk = false;
+      }
+    }
+    if (daemonBinOk) {
+      record('daemon_projection', 'pass', 'ok');
+    }
+  } else if (daemonCheck.partiallyConfigured) {
+    record('daemon_projection', 'warn', daemonCheck.issues.join(','));
+  } else {
+    record('daemon_projection', 'pass', 'disabled_by_default');
+  }
+
+  // 9. Optional non-secret client config consistency (/etc/quest/broker-client.json)
+  if (config.clientConfigPath) {
+    if (!isNormalizedAbsolutePosixPath(config.clientConfigPath)) {
+      record('client_config', 'fail', 'not_normalized_absolute_path');
+    } else {
+      const chain = verifyLinuxTrustedPathChain(config.clientConfigPath, {
+        statPath,
+        allowedOwnerUids: new Set([0]),
+      });
+      if (!chain.ok) {
+        record('client_config', 'fail', chain.reason);
+      } else {
+        const st = statPath(config.clientConfigPath);
+        if (!st || !st.isFile || st.isSymbolicLink) {
+          record('client_config', 'fail', 'missing_or_symlink');
+        } else if ((st.mode & 0o022) !== 0) {
+          record('client_config', 'fail', 'group_or_world_writable');
+        } else if (st.uid !== 0) {
+          record('client_config', 'fail', 'not_owned_by_root');
+        } else {
+          const raw = readTextFile(config.clientConfigPath);
+          if (!raw) {
+            record('client_config', 'fail', 'unreadable');
+          } else {
+            try {
+              const parsed = JSON.parse(raw) as Record<string, unknown>;
+              const validVersion = parsed.version === 1;
+              const matchesBrokerUid = parsed.brokerUid === config.expectedBrokerUid;
+              const matchesHelper = parsed.helperBinaryPath === config.helperBinaryPath;
+              const matchesAuthSocket = parsed.authSocketPath === config.socketPath;
+              const matchesBotSocket =
+                config.botSocketPath === undefined
+                  ? (parsed.botSocketPath === undefined || isNormalizedAbsolutePosixPath(parsed.botSocketPath))
+                  : parsed.botSocketPath === config.botSocketPath;
+              const matchesChangeSocket =
+                parsed.changeSocketPath === undefined
+                  ? true
+                  : isNormalizedAbsolutePosixPath(parsed.changeSocketPath)
+                    && (config.changeSocketPath === undefined || parsed.changeSocketPath === config.changeSocketPath);
+
+              if (
+                !validVersion
+                || !matchesBrokerUid
+                || !matchesHelper
+                || !matchesAuthSocket
+                || !matchesBotSocket
+                || !matchesChangeSocket
+              ) {
+                record('client_config', 'fail', 'schema_or_host_config_mismatch');
+              } else {
+                record('client_config', 'pass', 'ok');
+              }
+            } catch {
+              record('client_config', 'fail', 'invalid_json');
+            }
+          }
+        }
+      }
+    }
   }
 
   if (blockingIssues.length > 0) {
     return Object.freeze({
       ok: false,
       reason: 'untrusted_or_incomplete_prerequisites',
+      checks: Object.freeze(checks),
       blockingIssues: Object.freeze(blockingIssues),
       warnings: Object.freeze(warnings),
     });
@@ -881,9 +1257,22 @@ export function evaluateLinuxBrokerHostStartupPrerequisites(
   return Object.freeze({
     ok: true,
     reason: 'ok',
+    checks: Object.freeze(checks),
     blockingIssues: Object.freeze([]),
     warnings: Object.freeze(warnings),
   });
+}
+
+/**
+ * Fail-closed prerequisite gate for starting the standalone Linux broker service.
+ * Reuses the exact same security rules as `runLinuxBrokerPreflightCheck` before
+ * reading keys, spawning any helper/child process, or opening any Unix socket.
+ */
+export function evaluateLinuxBrokerHostStartupPrerequisites(
+  config: LinuxBrokerHostCliConfig,
+  deps: LinuxBrokerStartupPrerequisiteDeps = {},
+): LinuxBrokerStartupPrerequisiteResult {
+  return evaluateLinuxBrokerSecurity(config, deps);
 }
 
 function evaluateDaemonProjectionConfig(config: LinuxBrokerHostCliConfig): {
@@ -928,14 +1317,14 @@ function evaluateDaemonProjectionConfig(config: LinuxBrokerHostCliConfig): {
   if (
     !config.trustedDaemonExePaths
     || config.trustedDaemonExePaths.length === 0
-    || !config.trustedDaemonExePaths.every(isNonEmptyAbsolutePath)
+    || !config.trustedDaemonExePaths.every(isNormalizedAbsolutePosixPath)
   ) {
     issues.push('missing_trusted_daemon_exe_paths');
   } else if (config.trustedDaemonExePaths.some((exe) => isGenericInterpreterPath(exe))) {
     issues.push('generic_interpreter_daemon_exe_forbidden');
   }
 
-  if (!isNonEmptyAbsolutePath(config.secretStoreDir)) {
+  if (!isNormalizedAbsolutePosixPath(config.secretStoreDir)) {
     issues.push('missing_secret_store_dir');
   }
 
@@ -1167,7 +1556,11 @@ export interface StandaloneLinuxBrokerServiceOptions {
    * Programmatic test-only peer policy for Bot host. Never wired to env vars or CLI flags.
    */
   readonly botEvaluatePeerPolicy?: IsolatedGitHubBotHostOptions['evaluatePeerPolicy'];
-  readonly isHelperUsable?: (binaryPath: string | undefined) => boolean;
+  /**
+   * Programmatic test-only filesystem/UID probe overrides for startup security checks.
+   * Production entrypoints MUST leave this undefined so real OS stat/UID rules apply.
+   */
+  readonly securityDeps?: LinuxBrokerSecurityCheckDeps;
 }
 
 export interface StandaloneSubHostReadiness {
@@ -1209,11 +1602,11 @@ export async function startStandaloneLinuxBrokerService(
   options: StandaloneLinuxBrokerServiceOptions = {},
 ): Promise<StandaloneLinuxBrokerServiceHandle> {
   const prereq = evaluateLinuxBrokerHostStartupPrerequisites(config, {
-    platform: options.platform,
-    isHelperUsable: options.isHelperUsable,
-    hasInjectedTokenStoreOrMasterKey: Boolean(
-      options.runtimeOverrides?.tokenStore || options.runtimeOverrides?.masterKey,
-    ),
+    ...options.securityDeps,
+    platform: options.platform ?? options.securityDeps?.platform,
+    hasInjectedTokenStoreOrMasterKey:
+      options.securityDeps?.hasInjectedTokenStoreOrMasterKey
+      ?? Boolean(options.runtimeOverrides?.tokenStore || options.runtimeOverrides?.masterKey),
   });
   if (!prereq.ok) {
     throw new LinuxBrokerStartupError(prereq.reason, prereq.blockingIssues);
@@ -1378,280 +1771,26 @@ export async function startStandaloneLinuxBrokerService(
   };
 }
 
-export interface PreflightPathStat {
-  readonly isFile: boolean;
-  readonly isDirectory: boolean;
-  readonly isSymbolicLink: boolean;
-  readonly mode: number;
-  readonly uid: number;
-}
-
-export interface LinuxBrokerPreflightCheckItem {
-  readonly id: string;
-  readonly status: 'pass' | 'warn' | 'fail';
-  readonly reason: string;
-}
-
-export interface LinuxBrokerPreflightReport {
-  readonly ok: boolean;
-  readonly platform: string;
-  readonly checks: readonly LinuxBrokerPreflightCheckItem[];
-  readonly blockingIssues: readonly string[];
-  readonly warnings: readonly string[];
-}
-
-export interface LinuxBrokerPreflightDeps {
-  readonly platform?: string;
-  readonly currentUid?: number;
-  readonly statPath?: (targetPath: string) => PreflightPathStat | undefined;
-  readonly isExecutable?: (targetPath: string) => boolean;
-  readonly readTextFile?: (targetPath: string) => string | undefined;
-  readonly requireRootOwnedClientConfig?: boolean;
-}
-
-function defaultPreflightStat(targetPath: string): PreflightPathStat | undefined {
-  try {
-    const st = lstatSync(targetPath);
-    return {
-      isFile: st.isFile(),
-      isDirectory: st.isDirectory(),
-      isSymbolicLink: st.isSymbolicLink(),
-      mode: st.mode,
-      uid: st.uid,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-function defaultPreflightIsExecutable(targetPath: string): boolean {
-  try {
-    accessSync(targetPath, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function defaultPreflightReadText(targetPath: string): string | undefined {
-  try {
-    return readFileSync(targetPath, 'utf8');
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Strictly read-only Linux deployment preflight checker.
- * Never creates directories, modifies permissions, writes files, compiles binaries,
- * or mutates system/Git configuration.
+ * Reuses the exact same security rules as `evaluateLinuxBrokerHostStartupPrerequisites`
+ * and `startStandaloneLinuxBrokerService`. Never creates directories, modifies permissions,
+ * writes files, compiles binaries, or mutates system/Git configuration.
  */
 export function runLinuxBrokerPreflightCheck(
   config: LinuxBrokerHostCliConfig,
   deps: LinuxBrokerPreflightDeps = {},
 ): LinuxBrokerPreflightReport {
   const platform = deps.platform ?? process.platform;
-  const checks: LinuxBrokerPreflightCheckItem[] = [];
-  const blockingIssues: string[] = [];
-  const warnings: string[] = [];
-
-  const record = (id: string, status: 'pass' | 'warn' | 'fail', reason: string) => {
-    checks.push(Object.freeze({ id, status, reason }));
-    if (status === 'fail') blockingIssues.push(`${id}:${reason}`);
-    if (status === 'warn') warnings.push(`${id}:${reason}`);
-  };
-
-  if (platform !== 'linux') {
-    record('platform', 'fail', 'unsupported_platform');
-    return Object.freeze({
-      ok: false,
-      platform,
-      checks: Object.freeze(checks),
-      blockingIssues: Object.freeze(blockingIssues),
-      warnings: Object.freeze(warnings),
-    });
-  }
-  record('platform', 'pass', 'linux');
-
-  const statPath = deps.statPath ?? defaultPreflightStat;
-  const isExecutable = deps.isExecutable ?? defaultPreflightIsExecutable;
-  const readTextFile = deps.readTextFile ?? defaultPreflightReadText;
-
-  const isBinaryUsable = (binPath: string | undefined): boolean => {
-    if (!isNonEmptyAbsolutePath(binPath)) return false;
-    const st = statPath(binPath);
-    if (!st || !st.isFile || st.isSymbolicLink) return false;
-    return isExecutable(binPath);
-  };
-
-  const prereq = evaluateLinuxBrokerHostStartupPrerequisites(config, {
+  const result = evaluateLinuxBrokerSecurity(config, {
+    ...deps,
     platform,
-    isHelperUsable: isBinaryUsable,
   });
-  if (!prereq.ok) {
-    for (const issue of prereq.blockingIssues) {
-      record('prerequisites', 'fail', issue);
-    }
-  } else {
-    record('prerequisites', 'pass', 'ok');
-  }
-  for (const warn of prereq.warnings) {
-    record('prerequisites_warning', 'warn', warn);
-  }
-
-  const currentUid = deps.currentUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
-  if (currentUid !== undefined && isValidUidNumber(config.expectedBrokerUid)) {
-    if (currentUid === config.expectedBrokerUid) {
-      record('current_uid', 'pass', 'matches_expected_broker_uid');
-    } else {
-      record('current_uid', 'warn', 'running_preflight_under_different_uid');
-    }
-  }
-
-  const checkExecutableBinary = (id: string, binPath: string | undefined, required: boolean) => {
-    if (!binPath) {
-      if (required) record(id, 'fail', 'missing');
-      return;
-    }
-    if (!path.isAbsolute(binPath)) {
-      record(id, 'fail', 'not_absolute');
-      return;
-    }
-    const st = statPath(binPath);
-    if (!st) {
-      record(id, 'fail', 'not_found');
-      return;
-    }
-    if (st.isSymbolicLink || !st.isFile) {
-      record(id, 'fail', 'not_regular_non_symlink_file');
-      return;
-    }
-    if ((st.mode & 0o022) !== 0) {
-      record(id, 'fail', 'group_or_world_writable');
-      return;
-    }
-    if (!isExecutable(binPath)) {
-      record(id, 'fail', 'not_executable');
-      return;
-    }
-    record(id, 'pass', 'ok');
-  };
-
-  checkExecutableBinary('helper_binary', config.helperBinaryPath, true);
-  checkExecutableBinary('loginctl_binary', config.loginctlPath, true);
-  checkExecutableBinary('human_verify_binary', config.humanVerifyBinaryPath, true);
-  checkExecutableBinary('prompt_helper_binary', config.promptHelperBinaryPath, false);
-
-  if (isNonEmptyAbsolutePath(config.secretStoreDir) && isValidUidNumber(config.expectedBrokerUid)) {
-    const st = statPath(config.secretStoreDir);
-    if (!st || !st.isDirectory || st.isSymbolicLink) {
-      record('secret_store_dir', 'fail', 'missing_or_not_directory');
-    } else if ((st.mode & 0o077) !== 0) {
-      record('secret_store_dir', 'fail', 'permissions_not_0700');
-    } else if (st.uid !== config.expectedBrokerUid) {
-      record('secret_store_dir', 'fail', 'owner_uid_mismatch');
-    } else {
-      record('secret_store_dir', 'pass', 'ok');
-    }
-  }
-
-  if (isNonEmptyAbsolutePath(config.masterKeyFile) && isValidUidNumber(config.expectedBrokerUid)) {
-    const st = statPath(config.masterKeyFile);
-    if (!st || !st.isFile || st.isSymbolicLink) {
-      record('master_key_file', 'fail', 'missing_or_not_regular_file');
-    } else if ((st.mode & 0o077) !== 0) {
-      record('master_key_file', 'fail', 'permissions_not_0600');
-    } else if (st.uid !== config.expectedBrokerUid) {
-      record('master_key_file', 'fail', 'owner_uid_mismatch');
-    } else {
-      record('master_key_file', 'pass', 'ok');
-    }
-  }
-
-  const socketEntries: Array<[string, string | undefined]> = [
-    ['auth_socket_parent_dir', config.socketPath],
-    ['bot_socket_parent_dir', config.botSocketPath],
-    ['change_socket_parent_dir', config.changeSocketPath],
-  ];
-  for (const [id, sockPath] of socketEntries) {
-    if (!sockPath || !path.isAbsolute(sockPath)) continue;
-    const parentDir = path.dirname(sockPath);
-    const st = statPath(parentDir);
-    if (!st || !st.isDirectory || st.isSymbolicLink) {
-      record(id, 'fail', 'parent_dir_missing_or_symlink');
-    } else if ((st.mode & 0o022) !== 0) {
-      record(id, 'fail', 'parent_dir_group_or_world_writable');
-    } else {
-      record(id, 'pass', 'ok');
-    }
-  }
-
-  const daemonCheck = evaluateDaemonProjectionConfig(config);
-  if (daemonCheck.enabled) {
-    record('daemon_projection', 'pass', 'ok');
-  } else if (daemonCheck.partiallyConfigured) {
-    record('daemon_projection', 'warn', daemonCheck.issues.join(','));
-  } else {
-    record('daemon_projection', 'pass', 'disabled_by_default');
-  }
-
-  if (config.clientConfigPath) {
-    if (!path.isAbsolute(config.clientConfigPath)) {
-      record('client_config', 'fail', 'not_absolute');
-    } else {
-      const st = statPath(config.clientConfigPath);
-      if (!st || !st.isFile || st.isSymbolicLink) {
-        record('client_config', 'fail', 'missing_or_symlink');
-      } else if ((st.mode & 0o022) !== 0) {
-        record('client_config', 'fail', 'group_or_world_writable');
-      } else if ((deps.requireRootOwnedClientConfig ?? true) && st.uid !== 0) {
-        record('client_config', 'fail', 'not_owned_by_root');
-      } else {
-        const raw = readTextFile(config.clientConfigPath);
-        if (!raw) {
-          record('client_config', 'fail', 'unreadable');
-        } else {
-          try {
-            const parsed = JSON.parse(raw) as Record<string, unknown>;
-            const validVersion = parsed.version === 1;
-            const matchesBrokerUid = parsed.brokerUid === config.expectedBrokerUid;
-            const matchesHelper = parsed.helperBinaryPath === config.helperBinaryPath;
-            const matchesAuthSocket = parsed.authSocketPath === config.socketPath;
-            const matchesBotSocket =
-              config.botSocketPath === undefined
-                ? (parsed.botSocketPath === undefined || isNonEmptyAbsolutePath(parsed.botSocketPath))
-                : parsed.botSocketPath === config.botSocketPath;
-            const matchesChangeSocket =
-              parsed.changeSocketPath === undefined
-                ? true
-                : isNonEmptyAbsolutePath(parsed.changeSocketPath)
-                  && (config.changeSocketPath === undefined || parsed.changeSocketPath === config.changeSocketPath);
-
-            if (
-              !validVersion
-              || !matchesBrokerUid
-              || !matchesHelper
-              || !matchesAuthSocket
-              || !matchesBotSocket
-              || !matchesChangeSocket
-            ) {
-              record('client_config', 'fail', 'schema_or_host_config_mismatch');
-            } else {
-              record('client_config', 'pass', 'ok');
-            }
-          } catch {
-            record('client_config', 'fail', 'invalid_json');
-          }
-        }
-      }
-    }
-  }
-
   return Object.freeze({
-    ok: blockingIssues.length === 0,
+    ok: result.ok,
     platform,
-    checks: Object.freeze(checks),
-    blockingIssues: Object.freeze(blockingIssues),
-    warnings: Object.freeze(warnings),
+    checks: result.checks,
+    blockingIssues: result.blockingIssues,
+    warnings: result.warnings,
   });
 }

@@ -54,7 +54,11 @@
 
 入口：`node apps/daemon/dist/credential-broker/host/broker-host-entry.js`，参数解析与门禁见 [linux-deploy-runtime.ts](../../apps/daemon/src/credential-broker/host/linux-deploy-runtime.ts)。
 
-**启动门禁（fail-closed）**：缺少必需参数或任一信任前置未配置/不可信（例如未设 `--expected-broker-uid`、桌面 UID 与 broker UID 相同、父进程路径为通用 `node`/`sh`、真人核验为 `disabled`、或同 UID Agent 风险未处理）时，入口直接输出脱敏 JSON 并以退出码 `2` 退出，**绝不绑定任何套接字**。Bot 宿主与变更 IPC 缺少真实依赖工厂时保持禁用（不写假成功）；多套接字启动中途失败时自动回滚并关闭已启动的套接字；收到 `SIGTERM` / `SIGINT` 时幂等停机并清理套接字与会话缓存。
+**启动门禁（fail-closed，与 `--preflight` 复用同一套安全规则）**：在读取 `masterKeyFile`、启动任何 helper/子进程或打开任何 Unix socket **之前**，入口强制核验：
+- 实际运行进程为非 root（`uid !== 0`）且与 `--expected-broker-uid` 一致，并与桌面/Daemon UID 分离；
+- 所有受信可执行文件（`helper`、`loginctl`、Polkit/PAM 验证器、可选提示程序、桌面主进程与已启用的独立 Daemon 可执行文件）均须为 root 所有、非符号链接、不可组写/他人写、可执行，且从 `/` 到目标文件的**完整祖先目录链**均须为 root 所有、真实目录且不可组写/他人写（禁止 `/tmp` 或普通用户可替换路径）；
+- `secretStoreDir`（`0700`）与 `masterKeyFile`（`0600`）为非符号链接且归属 `expectedBrokerUid`，其祖先目录链与套接字父目录均不可被组或他人写入；
+- 若任一条件不满足，入口直接输出脱敏 JSON 并以退出码 `2` 退出，**不读密钥、不 spawn 子进程、不绑定任何套接字**。Bot 宿主与变更 IPC 缺少真实依赖工厂时保持禁用（不写假成功）；多套接字启动中途失败时自动回滚并关闭已启动的套接字；收到 `SIGTERM` / `SIGINT` 时幂等停机并清理套接字与会话缓存。
 
 | 参数 | 作用 | 未提供时 |
 |---|---|---|

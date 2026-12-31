@@ -239,7 +239,14 @@ export async function startIsolatedGitHubBotHost(
     selfCred: KernelPeerCredentials,
     peerCred: KernelPeerCredentials,
     action: 'bot.get_status' | 'bot.get_identity_projection',
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: BotBrokerIpcErrorCode }> {
+  ): Promise<
+    | { readonly ok: true }
+    | {
+      readonly ok: false;
+      readonly code: BotBrokerIpcErrorCode;
+      readonly interactiveHumanVerificationAvailable?: boolean;
+    }
+  > {
     const gateDecision = await options.isolationGate!.verifyPeerForBotOperation({
       selfCred,
       peerCred,
@@ -250,14 +257,28 @@ export async function startIsolatedGitHubBotHost(
     if (closed) {
       return { ok: false, code: 'service_unavailable' };
     }
-    if (!gateDecision.allowed) {
-      return { ok: false, code: mapDecisionToIpcError(gateDecision.decision) };
-    }
     const attestedSession = gateDecision.attestation.session;
-    if (!attestedSession || typeof attestedSession.sessionId !== 'string' || attestedSession.sessionId.trim().length === 0) {
+    const validSessionId =
+      attestedSession && typeof attestedSession.sessionId === 'string' && attestedSession.sessionId.trim().length > 0
+        ? attestedSession.sessionId
+        : undefined;
+    if (!gateDecision.allowed) {
+      const code = mapDecisionToIpcError(gateDecision.decision);
+      const canAdvertiseInteractive =
+        action === 'bot.get_status'
+        && code === 'human_verification_required'
+        && gateDecision.attestation.attested === true
+        && Boolean(validSessionId)
+        && !revokedSessions.has(validSessionId!)
+        && gateDecision.humanVerification?.reason === 'interaction_required';
+      return canAdvertiseInteractive
+        ? { ok: false, code: 'human_verification_required', interactiveHumanVerificationAvailable: true }
+        : { ok: false, code };
+    }
+    if (!validSessionId) {
       return { ok: false, code: 'human_verification_required' };
     }
-    if (revokedSessions.has(attestedSession.sessionId)) {
+    if (revokedSessions.has(validSessionId)) {
       return { ok: false, code: 'human_verification_required' };
     }
     return { ok: true };
@@ -427,11 +448,21 @@ export async function startIsolatedGitHubBotHost(
             'bot.get_status',
           );
           if (!readCheck.ok) {
-            return serializeBotBrokerIpcMessage({
-              version: 1,
-              ok: false,
-              code: readCheck.code,
-            });
+            return serializeBotBrokerIpcMessage(
+              readCheck.code === 'human_verification_required'
+                && readCheck.interactiveHumanVerificationAvailable === true
+                ? {
+                  version: 1,
+                  ok: false,
+                  code: 'human_verification_required',
+                  interactiveHumanVerificationAvailable: true,
+                }
+                : {
+                  version: 1,
+                  ok: false,
+                  code: readCheck.code,
+                },
+            );
           }
         } else {
           const decision = evaluatePeer(selfCred, peerCred);
@@ -466,6 +497,100 @@ export async function startIsolatedGitHubBotHost(
           ok: true,
           method: 'github_bot.get_status',
           status,
+        });
+      }
+
+      if (req.method === 'github_bot.verify_human') {
+        // Explicit user-triggered routine verification ONLY (never satisfies high-risk
+        // import_bind / rotate_key / unbind, which always perform independent high_risk checks).
+        if (!options.isolationGate) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+
+        const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+          selfCred,
+          peerCred,
+          tier: 'routine',
+          action: 'bot.get_status',
+          allowUserInteraction: true,
+        });
+        if (closed) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'service_unavailable',
+          });
+        }
+        if (!gateDecision.allowed) {
+          if (gateDecision.humanVerification?.reason === 'cancelled') {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: true,
+              method: 'github_bot.verify_human',
+              result: {
+                status: 'cancelled',
+                code: 'cancelled',
+                message: '已取消系统级真人核验',
+              },
+            });
+          }
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: mapDecisionToIpcError(gateDecision.decision),
+          });
+        }
+
+        const attestedSession = gateDecision.attestation.session;
+        if (
+          !attestedSession
+          || typeof attestedSession.sessionId !== 'string'
+          || attestedSession.sessionId.trim().length === 0
+          || revokedSessions.has(attestedSession.sessionId)
+        ) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+
+        // Confirm routine verification is actually readable non-interactively (prevents
+        // fake success or infinite prompt loops when routine cache TTL is 0 or revoked).
+        const liveReadRecheck = await verifyGateSessionForRead(
+          selfCred,
+          peerCred,
+          'bot.get_status',
+        );
+        if (!liveReadRecheck.ok) {
+          if (liveReadRecheck.code === 'human_verification_required') {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: true,
+              method: 'github_bot.verify_human',
+              result: {
+                status: 'locked',
+                code: 'routine_verification_not_cached',
+                message: '系统核验已完成但未保持会话有效状态，请检查例行核验缓存策略后重试',
+              },
+            });
+          }
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: liveReadRecheck.code,
+          });
+        }
+
+        return serializeBotBrokerIpcMessage({
+          version: 1,
+          ok: true,
+          method: 'github_bot.verify_human',
+          result: { status: 'verified' },
         });
       }
 

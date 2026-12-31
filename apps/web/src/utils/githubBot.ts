@@ -4,6 +4,7 @@ import type {
   GitHubAuthState,
   GitHubBotBindingRef,
   GitHubBotCommitIdentity,
+  GitHubBotHumanVerificationResult,
   GitHubBotImportRequest,
   GitHubBotOperationResult,
   GitHubBotRole,
@@ -26,6 +27,7 @@ export interface GitHubBotSnapshot {
   bridgeKind: GitHubBridgeKind;
   status: GitHubBotStatus;
   readFailed: boolean;
+  supportsInteractiveVerification?: boolean;
 }
 
 export interface GitHubBotPresentation {
@@ -33,6 +35,7 @@ export interface GitHubBotPresentation {
   badgeTone: 'success' | 'info' | 'accent' | 'danger' | 'neutral';
   platformLabel: string;
   canManage: boolean;
+  canVerifyHuman: boolean;
   reasonTitle: string | null;
   reasonSummary: string;
   nextSteps: string[];
@@ -285,9 +288,19 @@ export function normalizeGitHubBotStatus(
   }
 
   if (state !== 'ready' || reason !== 'ok') {
+    const canInteractive =
+      state === 'locked' &&
+      reason === 'human_verification_required' &&
+      obj.interactiveHumanVerificationAvailable === true;
     return {
       valid: true,
-      status: { platform, state, reason, bindings: [] },
+      status: {
+        platform,
+        state,
+        reason,
+        bindings: [],
+        ...(canInteractive ? { interactiveHumanVerificationAvailable: true } : {}),
+      },
     };
   }
 
@@ -361,6 +374,29 @@ export function normalizeGitHubBotOperationResult(raw: unknown): GitHubBotOperat
   return { status: 'failed', message: '未知操作结果' };
 }
 
+export function normalizeGitHubBotHumanVerificationResult(
+  raw: unknown,
+): GitHubBotHumanVerificationResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'failed', message: '系统核验返回了无效结果' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.status === 'verified' ||
+    obj.status === 'cancelled' ||
+    obj.status === 'locked' ||
+    obj.status === 'unavailable' ||
+    obj.status === 'failed'
+  ) {
+    return {
+      status: obj.status,
+      ...(isSafeDisplayText(obj.code, 64) ? { code: obj.code } : {}),
+      ...(isSafeDisplayText(obj.message, 300) ? { message: obj.message } : {}),
+    };
+  }
+  return { status: 'failed', message: '系统核验失败' };
+}
+
 export async function readGitHubBotStatus(
   bridge: QuestDesktopBridge | undefined = getWindowDesktopBridge(),
 ): Promise<GitHubBotSnapshot> {
@@ -369,6 +405,7 @@ export async function readGitHubBotStatus(
     return {
       bridgeKind: 'web',
       readFailed: false,
+      supportsInteractiveVerification: false,
       status: { platform: 'unknown', state: 'unavailable', reason: 'unsupported', bindings: [] },
     };
   }
@@ -376,6 +413,7 @@ export async function readGitHubBotStatus(
     return {
       bridgeKind: 'legacy_bridge',
       readFailed: false,
+      supportsInteractiveVerification: false,
       status: {
         platform: normalizePlatform(bridge?.platform),
         state: 'unavailable',
@@ -384,14 +422,21 @@ export async function readGitHubBotStatus(
       },
     };
   }
+  const supportsInteractiveVerification = typeof bridge?.verifyGitHubBotHuman === 'function';
   try {
     const raw = await bridge!.getGitHubBotStatus!();
     const { status, valid } = normalizeGitHubBotStatus(raw, bridge?.platform);
-    return { bridgeKind: 'desktop', readFailed: !valid, status };
+    return {
+      bridgeKind: 'desktop',
+      readFailed: !valid,
+      supportsInteractiveVerification,
+      status,
+    };
   } catch {
     return {
       bridgeKind: 'desktop',
       readFailed: true,
+      supportsInteractiveVerification,
       status: {
         platform: normalizePlatform(bridge?.platform),
         state: 'unavailable',
@@ -399,6 +444,20 @@ export async function readGitHubBotStatus(
         bindings: [],
       },
     };
+  }
+}
+
+export async function triggerGitHubBotHumanVerification(
+  bridge: QuestDesktopBridge | undefined = getWindowDesktopBridge(),
+): Promise<GitHubBotHumanVerificationResult> {
+  if (getGitHubBotBridgeKind(bridge) !== 'desktop' || typeof bridge?.verifyGitHubBotHuman !== 'function') {
+    return { status: 'unavailable', message: '当前环境不支持受保护 GitHub Bot 交互式系统核验' };
+  }
+  try {
+    const raw = await bridge.verifyGitHubBotHuman();
+    return normalizeGitHubBotHumanVerificationResult(raw);
+  } catch {
+    return { status: 'failed', message: '调用受保护系统核验失败，请刷新状态后重试' };
   }
 }
 
@@ -546,6 +605,7 @@ export function describeGitHubBotStatus(
       badgeTone: 'neutral',
       platformLabel: '普通浏览器',
       canManage: false,
+      canVerifyHuman: false,
       reasonTitle: '当前为普通 Web 浏览器，已禁用 GitHub Bot 凭据绑定',
       reasonSummary:
         '私钥 PEM 严禁进入浏览器渲染层或普通网页进程。请改用受支持的 Quest 桌面端（Windows / macOS / Linux）进行受保护绑定。',
@@ -563,6 +623,7 @@ export function describeGitHubBotStatus(
       badgeTone: 'neutral',
       platformLabel,
       canManage: false,
+      canVerifyHuman: false,
       reasonTitle: '当前桌面端版本缺少 GitHub Bot 受保护桥接',
       reasonSummary: '请升级 Quest 桌面端至包含受保护 GitHub Bot 桥接的版本后再执行导入或轮换。',
       nextSteps: [`升级 ${platformLabel} 上的 Quest 桌面端并重启，然后点击「刷新状态」。`],
@@ -578,6 +639,7 @@ export function describeGitHubBotStatus(
       badgeTone: 'danger',
       platformLabel,
       canManage: false,
+      canVerifyHuman: false,
       reasonTitle: '无法确认受保护 Bot 凭据服务状态',
       reasonSummary: '状态读取失败或返回不符合安全协议，已按不可用处理并禁用绑定与轮换。',
       nextSteps: ['点击「刷新状态」重试；若持续失败，请确认受保护凭据服务运行状态。'],
@@ -591,6 +653,7 @@ export function describeGitHubBotStatus(
       badgeTone: activeBinding ? 'success' : 'info',
       platformLabel,
       canManage: true,
+      canVerifyHuman: false,
       reasonTitle: null,
       reasonSummary: activeBinding
         ? '已通过受保护隔离服务绑定独立 GitHub App，仅保存非秘密绑定引用与 Bot 提交身份；切换默认 BaseAgent 不会丢失绑定。'
@@ -600,14 +663,23 @@ export function describeGitHubBotStatus(
   }
 
   if (state === 'locked') {
+    const canVerifyHuman =
+      reason === 'human_verification_required' &&
+      snapshot.status.interactiveHumanVerificationAvailable === true &&
+      snapshot.supportsInteractiveVerification === true;
     return {
       badgeLabel: '需系统核验',
       badgeTone: 'accent',
       platformLabel,
       canManage: false,
+      canVerifyHuman,
       reasonTitle: '需要系统级真人核验，当前已锁定',
-      reasonSummary: '导入/轮换私钥与解绑属于高风险操作，完成系统级真人核验后方可继续。',
-      nextSteps: ['完成本机系统解锁或系统认证（Polkit / Touch ID / Windows Hello）后点击「刷新状态」。'],
+      reasonSummary: canVerifyHuman
+        ? '当前会话尚未完成受保护 Bot 服务的例行系统核验。点击下方「系统核验解锁」可触发系统认证并重读绑定状态；导入、轮换与解绑仍会每次独立要求高风险核验。'
+        : '导入/轮换私钥与解绑属于高风险操作，完成系统级真人核验后方可继续。',
+      nextSteps: canVerifyHuman
+        ? ['点击下方「系统核验解锁」完成系统级真人核验（刷新状态绝不会自动弹窗）。']
+        : ['完成本机系统解锁或系统认证（Polkit / Touch ID / Windows Hello）后点击「刷新状态」。'],
     };
   }
 
@@ -634,6 +706,7 @@ export function describeGitHubBotStatus(
     badgeTone: reason === 'unreachable' ? 'danger' : 'neutral',
     platformLabel,
     canManage: false,
+    canVerifyHuman: false,
     reasonTitle: reasonTitles[reason],
     reasonSummary: reasonSummaries[reason],
     nextSteps: [

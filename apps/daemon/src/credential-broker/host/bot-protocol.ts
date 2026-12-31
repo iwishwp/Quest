@@ -19,6 +19,13 @@ export interface GitHubBotServiceStatus {
   readonly state: GitHubBotState;
   readonly reason: GitHubBotReason;
   readonly bindings: readonly GitHubBotBindingRef[];
+  readonly interactiveHumanVerificationAvailable?: boolean;
+}
+
+export interface GitHubBotHumanVerificationResult {
+  readonly status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  readonly code?: string;
+  readonly message?: string;
 }
 
 export interface GitHubBotImportRequestPayload {
@@ -85,6 +92,10 @@ export type BotBrokerIpcRequest =
   }
   | {
     readonly version: 1;
+    readonly method: 'github_bot.verify_human';
+  }
+  | {
+    readonly version: 1;
     readonly method: 'github_bot.get_identity_projection';
     readonly payload: {
       readonly profileId: string;
@@ -125,6 +136,12 @@ export type BotBrokerIpcResponse =
   | {
     readonly version: 1;
     readonly ok: true;
+    readonly method: 'github_bot.verify_human';
+    readonly result: GitHubBotHumanVerificationResult;
+  }
+  | {
+    readonly version: 1;
+    readonly ok: true;
     readonly method: 'github_bot.get_identity_projection';
     readonly binding: GitHubBotBindingRef | null;
   }
@@ -138,6 +155,7 @@ export type BotBrokerIpcResponse =
     readonly version: 1;
     readonly ok: false;
     readonly code: BotBrokerIpcErrorCode;
+    readonly interactiveHumanVerificationAvailable?: boolean;
   };
 
 export type { GitHubAppInstallGuidance, GitHubAppRegistrationGuide, GitHubBotBindingRef, GitHubBotCommitIdentity };
@@ -387,11 +405,18 @@ export function sanitizeGitHubBotStatus(
       : 'unreachable';
 
   if (state !== 'ready' || reason !== 'ok') {
+    const normalizedState = state === 'locked' ? 'locked' : 'unavailable';
+    const normalizedReason = reason === 'ok' ? 'isolation_unverified' : reason;
+    const canInteractive =
+      normalizedState === 'locked'
+      && normalizedReason === 'human_verification_required'
+      && input.interactiveHumanVerificationAvailable === true;
     return Object.freeze({
       platform,
-      state: state === 'locked' ? 'locked' : 'unavailable',
-      reason: reason === 'ok' ? 'isolation_unverified' : reason,
+      state: normalizedState,
+      reason: normalizedReason,
       bindings: Object.freeze([]),
+      ...(canInteractive ? { interactiveHumanVerificationAvailable: true } : {}),
     });
   }
 
@@ -484,6 +509,28 @@ export function sanitizeGitHubBotOperationResult(input: unknown): GitHubBotOpera
   return { status: 'failed', message: '未知操作结果' };
 }
 
+export function sanitizeGitHubBotHumanVerificationResult(
+  input: unknown,
+): GitHubBotHumanVerificationResult {
+  if (!isPlainObject(input) || typeof input.status !== 'string') {
+    return { status: 'failed', message: '凭据服务返回了无效核验结果' };
+  }
+  if (
+    input.status === 'verified'
+    || input.status === 'cancelled'
+    || input.status === 'locked'
+    || input.status === 'unavailable'
+    || input.status === 'failed'
+  ) {
+    return {
+      status: input.status,
+      ...(isSafeString(input.code, 64) ? { code: input.code } : {}),
+      ...(isSafeString(input.message, 300) ? { message: input.message } : {}),
+    };
+  }
+  return { status: 'failed', message: '未知核验结果' };
+}
+
 export function parseBotBrokerIpcRequest(
   rawLine: string,
 ): { readonly ok: true; readonly request: BotBrokerIpcRequest }
@@ -510,6 +557,13 @@ export function parseBotBrokerIpcRequest(
       return { ok: false, code: 'invalid_request' };
     }
     return { ok: true, request: { version: 1, method: 'github_bot.get_status' } };
+  }
+
+  if (parsed.method === 'github_bot.verify_human') {
+    if (!topKeys.every((k) => k === 'version' || k === 'method')) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    return { ok: true, request: { version: 1, method: 'github_bot.verify_human' } };
   }
 
   if (parsed.method === 'github_bot.import_bind') {
@@ -707,10 +761,18 @@ export function parseBotBrokerIpcResponse(rawLine: string): BotBrokerIpcResponse
       case 'forbidden_method':
       case 'isolation_unverified':
       case 'peer_untrusted':
-      case 'human_verification_required':
       case 'service_unavailable':
       case 'failed':
         return { version: 1, ok: false, code };
+      case 'human_verification_required':
+        return parsed.interactiveHumanVerificationAvailable === true
+          ? {
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+            interactiveHumanVerificationAvailable: true,
+          }
+          : { version: 1, ok: false, code: 'human_verification_required' };
       default:
         return { version: 1, ok: false, code: 'failed' };
     }
@@ -722,6 +784,15 @@ export function parseBotBrokerIpcResponse(rawLine: string): BotBrokerIpcResponse
       ok: true,
       method: 'github_bot.get_status',
       status: sanitizeGitHubBotStatus(parsed.status),
+    };
+  }
+
+  if (parsed.method === 'github_bot.verify_human') {
+    return {
+      version: 1,
+      ok: true,
+      method: 'github_bot.verify_human',
+      result: sanitizeGitHubBotHumanVerificationResult(parsed.result),
     };
   }
 

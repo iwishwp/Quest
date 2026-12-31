@@ -625,3 +625,265 @@ test('B2 regression: mid-flight session revoke, initiator switch, isolation loss
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('B1: real Unix socket Bot interactive routine verification unlocks getStatus without bypassing high-risk checks or faking uncached success', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux SO_PEERCRED test');
+    return;
+  }
+  const compiled = compileLinuxPeerCredHelperForTest();
+  if (!compiled.ok) {
+    t.skip(`SO_PEERCRED helper compile skipped: ${compiled.reason}`);
+    return;
+  }
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-bot-b1-verify-'));
+  const socketPath = path.join(dir, 'bot.sock');
+  const pemPath = path.join(dir, 'gongshu.pem');
+  const platform = createSyntheticBotPlatform();
+  const gongshuApp = platform.registerApp({
+    appId: 9101,
+    appNodeId: 'APP_9101',
+    clientId: 'Iv1.gongshu9101',
+    slug: 'quest-gongshu-b1',
+    name: 'Quest Gongshu B1',
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    botId: 79101,
+    botNodeId: 'BOT_79101',
+    installed: true,
+    installationId: 9501,
+  });
+  writeFileSync(pemPath, gongshuApp.pem, { mode: 0o600 });
+
+  let routineCached = false;
+  let persistRoutineCache = true;
+  let interactiveRoutineOutcome: 'ok' | 'cancelled' | 'denied' = 'cancelled';
+  let highRiskOutcome: 'ok' | 'denied' = 'denied';
+  let interactiveRoutineCalls = 0;
+  let highRiskCalls = 0;
+  let invalidationEpoch = 0;
+
+  const isolationGate = {
+    async verifyPeerForBotOperation(req: {
+      readonly tier: 'routine' | 'high_risk';
+      readonly action: string;
+      readonly allowUserInteraction?: boolean;
+    }) {
+      const baseAttestation = {
+        attested: true,
+        session: {
+          sessionId: 'linux-logind:1000:s1',
+          initiatorId: 'linux-user:1000:tester',
+          desktopSessionId: 's1',
+          startTimeTicks: '100',
+          subjectPid: process.pid,
+          subjectStartTimeTicks: '100',
+        },
+        assessment: {
+          riskLevel: 'mitigated' as const,
+          trusted: true,
+          requiresOsHumanVerification: true,
+          findings: [] as const,
+          summary: 'ok',
+        },
+      };
+
+      const okCoreCheck = (highRiskVerified: boolean) => ({
+        allowed: true as const,
+        platform: 'linux' as const,
+        mode: 'os-isolated' as const,
+        highRiskVerified,
+      });
+      const deniedCoreCheck = {
+        allowed: false as const,
+        code: 'high_risk_os_auth_required' as const,
+        reason: 'human_verification_required',
+        remediation: 'verify',
+      };
+
+      if (req.tier === 'high_risk') {
+        highRiskCalls += 1;
+        const ok = highRiskOutcome === 'ok';
+        return {
+          allowed: ok,
+          decision: {
+            allowed: ok,
+            reason: ok ? ('ok' as const) : ('human_verification_required' as const),
+            humanVerified: ok,
+          },
+          coreCheck: ok ? okCoreCheck(true) : deniedCoreCheck,
+          assessment: baseAttestation.assessment,
+          attestation: baseAttestation,
+          humanVerification: {
+            verified: ok,
+            backend: 'polkit' as const,
+            tier: 'high_risk' as const,
+            reason: ok ? ('ok' as const) : ('denied' as const),
+          },
+          invalidationEpoch,
+        };
+      }
+
+      if (routineCached) {
+        return {
+          allowed: true,
+          decision: { allowed: true, reason: 'ok' as const, humanVerified: true },
+          coreCheck: okCoreCheck(false),
+          assessment: baseAttestation.assessment,
+          attestation: baseAttestation,
+          humanVerification: {
+            verified: true,
+            backend: 'polkit' as const,
+            tier: 'routine' as const,
+            reason: 'ok' as const,
+            cached: true,
+          },
+          invalidationEpoch,
+        };
+      }
+
+      if (!req.allowUserInteraction) {
+        return {
+          allowed: false,
+          decision: {
+            allowed: false,
+            reason: 'human_verification_required' as const,
+            humanVerified: false,
+          },
+          coreCheck: deniedCoreCheck,
+          assessment: baseAttestation.assessment,
+          attestation: baseAttestation,
+          humanVerification: {
+            verified: false,
+            backend: 'polkit' as const,
+            tier: 'routine' as const,
+            reason: 'interaction_required' as const,
+          },
+          invalidationEpoch,
+        };
+      }
+
+      interactiveRoutineCalls += 1;
+      if (interactiveRoutineOutcome === 'ok') {
+        if (persistRoutineCache) {
+          routineCached = true;
+        }
+        return {
+          allowed: true,
+          decision: { allowed: true, reason: 'ok' as const, humanVerified: true },
+          coreCheck: okCoreCheck(false),
+          assessment: baseAttestation.assessment,
+          attestation: baseAttestation,
+          humanVerification: {
+            verified: true,
+            backend: 'polkit' as const,
+            tier: 'routine' as const,
+            reason: 'ok' as const,
+          },
+          invalidationEpoch,
+        };
+      }
+
+      return {
+        allowed: false,
+        decision: {
+          allowed: false,
+          reason: 'human_verification_required' as const,
+          humanVerified: false,
+        },
+        coreCheck: deniedCoreCheck,
+        assessment: baseAttestation.assessment,
+        attestation: baseAttestation,
+        humanVerification: {
+          verified: false,
+          backend: 'polkit' as const,
+          tier: 'routine' as const,
+          reason: interactiveRoutineOutcome === 'cancelled' ? ('cancelled' as const) : ('denied' as const),
+        },
+        invalidationEpoch,
+      };
+    },
+    async reverifyLiveSubjectForBotWrite() {
+      return { allowed: true, reason: 'ok' as const };
+    },
+    invalidateSession() {
+      invalidationEpoch += 1;
+      routineCached = false;
+    },
+  };
+
+  const host = await startIsolatedGitHubBotHost({
+    socketPath,
+    helperBinaryPath: compiled.binaryPath,
+    isolationGate,
+    http: platform.http,
+  });
+
+  const client = createDesktopGitHubBotServiceAdapter({
+    platform: 'linux',
+    linux: {
+      socketPath,
+      helperBinaryPath: compiled.binaryPath,
+      expectServerUid: process.getuid?.(),
+      forbidSameUid: false,
+    },
+  });
+
+  try {
+    // 1. Passive getStatus never triggers interactive verification and advertises interactiveHumanVerificationAvailable: true
+    const st1 = await client.getStatus({ platform: 'linux' });
+    assert.equal(st1.state, 'locked');
+    assert.equal(st1.reason, 'human_verification_required');
+    assert.equal(st1.interactiveHumanVerificationAvailable, true);
+    assert.equal(interactiveRoutineCalls, 0);
+
+    // 2. Cancelled interactive verification returns cancelled and keeps status locked
+    interactiveRoutineOutcome = 'cancelled';
+    const cancelledRes = await client.verifyHuman({ platform: 'linux' });
+    assert.equal(cancelledRes.status, 'cancelled');
+    assert.equal(interactiveRoutineCalls, 1);
+    const stAfterCancel = await client.getStatus({ platform: 'linux' });
+    assert.equal(stAfterCancel.state, 'locked');
+    assert.equal(stAfterCancel.interactiveHumanVerificationAvailable, true);
+
+    // 3. Routine verification with uncached policy (TTL=0) must NOT report fake verified
+    interactiveRoutineOutcome = 'ok';
+    persistRoutineCache = false;
+    const uncachedRes = await client.verifyHuman({ platform: 'linux' });
+    assert.equal(uncachedRes.status, 'locked');
+    assert.equal(uncachedRes.code, 'routine_verification_not_cached');
+
+    // 4. Retry with cached routine verification succeeds and unlocks getStatus
+    persistRoutineCache = true;
+    const verifiedRes = await client.verifyHuman({ platform: 'linux' });
+    assert.equal(verifiedRes.status, 'verified');
+    const stReady = await client.getStatus({ platform: 'linux' });
+    assert.equal(stReady.state, 'ready');
+    assert.equal(stReady.reason, 'ok');
+    assert.equal('interactiveHumanVerificationAvailable' in stReady, false);
+
+    // 5. High-risk import_bind STILL requires independent high_risk check even after routine verifyHuman!
+    highRiskOutcome = 'denied';
+    const importDenied = await client.importAndBind(
+      {
+        profileId: 'gongshu',
+        role: 'executor',
+        appId: 9101,
+        repositories: ['acme/quest'],
+        hostSelectedPemPath: pemPath,
+      },
+      { platform: 'linux' },
+    );
+    assert.equal(importDenied.status, 'locked');
+    assert.equal(highRiskCalls, 1);
+
+    // 6. Session revocation immediately locks status and strips interactiveHumanVerificationAvailable
+    host.revokeSession('linux-logind:1000:s1');
+    const stRevoked = await client.getStatus({ platform: 'linux' });
+    assert.equal(stRevoked.state, 'locked');
+    assert.equal('interactiveHumanVerificationAvailable' in stRevoked, false);
+  } finally {
+    await host.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

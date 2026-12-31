@@ -64,6 +64,13 @@ export interface GitHubBotStatus {
   readonly state: GitHubBotState;
   readonly reason: GitHubBotReason;
   readonly bindings: readonly GitHubBotBindingRef[];
+  readonly interactiveHumanVerificationAvailable?: boolean;
+}
+
+export interface GitHubBotHumanVerificationResult {
+  readonly status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  readonly code?: string;
+  readonly message?: string;
 }
 
 export interface GitHubBotImportInput {
@@ -119,6 +126,7 @@ export type GitHubBotOperationResult =
 
 export interface IsolatedGitHubBotService {
   getStatus(context: { readonly platform: string; readonly signal?: AbortSignal }): Promise<unknown>;
+  verifyHuman?(context: { readonly platform: string; readonly signal?: AbortSignal }): Promise<unknown>;
   importAndBind(
     payload: GitHubBotImportInput & { readonly hostSelectedPemPath: string },
     context: { readonly platform: string; readonly signal?: AbortSignal },
@@ -526,11 +534,16 @@ export function sanitizeGitHubBotStatus(
   }
 
   if (raw.state === 'locked') {
+    const canInteractive =
+      hasLiveSession
+      && raw.reason === 'human_verification_required'
+      && raw.interactiveHumanVerificationAvailable === true;
     return {
       platform,
       state: 'locked',
       reason: 'human_verification_required',
       bindings: [],
+      ...(canInteractive ? { interactiveHumanVerificationAvailable: true } : {}),
     };
   }
 
@@ -624,6 +637,28 @@ export function sanitizeGitHubBotOperationResult(raw: unknown): GitHubBotOperati
   return { status: 'failed', message: '操作失败' };
 }
 
+export function sanitizeGitHubBotHumanVerificationResult(
+  raw: unknown,
+): GitHubBotHumanVerificationResult {
+  if (!isPlainRecord(raw) || typeof raw.status !== 'string') {
+    return { status: 'failed', message: '系统核验返回了无效结果' };
+  }
+  if (
+    raw.status === 'verified'
+    || raw.status === 'cancelled'
+    || raw.status === 'locked'
+    || raw.status === 'unavailable'
+    || raw.status === 'failed'
+  ) {
+    return {
+      status: raw.status,
+      ...(isSafeText(raw.code, 64) ? { code: raw.code } : {}),
+      ...(isSafeText(raw.message, 300) ? { message: raw.message } : {}),
+    };
+  }
+  return { status: 'failed', message: '系统核验失败' };
+}
+
 /**
  * Coordinates GitHub Bot (GitHub App) configuration, native PEM file selection,
  * key rotation, and unbinding between the Electron main window and the OS-isolated
@@ -645,6 +680,7 @@ export class DesktopGitHubBotCoordinator {
   private readonly requestTimeoutMs: number;
   private shuttingDown = false;
   private epoch = 0;
+  private verifyInFlight = false;
 
   constructor(options: DesktopGitHubBotCoordinatorOptions) {
     this.platform = options.platform ?? process.platform;
@@ -679,18 +715,25 @@ export class DesktopGitHubBotCoordinator {
     this.epoch += 1;
   }
 
-  private async hasLiveSession(signal: AbortSignal): Promise<boolean> {
-    if (this.shuttingDown || !this.isWindowAlive()) return false;
+  private async verifyLiveSessionId(signal: AbortSignal): Promise<string | null> {
+    if (this.shuttingDown || !this.isWindowAlive()) return null;
     if (!this.verifyActiveSession) {
       const id = this.getActiveSessionId();
-      return typeof id === 'string' && id.trim().length > 0;
+      return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
     }
     try {
       const verified = await this.verifyActiveSession(signal);
-      return verified.valid === true && typeof verified.sessionId === 'string' && verified.sessionId.trim().length > 0;
+      if (verified.valid === true && typeof verified.sessionId === 'string' && verified.sessionId.trim().length > 0) {
+        return verified.sessionId.trim();
+      }
+      return null;
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  private async hasLiveSession(signal: AbortSignal): Promise<boolean> {
+    return (await this.verifyLiveSessionId(signal)) !== null;
   }
 
   async getGitHubBotStatus(): Promise<GitHubBotStatus> {
@@ -724,6 +767,155 @@ export class DesktopGitHubBotCoordinator {
     } catch {
       return { platform: this.platform, state: 'unavailable', reason: 'unreachable', bindings: [] };
     } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Explicit user-triggered routine system verification for Bot settings.
+   * Never invoked automatically on passive status refresh.
+   * Re-reads live status after completion to prevent fake success or uncached loops,
+   * and discards any late result if the window, service, or human session changed.
+   */
+  async verifyHuman(): Promise<GitHubBotHumanVerificationResult> {
+    if (!isSupportedDesktopPlatform(this.platform)) {
+      return { status: 'unavailable', code: 'unsupported', message: '当前平台暂不支持受保护 Bot 凭据托管' };
+    }
+    if (this.shuttingDown || !this.isWindowAlive()) {
+      return { status: 'cancelled', message: '窗口不可用，已取消核验' };
+    }
+    const service = this.service;
+    if (!service || typeof service.verifyHuman !== 'function') {
+      return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用' };
+    }
+    if (this.verifyInFlight) {
+      return { status: 'failed', code: 'VERIFY_IN_PROGRESS', message: '系统级真人核验正在进行中，请完成当前验证' };
+    }
+
+    // Acquire single-flight lock and pin context synchronously BEFORE any await.
+    this.verifyInFlight = true;
+    const startEpoch = this.epoch;
+    const verifyHumanFn = service.verifyHuman.bind(service);
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(this.requestTimeoutMs, 35_000));
+    timer.unref();
+
+    const isHostContextUnchanged = (): boolean =>
+      !this.shuttingDown
+      && this.epoch === startEpoch
+      && this.isWindowAlive()
+      && this.service === service;
+
+    const isSyncSessionPinned = (pinnedSessionId: string): boolean => {
+      const currentSyncId = this.getActiveSessionId()?.trim() || null;
+      if (initialSyncSessionId !== null) {
+        return currentSyncId === pinnedSessionId;
+      }
+      return currentSyncId === null || currentSyncId === pinnedSessionId;
+    };
+
+    const assertPinnedSessionLive = async (
+      pinnedSessionId: string,
+    ): Promise<GitHubBotHumanVerificationResult | null> => {
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      }
+      if (!isSyncSessionPinned(pinnedSessionId)) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      }
+      const liveId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      }
+      if (!liveId || liveId !== pinnedSessionId || !isSyncSessionPinned(pinnedSessionId)) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      }
+      return null;
+    };
+
+    try {
+      const verifiedStartSessionId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已取消核验' };
+      }
+      const pinnedSessionId = initialSyncSessionId ?? verifiedStartSessionId;
+      if (
+        !pinnedSessionId
+        || !verifiedStartSessionId
+        || verifiedStartSessionId !== pinnedSessionId
+        || !isSyncSessionPinned(pinnedSessionId)
+      ) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝核验' };
+      }
+
+      const precheck = await this.getGitHubBotStatus();
+      const afterPrecheckErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPrecheckErr) {
+        return afterPrecheckErr;
+      }
+
+      if (precheck.state === 'ready' && precheck.reason === 'ok') {
+        return { status: 'verified' };
+      }
+      if (precheck.state === 'unavailable') {
+        return {
+          status: 'unavailable',
+          code: precheck.reason,
+          message: '受保护 GitHub Bot 凭据服务不可用',
+        };
+      }
+      if (
+        precheck.state !== 'locked'
+        || precheck.reason !== 'human_verification_required'
+        || precheck.interactiveHumanVerificationAvailable !== true
+      ) {
+        return {
+          status: 'locked',
+          code: 'human_verification_required',
+          message: '当前环境不支持交互式系统核验或会话已锁定',
+        };
+      }
+
+      const rawResult = await verifyHumanFn({
+        platform: this.platform,
+        signal: controller.signal,
+      });
+      const afterPromptErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPromptErr) {
+        return afterPromptErr;
+      }
+
+      const sanitized = sanitizeGitHubBotHumanVerificationResult(rawResult);
+      if (sanitized.status !== 'verified') {
+        return sanitized;
+      }
+
+      const postStatus = await this.getGitHubBotStatus();
+      const afterPostStatusErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPostStatusErr) {
+        return afterPostStatusErr;
+      }
+
+      if (postStatus.state === 'ready' && postStatus.reason === 'ok') {
+        return { status: 'verified' };
+      }
+      if (postStatus.state === 'locked') {
+        return {
+          status: 'locked',
+          code: 'routine_verification_not_cached',
+          message: '系统核验已完成但未保持会话有效状态，请检查系统例行核验缓存策略后重试',
+        };
+      }
+      return {
+        status: 'unavailable',
+        code: postStatus.reason,
+        message: '受保护 GitHub Bot 凭据服务不可用',
+      };
+    } catch {
+      return { status: 'failed', message: '系统级真人核验失败，请稍后重试' };
+    } finally {
+      this.verifyInFlight = false;
       clearTimeout(timer);
     }
   }

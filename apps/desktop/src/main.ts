@@ -13,12 +13,11 @@ import {
   Tray,
   type IpcMainInvokeEvent,
 } from 'electron';
+import { createDesktopBrokerServices } from './broker-client-config-bridge.js';
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
 import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
 import { DesktopGitHubBotCoordinator } from './github-bot-coordinator.js';
-import { loadDesktopIsolatedGitHubAuthService } from './isolated-github-auth-bridge.js';
-import { loadDesktopIsolatedGitHubBotService } from './isolated-github-bot-bridge.js';
 import { isTrustedMainWindowIpcEvent, parseGitHubAuthAction } from './ipc-guard.js';
 import { DesktopLifecycleController } from './lifecycle.js';
 import {
@@ -155,6 +154,13 @@ function registerNarrowIpcHandlers(): void {
       throw new Error('Untrusted IPC sender');
     }
     return githubBotCoordinator.getGitHubBotStatus();
+  });
+
+  ipcMain.handle('quest:github-bot-verify-human', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.verifyHuman();
   });
 
   ipcMain.handle('quest:github-bot-import-bind', async (event, rawInput: unknown) => {
@@ -684,16 +690,34 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
         const connectValid =
           connectResult.status === 'unavailable' &&
           connectKeys === 'status';
+        const hasBotBridge =
+          typeof window.questDesktop.getGitHubBotStatus === 'function' &&
+          typeof window.questDesktop.importGitHubBotBinding === 'function';
+        const botStatus = hasBotBridge ? await window.questDesktop.getGitHubBotStatus() : null;
+        const botStatusValid = Boolean(
+          botStatus &&
+          botStatus.state === 'unavailable' &&
+          botStatus.reason === 'service_missing' &&
+          Array.isArray(botStatus.bindings) &&
+          botStatus.bindings.length === 0,
+        );
         return {
           githubAuthBridgeVerified:
-            statusValid && connectValid && unknownRejected && unknownErrorClean && !subframeHasBridge,
+            statusValid &&
+            connectValid &&
+            botStatusValid &&
+            unknownRejected &&
+            unknownErrorClean &&
+            !subframeHasBridge,
           statusValid,
           connectValid,
+          botStatusValid,
           unknownRejected,
           unknownErrorClean,
           subframeHasBridge,
           githubAuthStatus: status,
           githubAuthConnectResult: connectResult,
+          githubBotStatus: botStatus,
         };
       })()`)) as Record<string, unknown>;
       Object.assign(report, githubAuthBridgeCheck);
@@ -765,19 +789,18 @@ if (gotSingleInstanceLock) {
   void app
     .whenReady()
     .then(async () => {
-      // Wire Track A narrow desktop-client adapter with conservative fail-closed defaults
-      // (no env bypass flags, no auto-compile; stays disabled when no verified OS service is deployed).
-      const isolatedAuthService = await loadDesktopIsolatedGitHubAuthService({
+      // Wire narrow desktop-client adapters (personal auth + Bot) from admin-provisioned
+      // non-secret Linux client config (/etc/quest/broker-client.json).
+      // Fail-closed: no env/cwd/renderer overrides, no private keys/broker host in main process,
+      // disabled on Windows/macOS and when config is absent, rejected on untrusted config.
+      const brokerServices = await createDesktopBrokerServices({
         platform: config.platform,
       });
-      if (isolatedAuthService) {
-        githubAuthCoordinator.setService(isolatedAuthService);
+      if (brokerServices.authService) {
+        githubAuthCoordinator.setService(brokerServices.authService);
       }
-      const isolatedBotService = await loadDesktopIsolatedGitHubBotService({
-        platform: config.platform,
-      });
-      if (isolatedBotService) {
-        githubBotCoordinator.setService(isolatedBotService);
+      if (brokerServices.botService) {
+        githubBotCoordinator.setService(brokerServices.botService);
       }
 
       registerNarrowIpcHandlers();

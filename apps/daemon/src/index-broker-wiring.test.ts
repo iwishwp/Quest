@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_LINUX_BROKER_CLIENT_CONFIG_PATH,
   type BrokerClientPathStat,
 } from './credential-broker/host/client-config.js';
+import { isUsableHelperBinary } from './credential-broker/host/linux-peercred.js';
 import { resolveDaemonBrokerClientWiring } from './index.js';
 import { resolveTaskGitCommitIdentityAsync } from './runtime/commit-identity.js';
 
@@ -194,18 +196,39 @@ test('daemon broker wiring: fails closed without personal identity fallback when
 });
 
 test('daemon broker wiring: wires createIsolatedChangeAccess when changeSocketPath and usable helper binary exist, and never imports decision client', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
   const indexSource = fs.readFileSync(
-    path.resolve(path.dirname(new URL(import.meta.url).pathname), 'index.ts'),
+    path.resolve(testDir, 'index.ts'),
     'utf8',
   );
   assert.equal(/^import[^;]*createIsolatedChangeDecisionClient/m.test(indexSource), false);
   assert.equal(/^import[^;]*decision-client/m.test(indexSource), false);
 
   if (process.platform !== 'linux') return;
-  // Use a real existing root-owned non-node ELF binary (e.g. /usr/bin/true) via mocked client-config
-  // solely to verify createIsolatedChangeAccess constructs a live ChangeAccess when helper is usable.
-  const realElfHelper = '/usr/bin/true';
-  if (!fs.existsSync(realElfHelper)) return;
+  // Resolve a real non-symlink executable ELF binary on disk (handling distros where
+  // /usr/bin/true is a symlink, e.g. Ubuntu uutils/coreutils) solely to verify
+  // createIsolatedChangeAccess constructs a live ChangeAccess when helper is usable.
+  let realElfHelper: string | undefined;
+  for (const candidate of ['/usr/bin/true', '/usr/bin/false', '/usr/bin/uname', '/usr/bin/id']) {
+    try {
+      const resolved = fs.realpathSync(candidate);
+      if (isUsableHelperBinary(resolved)) {
+        realElfHelper = resolved;
+        break;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  assert.ok(realElfHelper, 'expected a real non-symlink executable binary on Linux test host');
+
+  const helperAncestors = new Set<string>(['/', '/etc', '/etc/quest', '/run']);
+  let dir = path.posix.dirname(realElfHelper);
+  while (dir && dir !== '/' && !helperAncestors.has(dir)) {
+    helperAncestors.add(dir);
+    dir = path.posix.dirname(dir);
+  }
+
   const validRaw = JSON.stringify({
     version: 1,
     brokerUid: (process.getuid?.() ?? 1000) + 1,
@@ -219,7 +242,7 @@ test('daemon broker wiring: wires createIsolatedChangeAccess when changeSocketPa
     platform: 'linux',
     currentUid: process.getuid?.() ?? 1000,
     statPath: (p) => {
-      if (['/', '/etc', '/etc/quest', '/usr', '/usr/bin', '/run'].includes(p)) {
+      if (helperAncestors.has(p)) {
         return { ok: true, stat: dirStat(0, 0o755) };
       }
       if (p === DEFAULT_LINUX_BROKER_CLIENT_CONFIG_PATH) return { ok: true, stat: fileStat(0, 0o644, validRaw.length) };
@@ -236,7 +259,7 @@ test('daemon broker wiring: wires createIsolatedChangeAccess when changeSocketPa
 
 test('daemon real entrypoint: boots in isolated temp HOME/DB/port and logs clear broker client status', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-daemon-entry-test-'));
-  const entryTs = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'index.ts');
+  const entryTs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'index.ts');
   let child: ReturnType<typeof spawn> | undefined;
   try {
     child = spawn(process.execPath, ['--import', 'tsx', entryTs], {

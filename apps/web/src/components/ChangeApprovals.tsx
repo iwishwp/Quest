@@ -1,6 +1,6 @@
 import { QuestApiError, type QuestClient } from '@quest/client';
 import type { AssistantState, ChangeApproval, Task, TrackChangeInput } from '@quest/protocol';
-import { useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import {
   canApprove, changeLink, changesOf, displayableChange, executors,
   matchesResponse, normalizeDesktopChangeApprovalResult, receipt,
@@ -29,6 +29,7 @@ interface Draft {
 interface RequestState {
   busy?: boolean;
   uncertain?: boolean;
+  revokePending?: boolean;
   error?: string;
   revision?: number;
 }
@@ -39,6 +40,7 @@ export function useChangeApprovals(
 ) {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [requests, setRequests] = useState<Record<string, RequestState>>({});
+  const requestSeqRef = useRef<Record<string, number>>({});
   const changes = changesOf(state);
   const api = client.current;
   const notice = !connected ? '连接中断，状态待核实。' : !api || !changes ? unavailable :
@@ -54,13 +56,17 @@ export function useChangeApprovals(
     const task = tasks.find((t) => t.id === input.taskId);
     if (!api || notice || requests[key]?.busy || !task) return;
     const checkAction = action === 'authorize' ? 'authorize' : 'approve';
-    if (approve && (!item || !canApprove(item, task, checkAction) || requests[key]?.revision === item.revision)) return;
+    const isRevokeRetry = approve && requests[key]?.revokePending === true && requests[key]?.revision === item?.revision;
+    if (approve && (!item || !canApprove(item, task, checkAction) || (requests[key]?.revision === item.revision && !isRevokeRetry))) return;
     const wireAction = action === 'approve_only' ? 'approve_only' : 'approve_and_merge';
     const previous = requests[key];
     const uncertain = approve || (previous?.uncertain && previous.revision === item?.revision);
     const session = client.current;
+    const seq = (requestSeqRef.current[key] ?? 0) + 1;
+    requestSeqRef.current[key] = seq;
+    const isLatest = () => session === client.current && requestSeqRef.current[key] === seq;
     const update = (value: RequestState) => setRequests((prev) => ({ ...prev, [key]: value }));
-    update({ busy: true });
+    update({ busy: true, ...(isRevokeRetry ? { revokePending: true, revision: item?.revision } : {}) });
 
     const desktopBridge = getWindowDesktopBridge();
     if (approve && item && resolveDesktopChangeApprovalRoute(item, desktopBridge) === 'desktop_protected') {
@@ -70,7 +76,7 @@ export function useChangeApprovals(
           expectedRevision: item.revision,
           requestedAction: action,
         });
-        if (session !== client.current) return;
+        if (!isLatest()) return;
         const result = normalizeDesktopChangeApprovalResult(raw);
         if (result.status === 'cancelled') {
           update({});
@@ -86,6 +92,14 @@ export function useChangeApprovals(
           update({});
           return;
         }
+        if (result.code === 'REVOKE_PENDING_RECONCILE') {
+          update({ uncertain: true, revokePending: true, revision: item.revision, error: result.message });
+          return;
+        }
+        if (result.code === 'PREVIOUS_DECISION_REVOKED') {
+          update({ error: result.message });
+          return;
+        }
         if (result.status === 'uncertain' || result.status === 'failed') {
           update({ uncertain: true, revision: item.revision, error: result.message + auth });
           return;
@@ -93,7 +107,7 @@ export function useChangeApprovals(
         update({ revision: item.revision, error: result.message });
         return;
       } catch {
-        if (session !== client.current) return;
+        if (!isLatest()) return;
         update({ uncertain: true, revision: item.revision, error: '结果待核实，请刷新核对。' + auth });
         return;
       }
@@ -121,13 +135,13 @@ export function useChangeApprovals(
           reply.url !== input.url) throw Error();
       }
       if (!displayableChange(reply) || !Object.hasOwn(labels, reply.status)) throw Error();
-      if (session !== client.current) return;
+      if (!isLatest()) return;
       setState((prev) => upsertChange(prev, reply, !!item));
       if (!item) setDrafts((prev) => ({ ...prev, [input.taskId]: { url: '', executorProfileId: '', clientMsgId: '' } }));
       // 同版本刷新无法证明上次审批未生效，保留待核实状态。
       update(uncertain && reply.revision === item?.revision ? previous : {});
     } catch (error) {
-      if (session !== client.current) return;
+      if (!isLatest()) return;
       if (approve && error instanceof QuestApiError && [403, 409].includes(error.status)) {
         update({ revision: item?.revision, error: '本次请求未获准，请刷新后核对授权和版本。' });
         return;
@@ -259,6 +273,12 @@ function ChangeCard({ item: c, controls }: { item: ChangeApproval; controls: Cha
       {typeof c.reason === 'string' && c.reason && <p role="alert">{redact(c.reason)}</p>}
       {c.status === 'blocked' && <p>{auth}</p>}
       {(controls.notice || error) && <p role="alert">{controls.notice || error}</p>}
+      {request?.revokePending && request.revision === c.revision && (
+        <button type="button" className={secondary} disabled={disabled || !task}
+          onClick={() => void controls.run(c, authorize ? 'authorize' : 'approve_and_merge')}>
+          {request.busy ? '撤销核对中…' : '重试精确撤销'}
+        </button>
+      )}
       {!merged && <button type="button" className={secondary} disabled={disabled || !task}
         onClick={() => void controls.run(c)}>{request?.busy ? '核对中…' : '刷新核对'}</button>}
     </article>

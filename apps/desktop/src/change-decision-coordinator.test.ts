@@ -511,3 +511,159 @@ test('B1 & B2 regressions: revokes on pre-submit throw/stale/blocked, preserves 
   assert.equal(blindRetry.code, 'UNCERTAIN_PENDING_RECONCILE');
   assert.equal(submitCalls, 1);
 });
+
+test('B1 revocation residual: unconfirmed revoke (ok:false / revokedCount:0 / throw) never claims revoked, blocks same-rev retry, isolates sessions, and supports exact recovery', async () => {
+  let activeSession = 'sess-A';
+  let decisionSeq = 0;
+  let dialogCalls = 0;
+  let recordCalls = 0;
+  let submitCalls = 0;
+  let snapReads = 0;
+  let throwOnSnap = 0;
+  let revokeMode: 'fail' | 'zero' | 'throw' | 'ok' = 'fail';
+  const revokeTargets: string[] = [];
+  let submitStatus: 'stale' | 'blocked' | 'waiting_checks' = 'stale';
+
+  const client: IsolatedChangeDecisionClientLike = {
+    enabled: true,
+    async getStatus() {
+      return { platform: 'linux', state: 'ready', reason: 'ok' };
+    },
+    async recordDecision(payload) {
+      recordCalls += 1;
+      decisionSeq += 1;
+      return {
+        ok: true,
+        receipt: {
+          decisionId: `dec_exact_${decisionSeq}`,
+          bindingId: 'bind_1',
+          decisionKind: payload.decisionKind,
+          headSha: payload.expectedSnapshot.headSha,
+          decidedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+      };
+    },
+    async revokeDecision(payload) {
+      if (payload.decisionId) revokeTargets.push(payload.decisionId);
+      if (revokeMode === 'fail') {
+        return { ok: false, code: 'service_unavailable' };
+      }
+      if (revokeMode === 'zero') {
+        return { ok: true, revokedCount: 0 };
+      }
+      if (revokeMode === 'throw') {
+        throw new Error('socket timeout');
+      }
+      return { ok: true, revokedCount: 1 };
+    },
+  };
+
+  const coord = new DesktopChangeDecisionCoordinator({
+    platform: 'linux',
+    client,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSession,
+    verifyActiveSession: async () => ({ valid: true, sessionId: activeSession }),
+    readAuthoritativeSnapshot: async () => {
+      snapReads += 1;
+      if (throwOnSnap > 0 && snapReads === throwOnSnap) {
+        throw new Error('snap error');
+      }
+      return makeSnapshot(makeChange());
+    },
+    submitDaemonApproval: async () => {
+      submitCalls += 1;
+      return { ok: true, change: makeChange({ status: submitStatus, revision: 6 }) };
+    },
+    confirmNative: async () => {
+      dialogCalls += 1;
+      return 'approve_and_merge';
+    },
+  });
+
+  // 1. Pre-record throw (no decision recorded) -> 0 revokes and MUST NOT claim 已撤销
+  throwOnSnap = 1;
+  const preRecordErr = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(preRecordErr.status, 'failed');
+  assert.equal(preRecordErr.message.includes('已撤销'), false);
+  assert.equal(preRecordErr.message.includes('已确认撤销'), false);
+  assert.equal(revokeTargets.length, 0);
+  throwOnSnap = 0;
+
+  // 2. HTTP 200 stale with revokeDecision returning { ok: false, code: 'service_unavailable' }
+  revokeMode = 'fail';
+  submitStatus = 'stale';
+  const staleUnconfirmed = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(staleUnconfirmed.status, 'uncertain');
+  assert.equal(staleUnconfirmed.code, 'REVOKE_PENDING_RECONCILE');
+  assert.equal(staleUnconfirmed.message.includes('已撤销'), false);
+  assert.equal(staleUnconfirmed.message.includes('已确认撤销'), false);
+  assert.deepEqual(revokeTargets, ['dec_exact_1']);
+
+  // 3. Same-revision retry with revokedCount === 0 still blocks dialog/record/submit and only retries exact decisionId
+  revokeMode = 'zero';
+  const zeroRetry = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(zeroRetry.status, 'uncertain');
+  assert.equal(zeroRetry.code, 'REVOKE_PENDING_RECONCILE');
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+  assert.deepEqual(revokeTargets, ['dec_exact_1', 'dec_exact_1']);
+
+  // 4. Retry when revokeDecision throws still stays REVOKE_PENDING_RECONCILE
+  revokeMode = 'throw';
+  const throwRetry = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(throwRetry.status, 'uncertain');
+  assert.equal(throwRetry.code, 'REVOKE_PENDING_RECONCILE');
+  assert.deepEqual(revokeTargets, ['dec_exact_1', 'dec_exact_1', 'dec_exact_1']);
+
+  // 5. Different session (sess-B) MUST NOT revoke sess-A's pending decision or overwrite it
+  activeSession = 'sess-B';
+  revokeMode = 'ok';
+  const otherSessBlocked = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(otherSessBlocked.status, 'uncertain');
+  assert.equal(otherSessBlocked.code, 'REVOKE_PENDING_OTHER_SESSION');
+  assert.equal(revokeTargets.length, 3, 'other session must never revoke sess-A decision');
+
+  // 6. Original session (sess-A) recovers exact decisionId -> PREVIOUS_DECISION_REVOKED, then fresh waiting_checks succeeds cleanly
+  activeSession = 'sess-A';
+  const recovered = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(recovered.status, 'rejected');
+  assert.equal(recovered.code, 'PREVIOUS_DECISION_REVOKED');
+  assert.deepEqual(revokeTargets, ['dec_exact_1', 'dec_exact_1', 'dec_exact_1', 'dec_exact_1']);
+
+  submitStatus = 'waiting_checks';
+  const freshOk = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(freshOk.status, 'approved');
+  assert.equal(freshOk.change.status, 'waiting_checks');
+  assert.equal(revokeTargets.length, 4, 'waiting_checks must not revoke the newly registered decision');
+});

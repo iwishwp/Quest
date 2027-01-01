@@ -378,6 +378,14 @@ function sanitizeStatus(
   return Object.freeze({ platform, state, reason });
 }
 
+interface PendingDecisionRevocation {
+  readonly changeId: string;
+  readonly revision: number;
+  readonly sessionId: string;
+  readonly decisionId: string;
+  readonly client: IsolatedChangeDecisionClientLike;
+}
+
 /**
  * Desktop Main exclusive coordinator for protected GitHub change-approval decisions.
  *
@@ -404,6 +412,7 @@ export class DesktopChangeDecisionCoordinator {
   private epoch = 0;
   private confirmInFlight = false;
   private readonly uncertainRevisions = new Map<string, number>();
+  private readonly pendingRevocations = new Map<string, PendingDecisionRevocation>();
 
   constructor(options: DesktopChangeDecisionCoordinatorOptions) {
     this.platform = options.platform ?? process.platform;
@@ -434,6 +443,7 @@ export class DesktopChangeDecisionCoordinator {
   handleSessionInvalidated(): void {
     this.epoch += 1;
     this.uncertainRevisions.clear();
+    this.pendingRevocations.clear();
   }
 
   shutdown(): void {
@@ -447,9 +457,6 @@ export class DesktopChangeDecisionCoordinator {
       const id = this.getActiveSessionId();
       return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
     }
-    let recordedDecisionId: string | null = null;
-    let daemonSubmitAttempted = false;
-
     try {
       const verified = await this.verifyActiveSession(signal);
       if (verified.valid === true && typeof verified.sessionId === 'string' && verified.sessionId.trim().length > 0) {
@@ -476,9 +483,6 @@ export class DesktopChangeDecisionCoordinator {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.min(this.requestTimeoutMs, 10_000));
     timer.unref();
-    let recordedDecisionId: string | null = null;
-    let daemonSubmitAttempted = false;
-
     try {
       const liveSessionId = await this.verifyLiveSessionId(controller.signal);
       if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.client !== client) {
@@ -580,19 +584,41 @@ export class DesktopChangeDecisionCoordinator {
       return null;
     };
 
-    const bestEffortRevoke = async (decisionId: string): Promise<void> => {
-      let recordedDecisionId: string | null = null;
-    let daemonSubmitAttempted = false;
-
-    try {
-        await client.revokeDecision({ decisionId });
+    const revokeExactDecision = async (
+      decisionId: string,
+      pinnedSessionId: string,
+    ): Promise<'confirmed' | 'unconfirmed'> => {
+      try {
+        const res = await client.revokeDecision({ decisionId });
+        if (res.ok === true && Number.isSafeInteger(res.revokedCount) && res.revokedCount >= 1) {
+          const existing = this.pendingRevocations.get(req.changeId);
+          if (existing?.decisionId === decisionId) {
+            this.pendingRevocations.delete(req.changeId);
+          }
+          return 'confirmed';
+        }
       } catch {
-        // Best-effort cleanup only.
+        // Fall through to mark revocation as unconfirmed.
       }
+      this.pendingRevocations.set(req.changeId, Object.freeze({
+        changeId: req.changeId,
+        revision: req.expectedRevision,
+        sessionId: pinnedSessionId,
+        decisionId,
+        client,
+      }));
+      return 'unconfirmed';
     };
+
+    const unconfirmedRevokeResult = (contextMessage: string): DesktopChangeApprovalResult => ({
+      status: 'uncertain',
+      code: 'REVOKE_PENDING_RECONCILE',
+      message: `${contextMessage}，但原决定撤销未能确认，已标记撤销待核对并阻止同版本重试；服务恢复后可点击「重试精确撤销」`,
+    });
 
     let recordedDecisionId: string | null = null;
     let daemonSubmitAttempted = false;
+    let pinnedSessionForCatch: string | null = null;
 
     try {
       // 1. Verify live pinned human session before reading anything.
@@ -608,6 +634,32 @@ export class DesktopChangeDecisionCoordinator {
         || !isSyncSessionPinned(pinnedSessionId)
       ) {
         return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝审批' };
+      }
+      pinnedSessionForCatch = pinnedSessionId;
+
+      // 1b. If an earlier decision on this exact (changeId, expectedRevision, sessionId)
+      //     has an unconfirmed revocation, recover ONLY that exact decisionId first and
+      //     NEVER allow blind same-revision re-registration while it remains unconfirmed.
+      const pendingRevoke = this.pendingRevocations.get(req.changeId);
+      if (pendingRevoke && pendingRevoke.revision === req.expectedRevision) {
+        if (pendingRevoke.sessionId !== pinnedSessionId || pendingRevoke.client !== client) {
+          return {
+            status: 'uncertain',
+            code: 'REVOKE_PENDING_OTHER_SESSION',
+            message: '该版本存在原会话未确认撤销的残留决定，已阻止当前会话覆盖，请刷新核对',
+          };
+        }
+        const recovered = await revokeExactDecision(pendingRevoke.decisionId, pinnedSessionId);
+        const afterRecoverErr = await assertPinnedSessionLive(pinnedSessionId);
+        if (afterRecoverErr) return afterRecoverErr;
+        if (recovered === 'confirmed') {
+          return {
+            status: 'rejected',
+            code: 'PREVIOUS_DECISION_REVOKED',
+            message: '已确认撤销上次残留决定，请刷新并重新核对后再发起本次审批',
+          };
+        }
+        return unconfirmedRevokeResult('上次残留决定仍未确认撤销');
       }
 
       // 2. Check decision service availability before showing native confirmation UI.
@@ -745,18 +797,22 @@ export class DesktopChangeDecisionCoordinator {
       recordedDecisionId = decisionId;
       const afterRecordErr = await assertPinnedSessionLive(pinnedSessionId);
       if (afterRecordErr) {
-        await bestEffortRevoke(decisionId);
+        const rev = await revokeExactDecision(decisionId, pinnedSessionId);
         recordedDecisionId = null;
-        return afterRecordErr;
+        return rev === 'confirmed'
+          ? afterRecordErr
+          : unconfirmedRevokeResult('会话或窗口状态已变化，已中止提交');
       }
 
       // 7. Re-read authoritative snapshot once more before submitting to Daemon.
       const preSubmitSnap = await this.readAuthoritativeSnapshot(controller.signal);
       const afterPreSubmitErr = await assertPinnedSessionLive(pinnedSessionId);
       if (afterPreSubmitErr) {
-        await bestEffortRevoke(decisionId);
+        const rev = await revokeExactDecision(decisionId, pinnedSessionId);
         recordedDecisionId = null;
-        return afterPreSubmitErr;
+        return rev === 'confirmed'
+          ? afterPreSubmitErr
+          : unconfirmedRevokeResult('会话或窗口状态已变化，已中止提交');
       }
 
       const validatedPreSubmit = validateAuthoritativeChange(
@@ -774,12 +830,15 @@ export class DesktopChangeDecisionCoordinator {
           validatedPreSubmit.projectId,
         )
       ) {
-        await bestEffortRevoke(decisionId);
+        const rev = await revokeExactDecision(decisionId, pinnedSessionId);
         recordedDecisionId = null;
+        if (rev !== 'confirmed') {
+          return unconfirmedRevokeResult('系统核验期间目标变更已漂移并禁止写入');
+        }
         return {
           status: 'drifted',
           code: 'CHANGE_DRIFTED',
-          message: '系统核验期间目标变更已漂移，已撤销本次登记并禁止写入，请刷新核对',
+          message: '系统核验期间目标变更已漂移，已确认撤销本次登记并禁止写入，请刷新核对',
         };
       }
 
@@ -801,10 +860,10 @@ export class DesktopChangeDecisionCoordinator {
       const afterSubmitErr = await assertPinnedSessionLive(pinnedSessionId);
       if (afterSubmitErr) {
         if (submitRes.ok && (submitRes.change.status === 'stale' || submitRes.change.status === 'blocked')) {
-          await bestEffortRevoke(decisionId);
+          await revokeExactDecision(decisionId, pinnedSessionId);
           recordedDecisionId = null;
         } else if (!submitRes.ok && submitRes.definitiveNonWrite) {
-          await bestEffortRevoke(decisionId);
+          await revokeExactDecision(decisionId, pinnedSessionId);
           recordedDecisionId = null;
         } else {
           this.uncertainRevisions.set(req.changeId, req.expectedRevision);
@@ -824,12 +883,15 @@ export class DesktopChangeDecisionCoordinator {
 
       if (!submitRes.ok) {
         if (submitRes.definitiveNonWrite) {
-          await bestEffortRevoke(decisionId);
+          const rev = await revokeExactDecision(decisionId, pinnedSessionId);
           recordedDecisionId = null;
+          if (rev !== 'confirmed') {
+            return unconfirmedRevokeResult('本次审批未获准');
+          }
           return {
             status: 'rejected',
             code: submitRes.statusCode ? `HTTP_${submitRes.statusCode}` : 'DAEMON_REJECTED',
-            message: submitRes.message ?? '本次审批未获准，请刷新核对授权和版本后重试',
+            message: submitRes.message ?? '本次审批未获准，已确认撤销本次登记，请刷新核对授权和版本后重试',
           };
         }
         // Uncertain outcome: DO NOT auto-replay and record uncertain revision to block blind re-submit.
@@ -847,21 +909,27 @@ export class DesktopChangeDecisionCoordinator {
       //   preserve the valid registered decision (e.g. while waiting for CI).
       const returnedStatus = submitRes.change.status;
       if (returnedStatus === 'stale') {
-        await bestEffortRevoke(decisionId);
+        const rev = await revokeExactDecision(decisionId, pinnedSessionId);
         recordedDecisionId = null;
+        if (rev !== 'confirmed') {
+          return unconfirmedRevokeResult('目标变更版本已失效');
+        }
         return {
           status: 'drifted',
           code: 'CHANGE_STALE',
-          message: '目标变更版本已失效，已撤销本次登记，请重新追踪并核对',
+          message: '目标变更版本已失效，已确认撤销本次登记，请重新追踪并核对',
         };
       }
       if (returnedStatus === 'blocked') {
-        await bestEffortRevoke(decisionId);
+        const rev = await revokeExactDecision(decisionId, pinnedSessionId);
         recordedDecisionId = null;
+        if (rev !== 'confirmed') {
+          return unconfirmedRevokeResult('审批或合入受阻');
+        }
         return {
           status: 'rejected',
           code: 'CHANGE_BLOCKED',
-          message: '审批或合入受阻，已撤销本次登记，请刷新核对后重新追踪',
+          message: '审批或合入受阻，已确认撤销本次登记，请刷新核对后重新追踪',
         };
       }
       const isValidApprovedState =
@@ -891,11 +959,15 @@ export class DesktopChangeDecisionCoordinator {
       };
     } catch {
       if (!daemonSubmitAttempted) {
-        if (recordedDecisionId !== null) {
-          await bestEffortRevoke(recordedDecisionId);
+        if (recordedDecisionId !== null && pinnedSessionForCatch !== null) {
+          const rev = await revokeExactDecision(recordedDecisionId, pinnedSessionForCatch);
           recordedDecisionId = null;
+          if (rev !== 'confirmed') {
+            return unconfirmedRevokeResult('受保护变更审批在提交前异常中断');
+          }
+          return { status: 'failed', message: '受保护变更审批在提交前异常中断，已确认撤销本次登记，请刷新核对' };
         }
-        return { status: 'failed', message: '受保护变更审批在提交前异常中断，已撤销本次登记，请刷新核对' };
+        return { status: 'failed', message: '受保护变更审批在登记前异常中断，未登记决定，请刷新核对' };
       }
       // Exception occurred AFTER Daemon submission was initiated: outcome is unknown -> never claim non-write or replay.
       this.uncertainRevisions.set(req.changeId, req.expectedRevision);

@@ -802,11 +802,44 @@ export async function startIsolatedGitHubBotHost(
               verifiedByIsolationGate,
               expectedTargetBinding: expectedExistingImport,
             });
+            const liveActive = appsService.getActiveBindingByProfile(targetProfileId);
             // If there was no active binding at start, ensure none was created concurrently.
-            if (!expectedExistingImport && appsService.getActiveBindingByProfile(targetProfileId)) {
+            if (!expectedExistingImport && liveActive) {
               throw new GitHubAppSecurityError(
                 'PROFILE_CONFLICT',
-                '该 AgentProfile 在核验期间产生了新绑定，已阻止覆盖',
+                '该 AgentProfile 在核验期间产生了新绑定，已阻止覆盖且未触碰暂存文件',
+              );
+            }
+            // B2: Enforce caller-confirmed expected existing binding snapshot (empty vs exact bindingId+version)
+            // BEFORE reading or deleting any staged PEM file.
+            if (req.payload.expectedExistingBinding === null) {
+              if (liveActive) {
+                throw new GitHubAppSecurityError(
+                  'PROFILE_CONFLICT',
+                  '确认期间该 AgentProfile 已存在活跃绑定，禁止将首次导入降级为覆盖替换（未触碰暂存文件）',
+                );
+              }
+            } else if (req.payload.expectedExistingBinding !== undefined) {
+              if (
+                !liveActive
+                || liveActive.bindingId !== req.payload.expectedExistingBinding.bindingId
+                || liveActive.version !== req.payload.expectedExistingBinding.version
+              ) {
+                throw new GitHubAppSecurityError(
+                  'BINDING_NOT_ACTIVE',
+                  '确认期间原有绑定已变更或版本漂移，已拒绝替换且未触碰暂存文件',
+                );
+              }
+              if (req.payload.userConfirmedReplace !== true) {
+                throw new GitHubAppSecurityError(
+                  'CONFIRMATION_REQUIRED',
+                  '替换已有绑定必须先完成受保护确认',
+                );
+              }
+            } else if (options.stagedPemImporter) {
+              throw new GitHubAppSecurityError(
+                'CONFIRMATION_REQUIRED',
+                '受控暂存导入必须显式声明确认时的原绑定状态（为空或绑定 ID 与版本）',
               );
             }
           };
@@ -888,7 +921,7 @@ export async function startIsolatedGitHubBotHost(
             });
           }
           try {
-            const assertLiveSync = () =>
+            const assertLiveSync = () => {
               assertHighRiskWriteLive({
                 selfCred,
                 peerCred,
@@ -897,6 +930,22 @@ export async function startIsolatedGitHubBotHost(
                 verifiedByIsolationGate,
                 expectedTargetBinding: expectedExistingTarget,
               });
+              if (
+                req.payload.expectedBindingVersion !== undefined
+                && expectedExistingTarget.version !== req.payload.expectedBindingVersion
+              ) {
+                throw new GitHubAppSecurityError(
+                  'BINDING_NOT_ACTIVE',
+                  '确认期间绑定版本已漂移，已拒绝轮换且未触碰暂存文件',
+                );
+              }
+              if (options.stagedPemImporter && req.payload.expectedBindingVersion === undefined) {
+                throw new GitHubAppSecurityError(
+                  'CONFIRMATION_REQUIRED',
+                  '受控暂存轮换必须显式声明确认时的原绑定版本',
+                );
+              }
+            };
             const assertLiveAsync = async () => {
               await reverifyGateNonInteractive();
               assertLiveSync();

@@ -813,3 +813,225 @@ test('Desktop coordinator -> real bot-host Unix socket IPC: broker_staged protec
     rmSync(stagingDir, { recursive: true, force: true });
   }
 });
+
+test('B1 & B2 regression: silent A->B session switch blocks import/rotate/unbind with zero dispatch, late switch reports re-check, and replace/version drift is blocked before touching staging', async () => {
+  let activeSessionId = 'sess-A';
+  let dispatchImportCalls = 0;
+  let dispatchRotateCalls = 0;
+  let dispatchUnbindCalls = 0;
+  let lastImportPayload: Record<string, unknown> | undefined;
+  let lastRotatePayload: Record<string, unknown> | undefined;
+  let precheckBindings: Array<Record<string, unknown>> = [];
+  let onImportDispatch: (() => void) | undefined;
+
+  const existingBindingFixture = {
+    bindingId: 'bind-existing-1',
+    version: 3,
+    profileId: 'gongshu',
+    role: 'executor',
+    status: 'active',
+    appId: 7001,
+    appNodeId: 'APP_node_7001',
+    clientId: 'Iv1.7001gongshu',
+    appSlug: 'gongshu-ai',
+    appName: 'Gongshu AI',
+    ownerLogin: 'alice',
+    ownerNodeId: 'U_owner_101',
+    installationId: 88001,
+    installationAccountLogin: 'alice',
+    installationAccountNodeId: 'U_owner_101',
+    repositorySelection: 'selected',
+    repositories: [{ id: 5001, nodeId: 'R_repo_5001', fullName: 'alice/quest' }],
+    permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+    publicKeyFingerprint: `sha256:${'a'.repeat(64)}`,
+    commitIdentity: {
+      name: 'gongshu-ai[bot]',
+      email: '9001+gongshu-ai[bot]@users.noreply.github.com',
+      botId: 9001,
+      botNodeId: 'BOT_node_9001',
+      botLogin: 'gongshu-ai[bot]',
+    },
+    createdAt: '2026-12-31T00:00:00.000Z',
+    updatedAt: '2026-12-31T00:00:00.000Z',
+    originalFileReminder: '原文件不会被删除',
+  };
+
+  let confirmHook: ((req: import('./github-bot-coordinator.js').StagedPemHandoffConfirmRequest) => Promise<boolean>) | undefined;
+  const confirmedRequests: Array<import('./github-bot-coordinator.js').StagedPemHandoffConfirmRequest> = [];
+
+  const mockService: import('./github-bot-coordinator.js').IsolatedGitHubBotService = {
+    async getStatus() {
+      return {
+        platform: 'linux',
+        state: 'ready',
+        reason: 'ok',
+        bindings: precheckBindings,
+        pemHandoffMode: 'broker_staged_app_id',
+      };
+    },
+    async importAndBind(payload) {
+      dispatchImportCalls += 1;
+      lastImportPayload = payload as unknown as Record<string, unknown>;
+      onImportDispatch?.();
+      return {
+        status: 'bound',
+        binding: existingBindingFixture,
+      };
+    },
+    async rotateKey(payload) {
+      dispatchRotateCalls += 1;
+      lastRotatePayload = payload as unknown as Record<string, unknown>;
+      return {
+        status: 'rotated',
+        binding: { ...existingBindingFixture, version: 4 },
+        previousPublicKeyFingerprint: `sha256:${'a'.repeat(64)}`,
+        gitHubRevocationPrompt: '请手动撤销旧密钥',
+      };
+    },
+    async unbind() {
+      dispatchUnbindCalls += 1;
+      return {
+        status: 'unbound',
+        binding: { ...existingBindingFixture, status: 'unbound', version: 4 },
+        gitHubRevocationPrompt: '请手动撤销旧密钥',
+      };
+    },
+  };
+
+  const coordinator = new DesktopGitHubBotCoordinator({
+    platform: 'linux',
+    service: mockService,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSessionId,
+    verifyActiveSession: async () => ({ valid: true, sessionId: activeSessionId }),
+    selectPemFile: async () => null,
+    confirmStagedPemHandoff: async (req) => {
+      confirmedRequests.push(req);
+      return confirmHook ? confirmHook(req) : true;
+    },
+  });
+
+  // B1-1: Silent A->B switch during confirmStagedPemHandoff in importAndBind (without epoch bump) -> ZERO dispatch!
+  activeSessionId = 'sess-A';
+  precheckBindings = [];
+  confirmHook = async () => {
+    activeSessionId = 'sess-B';
+    return true;
+  };
+  const switchedImport = await coordinator.importAndBind({
+    profileId: 'gongshu',
+    role: 'executor',
+    appId: 7001,
+    repositories: ['alice/quest'],
+  });
+  assert.equal(switchedImport.status, 'locked');
+  assert.equal(dispatchImportCalls, 0);
+
+  // B1-2: Silent A->B switch during confirmStagedPemHandoff in rotateKey -> ZERO dispatch!
+  activeSessionId = 'sess-A';
+  precheckBindings = [existingBindingFixture];
+  confirmHook = async () => {
+    activeSessionId = 'sess-B';
+    return true;
+  };
+  const switchedRotate = await coordinator.rotateKey({
+    profileId: 'gongshu',
+    bindingId: 'bind-existing-1',
+    userConfirmedReplace: true,
+  });
+  assert.equal(switchedRotate.status, 'locked');
+  assert.equal(dispatchRotateCalls, 0);
+
+  // B1-3: Silent A->B switch during precheck in unbind -> ZERO dispatch!
+  activeSessionId = 'sess-A';
+  const origGetStatus = mockService.getStatus;
+  mockService.getStatus = async (ctx) => {
+    activeSessionId = 'sess-B';
+    return origGetStatus(ctx);
+  };
+  const switchedUnbind = await coordinator.unbind({
+    profileId: 'gongshu',
+    bindingId: 'bind-existing-1',
+  });
+  assert.equal(switchedUnbind.status, 'locked');
+  assert.equal(dispatchUnbindCalls, 0);
+  mockService.getStatus = origGetStatus;
+
+  // B1-4: Late session switch AFTER dispatch -> reports truthful SESSION_CHANGED_AFTER_DISPATCH (not misleading cancelled)
+  activeSessionId = 'sess-A';
+  precheckBindings = [];
+  confirmHook = async () => true;
+  onImportDispatch = () => {
+    activeSessionId = 'sess-B';
+    onImportDispatch = undefined;
+  };
+  const lateSwitchRes = await coordinator.importAndBind({
+    profileId: 'gongshu',
+    role: 'executor',
+    appId: 7001,
+    repositories: ['alice/quest'],
+  });
+  assert.equal(lateSwitchRes.status, 'failed');
+  assert.equal(lateSwitchRes.code, 'SESSION_CHANGED_AFTER_DISPATCH');
+  assert.match(lateSwitchRes.message ?? '', /核对/);
+  assert.equal(dispatchImportCalls, 1);
+
+  // B2-1: Precheck has NO existing binding, renderer tries to pass userConfirmedReplace: true
+  //       -> confirmation shows first import + repositories, strips userConfirmedReplace to false, sends expectedExistingBinding: null!
+  activeSessionId = 'sess-A';
+  precheckBindings = [];
+  confirmedRequests.length = 0;
+  const firstImportRes = await coordinator.importAndBind({
+    profileId: 'gongshu',
+    role: 'executor',
+    appId: 7001,
+    repositories: ['alice/quest'],
+    userConfirmedReplace: true,
+  });
+  assert.equal(firstImportRes.status, 'bound');
+  assert.equal(confirmedRequests[0]!.operation, 'import_bind');
+  assert.deepEqual(confirmedRequests[0]!.repositories, ['alice/quest']);
+  assert.match(confirmedRequests[0]!.detail, /alice\/quest/);
+  assert.equal(lastImportPayload?.userConfirmedReplace, false);
+  assert.equal(lastImportPayload?.expectedExistingBinding, null);
+
+  // B2-2: Precheck HAS existing binding (v3) -> confirmation shows replace_bind, old App + version + repositories + overwrite warning,
+  //       and sends expectedExistingBinding: { bindingId, version: 3 } + userConfirmedReplace: true!
+  precheckBindings = [existingBindingFixture];
+  confirmedRequests.length = 0;
+  const replaceImportRes = await coordinator.importAndBind({
+    profileId: 'gongshu',
+    role: 'executor',
+    appId: 7002,
+    repositories: ['alice/quest'],
+    userConfirmedReplace: false,
+  });
+  assert.equal(replaceImportRes.status, 'bound');
+  assert.equal(confirmedRequests[0]!.operation, 'replace_bind');
+  assert.deepEqual(confirmedRequests[0]!.existingBinding, {
+    bindingId: 'bind-existing-1',
+    version: 3,
+    appId: 7001,
+    appSlug: 'gongshu-ai',
+  });
+  assert.match(confirmedRequests[0]!.detail, /覆盖|替换/);
+  assert.match(confirmedRequests[0]!.detail, /gongshu-ai/);
+  assert.match(confirmedRequests[0]!.detail, /alice\/quest/);
+  assert.equal(lastImportPayload?.userConfirmedReplace, true);
+  assert.deepEqual(lastImportPayload?.expectedExistingBinding, {
+    bindingId: 'bind-existing-1',
+    version: 3,
+  });
+
+  // B2-3: rotateKey sends expectedBindingVersion: 3 and displays repositories & old version in confirmation
+  confirmedRequests.length = 0;
+  const rotateRes = await coordinator.rotateKey({
+    profileId: 'gongshu',
+    bindingId: 'bind-existing-1',
+    userConfirmedReplace: true,
+  });
+  assert.equal(rotateRes.status, 'rotated');
+  assert.equal(lastRotatePayload?.expectedBindingVersion, 3);
+  assert.deepEqual(confirmedRequests[0]!.repositories, ['alice/quest']);
+  assert.match(confirmedRequests[0]!.detail, /v3/);
+});

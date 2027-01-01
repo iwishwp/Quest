@@ -1603,6 +1603,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
           profileId: 'gongshu',
           role: 'executor',
           pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
           appId: 7001,
           clientId: 'Iv1.7001gongshu',
           installationId: 88001,
@@ -1715,6 +1716,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
           profileId: 'gongshu',
           role: 'executor',
           pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
           appId: 7001,
           clientId: 'Iv1.7001gongshu',
           installationId: 88001,
@@ -1745,6 +1747,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
             profileId: 'gongshu',
             role: 'executor',
             pemSourceMode: 'broker_staged',
+            expectedExistingBinding: null,
             appId: 7001,
             clientId: 'Iv1.7001gongshu',
             installationId: 88001,
@@ -1771,6 +1774,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
           profileId: 'gongshu',
           role: 'executor',
           pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
           appId: 7001,
           clientId: 'Iv1.7001gongshu',
           installationId: 88001,
@@ -1820,6 +1824,50 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       writeFileSync(stagedRotatePath, pem2, { mode: 0o600 });
       chmodSync(stagedRotatePath, 0o600);
 
+      // B2 drift check: first-import (expectedExistingBinding: null) when binding already exists MUST reject without deleting staged file
+      const driftImportResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'gongshu',
+          role: 'executor',
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
+          userConfirmedReplace: true,
+          appId: 7001,
+          clientId: 'Iv1.7001gongshu',
+          installationId: 88001,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(driftImportResp.ok, true);
+      if (driftImportResp.ok && driftImportResp.method === 'github_bot.import_bind') {
+        assert.equal(driftImportResp.result.status, 'rejected');
+        assert.equal(driftImportResp.result.code, 'PROFILE_CONFLICT');
+      }
+      assert.equal(existsSync(stagedRotatePath), true, 'drifted import MUST NOT delete staged file');
+
+      // B2 drift check: rotate with stale expectedBindingVersion MUST reject without deleting staged file
+      const driftRotateResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.rotate_key',
+        payload: {
+          profileId: 'gongshu',
+          bindingId: bindingId!,
+          pemSourceMode: 'broker_staged',
+          expectedBindingVersion: 99,
+          installationId: 88001,
+          repositories: ['alice/quest'],
+          userConfirmedReplace: true,
+        },
+      });
+      assert.equal(driftRotateResp.ok, true);
+      if (driftRotateResp.ok && driftRotateResp.method === 'github_bot.rotate_key') {
+        assert.equal(driftRotateResp.result.status, 'rejected');
+        assert.equal(driftRotateResp.result.code, 'BINDING_NOT_ACTIVE');
+      }
+      assert.equal(existsSync(stagedRotatePath), true, 'drifted rotate MUST NOT delete staged file');
+
       const rotateResp = await sendBotRequest({
         version: 1,
         method: 'github_bot.rotate_key',
@@ -1827,6 +1875,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
           profileId: 'gongshu',
           bindingId: bindingId!,
           pemSourceMode: 'broker_staged',
+          expectedBindingVersion: 1,
           installationId: 88001,
           repositories: ['alice/quest'],
           userConfirmedReplace: true,

@@ -55,7 +55,7 @@ M3.6.8 新增受限的独立凭据宿主↔Daemon 变更操作边界（`apps/dae
   - **严格主体隔离**：登记通道强制依赖 Linux 桌面主进程 OS 会话证明与新鲜的 OS 级高风险真人核验（`isolationGate`），拒绝 Daemon、渲染层与普通进程自行登记、冒认会话或升级 `approve_only`。缺少 OS 门禁或非 Linux 平台时保持禁用（fail-closed）。
   - **Broker 侧重读绑定**：客户端仅传入目标范围、用户明确选择（`approve_only` / `approve_and_merge`）与期望快照；Broker 必须自行重读实时 PR 事实、独立审查结论、实时真人与执行者身份、固定 `bindingId` 及项目合入策略，逐项核对一致后才签发不可变冻结决定并撤销旧 `decisionId`。
   - **生命周期与防重放**：撤销、桌面锁屏/会话失效、TTL 到期或 Broker 重启（新 `brokerEpochId`）后禁止无依据重放；`approve_and_merge` 决定在批准后等待 CI（`pending -> passed`）期间于有效期内同版本可续办合入。
-- **当前生产前置与待决项**：独立宿主未接入独立可信决定来源或未提供 OS 桌面会话/真人核验门禁时，服务端明确拒绝写入并报告 `trusted_decision_source_missing` / `isolation_unverified`。A/C 线后续接线需在独立宿主侧接入 `decisionSocketPath`（独立于 `changeSocketPath`）、桌面会话到 Quest `sessionId` 的服务端映射及任务策略实时镜像源；Linux 跨进程端到端验证见 [Change IPC 集成测试](../../apps/daemon/src/credential-broker/change-ipc/change-ipc.test.ts) 与 [决定来源端到端测试](../../apps/daemon/src/credential-broker/change-ipc/decision.test.ts)，跨 OS 用户实机隔离与 Windows/macOS 隔离通道待验收。
+- **客户端生产接线与待决项**：客户端侧已完成 `/etc/quest/broker-client.json` 可选 `decisionSocketPath`（与其他 socket 严格互斥，缺失时禁用决定登记）、Daemon 入口按 `changeSocketPath` 接线 `createIsolatedChangeAccess`、Desktop 主进程独占 `createIsolatedChangeDecisionClient` 与原生确认协调器（重读权威快照、绑定实际用户选择、防漂移/静默会话切换/重复提交与未知结果自动重放）以及任务/助理审批入口接入（保持普通 Web、旧桌面端与 GitLab 边界不变）。独立宿主未接入独立可信决定来源或未提供 OS 桌面会话/真人核验门禁时，服务端明确拒绝写入并报告 `trusted_decision_source_missing` / `isolation_unverified`。独立宿主侧仍需接入 `decisionSocketPath`、桌面会话到 Quest `sessionId` 的服务端映射及任务策略实时镜像源；Linux 跨进程端到端验证见 [Change IPC 集成测试](../../apps/daemon/src/credential-broker/change-ipc/change-ipc.test.ts) 与 [决定来源端到端测试](../../apps/daemon/src/credential-broker/change-ipc/decision.test.ts)，跨 OS 用户实机隔离与 Windows/macOS 隔离通道待验收。
 
 ## 浏览器复验
 

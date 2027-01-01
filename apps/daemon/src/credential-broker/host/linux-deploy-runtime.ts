@@ -1,6 +1,6 @@
 import { accessSync, constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import type { HighRiskOperation, IsolationCheckResult } from '../core/isolation.js';
+import type { HighRiskOperation, IsolationCheckResult, IsolationGuard } from '../core/isolation.js';
 import {
   createProtectedGitHubAppsCredentialService,
   createRestrictedGitHubHttpClient,
@@ -21,6 +21,10 @@ import {
   type IsolatedBrokerHostHandle,
   type IsolatedBrokerHostOptions,
 } from './broker-host.js';
+import {
+  createControlledGitHubChangeTransport,
+  type GitHubChangeFetchLike,
+} from './github-change-transport.js';
 import {
   createControlledGitHubDeviceTransport,
   type FetchLike,
@@ -60,6 +64,10 @@ export interface LinuxBrokerHostCliConfig {
   readonly githubBotHttpTimeoutMs?: number;
   readonly changeSocketPath?: string;
   readonly changeSocketModeOctal?: string;
+  readonly decisionSocketPath?: string;
+  readonly decisionSocketModeOctal?: string;
+  readonly enableGitHubChangeTransport: boolean;
+  readonly githubChangeHttpTimeoutMs?: number;
   readonly secretStoreDir?: string;
   readonly masterKeyFile?: string;
   readonly helperBinaryPath?: string;
@@ -93,6 +101,7 @@ export interface LinuxBrokerHostReadinessSummary {
   readonly persistentTokenStoreConfigured: boolean;
   readonly protectedPromptConfigured: boolean;
   readonly upstreamGitHubTransportEnabled: boolean;
+  readonly upstreamGitHubChangeTransportEnabled: boolean;
   readonly agentsRunUnderSeparateUid: boolean;
   readonly allowElevatedWithOsHumanVerification: boolean;
 }
@@ -130,6 +139,10 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
   let githubBotHttpTimeoutMs: number | undefined;
   let changeSocketPath: string | undefined;
   let changeSocketModeOctal: string | undefined;
+  let decisionSocketPath: string | undefined;
+  let decisionSocketModeOctal: string | undefined;
+  let enableGitHubChangeTransport = false;
+  let githubChangeHttpTimeoutMs: number | undefined;
   let secretStoreDir: string | undefined;
   let masterKeyFile: string | undefined;
   let helperBinaryPath: string | undefined;
@@ -186,6 +199,20 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
       i += 1;
     } else if (arg === '--change-socket-mode' && next && VALID_OCTAL_MODE.test(next)) {
       changeSocketModeOctal = next;
+      i += 1;
+    } else if (arg === '--decision-socket' && next) {
+      decisionSocketPath = next;
+      i += 1;
+    } else if (arg === '--decision-socket-mode' && next && VALID_OCTAL_MODE.test(next)) {
+      decisionSocketModeOctal = next;
+      i += 1;
+    } else if (arg === '--enable-github-change-transport') {
+      enableGitHubChangeTransport = true;
+    } else if (arg === '--github-change-http-timeout-ms' && next) {
+      const parsed = parseNonNegativeInt(next);
+      if (parsed !== undefined && parsed >= 1_000 && parsed <= 60_000) {
+        githubChangeHttpTimeoutMs = parsed;
+      }
       i += 1;
     } else if (arg === '--secret-dir' && next) {
       secretStoreDir = next;
@@ -275,6 +302,10 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
     githubBotHttpTimeoutMs,
     changeSocketPath,
     changeSocketModeOctal,
+    decisionSocketPath,
+    decisionSocketModeOctal,
+    enableGitHubChangeTransport,
+    githubChangeHttpTimeoutMs,
     secretStoreDir,
     masterKeyFile,
     helperBinaryPath,
@@ -306,7 +337,9 @@ export function parseLinuxBrokerHostCliArgs(argv: readonly string[]): LinuxBroke
 export interface LinuxBrokerHostRuntimeOverrides {
   readonly procReader?: ProcFileReader;
   readonly commandRunner?: CommandRunner;
+  readonly sessionAttestor?: LinuxDesktopSessionAttestor;
   readonly fetchImpl?: FetchLike;
+  readonly changeFetchImpl?: GitHubChangeFetchLike;
   readonly botFetchImpl?: GitHubAppsFetchLike;
   readonly deliverPromptFrame?: (frameJson: string) => Promise<void>;
   readonly masterKey?: Buffer;
@@ -344,18 +377,20 @@ export function buildLinuxBrokerHostRuntime(
     && config.trustedParentExePaths.length > 0,
   );
 
-  const sessionAttestor = sessionAttestationConfigured
-    ? createLinuxDesktopSessionAttestor({
-      loginctlPath: config.loginctlPath!,
-      trustedClientExePaths: config.trustedClientExePaths!,
-      trustedParentExePaths: config.trustedParentExePaths!,
-      requireTrustedParent: true,
-      agentsRunUnderSeparateUid: config.agentsRunUnderSeparateUid,
-      allowElevatedWithOsHumanVerification: config.allowElevatedWithOsHumanVerification,
-      procReader: overrides.procReader,
-      commandRunner: overrides.commandRunner,
-    })
-    : undefined;
+  const sessionAttestor = overrides.sessionAttestor ?? (
+    sessionAttestationConfigured
+      ? createLinuxDesktopSessionAttestor({
+        loginctlPath: config.loginctlPath!,
+        trustedClientExePaths: config.trustedClientExePaths!,
+        trustedParentExePaths: config.trustedParentExePaths!,
+        requireTrustedParent: true,
+        agentsRunUnderSeparateUid: config.agentsRunUnderSeparateUid,
+        allowElevatedWithOsHumanVerification: config.allowElevatedWithOsHumanVerification,
+        procReader: overrides.procReader,
+        commandRunner: overrides.commandRunner,
+      })
+      : undefined
+  );
 
   const humanVerificationProvider = createLinuxHumanVerificationProvider({
     backend: config.humanVerifyBackend,
@@ -388,10 +423,17 @@ export function buildLinuxBrokerHostRuntime(
       : undefined
   );
 
-  const httpTransport = overrides.httpTransport ?? createControlledGitHubDeviceTransport({
+  const deviceTransport = createControlledGitHubDeviceTransport({
     enabled: config.enableGitHubTransport,
     appClientId: config.appClientId,
     fetchImpl: overrides.fetchImpl,
+  });
+
+  const httpTransport = overrides.httpTransport ?? createControlledGitHubChangeTransport({
+    deviceTransport,
+    enableChangeTransport: config.enableGitHubChangeTransport,
+    timeoutMs: config.githubChangeHttpTimeoutMs,
+    fetchImpl: overrides.changeFetchImpl,
   });
 
   const upstreamGitHubTransportEnabled = Boolean(
@@ -428,6 +470,7 @@ export function buildLinuxBrokerHostRuntime(
     persistentTokenStoreConfigured: tokenStore !== undefined,
     protectedPromptConfigured: promptChannel !== undefined,
     upstreamGitHubTransportEnabled: config.enableGitHubTransport && config.appClientId !== DEFAULT_APP_CLIENT_ID,
+    upstreamGitHubChangeTransportEnabled: config.enableGitHubChangeTransport,
     agentsRunUnderSeparateUid: config.agentsRunUnderSeparateUid,
     allowElevatedWithOsHumanVerification: config.allowElevatedWithOsHumanVerification,
   });
@@ -1138,7 +1181,7 @@ function evaluateLinuxBrokerSecurity(
     ) {
       record('bot_pem_staging_dir', 'fail', 'master_key_file_inside_bot_pem_staging_dir');
     } else if (
-      [config.socketPath, config.botSocketPath, config.changeSocketPath].some(
+      [config.socketPath, config.botSocketPath, config.changeSocketPath, config.decisionSocketPath].some(
         (sockPath) =>
           isNormalizedAbsolutePosixPath(sockPath)
           && (
@@ -1204,11 +1247,15 @@ function evaluateLinuxBrokerSecurity(
   if (config.changeSocketPath !== undefined && !isNormalizedAbsolutePosixPath(config.changeSocketPath)) {
     record('change_socket', 'fail', 'invalid_change_socket_path');
   }
+  if (config.decisionSocketPath !== undefined && !isNormalizedAbsolutePosixPath(config.decisionSocketPath)) {
+    record('decision_socket', 'fail', 'invalid_decision_socket_path');
+  }
 
   const configuredSockets = [
     config.socketPath,
     config.botSocketPath,
     config.changeSocketPath,
+    config.decisionSocketPath,
   ].filter((s): s is string => typeof s === 'string' && s.length > 0);
   if (new Set(configuredSockets).size !== configuredSockets.length) {
     record('socket_paths', 'fail', 'duplicate_socket_paths');
@@ -1218,6 +1265,7 @@ function evaluateLinuxBrokerSecurity(
     ['auth_socket_parent_dir', config.socketPath],
     ['bot_socket_parent_dir', config.botSocketPath],
     ['change_socket_parent_dir', config.changeSocketPath],
+    ['decision_socket_parent_dir', config.decisionSocketPath],
   ];
   for (const [id, sockPath] of socketEntries) {
     if (!sockPath || !isNormalizedAbsolutePosixPath(sockPath)) continue;
@@ -1301,6 +1349,11 @@ function evaluateLinuxBrokerSecurity(
                   ? true
                   : isNormalizedAbsolutePosixPath(parsed.changeSocketPath)
                     && (config.changeSocketPath === undefined || parsed.changeSocketPath === config.changeSocketPath);
+              const matchesDecisionSocket =
+                parsed.decisionSocketPath === undefined
+                  ? true
+                  : isNormalizedAbsolutePosixPath(parsed.decisionSocketPath)
+                    && (config.decisionSocketPath === undefined || parsed.decisionSocketPath === config.decisionSocketPath);
 
               if (
                 !validVersion
@@ -1309,6 +1362,7 @@ function evaluateLinuxBrokerSecurity(
                 || !matchesAuthSocket
                 || !matchesBotSocket
                 || !matchesChangeSocket
+                || !matchesDecisionSocket
               ) {
                 record('client_config', 'fail', 'schema_or_host_config_mismatch');
               } else {
@@ -1601,6 +1655,8 @@ export interface ChangeHostFactoryContext {
   readonly config: LinuxBrokerHostCliConfig;
   readonly socketPath: string;
   readonly socketModeOctal: string;
+  readonly decisionSocketPath?: string;
+  readonly decisionSocketModeOctal?: string;
   readonly helperBinaryPath: string;
   readonly expectedBrokerUid: number;
   readonly trustedClientUids: readonly number[];
@@ -1609,6 +1665,23 @@ export interface ChangeHostFactoryContext {
   readonly sessionAttestor: LinuxDesktopSessionAttestor;
   readonly humanVerificationProvider: LinuxHumanVerificationProvider;
   readonly isolationGate: BotIsolationGate;
+  /**
+   * Real-time fail-closed `IsolationGuard` for the in-process `changeHost`.
+   * Re-checks service liveness, `0700` broker-owned `secretStoreDir` integrity,
+   * and live bound human session state on every call; immediately denies on
+   * revocation, permission drift, service close, or high-risk operations.
+   * NEVER defaults to `allowed: true`.
+   */
+  readonly isolationGuard: IsolationGuard;
+  /**
+   * Real Daemon peer evaluator wired ONLY when `--daemon-separate-uid`,
+   * `--trusted-daemon-uid`, and `--trusted-daemon-exe` are validly configured.
+   * Strictly `undefined` when prerequisites are missing (never fabricated).
+   */
+  readonly daemonPeerEvaluator?: (input: {
+    readonly selfCred: KernelPeerCredentials;
+    readonly peerCred: KernelPeerCredentials;
+  }) => PeerIsolationDecision;
   readonly authHost: IsolatedBrokerHostHandle;
   readonly botHost?: IsolatedGitHubBotHostHandle;
   readonly clock?: () => number;
@@ -1737,6 +1810,7 @@ export async function startStandaloneLinuxBrokerService(
   let authHost: IsolatedBrokerHostHandle;
   let botHost: IsolatedGitHubBotHostHandle | undefined;
   let changeHost: StandaloneSubHostHandle | undefined;
+  let serviceClosed = false;
 
   let botHostReadiness: StandaloneSubHostReadiness = config.botSocketPath
     ? config.botPemStagingDir
@@ -1843,10 +1917,88 @@ export async function startStandaloneLinuxBrokerService(
     }
 
     if (config.changeSocketPath && options.changeHostFactory) {
+      const effectivePlatform = options.platform ?? process.platform;
+      const liveSecretDirStat: (dir: string) => SecretStoreDirStat | undefined =
+        options.runtimeOverrides?.statSecretStoreDir
+        ?? ((dir: string) => {
+          try {
+            const st = lstatSync(dir);
+            return {
+              isDirectory: st.isDirectory(),
+              isSymbolicLink: st.isSymbolicLink(),
+              mode: st.mode,
+              uid: st.uid,
+            };
+          } catch {
+            return undefined;
+          }
+        });
+      const liveChangeIsolationGuard: IsolationGuard = Object.freeze({
+        verify(verifyOptions?: { readonly highRiskOperation?: HighRiskOperation }): IsolationCheckResult {
+          if (serviceClosed) {
+            return Object.freeze({
+              allowed: false as const,
+              code: 'unverified_platform_isolation' as const,
+              reason: '独立凭据服务已关闭，拒绝访问凭据能力',
+              remediation: '请重启受信任的独立凭据服务后重试',
+            });
+          }
+          if (effectivePlatform !== 'linux') {
+            return Object.freeze({
+              allowed: false as const,
+              code: 'unsupported_platform' as const,
+              reason: '当前操作系统平台未完成隔离实机验证，已禁用变更凭据能力',
+              remediation: '请在已验证的 Linux 独立隔离凭据服务上运行',
+            });
+          }
+          const dirStat = liveSecretDirStat(config.secretStoreDir!);
+          if (
+            !dirStat
+            || !dirStat.isDirectory
+            || dirStat.isSymbolicLink
+            || (dirStat.mode & 0o777) !== 0o700
+            || dirStat.uid !== config.expectedBrokerUid!
+          ) {
+            return Object.freeze({
+              allowed: false as const,
+              code: 'secret_storage_not_isolated' as const,
+              reason: '受保护凭据存储目录权限、属主或类型校验未通过，已阻断变更凭据能力',
+              remediation: '请恢复 broker 账号独占 0700 非符号链接凭据目录',
+            });
+          }
+          if (!authHost.sessionVerifier.hasAnyLiveBoundSession()) {
+            return Object.freeze({
+              allowed: false as const,
+              code: 'peer_auth_unverified' as const,
+              reason: '当前不存在已核验且未撤销的受信人类会话，拒绝启用变更凭据能力',
+              remediation: '请先在受信桌面完成系统级身份核验并建立会话',
+            });
+          }
+          if (verifyOptions?.highRiskOperation) {
+            return Object.freeze({
+              allowed: false as const,
+              code: 'high_risk_os_auth_required' as const,
+              reason: '高风险操作必须通过独立系统级交互核验，禁止复用日常隔离检查',
+              remediation: '请通过受信桌面触发该高风险操作的独立系统级真人核验',
+            });
+          }
+          return Object.freeze({
+            allowed: true as const,
+            platform: 'linux' as const,
+            mode: 'os-isolated' as const,
+            highRiskVerified: false,
+          });
+        },
+      });
+
       const handle = await options.changeHostFactory({
         config,
         socketPath: config.changeSocketPath,
         socketModeOctal: config.changeSocketModeOctal ?? '0600',
+        decisionSocketPath: config.decisionSocketPath,
+        decisionSocketModeOctal: config.decisionSocketPath
+          ? (config.decisionSocketModeOctal ?? '0600')
+          : undefined,
         helperBinaryPath: config.helperBinaryPath!,
         expectedBrokerUid: config.expectedBrokerUid!,
         trustedClientUids: config.trustedClientUids!,
@@ -1855,6 +2007,10 @@ export async function startStandaloneLinuxBrokerService(
         sessionAttestor: runtime.sessionAttestor,
         humanVerificationProvider: runtime.humanVerificationProvider,
         isolationGate: botIsolationGate,
+        isolationGuard: liveChangeIsolationGuard,
+        daemonPeerEvaluator: daemonProjectionEvaluator.enabled
+          ? daemonProjectionEvaluator.evaluateProjectionPeer
+          : undefined,
         authHost,
         botHost,
         clock: options.runtimeOverrides?.clock,
@@ -1906,6 +2062,7 @@ export async function startStandaloneLinuxBrokerService(
       changeHost?.revokeSession?.(sessionId);
     },
     close(): Promise<void> {
+      serviceClosed = true;
       if (!closePromise) {
         closePromise = (async () => {
           for (let i = startedClosers.length - 1; i >= 0; i -= 1) {

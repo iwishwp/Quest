@@ -80,6 +80,9 @@ export {
   startIsolatedBrokerHost,
   type IsolatedBrokerHostHandle,
   type IsolatedBrokerHostOptions,
+  type ResolveVerifiedHumanBindingInput,
+  type TrustedInProcessSessionVerifier,
+  type VerifiedHumanBindingResolution,
 } from './broker-host.js';
 
 export {
@@ -176,6 +179,15 @@ export {
   type ControlledGitHubDeviceTransportOptions,
   type FetchLike,
 } from './github-device-transport.js';
+
+export {
+  assertAllowedGitHubChangeRequest,
+  createControlledGitHubChangeTransport,
+  isAllowedGitHubChangeRequest,
+  type ControlledGitHubChangeTransportOptions,
+  type GitHubChangeFetchLike,
+  type GitHubChangeFetchResponseLike,
+} from './github-change-transport.js';
 
 export {
   buildLinuxBrokerHostRuntime,

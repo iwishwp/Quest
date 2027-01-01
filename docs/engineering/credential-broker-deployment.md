@@ -250,7 +250,12 @@ Windows 待解决：`UserConsentVerifier` 的结果在客户端进程内产生�
 独立服务宿主通过 `startStandaloneLinuxBrokerService`（从 `credential-broker/host/index.ts` 导出）已完成 A+B 线默认装配，并为 D 线保留最小工厂注入点，**缺依赖即禁用，不写假成功**：
 
 - **A+B 线默认 Bot 宿主装配**：当同时配置 `--bot-socket`、`--bot-pem-staging-dir`（broker 独占 `0700`、与 `--secret-dir` 分离）与 `--master-key-file` 时，自动装配 B 线的 `createProtectedGitHubAppsCredentialService`（加密持久化至 `secretStoreDir/github-apps-bindings.enc.json`，与个人令牌文件 `github-user-tokens.enc.json` 隔离）、`createRestrictedGitHubHttpClient`（受独立开关 `--enable-github-bot-transport` 控制，默认关闭）及 `createTrustedPemImportFromProtectedFile`（仅允许专用 staging 目录下的 `0600` 文件且读后删除，绝不回退任意本地 PEM 路径）。仍保留 `botHostDependenciesFactory(ctx)` 供测试或定制覆盖。
-- **D 线变更 IPC 工厂注入**：`changeHostFactory(ctx)` 由 D 线提供变更审批/合入 IPC 宿主句柄（`{ socketPath, revokeSession?, close }`）；未注入或返回 `undefined` 时，变更 IPC 保持 `{ enabled: false, reason: 'missing_change_host_factory' }`，不绑定 `--change-socket`。
+- **PR 变更受控传输与独立开关**：`buildLinuxBrokerHostRuntime` 组合 `createControlledGitHubChangeTransport`，复用原设备授权通道（`--enable-github-transport`），并将 PR 变更通道（固定 `QuestPull` 查询、本人 `approve` 与本人 `merge`）置于独立开关 `--enable-github-change-transport`（可选 `--github-change-http-timeout-ms`）下，**默认关闭**，与设备授权及 Bot 开关完全独立。
+- **D 线变更 IPC 与独立决策 Socket 工厂注入**：
+  - 新增可选 `--decision-socket` / `--decision-socket-mode`（与 auth/bot/change socket 及 `botPemStagingDir` 严禁重叠，同步纳入 `runLinuxBrokerPreflightCheck` 与启动前置路径链校验）。
+  - `changeHostFactory(ctx)` 接收 `decisionSocketPath`、`decisionSocketModeOctal`、真实 `daemonPeerEvaluator`（仅在 `--daemon-separate-uid` + `--trusted-daemon-uid` + `--trusted-daemon-exe` 齐全时传入，前置缺失时为 `undefined` 绝不伪造）、实时 fail-closed `isolationGuard`（实时校验服务未关闭、`0700` 属主凭据目录与存在未撤销活跃人类会话，高风险操作/目录漂移/撤销/关闭均立即拒绝，绝不默认 `allowed: true`），以及 `authHost.githubUserService` / `authHost.sessionVerifier` / `authHost.resolveVerifiedHumanBinding`。
+  - `authHost.resolveVerifiedHumanBinding({ osSessionId, desktopSessionId, uid, subjectPid, subjectStartTimeTicks, repository })` 严格按受信 OS 桌面主体精确匹配，经受控 `GET /repos/<owner>/<name>` 返回非秘密的 `{ sessionId, initiatorId, humanId, humanLogin, bindingId, repository, repositoryId, canApprove }`（含 GitHub 不可变仓库 ID）；`authHost.githubUserService` 为仅限同进程受信 `changeHost` 使用的最小适配：禁止设备注册与解绑，精确绑定 `(sessionId, initiatorId)`（不按首条或 UID 猜测），并在每次受限读/批准/合入发包前异步复核 OS 桌面主体、未锁屏与未撤销状态，绝不向 Daemon 传递密钥或令牌。
+  - **当前未接项**：默认生产入口尚未注入 D 线真实 `changeHostFactory`（未注入或返回 `undefined` 时变更 IPC 保持 `{ enabled: false, reason: 'missing_change_host_factory' }`），亦未执行真实 GitHub 平台或独立服务账号实机验收。
 
 B 线独立使用 `createBotIsolationGate`（从 `credential-broker/host/index.ts` 导出）给 Bot 凭据操作把关，无需修改宿主核心模块。
 
@@ -303,6 +308,7 @@ node --test --import tsx apps/daemon/src/credential-broker/host/*.test.ts
 | ChangeFlow 策略模拟测试（无独审阻断、仅批准、本人与指定 Bot 策略分流、撤销零写） | 独立模拟 `ChangeAccess`/`ChangeProvider`（非实际 `changeBroker`，真实 B+C 模块联调见 `bc-end-to-end.test.ts`） | 通过（模拟） |
 | Linux 隔离 Electron 明暗自检与设置页交互核验（`locked` 显式能力/禁用/取消/重认证） | 临时 `HOME`/DB、隔离端口、合成桥接 | 通过（模拟） |
 | 独立编译入口子进程验收（无配置与不可信前置拒绝、只读预检与 `broker-client.json` 一致性、缺 B/D 工厂禁用、部分启动回滚、Daemon 与桌面身份分离及通用 `node` 拒绝、合成依赖成功启动与 `SIGTERM` 清理） | 实际启动 `dist/credential-broker/host/broker-host-entry.js` 子进程 + 临时目录 + 真实 `linux-peercred-helper` + 合成依赖 | 通过（模拟） |
+| 宿主 PR 变更受控传输与 `decisionSocketPath` / `ChangeHostFactoryContext` 接线（独立 `--enable-github-change-transport` 默认禁用、无前置不伪造 `daemonPeerEvaluator`、跨请求精确会话读/批准、锁屏与撤销零发包） | `runBrokerHostEntry` / `startStandaloneLinuxBrokerService` + 真实 Unix socket + 合成 `/proc`/`loginctl`/`pkcheck`/fetch（`host-change-wiring.test.ts`） | 通过（模拟，未接入真实 D 线 `changeHostFactory` 或真实 GitHub） |
 | 真实服务账号、systemd、Polkit agent、GitHub 账号 | — | 未运行（默认禁用） |
 | Windows / macOS 实机 | — | 未运行 |
 

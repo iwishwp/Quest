@@ -102,6 +102,12 @@ export interface DesktopChangeDecisionCoordinatorOptions {
   readonly isWindowAlive: () => boolean;
   readonly getActiveSessionId: () => string | undefined;
   readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
+  readonly ensureSessionLinked?: (
+    signal: AbortSignal,
+  ) => Promise<
+    | { readonly ok: true; readonly sessionId: string }
+    | { readonly ok: false; readonly status: 'unavailable' | 'locked' | 'cancelled' | 'failed'; readonly code: string; readonly message: string }
+  >;
   readonly readAuthoritativeSnapshot: (signal: AbortSignal) => Promise<AuthoritativeDaemonSnapshot | null>;
   readonly submitDaemonApproval: (input: {
     readonly changeId: string;
@@ -443,6 +449,7 @@ export class DesktopChangeDecisionCoordinator {
   private readonly isWindowAlive: () => boolean;
   private readonly getActiveSessionId: () => string | undefined;
   private readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
+  private readonly ensureSessionLinked?: DesktopChangeDecisionCoordinatorOptions['ensureSessionLinked'];
   private readonly readAuthoritativeSnapshot: DesktopChangeDecisionCoordinatorOptions['readAuthoritativeSnapshot'];
   private readonly submitDaemonApproval: DesktopChangeDecisionCoordinatorOptions['submitDaemonApproval'];
   private readonly confirmNative: DesktopChangeDecisionCoordinatorOptions['confirmNative'];
@@ -459,6 +466,7 @@ export class DesktopChangeDecisionCoordinator {
     this.isWindowAlive = options.isWindowAlive;
     this.getActiveSessionId = options.getActiveSessionId;
     this.verifyActiveSession = options.verifyActiveSession;
+    this.ensureSessionLinked = options.ensureSessionLinked;
     this.readAuthoritativeSnapshot = options.readAuthoritativeSnapshot;
     this.submitDaemonApproval = options.submitDaemonApproval;
     this.confirmNative = options.confirmNative;
@@ -691,11 +699,22 @@ export class DesktopChangeDecisionCoordinator {
       if (!isHostContextUnchanged()) {
         return { status: 'cancelled', message: '窗口或会话状态已变化，已取消审批' };
       }
-      const pinnedSessionId = initialSyncSessionId ?? verifiedStartSession;
+      // 1a. If Desktop Main provides an explicit `hsess-*` session link hook (Track D `decision.sock`),
+      //     ensure the current live session is linked before checking status / recording decisions.
+      let pinnedSessionId = initialSyncSessionId ?? verifiedStartSession;
+      if (this.ensureSessionLinked) {
+        const linkRes = await this.ensureSessionLinked(controller.signal);
+        if (!isHostContextUnchanged()) {
+          return { status: 'cancelled', message: '窗口或会话状态已变化，已取消本次变更审批' };
+        }
+        if (!linkRes.ok) {
+          return { status: linkRes.status, code: linkRes.code, message: linkRes.message };
+        }
+        pinnedSessionId = linkRes.sessionId;
+      }
       if (
         !pinnedSessionId
-        || !verifiedStartSession
-        || verifiedStartSession !== pinnedSessionId
+        || (!this.ensureSessionLinked && (!verifiedStartSession || verifiedStartSession !== pinnedSessionId))
         || !isSyncSessionPinned(pinnedSessionId)
       ) {
         return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝审批' };

@@ -57,15 +57,148 @@ export type DesktopRevokeHumanDecisionResult =
   | { readonly ok: true; readonly revokedCount: number }
   | { readonly ok: false; readonly code: string; readonly message?: string };
 
+export interface DesktopLinkedHumanSessionReceipt {
+  readonly questSessionId: string;
+  readonly humanLogin: string;
+}
+
+export type DesktopLinkHumanSessionResult =
+  | { readonly ok: true; readonly receipt: DesktopLinkedHumanSessionReceipt }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+export type DesktopUnlinkHumanSessionResult =
+  | { readonly ok: true; readonly unlinked: boolean }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+export type DesktopTrackReviewerUnavailableReason =
+  | 'binding_missing_or_inactive'
+  | 'binding_role_mismatch'
+  | 'binding_rebound_confirmation_required'
+  | 'repository_not_authorized'
+  | 'reviewer_not_independent';
+
+export interface DesktopTrackReviewerReceipt {
+  readonly reviewerProfileId?: string;
+  readonly revision: number;
+  readonly requiresConfirmation?: true;
+  readonly reason?: DesktopTrackReviewerUnavailableReason;
+}
+
+export type DesktopGetTrackReviewerResult =
+  | { readonly ok: true; readonly receipt: DesktopTrackReviewerReceipt }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+export interface DesktopExpectedReviewerBindingPayload {
+  readonly bindingId: string;
+  readonly appId: number;
+  readonly appNodeId: string;
+  readonly botId: number;
+  readonly botNodeId: string;
+  readonly installationId: number;
+}
+
+export interface DesktopSetTrackReviewerPayload {
+  readonly projectId: string;
+  readonly repository: string;
+  readonly reviewerProfileId: string;
+  readonly expectedRevision: number;
+  readonly executorProfileId?: string;
+  readonly expectedReviewerBinding: DesktopExpectedReviewerBindingPayload;
+}
+
+export interface DesktopSetTrackReviewerReceipt {
+  readonly reviewerProfileId: string;
+  readonly revision: number;
+}
+
+export type DesktopSetTrackReviewerResult =
+  | { readonly ok: true; readonly receipt: DesktopSetTrackReviewerReceipt }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+export interface DesktopPrepareTrackProjectPolicyPayload {
+  readonly mergeIdentityMode: 'human' | 'agent_profile';
+  readonly mergePolicyRevision: number;
+  readonly defaultExecutorProfileId?: string;
+}
+
+export interface DesktopPrepareTrackPayload {
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly executorProfileId: string;
+  readonly ref: {
+    readonly provider: 'github';
+    readonly repository: string;
+    readonly number: number;
+  };
+  readonly projectPolicy: DesktopPrepareTrackProjectPolicyPayload;
+}
+
+export interface DesktopPreparedTrackReceipt {
+  readonly questSessionId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly repository: string;
+  readonly repositoryId: string;
+  readonly number: number;
+  readonly pinnedExecutorProfileId: string;
+  readonly reviewerProfileId: string;
+  readonly mergeIdentityMode: 'human' | 'agent_profile';
+  readonly mergePolicyRevision: number;
+  readonly policyConfirmed: boolean;
+}
+
+export type DesktopPrepareTrackResult =
+  | { readonly ok: true; readonly receipt: DesktopPreparedTrackReceipt }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+/**
+ * Full narrow client interface matching Track D's `IsolatedChangeDecisionClient`
+ * (`apps/daemon/src/credential-broker/change-ipc/decision-client.ts`).
+ */
 export interface IsolatedChangeDecisionClientLike {
   readonly enabled: boolean;
   getStatus(): Promise<DesktopChangeDecisionStatus>;
+  linkSession?(payload: { readonly questSessionId: string }): Promise<DesktopLinkHumanSessionResult>;
+  unlinkSession?(payload: { readonly questSessionId: string }): Promise<DesktopUnlinkHumanSessionResult>;
+  getTrackReviewer?(payload: {
+    readonly projectId: string;
+    readonly repository: string;
+  }): Promise<DesktopGetTrackReviewerResult>;
+  setTrackReviewer?(payload: DesktopSetTrackReviewerPayload): Promise<DesktopSetTrackReviewerResult>;
+  prepareTrack?(payload: DesktopPrepareTrackPayload): Promise<DesktopPrepareTrackResult>;
   recordDecision(payload: DesktopRecordHumanDecisionPayload): Promise<DesktopRecordHumanDecisionResult>;
   revokeDecision(payload: {
     readonly decisionId?: string;
     readonly projectId?: string;
     readonly taskId?: string;
   }): Promise<DesktopRevokeHumanDecisionResult>;
+}
+
+/**
+ * Strict full Track D decision client interface required by `DesktopChangeTrackCoordinator`.
+ */
+export interface IsolatedChangeDecisionFullClient extends IsolatedChangeDecisionClientLike {
+  linkSession(payload: { readonly questSessionId: string }): Promise<DesktopLinkHumanSessionResult>;
+  unlinkSession(payload: { readonly questSessionId: string }): Promise<DesktopUnlinkHumanSessionResult>;
+  getTrackReviewer(payload: {
+    readonly projectId: string;
+    readonly repository: string;
+  }): Promise<DesktopGetTrackReviewerResult>;
+  setTrackReviewer(payload: DesktopSetTrackReviewerPayload): Promise<DesktopSetTrackReviewerResult>;
+  prepareTrack(payload: DesktopPrepareTrackPayload): Promise<DesktopPrepareTrackResult>;
+}
+
+export function isFullTrackDecisionClient(
+  client: IsolatedChangeDecisionClientLike | null | undefined,
+): client is IsolatedChangeDecisionFullClient {
+  return Boolean(
+    client
+    && typeof client.linkSession === 'function'
+    && typeof client.unlinkSession === 'function'
+    && typeof client.getTrackReviewer === 'function'
+    && typeof client.setTrackReviewer === 'function'
+    && typeof client.prepareTrack === 'function',
+  );
 }
 
 export interface LoadDesktopChangeDecisionClientOptions {
@@ -84,7 +217,7 @@ interface DecisionClientModuleExports {
     readonly brokerUid?: number;
     readonly helperBinaryPath?: string;
     readonly timeoutMs?: number;
-  }) => IsolatedChangeDecisionClientLike;
+  }) => IsolatedChangeDecisionFullClient;
 }
 
 /**
@@ -115,7 +248,7 @@ export function resolveChangeDecisionClientModulePath(
 
 export async function loadDesktopIsolatedChangeDecisionClient(
   options: LoadDesktopChangeDecisionClientOptions = {},
-): Promise<IsolatedChangeDecisionClientLike | null> {
+): Promise<IsolatedChangeDecisionFullClient | null> {
   const modulePath = resolveChangeDecisionClientModulePath(options.baseDir);
   if (!modulePath) {
     return null;

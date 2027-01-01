@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import { github, QUEST_PULL_QUERY } from '../../change-providers/github.js';
 import type { Binding, Scope } from '../../change-providers/types.js';
+import type { GitHubAppsFetchLike } from '../github-apps/index.js';
+import { verifyGitHubAppJwt } from '../github-apps/jwt.js';
 import {
   createInMemoryProtectedTokenStore,
   GitHubUserCredentialError,
 } from '../github-user/index.js';
+import { createDesktopGitHubBotServiceAdapter } from './bot-desktop-client.js';
 import { runBrokerHostEntry } from './broker-host-entry.js';
 import { createDesktopGitHubAuthServiceAdapter } from './desktop-client.js';
 import { createLinuxUnixSocketHostAdapter } from './platform-adapters.js';
@@ -18,6 +21,7 @@ import type { GitHubChangeFetchLike } from './github-change-transport.js';
 import type { FetchLike } from './github-device-transport.js';
 import {
   buildLinuxBrokerHostRuntime,
+  createBotIsolationGate,
   evaluateLinuxBrokerHostStartupPrerequisites,
   parseLinuxBrokerHostCliArgs,
   runLinuxBrokerPreflightCheck,
@@ -26,6 +30,7 @@ import {
   type LinuxBrokerSecurityCheckDeps,
   type PreflightPathStat,
 } from './linux-deploy-runtime.js';
+import { createLinuxHumanVerificationProvider } from './linux-human-verification.js';
 import {
   cleanupCachedLinuxPeerCredHelper,
   compileLinuxPeerCredHelperForTest,
@@ -971,6 +976,514 @@ test('standalone Linux broker wires ChangeHostFactoryContext accurately, enforce
       const guardAfterClose = capturedCtx.isolationGuard.verify();
       assert.equal(guardAfterClose.allowed, false);
       assert.equal(guardAfterClose.code, 'unverified_platform_isolation');
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('same standalone host: empty-repo human session link -> explicit per-repo approve check + Bot staged import & cancel', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux-only real Unix socket SO_PEERCRED integration test');
+    return;
+  }
+
+  const compiled = compileLinuxPeerCredHelperForTest();
+  if (!compiled.ok) {
+    t.skip(`Linux peercred helper unavailable: ${compiled.reason}`);
+    return;
+  }
+  const helperBinaryPath = compiled.binaryPath;
+  const rootDir = mkdtempSync(path.join(tmpdir(), 'quest-m368-base-integ-'));
+  const socketsDir = path.join(rootDir, 'run');
+  const secretStoreDir = path.join(rootDir, 'secrets');
+  const botStagingDir = path.join(rootDir, 'bot-staging');
+  const masterKeyFile = path.join(rootDir, 'master.key');
+  const authSocketPath = path.join(socketsDir, 'auth.sock');
+  const botSocketPath = path.join(socketsDir, 'bot.sock');
+  const changeSocketPath = path.join(socketsDir, 'change.sock');
+  const decisionSocketPath = path.join(socketsDir, 'decision.sock');
+
+  try {
+    chmodSync(rootDir, 0o755);
+    mkdirSync(socketsDir, { mode: 0o755 });
+    chmodSync(socketsDir, 0o755);
+    mkdirSync(secretStoreDir, { mode: 0o700 });
+    chmodSync(secretStoreDir, 0o700);
+    mkdirSync(botStagingDir, { mode: 0o700 });
+    chmodSync(botStagingDir, 0o700);
+    writeFileSync(masterKeyFile, randomBytes(32).toString('hex'), { mode: 0o600 });
+    chmodSync(masterKeyFile, 0o600);
+
+    const selfUid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+    const brokerUid = selfUid;
+    const clientUid = selfUid + 1;
+    const clientExe = helperBinaryPath;
+    const parentExe = '/usr/lib/quest/quest-desktop';
+
+    let cancelNextHighRiskPolkit = false;
+    let deviceFetchCalls = 0;
+    let nowMs = Date.now();
+
+    const procReader: ProcFileReader = {
+      readFile(filePath: string): string | undefined {
+        const match = /^\/proc\/(\d+)\/(stat|status|cgroup|loginuid)$/.exec(filePath);
+        if (!match) return undefined;
+        const pid = Number(match[1]);
+        const kind = match[2];
+        if (pid === 9001) {
+          if (kind === 'stat') return '9001 (quest-desktop) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1000 0 0';
+          if (kind === 'status') return `Name:\tquest-desktop\nPPid:\t1\nTracerPid:\t0\nUid:\t${clientUid}\t${clientUid}\t${clientUid}\t${clientUid}\n`;
+          if (kind === 'cgroup') return '0::/user.slice/user-1000.slice/session-7.scope\n';
+          if (kind === 'loginuid') return `${clientUid}\n`;
+        }
+        if (kind === 'stat') return `${pid} (helper) S 9001 9001 9001 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 2000 0 0`;
+        if (kind === 'status') return `Name:\thelper\nPPid:\t9001\nTracerPid:\t0\nUid:\t${clientUid}\t${clientUid}\t${clientUid}\t${clientUid}\n`;
+        if (kind === 'cgroup') return '0::/user.slice/user-1000.slice/session-7.scope\n';
+        if (kind === 'loginuid') return `${clientUid}\n`;
+        return undefined;
+      },
+      readLink(filePath: string): string | undefined {
+        if (filePath === '/proc/9001/exe') return parentExe;
+        if (/^\/proc\/\d+\/exe$/.test(filePath)) return clientExe;
+        return undefined;
+      },
+    };
+
+    const commandRunner: CommandRunner = async (bin, args) => {
+      if (bin === '/usr/bin/loginctl') {
+        return {
+          exitCode: 0,
+          stdout: [
+            'Id=7',
+            `User=${clientUid}`,
+            'Name=alice',
+            'State=active',
+            'Active=yes',
+            'LockedHint=no',
+            'Remote=no',
+            'Type=wayland',
+            'Class=user',
+            'Seat=seat0',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (bin === '/usr/bin/pkcheck') {
+        const isHighRisk = args.includes('io.quest.credential-broker.high-risk');
+        if (isHighRisk && cancelNextHighRiskPolkit) {
+          return { exitCode: 126, stdout: '', stderr: 'dismissed' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const rawAttestor = createLinuxDesktopSessionAttestor({
+      loginctlPath: '/usr/bin/loginctl',
+      trustedClientExePaths: [clientExe],
+      trustedParentExePaths: [parentExe],
+      requireTrustedParent: true,
+      agentsRunUnderSeparateUid: true,
+      allowElevatedWithOsHumanVerification: false,
+      procReader,
+      commandRunner,
+    });
+    const sandboxAttestor: LinuxDesktopSessionAttestor = {
+      attestPeer(input) {
+        return rawAttestor.attestPeer({
+          selfCred: { ...input.selfCred, uid: brokerUid },
+          peerCred: { ...input.peerCred, uid: clientUid, exe: clientExe },
+        });
+      },
+      verifySubjectLive(input) {
+        return rawAttestor.verifySubjectLive(input);
+      },
+    };
+
+    const rawHumanVerifier = createLinuxHumanVerificationProvider({
+      backend: 'polkit',
+      binaryPath: '/usr/bin/pkcheck',
+      routineActionId: 'io.quest.credential-broker.routine',
+      highRiskActionId: 'io.quest.credential-broker.high-risk',
+      commandRunner,
+      clock: () => nowMs,
+    });
+    const rawBotGate = createBotIsolationGate({
+      expectedBrokerUid: brokerUid,
+      trustedClientUids: [clientUid],
+      trustedClientExePaths: [clientExe],
+      secretStoreDir,
+      sessionAttestor: sandboxAttestor,
+      humanVerificationProvider: rawHumanVerifier,
+    });
+    const sandboxBotGate: typeof rawBotGate = {
+      verifyPeerForBotOperation(req) {
+        return rawBotGate.verifyPeerForBotOperation({
+          ...req,
+          selfCred: { ...req.selfCred, uid: brokerUid },
+          peerCred: { ...req.peerCred, uid: clientUid, exe: clientExe },
+        });
+      },
+      reverifyLiveSubjectForBotWrite(req) {
+        return rawBotGate.reverifyLiveSubjectForBotWrite!({
+          ...req,
+          selfCred: { ...req.selfCred, uid: brokerUid },
+          peerCred: { ...req.peerCred, uid: clientUid, exe: clientExe },
+        });
+      },
+      invalidateSession(sid) {
+        rawBotGate.invalidateSession(sid);
+      },
+    };
+
+    const botKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const botPem = botKeyPair.privateKey.export({ format: 'pem', type: 'pkcs1' }).toString();
+    const stagedPemPath = path.join(botStagingDir, 'github-app-1001.pem');
+    writeFileSync(stagedPemPath, botPem, { mode: 0o600 });
+    chmodSync(stagedPemPath, 0o600);
+
+    const botFetch: GitHubAppsFetchLike = async (rawUrl, init) => {
+      const url = new URL(rawUrl);
+      const bearer = (init.headers.Authorization ?? '').replace(/^Bearer\s+/, '');
+      const owner = { id: 10, node_id: 'U_owner_10', login: 'acme', type: 'User' as const };
+      const repo = {
+        id: 4001,
+        node_id: 'R_repo_wiring_1',
+        full_name: 'acme/quest',
+        owner,
+        archived: false,
+        disabled: false,
+      };
+      if (bearer.startsWith('ghs_')) {
+        if (init.method === 'GET' && url.pathname === '/repos/acme/quest') {
+          return { status: 200, redirected: false, text: async () => JSON.stringify(repo) };
+        }
+        return { status: 404, redirected: false, text: async () => '{}' };
+      }
+      const verified = verifyGitHubAppJwt(bearer, botKeyPair.publicKey);
+      if (!verified.valid) {
+        return { status: 401, redirected: false, text: async () => '{"message":"bad jwt"}' };
+      }
+      if (init.method === 'GET' && url.pathname === '/app') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              id: 1001,
+              node_id: 'APP_node_gongshu',
+              client_id: 'Iv1.gongshu1001',
+              slug: 'gongshu-bot',
+              name: 'Gongshu Bot',
+              owner,
+              permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+            }),
+        };
+      }
+      if (init.method === 'GET' && url.pathname === '/users/gongshu-bot%5Bbot%5D') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              id: 2001,
+              node_id: 'BOT_node_gongshu',
+              login: 'gongshu-bot[bot]',
+              type: 'Bot',
+            }),
+        };
+      }
+      if (init.method === 'GET' && url.pathname === '/app/installations') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify([
+              {
+                id: 3001,
+                app_id: 1001,
+                app_slug: 'gongshu-bot',
+                account: owner,
+                repository_selection: 'selected',
+                permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+                suspended_at: null,
+              },
+            ]),
+        };
+      }
+      if (init.method === 'GET' && url.pathname === '/app/installations/3001') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              id: 3001,
+              app_id: 1001,
+              app_slug: 'gongshu-bot',
+              account: owner,
+              repository_selection: 'selected',
+              permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+              suspended_at: null,
+            }),
+        };
+      }
+      if (init.method === 'POST' && url.pathname === '/app/installations/3001/access_tokens') {
+        return {
+          status: 201,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              token: ['ghs', 'SyntheticBotToken1001'].join('_'),
+              expires_at: new Date(nowMs + 30 * 60_000).toISOString(),
+              permissions: { contents: 'write', pull_requests: 'write' },
+              repository_selection: 'selected',
+              repositories: [repo],
+            }),
+        };
+      }
+      return { status: 404, redirected: false, text: async () => '{}' };
+    };
+
+    const deviceFetch: FetchLike = async (rawUrl, init) => {
+      deviceFetchCalls += 1;
+      if (init.method === 'POST' && rawUrl === 'https://github.com/login/device/code') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              device_code: 'dc_base_1',
+              user_code: 'BASE-1234',
+              verification_uri: 'https://github.com/login/device',
+              expires_in: 900,
+              interval: 5,
+            }),
+        };
+      }
+      if (init.method === 'POST' && rawUrl === 'https://github.com/login/oauth/access_token') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              access_token: SYNTHETIC_TOKEN,
+              token_type: 'bearer',
+              scope: 'repo',
+            }),
+        };
+      }
+      if (init.method === 'GET' && rawUrl === 'https://api.github.com/user') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              node_id: 'U_human_base_1',
+              login: 'alice-human',
+              type: 'User',
+            }),
+        };
+      }
+      if (init.method === 'GET' && rawUrl === 'https://api.github.com/repos/acme/quest') {
+        return {
+          status: 200,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              node_id: 'R_repo_wiring_1',
+              full_name: 'acme/quest',
+              archived: false,
+              disabled: false,
+              permissions: { admin: false, maintain: false, push: true, triage: true, pull: true },
+            }),
+        };
+      }
+      return { status: 404, redirected: false, text: async () => '{}' };
+    };
+
+    const executableFiles = new Set([
+      '/usr/bin/loginctl',
+      '/usr/bin/pkcheck',
+      clientExe,
+      parentExe,
+      helperBinaryPath,
+    ]);
+    const securityDeps: LinuxBrokerSecurityCheckDeps = {
+      platform: 'linux',
+      currentUid: brokerUid,
+      statPath(targetPath: string): PreflightPathStat | undefined {
+        if (targetPath === secretStoreDir || targetPath === botStagingDir) {
+          return { isDirectory: true, isFile: false, isSymbolicLink: false, mode: 0o700, uid: brokerUid };
+        }
+        if (targetPath === masterKeyFile) {
+          return { isDirectory: false, isFile: true, isSymbolicLink: false, mode: 0o600, uid: brokerUid };
+        }
+        if (targetPath === rootDir || targetPath === socketsDir) {
+          return { isDirectory: true, isFile: false, isSymbolicLink: false, mode: 0o755, uid: brokerUid };
+        }
+        if (
+          targetPath === authSocketPath
+          || targetPath === botSocketPath
+          || targetPath === changeSocketPath
+          || targetPath === decisionSocketPath
+        ) {
+          return undefined;
+        }
+        if (executableFiles.has(targetPath)) {
+          return { isDirectory: false, isFile: true, isSymbolicLink: false, mode: 0o755, uid: 0 };
+        }
+        return { isDirectory: true, isFile: false, isSymbolicLink: false, mode: 0o755, uid: 0 };
+      },
+      isExecutable: () => true,
+    };
+
+    const cliConfig = parseLinuxBrokerHostCliArgs([
+      '--socket', authSocketPath,
+      '--bot-socket', botSocketPath,
+      '--bot-pem-staging-dir', botStagingDir,
+      '--change-socket', changeSocketPath,
+      '--decision-socket', decisionSocketPath,
+      '--secret-dir', secretStoreDir,
+      '--master-key-file', masterKeyFile,
+      '--helper-bin', helperBinaryPath,
+      '--expected-broker-uid', String(brokerUid),
+      '--trusted-client-uid', String(clientUid),
+      '--trusted-client-exe', clientExe,
+      '--trusted-parent-exe', parentExe,
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+      '--app-client-id', 'Iv1.testclient123',
+      '--enable-github-transport',
+      '--enable-github-bot-transport',
+      '--enable-github-change-transport',
+    ]);
+
+    let capturedCtx: ChangeHostFactoryContext | undefined;
+    const service = await startStandaloneLinuxBrokerService(cliConfig, {
+      platform: 'linux',
+      securityDeps,
+      botIsolationGateOverride: sandboxBotGate,
+      runtimeOverrides: {
+        procReader,
+        commandRunner,
+        sessionAttestor: sandboxAttestor,
+        fetchImpl: deviceFetch,
+        botFetchImpl: botFetch,
+        promptChannel: { open() {}, update() {} },
+        evaluatePeerPolicy: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+        clock: () => nowMs,
+      },
+      changeHostFactory: async (ctx) => {
+        capturedCtx = ctx;
+        return { socketPath: ctx.socketPath, close: async () => {} };
+      },
+    });
+
+    try {
+      assert.ok(capturedCtx);
+      assert.ok(service.botHost);
+
+      const expectedSessionId = `linux-logind:${clientUid}:7`;
+
+      // 1. Human Device Flow completes over auth socket (no repository verified yet -> empty authorizedRepositories)
+      const desktopAuth = createDesktopGitHubAuthServiceAdapter({
+        platform: 'linux',
+        adapter: createLinuxUnixSocketHostAdapter({
+          socketPath: authSocketPath,
+          helperBinaryPath,
+          forbidSameUid: false,
+        }),
+      });
+      const connectRes = await desktopAuth.requestAuthorization('connect', {
+        platform: 'linux',
+        requestId: 'req-base-1',
+        sessionId: 'desktop-base-1',
+        signal: AbortSignal.timeout(5_000),
+      });
+      assert.equal(connectRes.status, 'opened');
+      nowMs += 6_000;
+      await service.authHost.pollActiveFlowOnce();
+
+      // 2. Synchronous empty-repo session link (ZERO network calls, grants no repo permission)
+      const callsBeforeLink = deviceFetchCalls;
+      const linked = capturedCtx.authHost.resolveVerifiedHumanSession({
+        osSessionId: expectedSessionId,
+        desktopSessionId: '7',
+        uid: clientUid,
+        subjectPid: 9001,
+        subjectStartTimeTicks: '1000',
+      });
+      assert.ok(linked);
+      assert.deepEqual(linked.authorizedRepositories, []);
+      assert.equal(deviceFetchCalls, callsBeforeLink);
+
+      // 3. Explicit per-repo approval verification via controlled GET /repos/acme/quest
+      const repoVerified = await capturedCtx.authHost.resolveVerifiedHumanBinding({
+        osSessionId: expectedSessionId,
+        desktopSessionId: '7',
+        uid: clientUid,
+        subjectPid: 9001,
+        subjectStartTimeTicks: '1000',
+        repository: 'acme/quest',
+      });
+      assert.ok(repoVerified);
+      assert.equal(repoVerified.repository, 'acme/quest');
+      assert.equal(repoVerified.repositoryId, 'R_repo_wiring_1');
+      assert.equal(repoVerified.canApprove, true);
+
+      // 4. Bot staged PEM cancel -> rejected, no binding created, staged PEM NOT consumed
+      const desktopBot = createDesktopGitHubBotServiceAdapter({
+        platform: 'linux',
+        linux: {
+          socketPath: botSocketPath,
+          helperBinaryPath,
+          forbidSameUid: false,
+        },
+      });
+      const botStatusBefore = await desktopBot.getStatus({
+        platform: 'linux',
+        signal: AbortSignal.timeout(5_000),
+      });
+      assert.equal(botStatusBefore.state, 'ready');
+      assert.equal(botStatusBefore.pemHandoffMode, 'broker_staged_app_id');
+
+      cancelNextHighRiskPolkit = true;
+      const cancelledImport = await desktopBot.importAndBind(
+        {
+          profileId: 'profile-gongshu',
+          role: 'executor',
+          pemSourceMode: 'broker_staged',
+          appId: 1001,
+          repositories: ['acme/quest'],
+          expectedExistingBinding: null,
+        },
+        { platform: 'linux', signal: AbortSignal.timeout(5_000) },
+      );
+      assert.equal(cancelledImport.status, 'locked', JSON.stringify(cancelledImport));
+      assert.equal(service.botHost.getBindingRefForProfile('profile-gongshu'), undefined);
+      assert.equal(existsSync(stagedPemPath), true, 'Cancelled import must not consume staged PEM');
+
+      // 5. Bot staged PEM import succeeds -> binds gongshu-bot and consumes one-time staging copy
+      cancelNextHighRiskPolkit = false;
+      const boundImport = await desktopBot.importAndBind(
+        {
+          profileId: 'profile-gongshu',
+          role: 'executor',
+          pemSourceMode: 'broker_staged',
+          appId: 1001,
+          repositories: ['acme/quest'],
+          expectedExistingBinding: null,
+        },
+        { platform: 'linux', signal: AbortSignal.timeout(5_000) },
+      );
+      assert.equal(boundImport.status, 'bound', JSON.stringify(boundImport));
+      assert.equal(service.botHost.getBindingRefForProfile('profile-gongshu')?.appSlug, 'gongshu-bot');
+      assert.equal(existsSync(stagedPemPath), false, 'Successful import must consume one-time staged PEM');
+    } finally {
+      await service.close();
     }
   } finally {
     rmSync(rootDir, { recursive: true, force: true });

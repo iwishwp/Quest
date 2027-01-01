@@ -53,6 +53,11 @@ import {
   type SameUidSpoofingAssessment,
 } from './linux-session-attestation.js';
 import { createStdinHelperProtectedPromptChannel } from './protected-prompt.js';
+import {
+  createProtectedProjectReviewerStore,
+  ProtectedReviewerStoreError,
+  type ProtectedProjectReviewerStore,
+} from './protected-reviewer-store.js';
 import { createFileProtectedTokenStore } from './protected-token-store.js';
 import type { KernelPeerCredentials, PeerIsolationDecision } from './types.js';
 
@@ -1690,6 +1695,14 @@ export interface ChangeHostFactoryContext {
   }) => PeerIsolationDecision;
   readonly authHost: IsolatedBrokerHostHandle;
   readonly botHost?: IsolatedGitHubBotHostHandle;
+  /**
+   * Minimal protected project fixed-reviewer store assembled by the trusted host
+   * ONLY when verified Linux isolation, Bot host `appsService`, `0700` `secretStoreDir`,
+   * and master key are all ready. Strictly `undefined` when prerequisites are missing.
+   * Exposes ONLY narrow read/write/resolve methods — never masterKey, raw appsService,
+   * or internal storage fields.
+   */
+  readonly protectedReviewerStore?: ProtectedProjectReviewerStore;
   readonly clock?: () => number;
 }
 
@@ -1737,6 +1750,7 @@ export interface StandaloneLinuxBrokerServiceReadiness {
   readonly authHost: LinuxBrokerHostReadinessSummary;
   readonly botHost: StandaloneSubHostReadiness;
   readonly daemonProjection: StandaloneSubHostReadiness;
+  readonly protectedReviewerStore: StandaloneSubHostReadiness;
   readonly changeHost: StandaloneSubHostReadiness;
   readonly warnings: readonly string[];
 }
@@ -1816,6 +1830,7 @@ export async function startStandaloneLinuxBrokerService(
   let authHost: IsolatedBrokerHostHandle;
   let botHost: IsolatedGitHubBotHostHandle | undefined;
   let changeHost: StandaloneSubHostHandle | undefined;
+  let protectedReviewerStore: ProtectedProjectReviewerStore | undefined;
   let serviceClosed = false;
 
   let botHostReadiness: StandaloneSubHostReadiness = config.botSocketPath
@@ -1823,6 +1838,10 @@ export async function startStandaloneLinuxBrokerService(
       ? Object.freeze({ enabled: false, reason: 'missing_bot_dependencies' })
       : Object.freeze({ enabled: false, reason: 'missing_bot_pem_staging_dir' })
     : Object.freeze({ enabled: false, reason: 'not_configured' });
+  let protectedReviewerStoreReadiness: StandaloneSubHostReadiness = Object.freeze({
+    enabled: false,
+    reason: 'bot_host_disabled',
+  });
   let changeHostReadiness: StandaloneSubHostReadiness = config.changeSocketPath
     ? Object.freeze({ enabled: false, reason: 'missing_change_host_factory' })
     : Object.freeze({ enabled: false, reason: 'not_configured' });
@@ -1949,8 +1968,81 @@ export async function startStandaloneLinuxBrokerService(
       }
     }
 
+    const effectivePlatform = options.platform ?? process.platform;
+    if (botHost) {
+      const reviewerMasterKey = options.runtimeOverrides?.masterKey;
+      const reviewerMasterKeyFile = reviewerMasterKey ? undefined : config.masterKeyFile;
+      if (effectivePlatform !== 'linux') {
+        protectedReviewerStoreReadiness = Object.freeze({
+          enabled: false,
+          reason: 'unsupported_platform',
+        });
+      } else if (!config.secretStoreDir || (!reviewerMasterKey && !reviewerMasterKeyFile)) {
+        protectedReviewerStoreReadiness = Object.freeze({
+          enabled: false,
+          reason: 'missing_reviewer_store_prerequisites',
+        });
+      } else {
+        const botApps = botHost.appsService;
+        const innerStore = createProtectedProjectReviewerStore({
+          isolation: {
+            platform: 'linux',
+            mechanism: 'broker-process-verified',
+            verified: true,
+            detail: 'standalone-linux-broker',
+          },
+          appsService: {
+            getActiveBindingByProfile: (profileId) => botApps.getActiveBindingByProfile(profileId),
+            listBindings: () => botApps.listBindings(),
+          },
+          secretStoreDir: config.secretStoreDir,
+          masterKey: reviewerMasterKey,
+          masterKeyFile: reviewerMasterKeyFile,
+          expectedOwnerUid: config.expectedBrokerUid,
+          now: options.runtimeOverrides?.clock
+            ? () => new Date(options.runtimeOverrides!.clock!()).toISOString()
+            : undefined,
+        });
+        if (innerStore.enabled) {
+          const assertOpen = (): void => {
+            if (serviceClosed) {
+              throw new ProtectedReviewerStoreError(
+                'STORE_DISABLED',
+                '独立凭据服务已关闭，受保护项目固定审查者存储已停用',
+              );
+            }
+          };
+          const wrappedReviewerStore: ProtectedProjectReviewerStore = Object.freeze<ProtectedProjectReviewerStore>({
+            get enabled(): boolean {
+              return !serviceClosed && innerStore.enabled;
+            },
+            getProjectReviewer(input: Parameters<ProtectedProjectReviewerStore['getProjectReviewer']>[0]) {
+              assertOpen();
+              return innerStore.getProjectReviewer(input);
+            },
+            async setProjectReviewer(input: Parameters<ProtectedProjectReviewerStore['setProjectReviewer']>[0]) {
+              assertOpen();
+              return innerStore.setProjectReviewer(input);
+            },
+            resolveVerifiedProjectReviewer(
+              input: Parameters<ProtectedProjectReviewerStore['resolveVerifiedProjectReviewer']>[0],
+            ) {
+              assertOpen();
+              return innerStore.resolveVerifiedProjectReviewer(input);
+            },
+          });
+          protectedReviewerStore = wrappedReviewerStore;
+          protectedReviewerStoreReadiness = Object.freeze({ enabled: true, reason: 'ok' });
+        } else {
+          protectedReviewerStoreReadiness = Object.freeze({
+            enabled: false,
+            reason: 'missing_reviewer_store_prerequisites',
+          });
+        }
+      }
+    }
+
     if (config.changeSocketPath && options.changeHostFactory) {
-      const effectivePlatform = options.platform ?? process.platform;
       const liveSecretDirStat: (dir: string) => SecretStoreDirStat | undefined =
         options.runtimeOverrides?.statSecretStoreDir
         ?? ((dir: string) => {
@@ -2046,6 +2138,7 @@ export async function startStandaloneLinuxBrokerService(
           : undefined,
         authHost,
         botHost,
+        protectedReviewerStore,
         clock: options.runtimeOverrides?.clock,
       });
       if (handle) {
@@ -2074,6 +2167,7 @@ export async function startStandaloneLinuxBrokerService(
     authHost: runtime.readiness,
     botHost: botHostReadiness,
     daemonProjection: daemonProjectionReadiness,
+    protectedReviewerStore: protectedReviewerStoreReadiness,
     changeHost: changeHostReadiness,
     warnings: prereq.warnings,
   });

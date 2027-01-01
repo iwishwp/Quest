@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -11,13 +11,38 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { PlatformIsolationContext, PublicGitHubAppBinding } from '../github-apps/index.js';
+import type {
+  GitHubAppsFetchLike,
+  PlatformIsolationContext,
+  PublicGitHubAppBinding,
+} from '../github-apps/index.js';
+import {
+  parseBotBrokerIpcResponse,
+  serializeBotBrokerIpcMessage,
+} from './bot-protocol.js';
+import {
+  parseLinuxBrokerHostCliArgs,
+  startStandaloneLinuxBrokerService,
+  type BotIsolationGate,
+  type LinuxBrokerSecurityCheckDeps,
+  type PreflightPathStat,
+} from './linux-deploy-runtime.js';
+import {
+  cleanupCachedLinuxPeerCredHelper,
+  compileLinuxPeerCredHelperForTest,
+  sendLinuxPeerCredRequest,
+} from './linux-peercred.js';
 import {
   createProtectedProjectReviewerStore,
   normalizeExactRepository,
   ProtectedReviewerStoreError,
+  type ProtectedProjectReviewerStore,
   type TrustedReviewerAppsServiceSeam,
 } from './protected-reviewer-store.js';
+
+test.after(() => {
+  cleanupCachedLinuxPeerCredHelper();
+});
 
 function makeTemp0700Dir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -596,5 +621,460 @@ test('pinned binding identity: blocks same-profile rebind to another App (includ
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone Linux host factory injects minimal protectedReviewerStore into ChangeHostFactoryContext, stays disabled when prerequisites missing, and survives restart/rotation/rebind', { skip: process.platform !== 'linux' }, async () => {
+  const compiled = compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+  const helperBin = compiled.binaryPath;
+
+  const dir = makeTemp0700Dir('quest-host-reviewer-dir-');
+  const secretDir = makeTemp0700Dir('quest-host-reviewer-secrets-');
+  const stagingDir = makeTemp0700Dir('quest-host-reviewer-staging-');
+  const masterKeyFile = path.join(dir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
+
+  const authSocket = path.join(dir, 'auth.sock');
+  const botSocket = path.join(dir, 'bot.sock');
+  const changeSocket = path.join(dir, 'change.sock');
+  const decisionSocket = path.join(dir, 'decision.sock');
+  const brokerUid = process.getuid!();
+  const desktopUid = brokerUid + 1;
+
+  const makeSecurityDeps = (): LinuxBrokerSecurityCheckDeps => {
+    const stats = new Map<string, PreflightPathStat>();
+    const executables = new Set<string>([
+      helperBin,
+      '/usr/lib/quest/quest-desktop',
+      '/usr/bin/loginctl',
+      '/usr/bin/pkcheck',
+    ]);
+    const addAncestors = (p: string) => {
+      let cur = path.posix.dirname(p);
+      while (true) {
+        if (!stats.has(cur)) {
+          stats.set(cur, { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040755, uid: 0 });
+        }
+        if (cur === '/') break;
+        const next = path.posix.dirname(cur);
+        if (next === cur) break;
+        cur = next;
+      }
+    };
+    for (const exe of executables) {
+      addAncestors(exe);
+      stats.set(exe, { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 });
+    }
+    for (const d of [secretDir, stagingDir]) {
+      addAncestors(d);
+      stats.set(d, { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid });
+    }
+    addAncestors(masterKeyFile);
+    stats.set(masterKeyFile, { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100600, uid: brokerUid });
+    addAncestors(dir);
+    stats.set(dir, { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040750, uid: brokerUid });
+    return {
+      platform: 'linux',
+      currentUid: brokerUid,
+      statPath: (p) => stats.get(p),
+      isExecutable: (p) => executables.has(p),
+    };
+  };
+
+  const syntheticGate: BotIsolationGate = {
+    async verifyPeerForBotOperation(req) {
+      return Object.freeze({
+        allowed: true,
+        decision: { allowed: true, reason: 'ok' as const, humanVerified: true },
+        coreCheck: {
+          allowed: true as const,
+          platform: 'linux' as const,
+          mode: 'os-isolated' as const,
+          highRiskVerified: req.highRiskOperation !== undefined || req.tier === 'high_risk',
+        },
+        assessment: { riskLevel: 'mitigated' as const, trusted: true, requiresOsHumanVerification: false, findings: [], summary: 'ok' },
+        attestation: {
+          attested: true,
+          session: {
+            sessionId: 'linux:session-2:1000:2000',
+            initiatorId: 'linux-uid:1000',
+            desktopSessionId: '2',
+            startTimeTicks: '777888',
+            subjectPid: 2000,
+            subjectStartTimeTicks: '777888',
+          },
+          assessment: { riskLevel: 'mitigated' as const, trusted: true, requiresOsHumanVerification: false, findings: [], summary: 'ok' },
+        },
+        invalidationEpoch: 0,
+      });
+    },
+    async reverifyLiveSubjectForBotWrite() {
+      return Object.freeze({ allowed: true, reason: 'ok' as const });
+    },
+    invalidateSession() {},
+  };
+
+  // Synthetic GitHub App HTTP supporting App 7001 (gongshu executor), App 8001 (mingjian reviewer A), App 8099 (mingjian reviewer B)
+  let activeMockAppId = 7001;
+  const appMeta: Record<number, { slug: string; name: string; clientId: string; role: 'executor' | 'reviewer'; botId: number; installationId: number }> = {
+    7001: { slug: 'gongshu-ai', name: 'Gongshu AI', clientId: 'Iv1.7001gongshu', role: 'executor', botId: 9001, installationId: 88001 },
+    8001: { slug: 'mingjian-ai', name: 'Mingjian AI', clientId: 'Iv1.8001mingjian', role: 'reviewer', botId: 9002, installationId: 88002 },
+    8099: { slug: 'mingjian-v2', name: 'Mingjian V2', clientId: 'Iv1.8099mingjian', role: 'reviewer', botId: 9099, installationId: 88099 },
+  };
+  const botFetchImpl: GitHubAppsFetchLike = async (input) => {
+    const url = new URL(input);
+    const meta = appMeta[activeMockAppId]!;
+    const perms = meta.role === 'reviewer'
+      ? { checks: 'write', pull_requests: 'read', contents: 'read', metadata: 'read' }
+      : { contents: 'write', pull_requests: 'write', metadata: 'read' };
+    const respond = (status: number, body: unknown) => ({
+      status,
+      redirected: false,
+      headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+      async text() {
+        return JSON.stringify(body);
+      },
+    });
+    if (url.pathname === '/app') {
+      return respond(200, {
+        id: activeMockAppId,
+        node_id: `APP_node_${activeMockAppId}`,
+        client_id: meta.clientId,
+        slug: meta.slug,
+        name: meta.name,
+        owner: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+        permissions: perms,
+      });
+    }
+    if (url.pathname === `/users/${encodeURIComponent(`${meta.slug}[bot]`)}`) {
+      return respond(200, {
+        id: meta.botId,
+        node_id: `BOT_node_${activeMockAppId}`,
+        login: `${meta.slug}[bot]`,
+        type: 'Bot',
+      });
+    }
+    if (url.pathname === `/app/installations/${meta.installationId}`) {
+      return respond(200, {
+        id: meta.installationId,
+        app_id: activeMockAppId,
+        app_slug: meta.slug,
+        suspended_at: null,
+        repository_selection: 'selected',
+        account: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+        permissions: perms,
+      });
+    }
+    if (url.pathname === `/app/installations/${meta.installationId}/access_tokens`) {
+      return respond(201, {
+        token: `ghs_${randomBytes(12).toString('hex')}`,
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        repository_selection: 'selected',
+        permissions: perms,
+        repositories: [
+          {
+            id: 5001,
+            node_id: 'R_repo_5001',
+            full_name: 'alice/quest',
+            archived: false,
+            disabled: false,
+            owner: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+          },
+        ],
+      });
+    }
+    return respond(404, { message: 'not_found' });
+  };
+
+  const makePem = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const sendBotIpc = async (payloadObj: Record<string, unknown>) => {
+    const res = await sendLinuxPeerCredRequest({
+      socketPath: botSocket,
+      payload: serializeBotBrokerIpcMessage(payloadObj as Parameters<typeof serializeBotBrokerIpcMessage>[0]),
+      forbidSameUid: false,
+      helperBinaryPath: helperBin,
+    });
+    assert.equal(res.ok, true);
+    const parsed = parseBotBrokerIpcResponse(res.response!);
+    assert.ok(parsed);
+    return parsed;
+  };
+
+  try {
+    // 1. Disabled path: without Bot host (--bot-socket omitted), ChangeHostFactoryContext.protectedReviewerStore MUST be undefined
+    const noBotConfig = parseLinuxBrokerHostCliArgs([
+      '--auth-socket', authSocket,
+      '--change-socket', changeSocket,
+      '--decision-socket', decisionSocket,
+      '--helper-bin', helperBin,
+      '--expected-broker-uid', String(brokerUid),
+      '--trusted-client-uid', String(desktopUid),
+      '--trusted-client-exe', helperBin,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+    ]);
+    let seenDisabledStore: ProtectedProjectReviewerStore | undefined = {} as ProtectedProjectReviewerStore;
+    const svcNoBot = await startStandaloneLinuxBrokerService(noBotConfig, {
+      securityDeps: makeSecurityDeps(),
+      changeHostFactory: ({ socketPath, protectedReviewerStore }) => {
+        seenDisabledStore = protectedReviewerStore;
+        return { socketPath, async close() {} };
+      },
+    });
+    try {
+      assert.equal(seenDisabledStore, undefined);
+      assert.deepEqual(svcNoBot.readiness.protectedReviewerStore, {
+        enabled: false,
+        reason: 'bot_host_disabled',
+      });
+    } finally {
+      await svcNoBot.close();
+    }
+
+    // 2. Enabled host factory injection + full lifecycle (bind -> set reviewer -> close disables handle -> restart -> PEM rotate -> rebind requires re-confirm)
+    const fullConfig = parseLinuxBrokerHostCliArgs([
+      '--auth-socket', authSocket,
+      '--bot-socket', botSocket,
+      '--bot-pem-staging-dir', stagingDir,
+      '--enable-github-bot-transport',
+      '--change-socket', changeSocket,
+      '--decision-socket', decisionSocket,
+      '--helper-bin', helperBin,
+      '--expected-broker-uid', String(brokerUid),
+      '--trusted-client-uid', String(desktopUid),
+      '--trusted-client-exe', helperBin,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+    ]);
+
+    const startFullHost = async () => {
+      let injectedStore: ProtectedProjectReviewerStore | undefined;
+      const service = await startStandaloneLinuxBrokerService(fullConfig, {
+        securityDeps: makeSecurityDeps(),
+        botIsolationGateOverride: syntheticGate,
+        runtimeOverrides: {
+          botFetchImpl,
+          statSecretStoreDir: () => ({ isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid }),
+        },
+        changeHostFactory: ({ socketPath, protectedReviewerStore }) => {
+          injectedStore = protectedReviewerStore;
+          return { socketPath, async close() {} };
+        },
+      });
+      return { service, injectedStore };
+    };
+
+    let mingjianBindingId = '';
+    let closedStoreRef: ProtectedProjectReviewerStore;
+
+    // Run 1: Bind executor + reviewer via real bot-host IPC, set fixed reviewer via injected store
+    const run1 = await startFullHost();
+    try {
+      assert.deepEqual(run1.service.readiness.protectedReviewerStore, { enabled: true, reason: 'ok' });
+      assert.ok(run1.injectedStore);
+      closedStoreRef = run1.injectedStore;
+
+      // Verify minimal surface only (no masterKey / appsService / internal fields leaked)
+      assert.deepEqual(
+        Object.keys(run1.injectedStore).sort(),
+        ['enabled', 'getProjectReviewer', 'resolveVerifiedProjectReviewer', 'setProjectReviewer'],
+      );
+      assert.equal(run1.injectedStore.enabled, true);
+
+      // Bind gongshu (executor, App 7001)
+      activeMockAppId = 7001;
+      const pem7001 = path.join(stagingDir, 'github-app-7001.pem');
+      writeFileSync(pem7001, makePem(), { mode: 0o600 });
+      chmodSync(pem7001, 0o600);
+      const bindGongshu = await sendBotIpc({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'gongshu',
+          role: 'executor',
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
+          appId: 7001,
+          installationId: 88001,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(bindGongshu.ok && bindGongshu.method === 'github_bot.import_bind' && bindGongshu.result.status === 'bound', true);
+
+      // Bind mingjian (reviewer, App 8001)
+      activeMockAppId = 8001;
+      const pem8001 = path.join(stagingDir, 'github-app-8001.pem');
+      writeFileSync(pem8001, makePem(), { mode: 0o600 });
+      chmodSync(pem8001, 0o600);
+      const bindMingjian = await sendBotIpc({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'mingjian',
+          role: 'reviewer',
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
+          appId: 8001,
+          installationId: 88002,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(bindMingjian.ok && bindMingjian.method === 'github_bot.import_bind' && bindMingjian.result.status === 'bound', true);
+      if (bindMingjian.ok && bindMingjian.method === 'github_bot.import_bind' && bindMingjian.result.status === 'bound') {
+        mingjianBindingId = bindMingjian.result.binding.bindingId;
+      }
+
+      // Reject executor as fixed reviewer
+      await assert.rejects(
+        () =>
+          run1.injectedStore!.setProjectReviewer({
+            projectId: 'proj-1',
+            repository: 'alice/quest',
+            reviewerProfileId: 'gongshu',
+            executorProfileId: 'gongshu',
+            expectedRevision: 0,
+            assertBeforeCommit: () => {},
+          }),
+        (err: unknown) => err instanceof ProtectedReviewerStoreError && err.code === 'REVIEWER_NOT_INDEPENDENT',
+      );
+
+      // Set mingjian as fixed reviewer
+      const setRes = await run1.injectedStore.setProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'Alice/Quest',
+        reviewerProfileId: 'mingjian',
+        executorProfileId: 'gongshu',
+        expectedRevision: 0,
+        assertBeforeCommit: async () => {},
+      });
+      assert.equal(setRes.revision, 1);
+      assert.equal(setRes.pinnedBinding?.appId, 8001);
+    } finally {
+      await run1.service.close();
+    }
+
+    // After service close, injected store handle MUST fail closed with STORE_DISABLED
+    assert.equal(closedStoreRef!.enabled, false);
+    assert.throws(
+      () => closedStoreRef!.getProjectReviewer({ projectId: 'proj-1', repository: 'alice/quest' }),
+      (err: unknown) => err instanceof ProtectedReviewerStoreError && err.code === 'STORE_DISABLED',
+    );
+
+    // Run 2: Restart recovery + pure PEM rotation keeps project reviewer valid + rebind to App 8099 forces re-confirmation
+    const run2 = await startFullHost();
+    try {
+      assert.ok(run2.injectedStore);
+      const restored = run2.injectedStore.resolveVerifiedProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'alice/quest',
+        executorProfileId: 'gongshu',
+      });
+      assert.equal(restored.ok, true);
+      if (restored.ok) {
+        assert.equal(restored.reviewerProfileId, 'mingjian');
+        assert.equal(restored.revision, 1);
+        assert.equal(restored.pinnedBinding.appId, 8001);
+      }
+
+      // Pure PEM rotation on App 8001 via real bot-host IPC -> fixed reviewer stays valid (ok: true, binding v2)
+      activeMockAppId = 8001;
+      const pem8001v2 = path.join(stagingDir, 'github-app-8001.pem');
+      writeFileSync(pem8001v2, makePem(), { mode: 0o600 });
+      chmodSync(pem8001v2, 0o600);
+      const rotateRes = await sendBotIpc({
+        version: 1,
+        method: 'github_bot.rotate_key',
+        payload: {
+          profileId: 'mingjian',
+          bindingId: mingjianBindingId,
+          pemSourceMode: 'broker_staged',
+          expectedBindingVersion: 1,
+          installationId: 88002,
+          repositories: ['alice/quest'],
+          userConfirmedReplace: true,
+        },
+      });
+      assert.equal(rotateRes.ok && rotateRes.method === 'github_bot.rotate_key' && rotateRes.result.status === 'rotated', true);
+
+      const afterRotate = run2.injectedStore.resolveVerifiedProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'alice/quest',
+        executorProfileId: 'gongshu',
+      });
+      assert.equal(afterRotate.ok, true);
+      if (afterRotate.ok) {
+        assert.equal(afterRotate.binding.version, 2);
+      }
+
+      // Rebind mingjian to DIFFERENT App 8099 via real bot-host IPC -> MUST require re-confirmation (never silently follow!)
+      activeMockAppId = 8099;
+      const pem8099 = path.join(stagingDir, 'github-app-8099.pem');
+      writeFileSync(pem8099, makePem(), { mode: 0o600 });
+      chmodSync(pem8099, 0o600);
+      const rebindRes = await sendBotIpc({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'mingjian',
+          role: 'reviewer',
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: { bindingId: mingjianBindingId, version: 2 },
+          userConfirmedReplace: true,
+          appId: 8099,
+          installationId: 88099,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(rebindRes.ok && rebindRes.method === 'github_bot.import_bind' && rebindRes.result.status === 'bound', true);
+
+      const afterRebind = run2.injectedStore.resolveVerifiedProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'alice/quest',
+        executorProfileId: 'gongshu',
+      });
+      assert.equal(afterRebind.ok, false);
+      if (!afterRebind.ok) {
+        assert.equal(afterRebind.reason, 'binding_rebound_confirmation_required');
+        assert.equal(afterRebind.pinnedBinding?.appId, 8001);
+      }
+
+      // Explicit re-confirmation updates pinned binding to App 8099 (revision 2)
+      const reconfirmed = await run2.injectedStore.setProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'alice/quest',
+        reviewerProfileId: 'mingjian',
+        executorProfileId: 'gongshu',
+        expectedRevision: 1,
+        assertBeforeCommit: async () => {},
+      });
+      assert.equal(reconfirmed.revision, 2);
+      assert.equal(reconfirmed.pinnedBinding?.appId, 8099);
+      assert.equal(
+        run2.injectedStore.resolveVerifiedProjectReviewer({
+          projectId: 'proj-1',
+          repository: 'alice/quest',
+          executorProfileId: 'gongshu',
+        }).ok,
+        true,
+      );
+    } finally {
+      await run2.service.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+    rmSync(stagingDir, { recursive: true, force: true });
   }
 });

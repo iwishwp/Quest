@@ -237,6 +237,22 @@ export {
 } from './linux-deploy-runtime.js';
 
 export {
+  createProtectedProjectReviewerStore,
+  normalizeExactRepository,
+  normalizeProjectId,
+  ProtectedReviewerStoreError,
+  type PinnedReviewerBindingIdentity,
+  type ProtectedProjectReviewerKey,
+  type ProtectedProjectReviewerState,
+  type ProtectedProjectReviewerStore,
+  type ProtectedProjectReviewerStoreOptions,
+  type ProtectedReviewerStoreErrorCode,
+  type SetProjectReviewerInput,
+  type TrustedReviewerAppsServiceSeam,
+  type VerifiedProjectReviewerResolution,
+} from './protected-reviewer-store.js';
+
+export {
   runBrokerHostEntry,
   type BrokerHostEntryDeps,
   type BrokerHostEntryRunResult,

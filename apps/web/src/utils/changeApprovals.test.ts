@@ -3,8 +3,9 @@ import test from 'node:test';
 import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import {
   canApprove, changeLink, changesOf, displayableChange, matchesResponse,
-  normalizeDesktopChangeApprovalResult, normalizeDesktopRetryRevocationResult, receipt,
-  resolveDesktopChangeApprovalRoute, restoreChanges, reviewIssue, upsertChange,
+  normalizeDesktopChangeApprovalResult, normalizeDesktopRetryRevocationResult,
+  normalizeDesktopTrackChangeResult, receipt, resolveDesktopChangeApprovalRoute,
+  resolveDesktopTrackChangeRoute, restoreChanges, reviewIssue, upsertChange,
 } from './changeApprovals';
 
 const empty: AssistantState = {
@@ -239,4 +240,36 @@ test('Desktop GitHub 变更走受保护确认路由，普通 Web、旧桌面端�
   });
   assert.equal(badPendingRev.status, 'uncertain');
   assert.equal('pendingRevision' in badPendingRev ? badPendingRev.pendingRevision : undefined, undefined);
+
+  // Desktop GitHub PR tracking routes through prepareAndTrackChange; Web / legacy / GitLab keep direct route
+  const trackBridge = {
+    isDesktop: true as const,
+    platform: 'linux',
+    prepareAndTrackChange: async () => ({ status: 'cancelled' as const, message: '已取消' }),
+  };
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://github.com/owner/demo/pull/12', trackBridge),
+    'desktop_protected',
+  );
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://gitlab.com/owner/demo/-/merge_requests/12', trackBridge),
+    'legacy_direct',
+  );
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://github.com/owner/demo/pull/12', undefined),
+    'legacy_direct',
+  );
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://github.com/owner/demo/pull/12', legacyDesktopBridge),
+    'legacy_direct',
+  );
+  assert.equal(normalizeDesktopTrackChangeResult(null).status, 'failed');
+  assert.equal(
+    normalizeDesktopTrackChangeResult({ status: 'tracked', change, reviewerProfileId: 'mingjian_a' }).status,
+    'tracked',
+  );
+  assert.equal(
+    normalizeDesktopTrackChangeResult({ status: 'tracked', change, reviewerProfileId: '' }).status,
+    'failed',
+  );
 });

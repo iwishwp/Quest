@@ -3,6 +3,7 @@ import { getTaskPinnedProfiles } from './agentProfiles';
 import type {
   DesktopChangeApprovalResult,
   DesktopRetryPendingRevocationResult,
+  DesktopTrackChangeResult,
   QuestDesktopBridge,
 } from './desktopBridge';
 import { hasRedactionOrTruncation, redactDispatchText } from './operationApprovals';
@@ -156,6 +157,68 @@ export type DesktopChangeApprovalRoute = 'desktop_protected' | 'legacy_direct';
  * when running inside Quest Desktop with the narrow confirmation IPC.
  * Ordinary Web browsers, legacy Desktop shells, and GitLab MRs stay on the existing path.
  */
+export function resolveDesktopTrackChangeRoute(
+  url: string,
+  bridge?: QuestDesktopBridge | null,
+): DesktopChangeApprovalRoute {
+  const link = changeLink(url);
+  if (
+    link?.hostname === 'github.com' &&
+    bridge?.isDesktop === true &&
+    typeof bridge.prepareAndTrackChange === 'function'
+  ) {
+    return 'desktop_protected';
+  }
+  return 'legacy_direct';
+}
+
+export function normalizeDesktopTrackChangeResult(
+  raw: unknown,
+): DesktopTrackChangeResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'failed', message: '未能确认追踪，请核对地址和服务状态。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.status === 'tracked' &&
+    obj.change &&
+    typeof obj.change === 'object' &&
+    !Array.isArray(obj.change) &&
+    typeof obj.reviewerProfileId === 'string' &&
+    obj.reviewerProfileId.trim().length > 0 &&
+    obj.reviewerProfileId.length <= 128
+  ) {
+    return {
+      status: 'tracked',
+      change: obj.change as Record<string, unknown>,
+      reviewerProfileId: obj.reviewerProfileId.trim(),
+    };
+  }
+  if (
+    obj.status === 'cancelled' ||
+    obj.status === 'unavailable' ||
+    obj.status === 'locked' ||
+    obj.status === 'drifted' ||
+    obj.status === 'rejected' ||
+    obj.status === 'failed'
+  ) {
+    const message =
+      typeof obj.message === 'string' && obj.message.trim().length > 0 && obj.message.length <= 400
+        ? redactDispatchText(obj.message.trim())
+        : '本次 PR 追踪未完成，请刷新核对。';
+    const code =
+      typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
+        ? obj.code.trim()
+        : undefined;
+    return {
+      status: obj.status,
+      ...(code ? { code } : {}),
+      message,
+    };
+  }
+  return { status: 'failed', message: '未能确认追踪，请核对地址和服务状态。' };
+}
+
 export function resolveDesktopChangeApprovalRoute(
   item: Pick<ChangeApproval, 'provider'>,
   bridge?: QuestDesktopBridge | null,

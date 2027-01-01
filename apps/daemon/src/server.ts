@@ -4234,6 +4234,25 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/auth/sessions/rotate') {
+        if (!humanCaller?.grantId) {
+          sendJson(res, 400, { error: 'not_a_revocable_human_session' });
+          return;
+        }
+        const previousSessionId = humanCaller.grantId;
+        store.revokeHumanSession(previousSessionId);
+        for (const [ws, sessionId] of wsSessionMap.entries()) {
+          if (sessionId === previousSessionId) {
+            ws.close(4001, 'session_rotated');
+            sockets.delete(ws);
+            wsSessionMap.delete(ws);
+          }
+        }
+        const { session, token: nextToken } = store.createHumanSession('desktop-rotated');
+        sendJson(res, 200, { sessionId: session.id, token: nextToken });
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/snapshot') {
         if (availabilityCache.size === 0) {
           await probeAndCacheAvailability({ refresh: false, broadcastUpdate: false });

@@ -24,6 +24,11 @@ export interface DaemonManagerOptions {
   startupTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   onSessionInvalidated?: (sessionId?: string) => void;
+  onSessionRotated?: (info: {
+    readonly previousSessionId: string;
+    readonly sessionId: string;
+    readonly token: string;
+  }) => void;
 }
 
 export interface HumanSessionVerificationResult {
@@ -103,6 +108,7 @@ export class DaemonManager {
   private readonly startupTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly onSessionInvalidated?: (sessionId?: string) => void;
+  private readonly onSessionRotated?: DaemonManagerOptions['onSessionRotated'];
 
   private child: ChildProcess | null = null;
   private detached = false;
@@ -119,6 +125,7 @@ export class DaemonManager {
     this.startupTimeoutMs = opts.startupTimeoutMs ?? 15000;
     this.baseEnv = opts.env ?? process.env;
     this.onSessionInvalidated = opts.onSessionInvalidated;
+    this.onSessionRotated = opts.onSessionRotated;
   }
 
   getBaseUrl(): string | null {
@@ -504,6 +511,122 @@ export class DaemonManager {
       return (await res.json()) as T;
     } catch {
       return null;
+    }
+  }
+
+  async rotateHumanSession(signal?: AbortSignal): Promise<HumanSessionVerificationResult> {
+    if (!this.managed || !this.baseUrl || !this.sessionToken || !this.sessionId) {
+      return { valid: false, revoked: true };
+    }
+    if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) {
+      const prevSessionId = this.sessionId;
+      this.sessionToken = undefined;
+      this.sessionId = undefined;
+      this.onSessionInvalidated?.(prevSessionId);
+      return { valid: false, revoked: true };
+    }
+
+    const previousSessionId = this.sessionId;
+    const currentToken = this.sessionToken;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    timer.unref();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timer);
+        return { valid: false };
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/api/auth/sessions/rotate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${currentToken}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          if (this.sessionId === previousSessionId) {
+            this.sessionToken = undefined;
+            this.sessionId = undefined;
+            this.onSessionInvalidated?.(previousSessionId);
+          }
+          return { valid: false, revoked: true };
+        }
+        return { valid: false };
+      }
+      const data = (await res.json()) as { sessionId?: unknown; token?: unknown };
+      if (
+        typeof data.sessionId !== 'string'
+        || !data.sessionId.startsWith('hsess-')
+        || data.sessionId === previousSessionId
+        || typeof data.token !== 'string'
+        || data.token.length === 0
+      ) {
+        return { valid: false };
+      }
+      if (this.sessionId !== previousSessionId) {
+        return { valid: false, revoked: true };
+      }
+      this.sessionId = data.sessionId;
+      this.sessionToken = data.token;
+      this.onSessionRotated?.({
+        previousSessionId,
+        sessionId: data.sessionId,
+        token: data.token,
+      });
+      return { valid: true, sessionId: data.sessionId };
+    } catch {
+      return { valid: false };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async submitTrackChange<T = Record<string, unknown>>(input: {
+    readonly taskId: string;
+    readonly url: string;
+    readonly executorProfileId: string;
+    readonly clientMsgId: string;
+    readonly signal?: AbortSignal;
+  }): Promise<
+    | { readonly ok: true; readonly change: T }
+    | { readonly ok: false; readonly statusCode?: number; readonly message?: string }
+  > {
+    if (!this.baseUrl || !this.sessionToken) {
+      return { ok: false, message: '桌面端尚未建立可信 Daemon 会话' };
+    }
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/api/assistant/changes`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.sessionToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId: input.taskId,
+          url: input.url,
+          executorProfileId: input.executorProfileId,
+          clientMsgId: input.clientMsgId,
+        }),
+        signal: input.signal,
+      });
+      if (res.ok) {
+        const change = (await res.json()) as T;
+        return { ok: true, change };
+      }
+      return {
+        ok: false,
+        statusCode: res.status,
+        message: '未能确认追踪，请核对 PR 地址、项目策略与授权后重试',
+      };
+    } catch {
+      return { ok: false, message: '追踪请求异常中断，请刷新核对' };
     }
   }
 

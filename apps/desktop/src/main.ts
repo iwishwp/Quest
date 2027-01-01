@@ -8,6 +8,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   safeStorage,
   shell,
   Tray,
@@ -19,6 +20,11 @@ import {
   type AuthoritativeChangeApprovalRecord,
   type AuthoritativeDaemonSnapshot,
 } from './change-decision-coordinator.js';
+import {
+  DesktopChangeTrackCoordinator,
+  type TrackAuthoritativeSnapshot,
+} from './change-track-coordinator.js';
+import { isFullTrackDecisionClient } from './isolated-change-decision-bridge.js';
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
 import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
@@ -118,6 +124,44 @@ const githubBotCoordinator = new DesktopGitHubBotCoordinator({
   },
 });
 
+const changeTrackCoordinator = new DesktopChangeTrackCoordinator({
+  platform: config.platform,
+  client: null,
+  isManagedDaemon: () => daemonManager?.isManaged() ?? false,
+  isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+  getActiveSessionId: () => daemonManager?.getSessionId(),
+  verifyActiveSession: (signal) =>
+    daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
+  rotateHumanSession: (signal) =>
+    daemonManager ? daemonManager.rotateHumanSession(signal) : Promise.resolve({ valid: false }),
+  getBotStatus: () => githubBotCoordinator.getGitHubBotStatus(),
+  readAuthoritativeSnapshot: (signal) =>
+    daemonManager
+      ? daemonManager.readAuthoritativeSnapshot<TrackAuthoritativeSnapshot>(signal)
+      : Promise.resolve(null),
+  selectReviewerNative: async (prompt) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const options: Electron.MessageBoxOptions = {
+      type: 'question',
+      title: prompt.title,
+      message: prompt.message,
+      detail: prompt.detail,
+      buttons: [...prompt.buttons],
+      defaultId: prompt.defaultId,
+      cancelId: prompt.cancelId,
+      noLink: true,
+    };
+    const result = owner
+      ? await dialog.showMessageBox(owner, options)
+      : await dialog.showMessageBox(options);
+    return prompt.buttonProfileIds[result.response] ?? 'cancel';
+  },
+  submitDaemonTrack: (input) =>
+    daemonManager
+      ? daemonManager.submitTrackChange(input)
+      : Promise.resolve({ ok: false, message: 'Daemon 未就绪' }),
+});
+
 const changeDecisionCoordinator = new DesktopChangeDecisionCoordinator({
   platform: config.platform,
   client: null,
@@ -125,6 +169,7 @@ const changeDecisionCoordinator = new DesktopChangeDecisionCoordinator({
   getActiveSessionId: () => daemonManager?.getSessionId(),
   verifyActiveSession: (signal) =>
     daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
+  ensureSessionLinked: (signal) => changeTrackCoordinator.ensureSessionLinked(signal),
   readAuthoritativeSnapshot: (signal) =>
     daemonManager
       ? daemonManager.readAuthoritativeSnapshot<AuthoritativeDaemonSnapshot>(signal)
@@ -261,6 +306,13 @@ function registerNarrowIpcHandlers(): void {
     return changeDecisionCoordinator.retryPendingRevocation(rawInput);
   });
 
+  ipcMain.handle('quest:change-prepare-and-track', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeTrackCoordinator.prepareAndTrack(rawInput);
+  });
+
   ipcMain.handle(
     'quest:select-directory',
     async (event, rawOptions?: { title?: unknown; defaultPath?: unknown }) => {
@@ -394,6 +446,7 @@ function ensureMainWindow(): BrowserWindow {
       githubAuthCoordinator.handleWindowDestroyed();
       githubBotCoordinator.handleWindowDestroyed();
       changeDecisionCoordinator.handleWindowDestroyed();
+      void changeTrackCoordinator.handleWindowDestroyed();
     }
   });
 
@@ -401,6 +454,7 @@ function ensureMainWindow(): BrowserWindow {
     githubAuthCoordinator.handleWindowDestroyed();
     githubBotCoordinator.handleWindowDestroyed();
     changeDecisionCoordinator.handleWindowDestroyed();
+    void changeTrackCoordinator.handleWindowDestroyed();
   });
 
   win.on('closed', () => {
@@ -409,6 +463,7 @@ function ensureMainWindow(): BrowserWindow {
       githubAuthCoordinator.handleWindowDestroyed();
       githubBotCoordinator.handleWindowDestroyed();
       changeDecisionCoordinator.handleWindowDestroyed();
+      void changeTrackCoordinator.handleWindowDestroyed();
     }
   });
 
@@ -540,6 +595,7 @@ async function shutdownAll(): Promise<void> {
   githubAuthCoordinator.shutdown();
   githubBotCoordinator.shutdown();
   changeDecisionCoordinator.shutdown();
+  await changeTrackCoordinator.shutdown();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -886,7 +942,15 @@ if (gotSingleInstanceLock) {
       }
       if (brokerServices.decisionClient) {
         changeDecisionCoordinator.setClient(brokerServices.decisionClient);
+        if (isFullTrackDecisionClient(brokerServices.decisionClient)) {
+          changeTrackCoordinator.setClient(brokerServices.decisionClient);
+        }
       }
+
+      powerMonitor.on('lock-screen', () => {
+        changeDecisionCoordinator.handleSessionInvalidated();
+        void changeTrackCoordinator.handleScreenLocked();
+      });
 
       registerNarrowIpcHandlers();
 
@@ -896,6 +960,12 @@ if (gotSingleInstanceLock) {
           githubAuthCoordinator.handleSessionInvalidated(sessionId);
           githubBotCoordinator.handleSessionInvalidated();
           changeDecisionCoordinator.handleSessionInvalidated();
+          void changeTrackCoordinator.handleSessionInvalidated(sessionId);
+        },
+        onSessionRotated: ({ token }) => {
+          if (uiBridge && mainWindow && !mainWindow.isDestroyed()) {
+            void mainWindow.loadURL(buildInitialWindowUrl(uiBridge.baseUrl, token));
+          }
         },
       });
       const started = await daemonManager.start();

@@ -4,7 +4,8 @@ import { useRef, useState, type Dispatch, type RefObject, type SetStateAction } 
 import {
   canApprove, changeLink, changesOf, displayableChange, executors,
   matchesResponse, normalizeDesktopChangeApprovalResult, normalizeDesktopRetryRevocationResult,
-  receipt, resolveDesktopChangeApprovalRoute, reviewIssue, upsertChange,
+  normalizeDesktopTrackChangeResult, receipt, resolveDesktopChangeApprovalRoute,
+  resolveDesktopTrackChangeRoute, reviewIssue, upsertChange,
 } from '../utils/changeApprovals';
 import { getWindowDesktopBridge } from '../utils/githubAuth';
 import { redactDispatchText as redact } from '../utils/operationApprovals';
@@ -77,6 +78,47 @@ export function useChangeApprovals(
     update({ ...preservedRevoke, busy: true });
 
     const desktopBridge = getWindowDesktopBridge();
+    if (!approve && !('revision' in input) && resolveDesktopTrackChangeRoute(input.url, desktopBridge) === 'desktop_protected') {
+      try {
+        const raw = await desktopBridge!.prepareAndTrackChange!({
+          taskId: input.taskId,
+          url: input.url,
+          executorProfileId: input.executorProfileId,
+          clientMsgId: input.clientMsgId,
+        });
+        if (!isLatest()) return;
+        const result = normalizeDesktopTrackChangeResult(raw);
+        if (result.status === 'cancelled') {
+          update({});
+          return;
+        }
+        if (result.status === 'tracked') {
+          const reply = result.change as unknown as ChangeApproval;
+          if (
+            !reply ||
+            reply.taskId !== input.taskId ||
+            reply.executorProfileId !== input.executorProfileId ||
+            reply.url !== input.url ||
+            !displayableChange(reply) ||
+            !Object.hasOwn(labels, reply.status)
+          ) {
+            update({ error: '未能确认追踪，请核对地址和服务版本。' + auth });
+            return;
+          }
+          setState((prev) => upsertChange(prev, reply, false));
+          setDrafts((prev) => ({ ...prev, [input.taskId]: { url: '', executorProfileId: '', clientMsgId: '' } }));
+          update({});
+          return;
+        }
+        update({ error: result.message });
+        return;
+      } catch {
+        if (!isLatest()) return;
+        update({ error: '未能确认追踪，请核对地址和服务版本。' + auth });
+        return;
+      }
+    }
+
     if (approve && item && resolveDesktopChangeApprovalRoute(item, desktopBridge) === 'desktop_protected') {
       try {
         const raw = await desktopBridge!.confirmAndApproveChange!({

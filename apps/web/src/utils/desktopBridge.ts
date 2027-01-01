@@ -199,6 +199,26 @@ export interface DesktopRetryPendingRevocationResult {
   message: string;
 }
 
+export interface DesktopTrackChangeRequest {
+  taskId: string;
+  url: string;
+  executorProfileId: string;
+  clientMsgId: string;
+  changeReviewer?: boolean;
+}
+
+export type DesktopTrackChangeResult =
+  | {
+    status: 'tracked';
+    change: Record<string, unknown>;
+    reviewerProfileId: string;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'failed';
+    code?: string;
+    message: string;
+  };
+
 export interface QuestDesktopBridge {
   readonly isDesktop?: true;
   readonly platform?: string;
@@ -216,6 +236,9 @@ export interface QuestDesktopBridge {
   retryPendingChangeRevocation?: (
     request: DesktopRetryPendingRevocationRequest,
   ) => Promise<DesktopRetryPendingRevocationResult>;
+  prepareAndTrackChange?: (
+    request: DesktopTrackChangeRequest,
+  ) => Promise<DesktopTrackChangeResult>;
 }
 
 declare global {

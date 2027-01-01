@@ -82,6 +82,12 @@ export interface ProtectedProjectReviewerStoreOptions {
    * Defaults to `project-reviewers.enc.json`.
    */
   readonly storeFileName?: string;
+  /**
+   * Optional synchronous lifecycle predicate (e.g. `() => !serviceClosed`).
+   * Checked at entry and synchronously right before atomic disk commit (after all
+   * `await`s with zero async gap) for both set and clear mutations.
+   */
+  readonly isLifecycleOpen?: () => boolean;
   readonly now?: () => string;
 }
 
@@ -718,6 +724,15 @@ export function createProtectedProjectReviewerStore(
   const lockFilePath = path.join(secretStoreDir, `.${storeFileName}.lock`);
   const appsService = options.appsService;
   const now = options.now ?? (() => new Date().toISOString());
+  const isLifecycleOpen = options.isLifecycleOpen;
+  const assertLifecycleOpen = (): void => {
+    if (isLifecycleOpen && isLifecycleOpen() !== true) {
+      throw new ProtectedReviewerStoreError(
+        'STORE_DISABLED',
+        '独立凭据服务已关闭或启动回滚，受保护项目固定审查者存储已停用',
+      );
+    }
+  };
 
   assertStrictDir(secretStoreDir, expectedOwnerUid);
   let masterKey: Buffer;
@@ -755,9 +770,12 @@ export function createProtectedProjectReviewerStore(
   }
 
   return Object.freeze({
-    enabled: true,
+    get enabled(): boolean {
+      return isLifecycleOpen ? isLifecycleOpen() === true : true;
+    },
 
     getProjectReviewer(input: ProtectedProjectReviewerKey): ProtectedProjectReviewerState {
+      assertLifecycleOpen();
       const projectId = normalizeProjectId(input.projectId);
       const normalizedRepository = normalizeExactRepository(input.repository);
       return readState(projectId, normalizedRepository);
@@ -766,6 +784,7 @@ export function createProtectedProjectReviewerStore(
     resolveVerifiedProjectReviewer(
       input: ProtectedProjectReviewerKey & { readonly executorProfileId?: string },
     ): VerifiedProjectReviewerResolution {
+      assertLifecycleOpen();
       const projectId = normalizeProjectId(input.projectId);
       const normalizedRepository = normalizeExactRepository(input.repository);
       const current = readState(projectId, normalizedRepository);
@@ -822,6 +841,7 @@ export function createProtectedProjectReviewerStore(
     },
 
     async setProjectReviewer(input: SetProjectReviewerInput): Promise<ProtectedProjectReviewerState> {
+      assertLifecycleOpen();
       const projectId = normalizeProjectId(input.projectId);
       const normalizedRepository = normalizeExactRepository(input.repository);
       if (
@@ -932,6 +952,10 @@ export function createProtectedProjectReviewerStore(
             [key]: nextRecord,
           },
         };
+
+        // Final synchronous lifecycle check AFTER all awaits and right BEFORE atomic disk commit
+        // (zero async gap; covers both setting and clearing a fixed reviewer).
+        assertLifecycleOpen();
 
         writeEncryptedStoreFileAtomic(secretStoreDir, storeFilePath, nextPayload, masterKey);
 

@@ -1069,9 +1069,115 @@ test('standalone Linux host factory injects minimal protectedReviewerStore into 
         }).ok,
         true,
       );
+
+      // Blocker regression 1: closing service DURING await assertBeforeCommit on SET (`proj-close`)
+      // MUST fail closed (STORE_DISABLED) with zero disk writes.
+      await assert.rejects(
+        () =>
+          run2.injectedStore!.setProjectReviewer({
+            projectId: 'proj-close',
+            repository: 'alice/quest',
+            reviewerProfileId: 'mingjian',
+            executorProfileId: 'gongshu',
+            expectedRevision: 0,
+            assertBeforeCommit: async () => {
+              await run2.service.close();
+            },
+          }),
+        (err: unknown) => err instanceof ProtectedReviewerStoreError && err.code === 'STORE_DISABLED',
+      );
     } finally {
       await run2.service.close();
     }
+
+    // Run 3: Verify `proj-close` stayed at revision 0 after restart; then test mid-close during CLEAR on `proj-1`
+    const run3 = await startFullHost();
+    try {
+      assert.ok(run3.injectedStore);
+      assert.deepEqual(
+        run3.injectedStore.getProjectReviewer({ projectId: 'proj-close', repository: 'alice/quest' }),
+        { projectId: 'proj-close', repository: 'alice/quest', revision: 0 },
+      );
+
+      // Blocker regression 2: closing service DURING await assertBeforeCommit on CLEAR (`reviewerProfileId: null`)
+      // MUST fail closed (STORE_DISABLED) and preserve existing `proj-1` (revision 2, mingjian).
+      await assert.rejects(
+        () =>
+          run3.injectedStore!.setProjectReviewer({
+            projectId: 'proj-1',
+            repository: 'alice/quest',
+            reviewerProfileId: null,
+            expectedRevision: 2,
+            assertBeforeCommit: async () => {
+              await run3.service.close();
+            },
+          }),
+        (err: unknown) => err instanceof ProtectedReviewerStoreError && err.code === 'STORE_DISABLED',
+      );
+    } finally {
+      await run3.service.close();
+    }
+
+    // Run 4: Verify `proj-1` still retains revision 2 & mingjian after restart, and normal clear control succeeds
+    const run4 = await startFullHost();
+    try {
+      assert.ok(run4.injectedStore);
+      const beforeNormalClear = run4.injectedStore.getProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'alice/quest',
+      });
+      assert.equal(beforeNormalClear.reviewerProfileId, 'mingjian');
+      assert.equal(beforeNormalClear.revision, 2);
+
+      const normalCleared = await run4.injectedStore.setProjectReviewer({
+        projectId: 'proj-1',
+        repository: 'alice/quest',
+        reviewerProfileId: null,
+        expectedRevision: 2,
+        assertBeforeCommit: async () => {},
+      });
+      assert.equal(normalCleared.reviewerProfileId, undefined);
+      assert.equal(normalCleared.revision, 3);
+    } finally {
+      await run4.service.close();
+    }
+
+    // Blocker regression 3: partial startup rollback MUST synchronously disable any lent-out protectedReviewerStore handle
+    let leakedHandleFromFailedStartup: ProtectedProjectReviewerStore | undefined;
+    await assert.rejects(
+      () =>
+        startStandaloneLinuxBrokerService(fullConfig, {
+          securityDeps: makeSecurityDeps(),
+          botIsolationGateOverride: syntheticGate,
+          runtimeOverrides: {
+            botFetchImpl,
+            statSecretStoreDir: () => ({ isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid }),
+          },
+          changeHostFactory: ({ protectedReviewerStore }) => {
+            leakedHandleFromFailedStartup = protectedReviewerStore;
+            assert.equal(protectedReviewerStore?.enabled, true);
+            throw new Error('simulated_change_host_startup_failure');
+          },
+        }),
+      /simulated_change_host_startup_failure/,
+    );
+    assert.ok(leakedHandleFromFailedStartup);
+    assert.equal(leakedHandleFromFailedStartup.enabled, false);
+    assert.throws(
+      () => leakedHandleFromFailedStartup!.getProjectReviewer({ projectId: 'proj-1', repository: 'alice/quest' }),
+      (err: unknown) => err instanceof ProtectedReviewerStoreError && err.code === 'STORE_DISABLED',
+    );
+    await assert.rejects(
+      () =>
+        leakedHandleFromFailedStartup!.setProjectReviewer({
+          projectId: 'proj-close',
+          repository: 'alice/quest',
+          reviewerProfileId: 'mingjian',
+          expectedRevision: 0,
+          assertBeforeCommit: async () => {},
+        }),
+      (err: unknown) => err instanceof ProtectedReviewerStoreError && err.code === 'STORE_DISABLED',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(secretDir, { recursive: true, force: true });

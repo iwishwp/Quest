@@ -1818,6 +1818,9 @@ export async function startStandaloneLinuxBrokerService(
 
   const startedClosers: Array<() => Promise<void>> = [];
   const rollback = async (): Promise<void> => {
+    // Synchronously invalidate all lent-out host handles (e.g. protectedReviewerStore,
+    // liveChangeIsolationGuard) before closing already-started subhosts.
+    serviceClosed = true;
     for (let i = startedClosers.length - 1; i >= 0; i -= 1) {
       try {
         await startedClosers[i]!();
@@ -1999,6 +2002,7 @@ export async function startStandaloneLinuxBrokerService(
           masterKey: reviewerMasterKey,
           masterKeyFile: reviewerMasterKeyFile,
           expectedOwnerUid: config.expectedBrokerUid,
+          isLifecycleOpen: () => !serviceClosed,
           now: options.runtimeOverrides?.clock
             ? () => new Date(options.runtimeOverrides!.clock!()).toISOString()
             : undefined,

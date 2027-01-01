@@ -182,6 +182,7 @@ export type DesktopChangeApprovalResult =
   | {
     status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'uncertain' | 'failed';
     code?: string;
+    pendingRevision?: number;
     message: string;
   };
 

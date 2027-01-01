@@ -101,10 +101,11 @@ export function useChangeApprovals(
           return;
         }
         if (result.code === 'REVOKE_PENDING_RECONCILE') {
+          const pendingRev = result.pendingRevision ?? item.revision;
           update({
             uncertain: true,
             revokePending: true,
-            revokePendingRevision: item.revision,
+            revokePendingRevision: pendingRev,
             revokeError: result.message,
             revision: item.revision,
             error: result.message,

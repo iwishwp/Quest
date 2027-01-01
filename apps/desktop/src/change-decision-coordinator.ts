@@ -87,6 +87,7 @@ export type DesktopChangeApprovalResult =
   | {
     readonly status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'uncertain' | 'failed';
     readonly code?: string;
+    readonly pendingRevision?: number;
     readonly message: string;
   };
 
@@ -449,7 +450,7 @@ export class DesktopChangeDecisionCoordinator {
   private epoch = 0;
   private confirmInFlight = false;
   private readonly uncertainRevisions = new Map<string, number>();
-  private readonly pendingRevocations = new Map<string, PendingDecisionRevocation>();
+  private readonly pendingRevocations = new Map<string, Map<number, PendingDecisionRevocation>>();
 
   constructor(options: DesktopChangeDecisionCoordinatorOptions) {
     this.platform = options.platform ?? process.platform;
@@ -621,25 +622,47 @@ export class DesktopChangeDecisionCoordinator {
       return null;
     };
 
+    const setPendingRevocationEntry = (entry: PendingDecisionRevocation): void => {
+      let byRev = this.pendingRevocations.get(entry.changeId);
+      if (!byRev) {
+        byRev = new Map<number, PendingDecisionRevocation>();
+        this.pendingRevocations.set(entry.changeId, byRev);
+      }
+      byRev.set(entry.revision, entry);
+    };
+
+    const deletePendingRevocationEntry = (
+      changeId: string,
+      revision: number,
+      decisionId: string,
+    ): void => {
+      const byRev = this.pendingRevocations.get(changeId);
+      if (!byRev) return;
+      if (byRev.get(revision)?.decisionId === decisionId) {
+        byRev.delete(revision);
+        if (byRev.size === 0) {
+          this.pendingRevocations.delete(changeId);
+        }
+      }
+    };
+
     const revokeExactDecision = async (
       decisionId: string,
       pinnedSessionId: string,
+      targetRevision: number = req.expectedRevision,
     ): Promise<'confirmed' | 'unconfirmed'> => {
       try {
         const res = await client.revokeDecision({ decisionId });
         if (res.ok === true && Number.isSafeInteger(res.revokedCount) && res.revokedCount >= 1) {
-          const existing = this.pendingRevocations.get(req.changeId);
-          if (existing?.decisionId === decisionId) {
-            this.pendingRevocations.delete(req.changeId);
-          }
+          deletePendingRevocationEntry(req.changeId, targetRevision, decisionId);
           return 'confirmed';
         }
       } catch {
         // Fall through to mark revocation as unconfirmed.
       }
-      this.pendingRevocations.set(req.changeId, Object.freeze({
+      setPendingRevocationEntry(Object.freeze({
         changeId: req.changeId,
-        revision: req.expectedRevision,
+        revision: targetRevision,
         sessionId: pinnedSessionId,
         decisionId,
         client,
@@ -647,10 +670,14 @@ export class DesktopChangeDecisionCoordinator {
       return 'unconfirmed';
     };
 
-    const unconfirmedRevokeResult = (contextMessage: string): DesktopChangeApprovalResult => ({
+    const unconfirmedRevokeResult = (
+      contextMessage: string,
+      pendingRevision: number = req.expectedRevision,
+    ): DesktopChangeApprovalResult => ({
       status: 'uncertain',
       code: 'REVOKE_PENDING_RECONCILE',
-      message: `${contextMessage}，但原决定撤销未能确认，已标记撤销待核对并阻止同版本重试；服务恢复后可点击「重试精确撤销」`,
+      pendingRevision,
+      message: `${contextMessage}，但原决定（r${pendingRevision}）撤销未能确认，已标记撤销待核对并阻止该变更任何新审批；服务恢复后可点击「重试精确撤销」`,
     });
 
     let recordedDecisionId: string | null = null;
@@ -674,29 +701,30 @@ export class DesktopChangeDecisionCoordinator {
       }
       pinnedSessionForCatch = pinnedSessionId;
 
-      // 1b. If an earlier decision on this exact (changeId, expectedRevision, sessionId)
-      //     has an unconfirmed revocation, recover ONLY that exact decisionId first and
-      //     NEVER allow blind same-revision re-registration while it remains unconfirmed.
-      const pendingRevoke = this.pendingRevocations.get(req.changeId);
-      if (pendingRevoke && pendingRevoke.revision === req.expectedRevision) {
-        if (pendingRevoke.sessionId !== pinnedSessionId || pendingRevoke.client !== client) {
+      // 1b. Cross-version guard: if ANY revision of this `changeId` still has an
+      //     unconfirmed pending revocation, NEVER allow a new approval (even on a
+      //     re-tracked newer revision like r7 while r5 is unrevoked) and NEVER overwrite
+      //     the earlier pending decisionId.
+      const pendingByRevision = this.pendingRevocations.get(req.changeId);
+      if (pendingByRevision && pendingByRevision.size > 0) {
+        const entries = [...pendingByRevision.values()];
+        const foreignEntry = entries.find(
+          (entry) => entry.sessionId !== pinnedSessionId || entry.client !== client,
+        );
+        if (foreignEntry) {
           return {
             status: 'uncertain',
             code: 'REVOKE_PENDING_OTHER_SESSION',
-            message: '该版本存在原会话未确认撤销的残留决定，已阻止当前会话覆盖，请刷新核对',
+            message: '该变更存在其他会话未确认撤销的残留决定，已阻止当前会话新审批，请刷新核对',
           };
         }
-        const recovered = await revokeExactDecision(pendingRevoke.decisionId, pinnedSessionId);
-        const afterRecoverErr = await assertPinnedSessionLive(pinnedSessionId);
-        if (afterRecoverErr) return afterRecoverErr;
-        if (recovered === 'confirmed') {
-          return {
-            status: 'rejected',
-            code: 'PREVIOUS_DECISION_REVOKED',
-            message: '已确认撤销上次残留决定，请刷新并重新核对后再发起本次审批',
-          };
-        }
-        return unconfirmedRevokeResult('上次残留决定仍未确认撤销');
+        // Same session: return the exact earliest pending revision so the UI (even after
+        // reload or re-track) can trigger the dedicated revoke-only action without auto-upgrading.
+        const ownPending = entries.sort((a, b) => a.revision - b.revision)[0]!;
+        return unconfirmedRevokeResult(
+          `该变更在修订 r${ownPending.revision} 存在未确认撤销的残留决定`,
+          ownPending.revision,
+        );
       }
 
       // 2. Check decision service availability before showing native confirmation UI.
@@ -1094,8 +1122,9 @@ export class DesktopChangeDecisionCoordinator {
         return { status: 'locked', code: 'SESSION_CHANGED', message: '人类会话已失效或切换，已拒绝撤销核对' };
       }
 
-      const pending = this.pendingRevocations.get(req.changeId);
-      if (!pending || pending.revision !== req.expectedRevision) {
+      const byRev = this.pendingRevocations.get(req.changeId);
+      const pending = byRev?.get(req.expectedRevision);
+      if (!pending) {
         return {
           status: 'already_resolved',
           code: 'NO_PENDING_REVOKE',
@@ -1110,6 +1139,16 @@ export class DesktopChangeDecisionCoordinator {
         };
       }
 
+      const clearExactPending = () => {
+        const map = this.pendingRevocations.get(req.changeId);
+        if (map?.get(req.expectedRevision)?.decisionId === pending.decisionId) {
+          map.delete(req.expectedRevision);
+          if (map.size === 0) {
+            this.pendingRevocations.delete(req.changeId);
+          }
+        }
+      };
+
       let confirmed = false;
       try {
         const res = await client.revokeDecision({ decisionId: pending.decisionId });
@@ -1121,22 +1160,16 @@ export class DesktopChangeDecisionCoordinator {
       const postSessionId = await this.verifyLiveSessionId(controller.signal);
       const postSyncId = this.getActiveSessionId()?.trim() || null;
       if (!isHostContextUnchanged()) {
-        if (confirmed && this.pendingRevocations.get(req.changeId)?.decisionId === pending.decisionId) {
-          this.pendingRevocations.delete(req.changeId);
-        }
+        if (confirmed) clearExactPending();
         return { status: 'cancelled', message: '窗口或会话状态已变化' };
       }
       if (!postSessionId || postSessionId !== pinnedSessionId || (initialSyncSessionId !== null && postSyncId !== pinnedSessionId)) {
-        if (confirmed && this.pendingRevocations.get(req.changeId)?.decisionId === pending.decisionId) {
-          this.pendingRevocations.delete(req.changeId);
-        }
+        if (confirmed) clearExactPending();
         return { status: 'locked', code: 'SESSION_CHANGED', message: '人类会话已失效或切换' };
       }
 
       if (confirmed) {
-        if (this.pendingRevocations.get(req.changeId)?.decisionId === pending.decisionId) {
-          this.pendingRevocations.delete(req.changeId);
-        }
+        clearExactPending();
         return {
           status: 'revoked',
           code: 'PREVIOUS_DECISION_REVOKED',

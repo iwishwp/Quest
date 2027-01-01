@@ -609,12 +609,24 @@ test('B1 revocation residual: unconfirmed revoke (ok:false / revokedCount:0 / th
   assert.equal(staleUnconfirmed.message.includes('已确认撤销'), false);
   assert.deepEqual(revokeTargets, ['dec_exact_1']);
 
-  // 3. Same-revision retry with revokedCount === 0 still blocks dialog/record/submit and only retries exact decisionId
+  // 3. Same-revision confirmAndApprove blocks with pendingRevision: 5 (zero dialog/record/submit);
+  //    retryPendingRevocation with revokedCount === 0 stays uncertain and retries ONLY dec_exact_1
   revokeMode = 'zero';
-  const zeroRetry = await coord.confirmAndApprove({
+  const sameRevBlocked = await coord.confirmAndApprove({
     changeId: 'chg_1',
     expectedRevision: 5,
     requestedAction: 'approve_and_merge',
+  });
+  assert.equal(sameRevBlocked.status, 'uncertain');
+  assert.equal(sameRevBlocked.code, 'REVOKE_PENDING_RECONCILE');
+  assert.equal(sameRevBlocked.pendingRevision, 5);
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+
+  const zeroRetry = await coord.retryPendingRevocation({
+    changeId: 'chg_1',
+    expectedRevision: 5,
   });
   assert.equal(zeroRetry.status, 'uncertain');
   assert.equal(zeroRetry.code, 'REVOKE_PENDING_RECONCILE');
@@ -625,10 +637,9 @@ test('B1 revocation residual: unconfirmed revoke (ok:false / revokedCount:0 / th
 
   // 4. Retry when revokeDecision throws still stays REVOKE_PENDING_RECONCILE
   revokeMode = 'throw';
-  const throwRetry = await coord.confirmAndApprove({
+  const throwRetry = await coord.retryPendingRevocation({
     changeId: 'chg_1',
     expectedRevision: 5,
-    requestedAction: 'approve_and_merge',
   });
   assert.equal(throwRetry.status, 'uncertain');
   assert.equal(throwRetry.code, 'REVOKE_PENDING_RECONCILE');
@@ -689,4 +700,146 @@ test('B1 revocation residual: unconfirmed revoke (ok:false / revokedCount:0 / th
   assert.equal(freshOk.status, 'approved');
   assert.equal(freshOk.change.status, 'waiting_checks');
   assert.equal(revokeTargets.length, 4, 'waiting_checks must not revoke the newly registered decision');
+});
+
+test('cross-version revocation guard: re-tracking stale/blocked changeId to r7 blocks new approval until r5 d1 is confirmed revoked, isolates other sessions, and supports second-entry already_resolved', async () => {
+  let activeSession = 'sess-A';
+  let currentRevision = 5;
+  let decisionSeq = 0;
+  let dialogCalls = 0;
+  let recordCalls = 0;
+  let submitCalls = 0;
+  let revokeShouldSucceed = false;
+  let submitStatus: 'blocked' | 'waiting_checks' = 'blocked';
+  const revokeTargets: string[] = [];
+
+  const client: IsolatedChangeDecisionClientLike = {
+    enabled: true,
+    async getStatus() {
+      return { platform: 'linux', state: 'ready', reason: 'ok' };
+    },
+    async recordDecision(payload) {
+      recordCalls += 1;
+      decisionSeq += 1;
+      return {
+        ok: true,
+        receipt: {
+          decisionId: `d${decisionSeq}`,
+          bindingId: 'bind_1',
+          decisionKind: payload.decisionKind,
+          headSha: payload.expectedSnapshot.headSha,
+          decidedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+      };
+    },
+    async revokeDecision(payload) {
+      if (payload.decisionId) revokeTargets.push(payload.decisionId);
+      if (!revokeShouldSucceed) {
+        return { ok: false, code: 'service_unavailable' };
+      }
+      return { ok: true, revokedCount: 1 };
+    },
+  };
+
+  const coord = new DesktopChangeDecisionCoordinator({
+    platform: 'linux',
+    client,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSession,
+    verifyActiveSession: async () => ({ valid: true, sessionId: activeSession }),
+    readAuthoritativeSnapshot: async () => makeSnapshot(makeChange({ revision: currentRevision })),
+    submitDaemonApproval: async () => {
+      submitCalls += 1;
+      return {
+        ok: true,
+        change: makeChange({ status: submitStatus, revision: currentRevision + 1 }),
+      };
+    },
+    confirmNative: async () => {
+      dialogCalls += 1;
+      return 'approve_and_merge';
+    },
+  });
+
+  // 1. r5 records d1, Daemon returns HTTP 200 blocked (r6), revoke fails -> pending (chg_1, r5 -> d1)
+  const r5Res = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(r5Res.status, 'uncertain');
+  assert.equal(r5Res.code, 'REVOKE_PENDING_RECONCILE');
+  assert.equal(r5Res.pendingRevision, 5);
+  assert.deepEqual(revokeTargets, ['d1']);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+
+  // 2. Re-track reuses chg_1 at r7 (like change-flow/index.ts:245).
+  //    Attempting confirmAndApprove(r7) in the SAME session MUST NOT open dialog,
+  //    MUST NOT register d2, MUST NOT overwrite d1, and MUST return pendingRevision: 5.
+  currentRevision = 7;
+  const r7Blocked = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 7,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(r7Blocked.status, 'uncertain');
+  assert.equal(r7Blocked.code, 'REVOKE_PENDING_RECONCILE');
+  assert.equal(r7Blocked.pendingRevision, 5);
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+
+  // 3. Another session (sess-B) trying r7 MUST be blocked with REVOKE_PENDING_OTHER_SESSION
+  //    and MUST NOT receive sess-A's pendingRevision.
+  activeSession = 'sess-B';
+  const otherSessR7 = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 7,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(otherSessR7.status, 'uncertain');
+  assert.equal(otherSessR7.code, 'REVOKE_PENDING_OTHER_SESSION');
+  assert.equal('pendingRevision' in otherSessR7 ? otherSessR7.pendingRevision : undefined, undefined);
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+
+  // 4. Back in sess-A, retryPendingRevocation(r7) does NOT match r5 (no auto-upgrade);
+  //    retryPendingRevocation(r5) targets ONLY d1 and succeeds once broker recovers.
+  activeSession = 'sess-A';
+  const wrongRevRetry = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 7 });
+  assert.equal(wrongRevRetry.status, 'already_resolved');
+  assert.equal(revokeTargets.length, 1);
+
+  revokeShouldSucceed = true;
+  const revokeR5 = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5 });
+  assert.equal(revokeR5.status, 'revoked');
+  assert.equal(revokeR5.code, 'PREVIOUS_DECISION_REVOKED');
+  assert.deepEqual(revokeTargets, ['d1', 'd1']);
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+
+  // 5. Positive control: second entry point calling retryPendingRevocation(r5) after already cleared
+  //    returns already_resolved with 0 new approvals.
+  const secondEntry = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5 });
+  assert.equal(secondEntry.status, 'already_resolved');
+  assert.equal(secondEntry.code, 'NO_PENDING_REVOKE');
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+
+  // 6. Now that d1 is confirmed revoked, r7 can proceed normally and register d2.
+  submitStatus = 'waiting_checks';
+  const r7Ok = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 7,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(r7Ok.status, 'approved');
+  assert.equal(r7Ok.change.status, 'waiting_checks');
+  assert.equal(recordCalls, 2);
+  assert.equal(submitCalls, 2);
 });

@@ -207,9 +207,17 @@ export function normalizeDesktopChangeApprovalResult(
       typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
         ? obj.code.trim()
         : undefined;
+    const pendingRevision =
+      code === 'REVOKE_PENDING_RECONCILE' &&
+      typeof obj.pendingRevision === 'number' &&
+      Number.isSafeInteger(obj.pendingRevision) &&
+      obj.pendingRevision >= 0
+        ? obj.pendingRevision
+        : undefined;
     return {
       status: obj.status,
       ...(code ? { code } : {}),
+      ...(pendingRevision !== undefined ? { pendingRevision } : {}),
       message,
     };
   }
@@ -241,9 +249,17 @@ export function normalizeDesktopRetryRevocationResult(
       typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
         ? obj.code.trim()
         : undefined;
+    const pendingRevision =
+      code === 'REVOKE_PENDING_RECONCILE' &&
+      typeof obj.pendingRevision === 'number' &&
+      Number.isSafeInteger(obj.pendingRevision) &&
+      obj.pendingRevision >= 0
+        ? obj.pendingRevision
+        : undefined;
     return {
       status: obj.status,
       ...(code ? { code } : {}),
+      ...(pendingRevision !== undefined ? { pendingRevision } : {}),
       message,
     };
   }

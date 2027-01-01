@@ -211,4 +211,32 @@ test('Desktop GitHub 变更走受保护确认路由，普通 Web、旧桌面端�
     normalizeDesktopRetryRevocationResult({ status: 'revoked', code: 'PREVIOUS_DECISION_REVOKED', message: '已确认撤销' }).status,
     'revoked',
   );
+
+  // pendingRevision is preserved strictly for REVOKE_PENDING_RECONCILE with safe non-negative integers
+  const revokePending = normalizeDesktopChangeApprovalResult({
+    status: 'uncertain',
+    code: 'REVOKE_PENDING_RECONCILE',
+    pendingRevision: 5,
+    message: '修订 r5 撤销待核对',
+  });
+  assert.equal(revokePending.status, 'uncertain');
+  assert.equal(revokePending.pendingRevision, 5);
+
+  const otherSession = normalizeDesktopChangeApprovalResult({
+    status: 'uncertain',
+    code: 'REVOKE_PENDING_OTHER_SESSION',
+    pendingRevision: 5,
+    message: '其他会话撤销待核对',
+  });
+  assert.equal(otherSession.status, 'uncertain');
+  assert.equal('pendingRevision' in otherSession ? otherSession.pendingRevision : undefined, undefined);
+
+  const badPendingRev = normalizeDesktopChangeApprovalResult({
+    status: 'uncertain',
+    code: 'REVOKE_PENDING_RECONCILE',
+    pendingRevision: -1,
+    message: '无效版本',
+  });
+  assert.equal(badPendingRev.status, 'uncertain');
+  assert.equal('pendingRevision' in badPendingRev ? badPendingRev.pendingRevision : undefined, undefined);
 });

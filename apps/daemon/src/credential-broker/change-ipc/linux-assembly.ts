@@ -18,13 +18,16 @@ import {
 } from './decision-authority.js';
 import {
   startIsolatedChangeDecisionHost,
+  type ChangeDecisionPrepareTrackDeps,
   type IsolatedChangeDecisionHostHandle,
+  type ProtectedReviewerStore,
 } from './decision-host.js';
 import {
   createChangeIpcCallerVerifier,
   startIsolatedChangeIpcHost,
   type IsolatedChangeIpcHostHandle,
 } from './host.js';
+import { createSessionMappedGitHubUserService } from './session-user-bridge.js';
 import type { BrokerTrustedChangeState } from './trusted-state.js';
 
 /**
@@ -53,7 +56,10 @@ export interface LinuxChangeHostFactoryContext {
   };
   readonly authHost?: {
     readonly githubUserService?: GitHubUserCredentialService;
+    readonly resolveVerifiedHumanSession?: ChangeDecisionPrepareTrackDeps['resolveVerifiedHumanSession'];
+    readonly resolveVerifiedHumanBinding?: ChangeDecisionPrepareTrackDeps['resolveVerifiedHumanBinding'];
   };
+  readonly protectedReviewerStore?: ProtectedReviewerStore;
   readonly clock?: () => number;
 }
 
@@ -91,6 +97,19 @@ export interface CreateLinuxChangeHostFactoryDeps {
   readonly githubUserService?: GitHubUserCredentialService;
   readonly appsService?: GitHubAppsCredentialService;
   readonly trustedState?: BrokerTrustedChangeState;
+  /**
+   * Track B sync session resolver (`authHost.resolveVerifiedHumanSession`) for `link_session`.
+   */
+  readonly resolveVerifiedHumanSession?: ChangeDecisionPrepareTrackDeps['resolveVerifiedHumanSession'];
+  /**
+   * Track B async repository-scoped binding resolver (`authHost.resolveVerifiedHumanBinding`)
+   * for `prepare_track` and `set_track_reviewer`.
+   */
+  readonly resolveVerifiedHumanBinding?: ChangeDecisionPrepareTrackDeps['resolveVerifiedHumanBinding'];
+  /**
+   * Track A protected `(projectId, repository)` reviewer store.
+   */
+  readonly protectedReviewerStore?: ProtectedReviewerStore;
   readonly daemonPeerEvaluator?: (input: {
     readonly selfCred: KernelPeerCredentials;
     readonly peerCred: KernelPeerCredentials;
@@ -217,8 +236,13 @@ export function createLinuxChangeHostFactory(
       resolveReviewerProfileId: (input) => trustedState.resolveReviewerProfileId(input),
     });
 
+    const mappedGitHubUserService = createSessionMappedGitHubUserService({
+      rawUserService: githubUserService,
+      trustedState,
+    });
+
     const broker = createGitHubIntegratedBroker({
-      githubUserService,
+      githubUserService: mappedGitHubUserService,
       resolveHumanInitiatorId: (sid) => trustedState.resolveHumanInitiatorId(sid),
       isolationGuard: effectiveIsolationGuard,
       callerVerifier,
@@ -297,6 +321,65 @@ export function createLinuxChangeHostFactory(
         now,
       });
 
+      const resolveVerifiedHumanSession =
+        deps.resolveVerifiedHumanSession ?? ctx.authHost?.resolveVerifiedHumanSession;
+      const resolveVerifiedHumanBinding =
+        deps.resolveVerifiedHumanBinding ?? ctx.authHost?.resolveVerifiedHumanBinding;
+      const protectedReviewerStore =
+        deps.protectedReviewerStore ?? ctx.protectedReviewerStore;
+
+      const verifyActiveReviewerBinding: NonNullable<ChangeDecisionPrepareTrackDeps['verifyActiveReviewerBinding']> =
+        ({ reviewerProfileId, repository, repositoryId, humanId }) => {
+          const reviewerBinding = appsService.getActiveBindingByProfile(reviewerProfileId);
+          if (!reviewerBinding || reviewerBinding.status !== 'active' || reviewerBinding.role !== 'reviewer') {
+            return false;
+          }
+          if (reviewerBinding.botNodeId === humanId) return false;
+          return reviewerBinding.repositories.some(
+            (r) => r.fullName.toLowerCase() === repository.toLowerCase() && r.nodeId === repositoryId,
+          );
+        };
+
+      const verifyRepositoryBindings: ChangeDecisionPrepareTrackDeps['verifyRepositoryBindings'] =
+        ({ binding, repository, repositoryId, mergeIdentityMode, executorProfileId, reviewerProfileId }) => {
+          if (reviewerProfileId === executorProfileId) return false;
+          if (!verifyActiveReviewerBinding({ reviewerProfileId, repository, repositoryId, humanId: binding.humanId })) {
+            return false;
+          }
+          if (mergeIdentityMode === 'agent_profile') {
+            const reviewerBinding = appsService.getActiveBindingByProfile(reviewerProfileId);
+            const executorBinding = appsService.getActiveBindingByProfile(executorProfileId);
+            if (!reviewerBinding || !executorBinding || executorBinding.status !== 'active' || executorBinding.role !== 'executor') {
+              return false;
+            }
+            if (
+              executorBinding.botNodeId === binding.humanId
+              || executorBinding.botNodeId === reviewerBinding.botNodeId
+            ) {
+              return false;
+            }
+            const executorRepo = executorBinding.repositories.find(
+              (r) => r.fullName.toLowerCase() === repository.toLowerCase() && r.nodeId === repositoryId,
+            );
+            if (!executorRepo) return false;
+          }
+          return true;
+        };
+
+      const prepareTrackDeps: ChangeDecisionPrepareTrackDeps | undefined =
+        resolveVerifiedHumanSession && resolveVerifiedHumanBinding && protectedReviewerStore
+          ? {
+            trustedState,
+            resolveVerifiedHumanSession: (subject) =>
+              closing ? undefined : resolveVerifiedHumanSession(subject),
+            resolveVerifiedHumanBinding: (input) =>
+              closing ? undefined : resolveVerifiedHumanBinding(input),
+            protectedReviewerStore,
+            verifyRepositoryBindings,
+            verifyActiveReviewerBinding,
+          }
+          : undefined;
+
       decisionHost = await startIsolatedChangeDecisionHost({
         socketPath: decisionSocketPath,
         socketModeOctal: deps.decisionSocketModeOctal ?? ctx.decisionSocketModeOctal ?? '0600',
@@ -306,6 +389,7 @@ export function createLinuxChangeHostFactory(
         isolationGate,
         resolveQuestSessionId: (gateDecision) =>
           closing ? undefined : trustedState.resolveQuestSessionId(gateDecision),
+        prepareTrack: prepareTrackDeps,
         isPullRequestPinned,
         isolationGuard: effectiveIsolationGuard,
         now,

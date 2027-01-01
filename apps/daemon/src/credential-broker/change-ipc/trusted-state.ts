@@ -92,6 +92,28 @@ export interface BrokerTrustedChangeStateOptions {
   readonly onSessionInvalidated?: (questSessionId: string) => void;
 }
 
+export interface AtomicPrepareTrackInput {
+  readonly desktopSubject: TrustedOsDesktopSubject;
+  readonly questSessionId?: string;
+  readonly initiatorId: string;
+  readonly humanId: string;
+  readonly humanLogin: string;
+  readonly projectPolicy: TrustedProjectPolicyInput;
+  readonly taskPin: TrustedTaskPinInput;
+  /**
+   * Indicates whether the caller obtained fresh high-risk OS human verification
+   * for establishing or changing the project policy.
+   */
+  readonly policyConfirmedByOs: boolean;
+}
+
+export interface AtomicPrepareTrackRecord {
+  readonly session: OpaqueHumanSessionRecord;
+  readonly project: TrustedProjectPolicyRecord;
+  readonly taskPin: TrustedTaskPinRecord;
+  readonly policyChanged: boolean;
+}
+
 export interface BrokerTrustedChangeState {
   // Trusted Desktop-originated state registration (NEVER exposed to Daemon IPC)
   upsertProjectPolicy(input: TrustedProjectPolicyInput): TrustedStateMutationResult<TrustedProjectPolicyRecord>;
@@ -99,7 +121,31 @@ export interface BrokerTrustedChangeState {
   pinTaskPullRequest(input: TrustedTaskPinInput): TrustedStateMutationResult<TrustedTaskPinRecord>;
   revokeTaskPin(projectId: string, taskId: string): boolean;
   bindOpaqueSession(input: BindOpaqueHumanSessionInput): TrustedStateMutationResult<OpaqueHumanSessionRecord>;
+  /**
+   * Atomically validates session, project policy, and task PR pin BEFORE mutating
+   * any state so failures leave ZERO partial/half-written state.
+   */
+  prepareTrackAtomic(input: AtomicPrepareTrackInput): TrustedStateMutationResult<AtomicPrepareTrackRecord>;
+  /**
+   * Returns true if establishing or updating `projectPolicy` requires fresh high-risk
+   * OS human confirmation (new project or substantive policy change).
+   */
+  requiresPolicyConfirmation(projectPolicy: TrustedProjectPolicyInput): boolean;
   revokeSession(questSessionId: string): boolean;
+  /**
+   * Unlinks `questSessionId` ONLY if it is owned by `desktopSubject` (exact match).
+   * Late requests for an already-revoked or superseded session ID NEVER affect a newer session.
+   */
+  revokeSessionOwnedBySubject(questSessionId: string, desktopSubject: TrustedOsDesktopSubject): 'unlinked' | 'already_inactive' | 'not_owned';
+  /**
+   * Privilege-reducing fallback for `unlink_session` when the desktop session is already
+   * locked (`human_verification_required`) and OS attestation omits session details.
+   * Requires exact `questSessionId` plus kernel `peerCred` `(uid, pid)` match.
+   */
+  revokeSessionOwnedByLockedPeer(
+    questSessionId: string,
+    peer: { readonly uid: number },
+  ): 'unlinked' | 'already_inactive' | 'not_owned';
   revokeOsDesktopSession(osSessionId: string): number;
 
   // Broker-internal decision state mirror (called ONLY by BrokerTrustedHumanDecisionAuthority)
@@ -119,6 +165,14 @@ export interface BrokerTrustedChangeState {
     readonly number: number;
   }): boolean;
   resolveQuestSessionId(gateDecision: BotOperationGateDecision): string | undefined;
+  resolveOsSessionLink(questSessionId: string): {
+    readonly questSessionId: string;
+    readonly osSessionId: string;
+    readonly desktopSessionId: string;
+    readonly initiatorId: string;
+    readonly humanId: string;
+    readonly humanLogin: string;
+  } | undefined;
   resolveHumanInitiatorId(questSessionId: string): string | undefined;
   isSessionLive(questSessionId: string): boolean;
   getSession(questSessionId: string): LiveSessionRecord | undefined;
@@ -471,10 +525,16 @@ export function createBrokerTrustedChangeState(
       const existingById = sessionsById.get(questSessionId);
       if (existingById) {
         if (!existingById.active || existingById.revokedAtMs !== undefined) {
+          const sameRevokedOwner =
+            desktopSubjectKey(existingById.desktopSubject) === dKey
+            && existingById.initiatorId === input.initiatorId
+            && existingById.humanId === input.humanId;
           return {
             ok: false,
-            code: 'session_id_revoked',
-            message: '已撤销的会话标识不可复活或复用，换会话必须使用新标识',
+            code: sameRevokedOwner ? 'session_id_revoked' : 'session_id_conflict',
+            message: sameRevokedOwner
+              ? '已撤销的会话标识不可复活或复用，换会话必须使用新标识'
+              : '会话标识已绑定其他桌面主体或用户身份，禁止跨主体复用',
           };
         }
         const exactSameBinding =
@@ -517,6 +577,201 @@ export function createBrokerTrustedChangeState(
       return { ok: true, record };
     },
 
+    requiresPolicyConfirmation(projectPolicy: TrustedProjectPolicyInput): boolean {
+      const prev = projects.get(projectPolicy.projectId);
+      if (!prev || !prev.active) return true;
+      return (
+        prev.repository !== projectPolicy.repository
+        || prev.repositoryId !== projectPolicy.repositoryId
+        || prev.mergeIdentityMode !== projectPolicy.mergeIdentityMode
+        || prev.mergePolicyRevision !== projectPolicy.mergePolicyRevision
+        || prev.reviewerProfileId !== projectPolicy.reviewerProfileId
+        || prev.defaultExecutorProfileId !== projectPolicy.defaultExecutorProfileId
+      );
+    },
+
+    prepareTrackAtomic(
+      input: AtomicPrepareTrackInput,
+    ): TrustedStateMutationResult<AtomicPrepareTrackRecord> {
+      if (disposed) {
+        return { ok: false, code: 'disposed', message: '可信状态模块已关闭' };
+      }
+      const s = input.desktopSubject;
+      const pol = input.projectPolicy;
+      const pin = input.taskPin;
+
+      // 1. Validate session inputs
+      if (
+        !s
+        || !isNonEmptyNoWhitespace(s.osSessionId)
+        || !isNonEmptyNoWhitespace(s.desktopSessionId)
+        || !Number.isSafeInteger(s.subjectPid)
+        || s.subjectPid <= 0
+        || !/^\d+$/.test(s.subjectStartTimeTicks)
+        || !Number.isInteger(s.uid)
+        || s.uid < 0
+        || !isNonEmptyNoWhitespace(input.initiatorId)
+        || !isNonEmptyNoWhitespace(input.humanId)
+        || typeof input.humanLogin !== 'string'
+        || !GITHUB_LOGIN_RE.test(input.humanLogin)
+      ) {
+        return { ok: false, code: 'invalid_session_binding', message: '会话绑定参数无效' };
+      }
+
+      // 2. Validate project policy inputs
+      if (
+        !isSafeId(pol.projectId)
+        || !isValidGitHubRepo(pol.repository)
+        || !isNonEmptyNoWhitespace(pol.repositoryId)
+        || (pol.mergeIdentityMode !== 'human' && pol.mergeIdentityMode !== 'agent_profile')
+        || !Number.isSafeInteger(pol.mergePolicyRevision)
+        || pol.mergePolicyRevision < 0
+        || !isSafeId(pol.reviewerProfileId)
+        || (pol.defaultExecutorProfileId !== undefined && !isSafeId(pol.defaultExecutorProfileId))
+      ) {
+        return { ok: false, code: 'invalid_project_policy', message: '项目合入策略参数无效' };
+      }
+      if (
+        pol.defaultExecutorProfileId !== undefined
+        && pol.defaultExecutorProfileId === pol.reviewerProfileId
+      ) {
+        return {
+          ok: false,
+          code: 'reviewer_executor_collision',
+          message: '项目独立审查者与默认执行者 Profile 必须分离',
+        };
+      }
+
+      const prevProject = projects.get(pol.projectId);
+      if (prevProject && pol.mergePolicyRevision < prevProject.mergePolicyRevision) {
+        return {
+          ok: false,
+          code: 'policy_revision_regression',
+          message: '项目合入策略修订号不可回退',
+        };
+      }
+      const needsConfirm = this.requiresPolicyConfirmation(pol);
+      if (needsConfirm && !input.policyConfirmedByOs) {
+        return {
+          ok: false,
+          code: 'policy_confirmation_required',
+          message: '项目策略新建或变更必须经受保护 OS 真人核验确认',
+        };
+      }
+
+      // 3. Validate task pin inputs against the target project policy BEFORE mutating anything
+      if (
+        !isSafeId(pin.projectId)
+        || pin.projectId !== pol.projectId
+        || !isSafeId(pin.taskId)
+        || !isValidGitHubRepo(pin.repository)
+        || !isNonEmptyNoWhitespace(pin.repositoryId)
+        || !Number.isSafeInteger(pin.number)
+        || pin.number <= 0
+        || !isSafeId(pin.pinnedExecutorProfileId)
+      ) {
+        return { ok: false, code: 'invalid_task_pin', message: '任务 PR 绑定参数无效' };
+      }
+      if (pin.repository !== pol.repository || pin.repositoryId !== pol.repositoryId) {
+        return { ok: false, code: 'project_repository_mismatch', message: '任务仓库与项目策略不匹配' };
+      }
+      if (pin.pinnedExecutorProfileId === pol.reviewerProfileId) {
+        return {
+          ok: false,
+          code: 'reviewer_executor_collision',
+          message: '任务执行者与项目独立审查者不可为同一 Profile',
+        };
+      }
+      if (
+        pol.mergeIdentityMode === 'agent_profile'
+        && pol.defaultExecutorProfileId !== undefined
+        && pin.pinnedExecutorProfileId !== pol.defaultExecutorProfileId
+      ) {
+        return {
+          ok: false,
+          code: 'project_executor_policy_mismatch',
+          message: '任务执行者与项目指定的合入智能体不符',
+        };
+      }
+
+      const existingOwnerProject = activeProjectByTaskId.get(pin.taskId);
+      if (existingOwnerProject !== undefined && existingOwnerProject !== pin.projectId) {
+        return {
+          ok: false,
+          code: 'task_project_conflict',
+          message: '该任务已归属其他项目，改归前须显式撤销原项目的任务固定绑定',
+        };
+      }
+
+      const existingPin = taskPins.get(taskKey(pin.projectId, pin.taskId));
+      if (existingPin && existingPin.active) {
+        const samePin =
+          existingPin.projectId === pin.projectId
+          && existingPin.taskId === pin.taskId
+          && existingPin.repository === pin.repository
+          && existingPin.repositoryId === pin.repositoryId
+          && existingPin.number === pin.number
+          && existingPin.pinnedExecutorProfileId === pin.pinnedExecutorProfileId;
+        if (!samePin) {
+          return {
+            ok: false,
+            code: 'task_pin_drift_rejected',
+            message: '任务已固定其他执行者、仓库或 PR，拒绝静默漂移',
+          };
+        }
+      }
+
+      // 4. All pre-checks passed -> commit session, project policy, and task pin synchronously & atomically.
+      const subject = Object.freeze({
+        osSessionId: s.osSessionId,
+        desktopSessionId: s.desktopSessionId,
+        subjectPid: s.subjectPid,
+        subjectStartTimeTicks: s.subjectStartTimeTicks,
+        uid: s.uid,
+      });
+      const dKey = desktopSubjectKey(subject);
+      const existingSessionId = sessionIdByDesktopKey.get(dKey);
+      const existingSession = existingSessionId ? sessionsById.get(existingSessionId) : undefined;
+      let sessionRes: TrustedStateMutationResult<OpaqueHumanSessionRecord>;
+      if (
+        existingSession
+        && existingSession.active
+        && existingSession.revokedAtMs === undefined
+        && (input.questSessionId === undefined || existingSession.questSessionId === input.questSessionId)
+        && existingSession.initiatorId === input.initiatorId
+        && existingSession.humanId === input.humanId
+        && existingSession.humanLogin === input.humanLogin
+      ) {
+        sessionRes = { ok: true, record: existingSession };
+      } else {
+        // Bind via strict 1:1 session rules (rejects conflicts and revoked ID resurrection)
+        sessionRes = this.bindOpaqueSession({
+          ...(input.questSessionId !== undefined ? { questSessionId: input.questSessionId } : {}),
+          desktopSubject: subject,
+          initiatorId: input.initiatorId,
+          humanId: input.humanId,
+          humanLogin: input.humanLogin,
+        });
+      }
+      if (!sessionRes.ok) return sessionRes;
+
+      const projectRes = this.upsertProjectPolicy(pol);
+      if (!projectRes.ok) return projectRes;
+
+      const pinRes = this.pinTaskPullRequest(pin);
+      if (!pinRes.ok) return pinRes;
+
+      return {
+        ok: true,
+        record: Object.freeze({
+          session: sessionRes.record,
+          project: projectRes.record,
+          taskPin: pinRes.record,
+          policyChanged: Boolean(projectRes.policyChanged || !prevProject),
+        }),
+      };
+    },
+
     revokeSession(questSessionId: string): boolean {
       const existing = sessionsById.get(questSessionId);
       if (!existing || !existing.active) return false;
@@ -530,6 +785,38 @@ export function createBrokerTrustedChangeState(
       }
       onSessionInvalidated?.(questSessionId);
       return true;
+    },
+
+    revokeSessionOwnedBySubject(
+      questSessionId: string,
+      desktopSubject: TrustedOsDesktopSubject,
+    ): 'unlinked' | 'already_inactive' | 'not_owned' {
+      const existing = sessionsById.get(questSessionId);
+      if (!existing) return 'already_inactive';
+      if (desktopSubjectKey(existing.desktopSubject) !== desktopSubjectKey(desktopSubject)) {
+        return 'not_owned';
+      }
+      if (!existing.active || existing.revokedAtMs !== undefined) {
+        return 'already_inactive';
+      }
+      this.revokeSession(questSessionId);
+      return 'unlinked';
+    },
+
+    revokeSessionOwnedByLockedPeer(
+      questSessionId: string,
+      peer: { readonly uid: number },
+    ): 'unlinked' | 'already_inactive' | 'not_owned' {
+      const existing = sessionsById.get(questSessionId);
+      if (!existing) return 'already_inactive';
+      if (existing.desktopSubject.uid !== peer.uid) {
+        return 'not_owned';
+      }
+      if (!existing.active || existing.revokedAtMs !== undefined) {
+        return 'already_inactive';
+      }
+      this.revokeSession(questSessionId);
+      return 'unlinked';
     },
 
     revokeOsDesktopSession(osSessionId: string): number {
@@ -612,6 +899,20 @@ export function createBrokerTrustedChangeState(
       // B1: Reverse-verify that the stored record points back to this exact OS desktop subject.
       if (desktopSubjectKey(rec.desktopSubject) !== dKey) return undefined;
       return rec.questSessionId;
+    },
+
+    resolveOsSessionLink(questSessionId: string) {
+      if (disposed) return undefined;
+      const rec = sessionsById.get(questSessionId);
+      if (!rec || !rec.active || rec.revokedAtMs !== undefined) return undefined;
+      return Object.freeze({
+        questSessionId: rec.questSessionId,
+        osSessionId: rec.desktopSubject.osSessionId,
+        desktopSessionId: rec.desktopSubject.desktopSessionId,
+        initiatorId: rec.initiatorId,
+        humanId: rec.humanId,
+        humanLogin: rec.humanLogin,
+      });
     },
 
     resolveHumanInitiatorId(questSessionId: string): string | undefined {

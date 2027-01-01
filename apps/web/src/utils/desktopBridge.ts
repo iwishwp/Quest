@@ -195,6 +195,7 @@ export interface DesktopRetryPendingRevocationRequest {
 export interface DesktopRetryPendingRevocationResult {
   status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
   code?: string;
+  pendingRevision?: number;
   message: string;
 }
 

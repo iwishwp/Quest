@@ -24,6 +24,7 @@ export interface DesktopRetryPendingRevocationRequest {
 export type DesktopRetryPendingRevocationResult = {
   readonly status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
   readonly code?: string;
+  readonly pendingRevision?: number;
   readonly message: string;
 };
 
@@ -1123,19 +1124,31 @@ export class DesktopChangeDecisionCoordinator {
       }
 
       const byRev = this.pendingRevocations.get(req.changeId);
-      const pending = byRev?.get(req.expectedRevision);
-      if (!pending) {
+      if (!byRev || byRev.size === 0) {
         return {
           status: 'already_resolved',
           code: 'NO_PENDING_REVOKE',
           message: '该待撤销决定已由其他入口清理或不存在，无需重复撤销',
         };
       }
-      if (pending.sessionId !== pinnedSessionId || pending.client !== client) {
+      // Check session ownership across the entire changeId BEFORE checking revision
+      // so a foreign session cannot probe which revision has a pending revocation.
+      const entries = [...byRev.values()];
+      if (entries.some((entry) => entry.sessionId !== pinnedSessionId || entry.client !== client)) {
         return {
           status: 'uncertain',
           code: 'REVOKE_PENDING_OTHER_SESSION',
-          message: '该待撤销决定属于原会话，已拒绝当前会话操作',
+          message: '该变更存在其他会话的待核对撤销决定，已拒绝当前会话操作',
+        };
+      }
+      const pending = byRev.get(req.expectedRevision);
+      if (!pending) {
+        const ownPending = entries.sort((a, b) => a.revision - b.revision)[0]!;
+        return {
+          status: 'uncertain',
+          code: 'REVOKE_PENDING_RECONCILE',
+          pendingRevision: ownPending.revision,
+          message: `该变更在修订 r${ownPending.revision} 仍有未确认撤销的残留决定，请按原修订核对撤销`,
         };
       }
 

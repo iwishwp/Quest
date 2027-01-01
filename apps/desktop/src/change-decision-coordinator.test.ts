@@ -791,8 +791,8 @@ test('cross-version revocation guard: re-tracking stale/blocked changeId to r7 b
   assert.equal(recordCalls, 1);
   assert.equal(submitCalls, 1);
 
-  // 3. Another session (sess-B) trying r7 MUST be blocked with REVOKE_PENDING_OTHER_SESSION
-  //    and MUST NOT receive sess-A's pendingRevision.
+  // 3. Another session (sess-B) trying confirmAndApprove(r7) OR retryPendingRevocation(r5 / r7)
+  //    MUST uniformly get REVOKE_PENDING_OTHER_SESSION with zero revision leakage (cannot distinguish r5 vs r7).
   activeSession = 'sess-B';
   const otherSessR7 = await coord.confirmAndApprove({
     changeId: 'chg_1',
@@ -802,15 +802,28 @@ test('cross-version revocation guard: re-tracking stale/blocked changeId to r7 b
   assert.equal(otherSessR7.status, 'uncertain');
   assert.equal(otherSessR7.code, 'REVOKE_PENDING_OTHER_SESSION');
   assert.equal('pendingRevision' in otherSessR7 ? otherSessR7.pendingRevision : undefined, undefined);
+
+  const otherRetryR5 = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5 });
+  const otherRetryR7 = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 7 });
+  assert.equal(otherRetryR5.status, 'uncertain');
+  assert.equal(otherRetryR5.code, 'REVOKE_PENDING_OTHER_SESSION');
+  assert.equal(otherRetryR5.pendingRevision, undefined);
+  assert.equal(otherRetryR7.status, 'uncertain');
+  assert.equal(otherRetryR7.code, 'REVOKE_PENDING_OTHER_SESSION');
+  assert.equal(otherRetryR7.pendingRevision, undefined);
+  assert.equal(otherRetryR5.message, otherRetryR7.message);
+
   assert.equal(dialogCalls, 1);
   assert.equal(recordCalls, 1);
   assert.equal(submitCalls, 1);
 
-  // 4. Back in sess-A, retryPendingRevocation(r7) does NOT match r5 (no auto-upgrade);
-  //    retryPendingRevocation(r5) targets ONLY d1 and succeeds once broker recovers.
+  // 4. Back in sess-A, retryPendingRevocation(r7) does NOT auto-upgrade AND does NOT falsely claim already_resolved
+  //    while r5 is still pending; retryPendingRevocation(r5) targets ONLY d1 and succeeds once broker recovers.
   activeSession = 'sess-A';
   const wrongRevRetry = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 7 });
-  assert.equal(wrongRevRetry.status, 'already_resolved');
+  assert.equal(wrongRevRetry.status, 'uncertain');
+  assert.equal(wrongRevRetry.code, 'REVOKE_PENDING_RECONCILE');
+  assert.equal(wrongRevRetry.pendingRevision, 5);
   assert.equal(revokeTargets.length, 1);
 
   revokeShouldSucceed = true;

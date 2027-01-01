@@ -1,15 +1,17 @@
-import { accessSync, constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { HighRiskOperation, IsolationCheckResult } from '../core/isolation.js';
 import {
   createProtectedGitHubAppsCredentialService,
   createRestrictedGitHubHttpClient,
   createTrustedPemImportFromProtectedFile,
+  GitHubAppSecurityError,
   type GitHubAppsCredentialService,
   type GitHubAppsFetchLike,
   type GitHubHttpClient,
   type TrustedPemSource,
 } from '../github-apps/index.js';
+import { formatBrokerStagedPemFileName } from './bot-protocol.js';
 import type { GitHubHttpTransport, ProtectedPromptChannel, ProtectedTokenStore } from '../github-user/index.js';
 import {
   startIsolatedGitHubBotHost,
@@ -1585,6 +1587,10 @@ export interface BotHostDependencies {
   readonly http: GitHubHttpClient;
   readonly appsService?: GitHubAppsCredentialService;
   readonly pemImporter?: (hostSelectedPemPath: string) => Promise<TrustedPemSource>;
+  readonly stagedPemImporter?: (context: {
+    readonly operation: 'import_bind' | 'rotate_key';
+    readonly appId: number;
+  }) => Promise<TrustedPemSource>;
 }
 
 export type BotHostDependenciesFactory = (
@@ -1780,13 +1786,26 @@ export async function startStandaloneLinuxBrokerService(
         return {
           http,
           appsService,
-          pemImporter: (filePath: string) =>
-            createTrustedPemImportFromProtectedFile(filePath, {
-              allowedBaseDir,
-              expectedOwnerUid,
-              requireStrictPrivateMode: true,
-              deleteStagingFileAfterRead: true,
-            }),
+          stagedPemImporter: async ({ appId }) => {
+            const fileName = formatBrokerStagedPemFileName(appId);
+            const stagedPath = path.posix.join(allowedBaseDir, fileName);
+            try {
+              return await createTrustedPemImportFromProtectedFile(stagedPath, {
+                allowedBaseDir,
+                expectedOwnerUid,
+                requireStrictPrivateMode: true,
+                deleteStagingFileAfterRead: true,
+              });
+            } catch (error) {
+              if (error instanceof GitHubAppSecurityError && error.code === 'INVALID_PEM' && !existsSync(stagedPath)) {
+                throw new GitHubAppSecurityError(
+                  'INVALID_PEM',
+                  `未在独立服务受控暂存目录找到 ${fileName}（请由管理员预置属主为服务账号的 0600 一次性副本，原下载文件不会被修改）`,
+                );
+              }
+              throw error;
+            }
+          },
         };
       }
       : undefined);
@@ -1805,18 +1824,31 @@ export async function startStandaloneLinuxBrokerService(
         clock: options.runtimeOverrides?.clock,
       });
       if (botDeps) {
-        const strictPemImporter =
-          botDeps.pemImporter
+        const strictStagedPemImporter =
+          botDeps.stagedPemImporter
           ?? (config.botPemStagingDir
-            ? (filePath: string) =>
-              createTrustedPemImportFromProtectedFile(filePath, {
-                allowedBaseDir: config.botPemStagingDir!,
-                expectedOwnerUid: config.expectedBrokerUid!,
-                requireStrictPrivateMode: true,
-                deleteStagingFileAfterRead: true,
-              })
+            ? async ({ appId }: { readonly operation: 'import_bind' | 'rotate_key'; readonly appId: number }) => {
+              const fileName = formatBrokerStagedPemFileName(appId);
+              const stagedPath = path.posix.join(config.botPemStagingDir!, fileName);
+              try {
+                return await createTrustedPemImportFromProtectedFile(stagedPath, {
+                  allowedBaseDir: config.botPemStagingDir!,
+                  expectedOwnerUid: config.expectedBrokerUid!,
+                  requireStrictPrivateMode: true,
+                  deleteStagingFileAfterRead: true,
+                });
+              } catch (error) {
+                if (error instanceof GitHubAppSecurityError && error.code === 'INVALID_PEM' && !existsSync(stagedPath)) {
+                  throw new GitHubAppSecurityError(
+                    'INVALID_PEM',
+                    `未在独立服务受控暂存目录找到 ${fileName}（请由管理员预置属主为服务账号的 0600 一次性副本，原下载文件不会被修改）`,
+                  );
+                }
+                throw error;
+              }
+            }
             : undefined);
-        if (!strictPemImporter && !options.botHostDependenciesFactory) {
+        if (!strictStagedPemImporter && !botDeps.pemImporter && !options.botHostDependenciesFactory) {
           throw new LinuxBrokerStartupError('untrusted_or_incomplete_prerequisites', [
             'bot_pem_staging_dir:missing_bot_pem_staging_dir',
           ]);
@@ -1827,7 +1859,8 @@ export async function startStandaloneLinuxBrokerService(
           helperBinaryPath: config.helperBinaryPath!,
           http: botDeps.http,
           appsService: botDeps.appsService,
-          pemImporter: strictPemImporter,
+          pemImporter: strictStagedPemImporter ? undefined : botDeps.pemImporter,
+          stagedPemImporter: strictStagedPemImporter,
           secretStoreDir: config.secretStoreDir,
           expectedBrokerUid: config.expectedBrokerUid,
           trustedClientUids: config.trustedClientUids,

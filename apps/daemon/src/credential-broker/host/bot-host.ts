@@ -52,9 +52,19 @@ export interface IsolatedGitHubBotHostOptions {
   readonly appsService?: GitHubAppsCredentialService;
   /**
    * Optional strict PEM importer injected by the standalone broker host
-   * (e.g. `createTrustedPemImportFromProtectedFile` pinned to a broker-owned `0700` staging dir).
+   * for legacy/dev path-based fixtures.
    */
   readonly pemImporter?: (hostSelectedPemPath: string) => Promise<TrustedPemSource>;
+  /**
+   * Production controlled staging importer: resolves `github-app-<appId>.pem` strictly
+   * inside the broker's dedicated `0700` staging directory using ONLY the confirmed
+   * target `appId` (on import) or the server-side existing binding's `appId` (on rotate).
+   * When set, `bot-host` NEVER accepts or falls back to arbitrary `hostSelectedPemPath`.
+   */
+  readonly stagedPemImporter?: (context: {
+    readonly operation: 'import_bind' | 'rotate_key';
+    readonly appId: number;
+  }) => Promise<TrustedPemSource>;
   readonly secretStoreDir?: string;
   readonly expectedBrokerUid?: number;
   readonly trustedClientUids?: readonly number[];
@@ -496,6 +506,7 @@ export async function startIsolatedGitHubBotHost(
             state: 'ready',
             reason: 'ok',
             bindings: setupService.listActiveBindingRefs(),
+            ...(options.stagedPemImporter ? { pemHandoffMode: 'broker_staged_app_id' as const } : {}),
           },
           process.platform,
         );
@@ -633,7 +644,7 @@ export async function startIsolatedGitHubBotHost(
           | { readonly bindingId: string; readonly version: number; readonly profileId: string }
           | undefined;
         let expectedExistingTarget:
-          | { readonly bindingId: string; readonly version: number; readonly profileId: string }
+          | { readonly bindingId: string; readonly version: number; readonly profileId: string; readonly appId: number }
           | undefined;
 
         if (req.method === 'github_bot.import_bind') {
@@ -653,6 +664,7 @@ export async function startIsolatedGitHubBotHost(
                 bindingId: existing.bindingId,
                 version: existing.version,
                 profileId: existing.profileId,
+                appId: existing.appId,
               }
               : undefined;
         }
@@ -806,9 +818,33 @@ export async function startIsolatedGitHubBotHost(
           try {
             // Re-verify non-interactively BEFORE reading sensitive PEM file.
             await assertLiveAsync();
-            const pemSource = await importPemFromPath(
-              req.payload.hostSelectedPemPath,
-            );
+            let pemSource: TrustedPemSource;
+            if (options.stagedPemImporter) {
+              if (req.payload.hostSelectedPemPath !== undefined) {
+                throw new GitHubAppSecurityError(
+                  'UNTRUSTED_PEM_SOURCE',
+                  '生产隔离模式禁止传入任意本地 PEM 路径，请使用受控暂存副本 github-app-<AppID>.pem',
+                );
+              }
+              if (req.payload.appId === undefined) {
+                throw new GitHubAppSecurityError(
+                  'IDENTITY_MISMATCH',
+                  '受控暂存导入必须提供明确的 GitHub App ID，以便核对 github-app-<AppID>.pem',
+                );
+              }
+              pemSource = await options.stagedPemImporter({
+                operation: 'import_bind',
+                appId: req.payload.appId,
+              });
+            } else {
+              if (req.payload.pemSourceMode === 'broker_staged' || !req.payload.hostSelectedPemPath) {
+                throw new GitHubAppSecurityError(
+                  'ISOLATION_UNAVAILABLE',
+                  '当前凭据服务未配置受控暂存导入目录，无法执行受控暂存导入',
+                );
+              }
+              pemSource = await importPemFromPath(req.payload.hostSelectedPemPath);
+            }
             // Re-verify non-interactively after PEM read and again right before saveBinding.
             await assertLiveAsync();
             const outcome = await setupService.importAndBindExistingApp({
@@ -867,9 +903,27 @@ export async function startIsolatedGitHubBotHost(
             };
 
             await assertLiveAsync();
-            const pemSource = await importPemFromPath(
-              req.payload.hostSelectedPemPath,
-            );
+            let pemSource: TrustedPemSource;
+            if (options.stagedPemImporter) {
+              if (req.payload.hostSelectedPemPath !== undefined) {
+                throw new GitHubAppSecurityError(
+                  'UNTRUSTED_PEM_SOURCE',
+                  '生产隔离模式禁止传入任意本地 PEM 路径，轮换仅按服务端既有绑定读取 github-app-<AppID>.pem',
+                );
+              }
+              pemSource = await options.stagedPemImporter({
+                operation: 'rotate_key',
+                appId: expectedExistingTarget.appId,
+              });
+            } else {
+              if (req.payload.pemSourceMode === 'broker_staged' || !req.payload.hostSelectedPemPath) {
+                throw new GitHubAppSecurityError(
+                  'ISOLATION_UNAVAILABLE',
+                  '当前凭据服务未配置受控暂存导入目录，无法执行受控暂存轮换',
+                );
+              }
+              pemSource = await importPemFromPath(req.payload.hostSelectedPemPath);
+            }
             await assertLiveAsync();
             const outcome = await setupService.rotateBindingKey({
               bindingId: req.payload.bindingId,

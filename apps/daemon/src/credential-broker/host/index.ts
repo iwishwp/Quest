@@ -104,6 +104,7 @@ export {
 } from './bot-host.js';
 
 export {
+  formatBrokerStagedPemFileName,
   isValidGitHubRepoName,
   MAX_BOT_IPC_FRAME_BYTES,
   parseBotBrokerIpcRequest,
@@ -118,6 +119,8 @@ export {
   type BotBrokerIpcResponse,
   type GitHubBotImportRequestPayload,
   type GitHubBotOperationResult,
+  type GitHubBotPemHandoffMode,
+  type GitHubBotPemSourceMode,
   type GitHubBotReason,
   type GitHubBotRotateRequestPayload,
   type GitHubBotServiceStatus,

@@ -10,9 +10,18 @@ import {
   type ChangeDecisionIpcErrorCode,
   type ChangeDecisionIpcRequest,
   type ChangeDecisionServiceStatus,
+  type GetTrackReviewerPayload,
+  type LinkedHumanSessionReceipt,
+  type LinkHumanSessionPayload,
+  type PreparedTrackReceipt,
+  type PrepareTrackPayload,
   type RecordHumanDecisionPayload,
   type RecordedHumanDecisionReceipt,
   type RevokeHumanDecisionPayload,
+  type SetTrackReviewerPayload,
+  type SetTrackReviewerReceipt,
+  type TrackReviewerReceipt,
+  type UnlinkHumanSessionPayload,
 } from './decision-protocol.js';
 
 /**
@@ -39,6 +48,26 @@ export interface IsolatedChangeDecisionClientConfig {
   }) => Promise<LinuxPeerCredClientResult>;
 }
 
+export type LinkHumanSessionClientResult =
+  | { readonly ok: true; readonly receipt: LinkedHumanSessionReceipt }
+  | { readonly ok: false; readonly code: ChangeDecisionIpcErrorCode; readonly message?: string };
+
+export type UnlinkHumanSessionClientResult =
+  | { readonly ok: true; readonly unlinked: boolean }
+  | { readonly ok: false; readonly code: ChangeDecisionIpcErrorCode; readonly message?: string };
+
+export type GetTrackReviewerClientResult =
+  | { readonly ok: true; readonly receipt: TrackReviewerReceipt }
+  | { readonly ok: false; readonly code: ChangeDecisionIpcErrorCode; readonly message?: string };
+
+export type SetTrackReviewerClientResult =
+  | { readonly ok: true; readonly receipt: SetTrackReviewerReceipt }
+  | { readonly ok: false; readonly code: ChangeDecisionIpcErrorCode; readonly message?: string };
+
+export type PrepareTrackClientResult =
+  | { readonly ok: true; readonly receipt: PreparedTrackReceipt }
+  | { readonly ok: false; readonly code: ChangeDecisionIpcErrorCode; readonly message?: string };
+
 export type RecordHumanDecisionClientResult =
   | { readonly ok: true; readonly receipt: RecordedHumanDecisionReceipt }
   | { readonly ok: false; readonly code: ChangeDecisionIpcErrorCode; readonly message?: string };
@@ -50,6 +79,11 @@ export type RevokeHumanDecisionClientResult =
 export interface IsolatedChangeDecisionClient {
   readonly enabled: boolean;
   getStatus(): Promise<ChangeDecisionServiceStatus>;
+  linkSession(payload: LinkHumanSessionPayload): Promise<LinkHumanSessionClientResult>;
+  unlinkSession(payload: UnlinkHumanSessionPayload): Promise<UnlinkHumanSessionClientResult>;
+  getTrackReviewer(payload: GetTrackReviewerPayload): Promise<GetTrackReviewerClientResult>;
+  setTrackReviewer(payload: SetTrackReviewerPayload): Promise<SetTrackReviewerClientResult>;
+  prepareTrack(payload: PrepareTrackPayload): Promise<PrepareTrackClientResult>;
   recordDecision(payload: RecordHumanDecisionPayload): Promise<RecordHumanDecisionClientResult>;
   revokeDecision(payload: RevokeHumanDecisionPayload): Promise<RevokeHumanDecisionClientResult>;
 }
@@ -141,6 +175,150 @@ export function createIsolatedChangeDecisionClient(
         return Object.freeze({ platform, state: 'unavailable', reason: 'unreachable' });
       }
       return sanitizeChangeDecisionStatus(parsed.status, platform);
+    },
+
+    async linkSession(
+      payload: LinkHumanSessionPayload,
+    ): Promise<LinkHumanSessionClientResult> {
+      if (platform !== 'linux') {
+        return { ok: false, code: 'unsupported_platform', message: '当前平台未启用受保护会话关联通道' };
+      }
+      if (!socketReady) {
+        return { ok: false, code: 'isolation_unverified', message: '未配置受保护决定通道或隔离校验未满足' };
+      }
+      let raw: LinuxPeerCredClientResult;
+      try {
+        raw = await invoke({
+          version: 1,
+          method: 'change_decision.link_session',
+          payload,
+        });
+      } catch {
+        return { ok: false, code: 'invalid_request', message: '会话关联载荷无效' };
+      }
+      if (!raw.ok || !raw.response) {
+        return { ok: false, code: mapTransportFailureToCode(raw.code) };
+      }
+      const parsed = parseChangeDecisionIpcResponse(raw.response);
+      if (!parsed) return { ok: false, code: 'failed' };
+      if (!parsed.ok) {
+        return { ok: false, code: parsed.code, ...(parsed.message ? { message: parsed.message } : {}) };
+      }
+      if (parsed.method !== 'change_decision.link_session') return { ok: false, code: 'failed' };
+      return { ok: true, receipt: parsed.receipt };
+    },
+
+    async unlinkSession(
+      payload: UnlinkHumanSessionPayload,
+    ): Promise<UnlinkHumanSessionClientResult> {
+      if (platform !== 'linux') {
+        return { ok: false, code: 'unsupported_platform' };
+      }
+      if (!socketReady) {
+        return { ok: false, code: 'isolation_unverified' };
+      }
+      const raw = await invoke({
+        version: 1,
+        method: 'change_decision.unlink_session',
+        payload,
+      });
+      if (!raw.ok || !raw.response) {
+        return { ok: false, code: mapTransportFailureToCode(raw.code) };
+      }
+      const parsed = parseChangeDecisionIpcResponse(raw.response);
+      if (!parsed) return { ok: false, code: 'failed' };
+      if (!parsed.ok) {
+        return { ok: false, code: parsed.code, ...(parsed.message ? { message: parsed.message } : {}) };
+      }
+      if (parsed.method !== 'change_decision.unlink_session') return { ok: false, code: 'failed' };
+      return { ok: true, unlinked: parsed.unlinked };
+    },
+
+    async getTrackReviewer(
+      payload: GetTrackReviewerPayload,
+    ): Promise<GetTrackReviewerClientResult> {
+      if (platform !== 'linux') {
+        return { ok: false, code: 'unsupported_platform' };
+      }
+      if (!socketReady) {
+        return { ok: false, code: 'isolation_unverified' };
+      }
+      const raw = await invoke({
+        version: 1,
+        method: 'change_decision.get_track_reviewer',
+        payload,
+      });
+      if (!raw.ok || !raw.response) {
+        return { ok: false, code: mapTransportFailureToCode(raw.code) };
+      }
+      const parsed = parseChangeDecisionIpcResponse(raw.response);
+      if (!parsed) return { ok: false, code: 'failed' };
+      if (!parsed.ok) {
+        return { ok: false, code: parsed.code, ...(parsed.message ? { message: parsed.message } : {}) };
+      }
+      if (parsed.method !== 'change_decision.get_track_reviewer') return { ok: false, code: 'failed' };
+      return { ok: true, receipt: parsed.receipt };
+    },
+
+    async setTrackReviewer(
+      payload: SetTrackReviewerPayload,
+    ): Promise<SetTrackReviewerClientResult> {
+      if (platform !== 'linux') {
+        return { ok: false, code: 'unsupported_platform' };
+      }
+      if (!socketReady) {
+        return { ok: false, code: 'isolation_unverified' };
+      }
+      const raw = await invoke({
+        version: 1,
+        method: 'change_decision.set_track_reviewer',
+        payload,
+      });
+      if (!raw.ok || !raw.response) {
+        return { ok: false, code: mapTransportFailureToCode(raw.code) };
+      }
+      const parsed = parseChangeDecisionIpcResponse(raw.response);
+      if (!parsed) return { ok: false, code: 'failed' };
+      if (!parsed.ok) {
+        return { ok: false, code: parsed.code, ...(parsed.message ? { message: parsed.message } : {}) };
+      }
+      if (parsed.method !== 'change_decision.set_track_reviewer') return { ok: false, code: 'failed' };
+      return { ok: true, receipt: parsed.receipt };
+    },
+
+    async prepareTrack(
+      payload: PrepareTrackPayload,
+    ): Promise<PrepareTrackClientResult> {
+      if (platform !== 'linux') {
+        return { ok: false, code: 'unsupported_platform', message: '当前平台未启用受保护追踪准备通道' };
+      }
+      if (!socketReady) {
+        return { ok: false, code: 'isolation_unverified', message: '未配置受保护决定通道或隔离校验未满足' };
+      }
+      let raw: LinuxPeerCredClientResult;
+      try {
+        raw = await invoke({
+          version: 1,
+          method: 'change_decision.prepare_track',
+          payload,
+        });
+      } catch {
+        return { ok: false, code: 'invalid_request', message: '追踪准备载荷超出安全限制' };
+      }
+      if (!raw.ok || !raw.response) {
+        return { ok: false, code: mapTransportFailureToCode(raw.code) };
+      }
+      const parsed = parseChangeDecisionIpcResponse(raw.response);
+      if (!parsed) {
+        return { ok: false, code: 'failed' };
+      }
+      if (!parsed.ok) {
+        return { ok: false, code: parsed.code, ...(parsed.message ? { message: parsed.message } : {}) };
+      }
+      if (parsed.method !== 'change_decision.prepare_track') {
+        return { ok: false, code: 'failed' };
+      }
+      return { ok: true, receipt: parsed.receipt };
     },
 
     async recordDecision(

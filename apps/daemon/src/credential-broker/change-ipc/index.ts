@@ -11,15 +11,27 @@ export {
 } from './decision-authority.js';
 export {
   createIsolatedChangeDecisionClient,
+  type GetTrackReviewerClientResult,
   type IsolatedChangeDecisionClient,
   type IsolatedChangeDecisionClientConfig,
+  type LinkHumanSessionClientResult,
+  type PrepareTrackClientResult,
   type RecordHumanDecisionClientResult,
   type RevokeHumanDecisionClientResult,
+  type SetTrackReviewerClientResult,
+  type UnlinkHumanSessionClientResult,
 } from './decision-client.js';
 export {
   startIsolatedChangeDecisionHost,
+  type ChangeDecisionPrepareTrackDeps,
   type IsolatedChangeDecisionHostHandle,
   type IsolatedChangeDecisionHostOptions,
+  type PinnedReviewerBindingIdentity,
+  type ProtectedProjectReviewerState,
+  type ProtectedReviewerStore,
+  type VerifiedHumanRepositoryBinding,
+  type VerifiedHumanSessionSnapshot,
+  type VerifiedProjectReviewerResolution,
 } from './decision-host.js';
 export {
   DEFAULT_DECISION_TTL_MS,
@@ -35,10 +47,23 @@ export {
   type ChangeDecisionIpcRequest,
   type ChangeDecisionIpcResponse,
   type ChangeDecisionServiceStatus,
+  type ExpectedReviewerBindingPayload,
+  type GetTrackReviewerPayload,
+  type LinkedHumanSessionReceipt,
+  type LinkHumanSessionPayload,
+  type PreparedTrackReceipt,
+  type PrepareTrackPayload,
+  type PrepareTrackProjectPolicyPayload,
   type RecordHumanDecisionPayload,
   type RecordedHumanDecisionReceipt,
   type RevokeHumanDecisionPayload,
+  type SetTrackReviewerPayload,
+  type SetTrackReviewerReceipt,
+  type TrackReviewerReceipt,
+  type TrackReviewerUnavailableReason,
+  type UnlinkHumanSessionPayload,
 } from './decision-protocol.js';
+export { createSessionMappedGitHubUserService } from './session-user-bridge.js';
 export {
   createIsolatedChangeAccess,
   createIsolatedChangeClient,
@@ -52,6 +77,28 @@ export {
   type IsolatedChangeIpcHostHandle,
   type IsolatedChangeIpcHostOptions,
 } from './host.js';
+export {
+  createLinuxChangeHostFactory,
+  type CreateLinuxChangeHostFactoryDeps,
+  type LinuxChangeHostFactory,
+  type LinuxChangeHostFactoryContext,
+  type LinuxChangeHostHandle,
+} from './linux-assembly.js';
+export {
+  createBrokerTrustedChangeState,
+  type AtomicPrepareTrackInput,
+  type AtomicPrepareTrackRecord,
+  type BindOpaqueHumanSessionInput,
+  type BrokerTrustedChangeState,
+  type BrokerTrustedChangeStateOptions,
+  type OpaqueHumanSessionRecord,
+  type TrustedOsDesktopSubject,
+  type TrustedProjectPolicyInput,
+  type TrustedProjectPolicyRecord,
+  type TrustedStateMutationResult,
+  type TrustedTaskPinInput,
+  type TrustedTaskPinRecord,
+} from './trusted-state.js';
 export {
   evaluateChangeIpcHostPrerequisites,
   isTrustedHumanDecisionRecordValidForOperation,

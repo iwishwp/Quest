@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { GitHubMergeIdentityMode } from '@quest/protocol';
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import { createChangeAccess } from '../../change-providers/access.js';
+import type { IsolationGuard } from '../core/isolation.js';
 import { redactSensitiveText } from '../core/sanitize.js';
 import type { CallerAttestation, CallerAttestationVerifier } from '../core/types.js';
 import {
@@ -132,6 +133,20 @@ export interface IsolatedChangeIpcHostOptions {
   readonly secretStoreDir?: string;
   readonly isTrustedDaemonAttested?: (peerCred: KernelPeerCredentials) => boolean;
   readonly statSecretStoreDir?: (dir: string) => SecretStoreDirStat | undefined;
+  /**
+   * Optional exact PR-pin guard enforcing Decision 4 (read-only inspect and write
+   * operations are limited strictly to the exact PR pinned for `(projectId, taskId)`).
+   */
+  readonly isPullRequestPinned?: (input: {
+    readonly projectId: string;
+    readonly taskId: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => boolean;
+  /**
+   * Optional live isolation guard (B3) checked on every request and before dispatch.
+   */
+  readonly isolationGuard?: IsolationGuard;
   readonly writeTimeoutMs?: number;
   readonly now?: () => number;
   /**
@@ -278,9 +293,10 @@ export async function startIsolatedChangeIpcHost(
       }
 
       const req = parsed.request;
+      const liveIsolationOk = !options.isolationGuard || options.isolationGuard.verify().allowed;
 
       if (req.method === 'change.get_status') {
-        const readiness = computeReadiness(true);
+        const readiness = computeReadiness(liveIsolationOk);
         const state = readiness.readyForWrite
           ? 'ready'
           : readiness.readyForRead
@@ -300,8 +316,28 @@ export async function startIsolatedChangeIpcHost(
         });
       }
 
+      if (!liveIsolationOk) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'isolation_unverified',
+          message: '隔离边界实时核验未通过，已拒绝操作',
+        });
+      }
+
       if (req.method === 'change.resolve') {
         const scope = req.payload;
+        if (
+          options.isPullRequestPinned
+          && !options.isPullRequestPinned({
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            repository: scope.ref.repository,
+            number: scope.ref.number,
+          })
+        ) {
+          return respond({ version: 1, ok: false, code: 'unauthorized' });
+        }
         if (scope.action !== 'inspect' && !options.decisionAuthority) {
           return respond({
             version: 1,
@@ -401,6 +437,17 @@ export async function startIsolatedChangeIpcHost(
 
       if (req.method === 'change.inspect') {
         const { scope, expectedBindingId } = req.payload;
+        if (
+          options.isPullRequestPinned
+          && !options.isPullRequestPinned({
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            repository: scope.ref.repository,
+            number: scope.ref.number,
+          })
+        ) {
+          return respond({ version: 1, ok: false, code: 'unauthorized' });
+        }
         return requestContextStorage.run({ peerCred }, async () => {
           const resolved = changeAccess.authorize({
             sessionId: scope.sessionId,
@@ -462,6 +509,22 @@ export async function startIsolatedChangeIpcHost(
       }
 
       const { scope, expectedBindingId, expectedFacts } = req.payload;
+      if (
+        options.isPullRequestPinned
+        && !options.isPullRequestPinned({
+          projectId: scope.projectId,
+          taskId: scope.taskId,
+          repository: scope.ref.repository,
+          number: scope.ref.number,
+        })
+      ) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'write_rejected',
+          message: '目标 PR 未与该任务固定绑定，已拒绝写入',
+        });
+      }
       const operation: 'approve' | 'merge' = req.method === 'change.approve' ? 'approve' : 'merge';
       const mergeMode: GitHubMergeIdentityMode = scope.mergeIdentityMode ?? 'agent_profile';
       const mergePolicyRevision = scope.mergePolicyRevision ?? 0;
@@ -562,6 +625,9 @@ export async function startIsolatedChangeIpcHost(
               const nowMs = now();
               if (closed || !Number.isFinite(nowMs) || nowMs >= deadlineMs) {
                 throw new ChangeWriteRejected('写入已超时或服务已关闭，已阻止派发');
+              }
+              if (options.isolationGuard && !options.isolationGuard.verify().allowed) {
+                throw new ChangeWriteRejected('隔离边界已降级，已阻止派发');
               }
               const livePeer = evaluatePeer(selfCred, peerCred);
               if (!livePeer.allowed) {

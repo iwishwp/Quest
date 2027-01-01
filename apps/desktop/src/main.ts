@@ -99,6 +99,23 @@ const githubBotCoordinator = new DesktopGitHubBotCoordinator({
     }
     return result.filePaths[0];
   },
+  confirmStagedPemHandoff: async ({ title, message, detail }) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const msgOpts: Electron.MessageBoxOptions = {
+      type: 'question',
+      title,
+      message,
+      detail,
+      buttons: ['确认并核验', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    };
+    const result = owner
+      ? await dialog.showMessageBox(owner, msgOpts)
+      : await dialog.showMessageBox(msgOpts);
+    return result.response === 0;
+  },
 });
 
 const changeDecisionCoordinator = new DesktopChangeDecisionCoordinator({

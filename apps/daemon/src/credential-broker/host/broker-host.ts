@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import {
   createGitHubUserCredentialService,
   createPlatformIsolationGuard,
+  GitHubUserCredentialError,
+  type ChangeProviderTransport,
   type GitHubHttpTransport,
   type GitHubUserCredentialService,
   type ProtectedPromptChannel,
@@ -99,10 +102,95 @@ export interface IsolatedBrokerHostOptions {
   }) => PeerIsolationDecision;
 }
 
+export interface ResolveVerifiedHumanBindingInput {
+  readonly osSessionId: string;
+  readonly desktopSessionId: string;
+  readonly uid: number;
+  readonly subjectPid: number;
+  readonly subjectStartTimeTicks: string;
+  readonly repository: string;
+}
+
+export type ResolveVerifiedHumanSessionInput = Omit<ResolveVerifiedHumanBindingInput, 'repository'>;
+
+export interface VerifiedHumanSessionResolution {
+  readonly osSessionId: string;
+  readonly initiatorId: string;
+  readonly humanId: string;
+  readonly humanLogin: string;
+  readonly bindingId: string;
+  readonly authorizedRepositories: readonly string[];
+}
+
+export interface VerifiedHumanBindingResolution {
+  readonly sessionId: string;
+  readonly initiatorId: string;
+  readonly humanId: string;
+  readonly humanLogin: string;
+  readonly bindingId: string;
+  readonly repository: string;
+  readonly repositoryId: string;
+  readonly canApprove: boolean;
+}
+
+export interface TrustedInProcessSessionVerifier {
+  /**
+   * Synchronously checks whether at least one verified, unrevoked, live bound
+   * human session exists in this broker host (used by real-time `isolationGuard`).
+   */
+  hasAnyLiveBoundSession(): boolean;
+  /**
+   * Synchronously checks whether the exact `(sessionId, initiatorId)` pair is
+   * currently bound, unrevoked, and passes live isolation checks.
+   * Never guesses by OS UID or first bound session.
+   */
+  isSessionBoundAndLive(session: TrustedPeerSessionIdentity): boolean;
+  /**
+   * Asynchronously re-verifies the bound desktop subject (PID + startTime) and
+   * OS `systemd-logind` active/unlocked state; fails closed on lock screen,
+   * process exit, or session revocation.
+   */
+  verifySessionSubjectLive(session: TrustedPeerSessionIdentity): Promise<boolean>;
+}
+
 export interface IsolatedBrokerHostHandle {
   readonly socketPath: string;
   readonly selfCred: KernelPeerCredentials;
   readonly activeFlowId: () => string | undefined;
+  /**
+   * Minimal in-process `GitHubUserCredentialService` adapter exclusively for the
+   * trusted in-process `changeHost`. Enforces exact `(sessionId, initiatorId)`
+   * binding, runtime isolation, revocation, and async OS desktop subject /
+   * lock-screen re-verification on every scoped transport call; forbids device
+   * enrollment and unbind from the change context.
+   */
+  readonly githubUserService: GitHubUserCredentialService;
+  /**
+   * Explicit live session & OS desktop subject verifier for the trusted in-process `changeHost`.
+   */
+  readonly sessionVerifier: TrustedInProcessSessionVerifier;
+  /**
+   * Synchronous read-only session & unique active binding resolver for trusted
+   * in-process `changeHost` (`linkSession` and binding snapshot checks).
+   * Strictly matches the verified live OS desktop subject without making any
+   * network request; allows linking when `authorizedRepositories` is empty
+   * without granting any repository permissions. Caller (Track D) remains
+   * responsible for active OS liveness re-verification.
+   */
+  resolveVerifiedHumanSession(
+    input: ResolveVerifiedHumanSessionInput,
+  ): VerifiedHumanSessionResolution | undefined;
+  /**
+   * Minimal in-process binding resolver exclusively for the trusted in-process `changeHost`.
+   * Matches the exact OS desktop subject (`osSessionId`, `desktopSessionId`, `uid`,
+   * `subjectPid`, `subjectStartTimeTicks`), re-verifies live unlocked desktop subject,
+   * verifies exact repository access via controlled `GET /repos/<owner>/<name>`, and
+   * returns strictly non-secret binding + immutable GitHub `repositoryId`.
+   * Never guesses first entry, never trusts client claims, never exposes tokens.
+   */
+  resolveVerifiedHumanBinding(
+    input: ResolveVerifiedHumanBindingInput,
+  ): Promise<VerifiedHumanBindingResolution | undefined>;
   pollActiveFlowOnce(): Promise<void>;
   verifyRepositoryAccess(repository: string, session: TrustedPeerSessionIdentity): Promise<boolean>;
   revokeSession(sessionId: string): void;
@@ -966,10 +1054,332 @@ export async function startIsolatedBrokerHost(
   });
   serverSelfCred = server.selfCred;
 
+  function resolveExactBoundContext(
+    sessionId: string,
+    initiatorId: string,
+  ): BoundPeerContext | undefined {
+    if (
+      closed
+      || typeof sessionId !== 'string'
+      || sessionId.trim().length === 0
+      || typeof initiatorId !== 'string'
+      || initiatorId.trim().length === 0
+      || revokedSessions.has(sessionId)
+    ) {
+      return undefined;
+    }
+    const ctx = boundSessions.get(sessionId);
+    if (!ctx || ctx.initiatorId !== initiatorId) {
+      return undefined;
+    }
+    if (!isLiveBoundContext(ctx)) {
+      return undefined;
+    }
+    return ctx;
+  }
+
+  function requireExactBoundContext(sessionId: string, initiatorId: string): BoundPeerContext {
+    const ctx = resolveExactBoundContext(sessionId, initiatorId);
+    if (!ctx) {
+      throw new GitHubUserCredentialError(
+        'untrusted_session',
+        '当前会话未通过受信任人类身份核验或已失效',
+      );
+    }
+    return ctx;
+  }
+
+  function wrapScopedTransportForInProcessChange(
+    sessionId: string,
+    initiatorId: string,
+    inner: ChangeProviderTransport,
+    kind: 'read' | 'write',
+  ): ChangeProviderTransport {
+    return async (request) => {
+      const rejectClosed = (message: string): never => {
+        if (kind === 'write') {
+          throw new ChangeWriteRejected(message);
+        }
+        throw new GitHubUserCredentialError('untrusted_session', message);
+      };
+
+      const ctx = resolveExactBoundContext(sessionId, initiatorId);
+      if (!ctx) {
+        rejectClosed('人类会话未绑定或已撤销，已阻止操作');
+      }
+      const subjectLive = await reverifyAttestedContextIfConfigured(ctx!);
+      if (!subjectLive) {
+        rejectClosed('OS 桌面会话已锁屏、退出或撤销，已阻止操作');
+      }
+      const liveCtx = resolveExactBoundContext(sessionId, initiatorId);
+      if (!liveCtx) {
+        rejectClosed('人类会话在复验后已失效，已阻止操作');
+      }
+      return sessionContextStorage.run(liveCtx!, () => inner(request));
+    };
+  }
+
+  const inProcessSessionVerifier: TrustedInProcessSessionVerifier = Object.freeze({
+    hasAnyLiveBoundSession(): boolean {
+      if (closed) return false;
+      for (const ctx of boundSessions.values()) {
+        if (isLiveBoundContext(ctx)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    isSessionBoundAndLive(session: TrustedPeerSessionIdentity): boolean {
+      if (!session) return false;
+      return resolveExactBoundContext(session.sessionId, session.initiatorId) !== undefined;
+    },
+    async verifySessionSubjectLive(session: TrustedPeerSessionIdentity): Promise<boolean> {
+      if (!session) return false;
+      const ctx = resolveExactBoundContext(session.sessionId, session.initiatorId);
+      if (!ctx) return false;
+      return reverifyAttestedContextIfConfigured(ctx);
+    },
+  });
+
+  const rejectForbiddenInChangeContext = (): never => {
+    throw new GitHubUserCredentialError(
+      'operation_forbidden_in_change_context',
+      '同进程变更凭据适配仅允许受限只读与授权操作，禁止设备注册或解绑',
+    );
+  };
+
+  const inProcessChangeUserServiceImpl: GitHubUserCredentialService = {
+    getIsolationStatus() {
+      return userService.getIsolationStatus();
+    },
+    async startAuthorization() {
+      return rejectForbiddenInChangeContext();
+    },
+    async pollAuthorization() {
+      return rejectForbiddenInChangeContext();
+    },
+    async cancelAuthorization() {
+      return rejectForbiddenInChangeContext();
+    },
+    getFlowStatus() {
+      return undefined;
+    },
+    async startReauthentication() {
+      return rejectForbiddenInChangeContext();
+    },
+    async unbind() {
+      return rejectForbiddenInChangeContext();
+    },
+    getBindingRef(bindingId, sessionId, initiatorId) {
+      const ctx = requireExactBoundContext(sessionId, initiatorId);
+      return sessionContextStorage.run(ctx, () =>
+        userService.getBindingRef(bindingId, sessionId, initiatorId),
+      );
+    },
+    listBindingRefs(sessionId, initiatorId) {
+      const ctx = requireExactBoundContext(sessionId, initiatorId);
+      return sessionContextStorage.run(ctx, () =>
+        userService.listBindingRefs(sessionId, initiatorId),
+      );
+    },
+    async verifyRepositoryAccess(request) {
+      const ctx = requireExactBoundContext(request.sessionId, request.initiatorId);
+      if (!(await reverifyAttestedContextIfConfigured(ctx))) {
+        throw new GitHubUserCredentialError('untrusted_session', 'OS 桌面会话已锁屏、退出或撤销');
+      }
+      const liveCtx = requireExactBoundContext(request.sessionId, request.initiatorId);
+      return sessionContextStorage.run(liveCtx, () => userService.verifyRepositoryAccess(request));
+    },
+    createScopedReadTransport(request) {
+      const ctx = requireExactBoundContext(request.sessionId, request.initiatorId);
+      const inner = sessionContextStorage.run(ctx, () =>
+        userService.createScopedReadTransport(request),
+      );
+      return wrapScopedTransportForInProcessChange(
+        request.sessionId,
+        request.initiatorId,
+        inner,
+        'read',
+      );
+    },
+    authorizePullRequestApproval(request) {
+      const ctx = requireExactBoundContext(request.sessionId, request.initiatorId);
+      const inner = sessionContextStorage.run(ctx, () =>
+        userService.authorizePullRequestApproval(request),
+      );
+      if (!inner) return undefined;
+      return wrapScopedTransportForInProcessChange(
+        request.sessionId,
+        request.initiatorId,
+        inner,
+        'write',
+      );
+    },
+    authorizePullRequestUserMerge(request) {
+      const ctx = requireExactBoundContext(request.sessionId, request.initiatorId);
+      const inner = sessionContextStorage.run(ctx, () =>
+        userService.authorizePullRequestUserMerge(request),
+      );
+      if (!inner) return undefined;
+      return wrapScopedTransportForInProcessChange(
+        request.sessionId,
+        request.initiatorId,
+        inner,
+        'write',
+      );
+    },
+  };
+  const inProcessChangeUserService: GitHubUserCredentialService = Object.freeze(
+    inProcessChangeUserServiceImpl,
+  );
+
+  function resolveExactAttestedOsContext(
+    input: ResolveVerifiedHumanSessionInput | undefined,
+  ): BoundPeerContext | undefined {
+    if (
+      closed
+      || !input
+      || typeof input.osSessionId !== 'string'
+      || input.osSessionId.trim().length === 0
+      || typeof input.desktopSessionId !== 'string'
+      || input.desktopSessionId.trim().length === 0
+      || typeof input.uid !== 'number'
+      || !Number.isSafeInteger(input.uid)
+      || input.uid < 0
+      || typeof input.subjectPid !== 'number'
+      || !Number.isSafeInteger(input.subjectPid)
+      || input.subjectPid <= 0
+      || typeof input.subjectStartTimeTicks !== 'string'
+      || input.subjectStartTimeTicks.trim().length === 0
+      || revokedSessions.has(input.osSessionId)
+    ) {
+      return undefined;
+    }
+
+    // Exact OS session lookup only — NEVER guess first entry or scan by UID.
+    const ctx = boundSessions.get(input.osSessionId);
+    if (
+      !ctx
+      || ctx.attestedByOs !== true
+      || ctx.desktopSessionId !== input.desktopSessionId
+      || ctx.sessionUid !== input.uid
+      || ctx.subjectPid !== input.subjectPid
+      || ctx.subjectStartTimeTicks !== input.subjectStartTimeTicks
+    ) {
+      return undefined;
+    }
+
+    if (!isLiveBoundContext(ctx)) {
+      return undefined;
+    }
+    return ctx;
+  }
+
+  function resolveVerifiedHumanSession(
+    input: ResolveVerifiedHumanSessionInput,
+  ): VerifiedHumanSessionResolution | undefined {
+    const ctx = resolveExactAttestedOsContext(input);
+    if (!ctx) return undefined;
+
+    return sessionContextStorage.run(ctx, () => {
+      try {
+        const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
+        const activeRefs = refs.filter((ref) => ref.status === 'active');
+        // Strictly require a unique active binding; never guess when 0 or >1.
+        if (activeRefs.length !== 1) {
+          return undefined;
+        }
+        const activeBinding = activeRefs[0]!;
+        return Object.freeze({
+          osSessionId: ctx.sessionId,
+          initiatorId: ctx.initiatorId,
+          humanId: activeBinding.humanId,
+          humanLogin: activeBinding.humanLogin,
+          bindingId: activeBinding.bindingId,
+          authorizedRepositories: Object.freeze([...activeBinding.authorizedRepositories]),
+        });
+      } catch {
+        return undefined;
+      }
+    });
+  }
+
+  async function resolveVerifiedHumanBinding(
+    input: ResolveVerifiedHumanBindingInput,
+  ): Promise<VerifiedHumanBindingResolution | undefined> {
+    if (
+      !input
+      || typeof input.repository !== 'string'
+      || input.repository.trim().length === 0
+    ) {
+      return undefined;
+    }
+
+    const ctx = resolveExactAttestedOsContext(input);
+    if (!ctx) {
+      return undefined;
+    }
+
+    if (!(await reverifyAttestedContextIfConfigured(ctx))) {
+      return undefined;
+    }
+    const liveCtx = resolveExactBoundContext(ctx.sessionId, ctx.initiatorId);
+    if (!liveCtx) {
+      return undefined;
+    }
+
+    return sessionContextStorage.run(liveCtx, async () => {
+      try {
+        const refs = userService.listBindingRefs(liveCtx.sessionId, liveCtx.initiatorId);
+        const activeRefs = refs.filter((ref) => ref.status === 'active');
+        // Never guess when there is no unique active binding for this exact OS session.
+        if (activeRefs.length !== 1) {
+          return undefined;
+        }
+        const activeBinding = activeRefs[0]!;
+        const access = await userService.verifyRepositoryAccess({
+          bindingId: activeBinding.bindingId,
+          sessionId: liveCtx.sessionId,
+          initiatorId: liveCtx.initiatorId,
+          repository: input.repository,
+        });
+        // Re-verify live context after async controlled GET /repos/<owner>/<name>.
+        if (
+          closed
+          || revokedSessions.has(liveCtx.sessionId)
+          || !isLiveBoundContext(liveCtx)
+          || !access.canApprove
+          || access.archived
+          || access.disabled
+          || typeof access.repositoryId !== 'string'
+          || access.repositoryId.trim().length === 0
+        ) {
+          return undefined;
+        }
+        return Object.freeze({
+          sessionId: liveCtx.sessionId,
+          initiatorId: liveCtx.initiatorId,
+          humanId: activeBinding.humanId,
+          humanLogin: activeBinding.humanLogin,
+          bindingId: activeBinding.bindingId,
+          repository: access.repository,
+          repositoryId: access.repositoryId,
+          canApprove: access.canApprove,
+        });
+      } catch {
+        return undefined;
+      }
+    });
+  }
+
   return {
     socketPath: server.socketPath,
     selfCred: server.selfCred,
     activeFlowId: () => activeFlow?.flowId,
+    githubUserService: inProcessChangeUserService,
+    sessionVerifier: inProcessSessionVerifier,
+    resolveVerifiedHumanSession,
+    resolveVerifiedHumanBinding,
     pollActiveFlowOnce,
     async verifyRepositoryAccess(
       repository: string,

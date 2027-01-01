@@ -14,18 +14,38 @@ export const MAX_BOT_IPC_FRAME_BYTES = 32 * 1024;
 export type GitHubBotState = GitHubAuthState;
 export type GitHubBotReason = GitHubAuthReason;
 
+export type GitHubBotPemHandoffMode = 'broker_staged_app_id' | 'host_file_picker';
+export type GitHubBotPemSourceMode = 'broker_staged' | 'host_selected_path';
+
+/**
+ * Canonical one-time staged PEM filename derived strictly from a validated
+ * positive GitHub App ID (`github-app-<appId>.pem`). Never accepts custom names.
+ */
+export function formatBrokerStagedPemFileName(appId: number): string {
+  if (typeof appId !== 'number' || !Number.isSafeInteger(appId) || appId <= 0) {
+    throw new Error('invalid_github_app_id_for_staged_pem');
+  }
+  return `github-app-${appId}.pem`;
+}
+
 export interface GitHubBotServiceStatus {
   readonly platform: string;
   readonly state: GitHubBotState;
   readonly reason: GitHubBotReason;
   readonly bindings: readonly GitHubBotBindingRef[];
   readonly interactiveHumanVerificationAvailable?: boolean;
+  readonly pemHandoffMode?: GitHubBotPemHandoffMode;
 }
 
 export interface GitHubBotHumanVerificationResult {
   readonly status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
   readonly code?: string;
   readonly message?: string;
+}
+
+export interface GitHubBotExpectedExistingBinding {
+  readonly bindingId: string;
+  readonly version: number;
 }
 
 export interface GitHubBotImportRequestPayload {
@@ -37,10 +57,26 @@ export interface GitHubBotImportRequestPayload {
   readonly repositories: readonly string[];
   readonly userConfirmedReplace?: boolean;
   /**
-   * Host-selected PEM file path passed ONLY from the trusted Desktop main process
-   * after OS native file dialog selection. NEVER accepted from renderer/web clients.
+   * Expected existing active binding snapshot confirmed by Desktop main process:
+   * - `null`: explicitly expects NO active binding for `profileId` (first import).
+   * - `{ bindingId, version }`: explicitly expects replacing that exact binding version.
+   * Required in `pemSourceMode === 'broker_staged'` to prevent first-import -> replace drift.
    */
-  readonly hostSelectedPemPath: string;
+  readonly expectedExistingBinding?: GitHubBotExpectedExistingBinding | null;
+  /**
+   * Selects how the broker resolves the PEM import source:
+   * - `'broker_staged'`: production controlled staging mode; broker resolves
+   *   `github-app-<appId>.pem` inside its dedicated `0700` staging directory.
+   *   `hostSelectedPemPath` MUST be omitted.
+   * - `'host_selected_path'` (or omitted): legacy/dev fixture mode passing a
+   *   host-selected path from Desktop main process. Never accepted by production staging hosts.
+   */
+  readonly pemSourceMode?: GitHubBotPemSourceMode;
+  /**
+   * Host-selected PEM file path passed ONLY from the trusted Desktop main process
+   * in legacy/dev fixture mode. NEVER accepted from renderer/web clients or in broker_staged mode.
+   */
+  readonly hostSelectedPemPath?: string;
 }
 
 export interface GitHubBotRotateRequestPayload {
@@ -49,7 +85,14 @@ export interface GitHubBotRotateRequestPayload {
   readonly installationId?: number;
   readonly repositories?: readonly string[];
   readonly userConfirmedReplace: boolean;
-  readonly hostSelectedPemPath: string;
+  /**
+   * Expected existing active binding version confirmed by Desktop main process.
+   * Required in `pemSourceMode === 'broker_staged'` to block concurrent version drift
+   * before touching or deleting any staged PEM file.
+   */
+  readonly expectedBindingVersion?: number;
+  readonly pemSourceMode?: GitHubBotPemSourceMode;
+  readonly hostSelectedPemPath?: string;
 }
 
 export interface GitHubBotUnbindRequestPayload {
@@ -430,11 +473,17 @@ export function sanitizeGitHubBotStatus(
     }
   }
 
+  const pemHandoffMode: GitHubBotPemHandoffMode | undefined =
+    input.pemHandoffMode === 'broker_staged_app_id' || input.pemHandoffMode === 'host_file_picker'
+      ? input.pemHandoffMode
+      : undefined;
+
   return Object.freeze({
     platform,
     state: 'ready',
     reason: 'ok',
     bindings: Object.freeze(bindings),
+    ...(pemHandoffMode ? { pemHandoffMode } : {}),
   });
 }
 
@@ -579,10 +628,40 @@ export function parseBotBrokerIpcRequest(
       'installationId',
       'repositories',
       'userConfirmedReplace',
+      'expectedExistingBinding',
+      'pemSourceMode',
       'hostSelectedPemPath',
     ]);
     if (!Object.keys(p).every((k) => allowed.has(k))) {
       return { ok: false, code: 'invalid_request' };
+    }
+    const pemSourceMode: GitHubBotPemSourceMode =
+      p.pemSourceMode === undefined
+        ? 'host_selected_path'
+        : p.pemSourceMode === 'broker_staged' || p.pemSourceMode === 'host_selected_path'
+          ? p.pemSourceMode
+          : ('' as GitHubBotPemSourceMode);
+    if (!pemSourceMode) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    let expectedExistingBinding: GitHubBotExpectedExistingBinding | null | undefined;
+    if (p.expectedExistingBinding !== undefined) {
+      if (p.expectedExistingBinding === null) {
+        expectedExistingBinding = null;
+      } else if (
+        isPlainObject(p.expectedExistingBinding)
+        && Object.keys(p.expectedExistingBinding).every((k) => k === 'bindingId' || k === 'version')
+        && isSafeString(p.expectedExistingBinding.bindingId, 128)
+        && SAFE_ID_RE.test(p.expectedExistingBinding.bindingId)
+        && isPositiveInt(p.expectedExistingBinding.version)
+      ) {
+        expectedExistingBinding = {
+          bindingId: p.expectedExistingBinding.bindingId,
+          version: p.expectedExistingBinding.version,
+        };
+      } else {
+        return { ok: false, code: 'invalid_request' };
+      }
     }
     if (
       !isSafeString(p.profileId, 128)
@@ -593,8 +672,18 @@ export function parseBotBrokerIpcRequest(
       || p.repositories.length === 0
       || p.repositories.length > 50
       || !p.repositories.every((r) => isValidGitHubRepoName(r))
-      || !isSafeHostPemPath(p.hostSelectedPemPath)
     ) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    if (pemSourceMode === 'broker_staged') {
+      if (
+        p.hostSelectedPemPath !== undefined
+        || !isPositiveInt(p.appId)
+        || expectedExistingBinding === undefined
+      ) {
+        return { ok: false, code: 'invalid_request' };
+      }
+    } else if (!isSafeHostPemPath(p.hostSelectedPemPath)) {
       return { ok: false, code: 'invalid_request' };
     }
     if (p.appId !== undefined && !isPositiveInt(p.appId)) {
@@ -626,7 +715,9 @@ export function parseBotBrokerIpcRequest(
           ...(p.installationId !== undefined ? { installationId: p.installationId } : {}),
           repositories: [...p.repositories],
           ...(p.userConfirmedReplace !== undefined ? { userConfirmedReplace: p.userConfirmedReplace } : {}),
-          hostSelectedPemPath: p.hostSelectedPemPath,
+          ...(expectedExistingBinding !== undefined ? { expectedExistingBinding } : {}),
+          ...(p.pemSourceMode !== undefined ? { pemSourceMode } : {}),
+          ...(pemSourceMode === 'host_selected_path' ? { hostSelectedPemPath: p.hostSelectedPemPath as string } : {}),
         },
       },
     };
@@ -643,9 +734,23 @@ export function parseBotBrokerIpcRequest(
       'installationId',
       'repositories',
       'userConfirmedReplace',
+      'expectedBindingVersion',
+      'pemSourceMode',
       'hostSelectedPemPath',
     ]);
     if (!Object.keys(p).every((k) => allowed.has(k))) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    const pemSourceMode: GitHubBotPemSourceMode =
+      p.pemSourceMode === undefined
+        ? 'host_selected_path'
+        : p.pemSourceMode === 'broker_staged' || p.pemSourceMode === 'host_selected_path'
+          ? p.pemSourceMode
+          : ('' as GitHubBotPemSourceMode);
+    if (!pemSourceMode) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    if (p.expectedBindingVersion !== undefined && !isPositiveInt(p.expectedBindingVersion)) {
       return { ok: false, code: 'invalid_request' };
     }
     if (
@@ -654,8 +759,14 @@ export function parseBotBrokerIpcRequest(
       || !isSafeString(p.profileId, 128)
       || !SAFE_ID_RE.test(p.profileId)
       || typeof p.userConfirmedReplace !== 'boolean'
-      || !isSafeHostPemPath(p.hostSelectedPemPath)
     ) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    if (pemSourceMode === 'broker_staged') {
+      if (p.hostSelectedPemPath !== undefined || p.expectedBindingVersion === undefined) {
+        return { ok: false, code: 'invalid_request' };
+      }
+    } else if (!isSafeHostPemPath(p.hostSelectedPemPath)) {
       return { ok: false, code: 'invalid_request' };
     }
     if (p.installationId !== undefined && !isPositiveInt(p.installationId)) {
@@ -679,7 +790,9 @@ export function parseBotBrokerIpcRequest(
           ...(p.installationId !== undefined ? { installationId: p.installationId } : {}),
           ...(p.repositories !== undefined ? { repositories: [...p.repositories] } : {}),
           userConfirmedReplace: p.userConfirmedReplace,
-          hostSelectedPemPath: p.hostSelectedPemPath,
+          ...(p.expectedBindingVersion !== undefined ? { expectedBindingVersion: p.expectedBindingVersion } : {}),
+          ...(p.pemSourceMode !== undefined ? { pemSourceMode } : {}),
+          ...(pemSourceMode === 'host_selected_path' ? { hostSelectedPemPath: p.hostSelectedPemPath as string } : {}),
         },
       },
     };

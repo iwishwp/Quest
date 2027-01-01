@@ -425,3 +425,391 @@ test('B1 concurrency & session-switch regression: Promise.all invokes verifyHuma
   assert.equal(retryOnB.status, 'verified');
   assert.equal(verifyCalls, 1);
 });
+
+test('Desktop coordinator -> real bot-host Unix socket IPC: broker_staged protected confirmation, cancel without delete, import, rotate, unbind, and rejection cases', { skip: process.platform !== 'linux' }, async () => {
+  const { generateKeyPairSync, randomBytes } = await import('node:crypto');
+  const { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { fileURLToPath, pathToFileURL } = await import('node:url');
+
+  const daemonHostDistUrl = pathToFileURL(
+    path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../daemon/dist/credential-broker/host/index.js',
+    ),
+  ).href;
+
+  const hostMod = (await import(daemonHostDistUrl)) as {
+    compileLinuxPeerCredHelperForTest: () => { ok: boolean; binaryPath?: string };
+    cleanupCachedLinuxPeerCredHelper: () => void;
+    parseLinuxBrokerHostCliArgs: (argv: readonly string[]) => unknown;
+    startStandaloneLinuxBrokerService: (config: unknown, opts: unknown) => Promise<{
+      readiness: { botHost: { enabled: boolean } };
+      close: () => Promise<void>;
+    }>;
+    createDesktopGitHubBotServiceAdapter: (opts: unknown) => unknown;
+  };
+
+  const compiled = hostMod.compileLinuxPeerCredHelperForTest();
+  assert.equal(compiled.ok, true);
+  const helperBin = compiled.binaryPath!;
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'quest-desktop-bot-ipc-'));
+  const secretDir = mkdtempSync(path.join(tmpdir(), 'quest-desktop-bot-secrets-'));
+  const stagingDir = mkdtempSync(path.join(tmpdir(), 'quest-desktop-bot-staging-'));
+  chmodSync(dir, 0o700);
+  chmodSync(secretDir, 0o700);
+  chmodSync(stagingDir, 0o700);
+
+  const masterKeyFile = path.join(dir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
+
+  const authSocket = path.join(dir, 'auth.sock');
+  const botSocket = path.join(dir, 'bot.sock');
+  const brokerUid = process.getuid!();
+  const desktopUid = brokerUid + 1;
+
+  const { privateKey: key1 } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem1 = key1.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const { privateKey: key2 } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem2 = key2.export({ type: 'pkcs1', format: 'pem' }).toString();
+
+  const botFetchImpl = async (input: string) => {
+    const url = new URL(input);
+    const respond = (status: number, body: unknown) => ({
+      status,
+      redirected: false,
+      headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+      async text() {
+        return JSON.stringify(body);
+      },
+    });
+    if (url.pathname === '/app') {
+      return respond(200, {
+        id: 7001,
+        node_id: 'APP_node_7001',
+        client_id: 'Iv1.7001gongshu',
+        slug: 'gongshu-ai',
+        name: 'Gongshu AI',
+        owner: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+        permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+      });
+    }
+    if (url.pathname === '/users/gongshu-ai%5Bbot%5D') {
+      return respond(200, {
+        id: 9001,
+        node_id: 'BOT_node_9001',
+        login: 'gongshu-ai[bot]',
+        type: 'Bot',
+      });
+    }
+    if (url.pathname === '/app/installations/88001') {
+      return respond(200, {
+        id: 88001,
+        app_id: 7001,
+        app_slug: 'gongshu-ai',
+        suspended_at: null,
+        repository_selection: 'selected',
+        account: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+        permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+      });
+    }
+    if (url.pathname === '/app/installations/88001/access_tokens') {
+      return respond(201, {
+        token: `ghs_${randomBytes(12).toString('hex')}`,
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        repository_selection: 'selected',
+        permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
+        repositories: [
+          {
+            id: 5001,
+            node_id: 'R_repo_5001',
+            full_name: 'alice/quest',
+            archived: false,
+            disabled: false,
+            owner: { id: 101, node_id: 'U_owner_101', login: 'alice', type: 'User' },
+          },
+        ],
+      });
+    }
+    return respond(404, { message: 'not_found' });
+  };
+
+  let allowHighRiskGate = true;
+  const syntheticGate = {
+    async verifyPeerForBotOperation(req: { tier: string; highRiskOperation?: string }) {
+      const isHighRisk = req.highRiskOperation !== undefined || req.tier === 'high_risk';
+      if (isHighRisk && !allowHighRiskGate) {
+        return Object.freeze({
+          allowed: false,
+          decision: { allowed: false, reason: 'human_verification_required', humanVerified: false },
+          coreCheck: {
+            allowed: false,
+            code: 'high_risk_os_auth_required',
+            reason: 'high_risk_denied',
+            remediation: 'verify',
+          },
+          assessment: {
+            riskLevel: 'mitigated',
+            trusted: true,
+            requiresOsHumanVerification: true,
+            findings: [],
+            summary: 'denied',
+          },
+          attestation: { attested: true, assessment: { riskLevel: 'mitigated', trusted: true, requiresOsHumanVerification: true, findings: [], summary: 'denied' } },
+          invalidationEpoch: 0,
+        });
+      }
+      return Object.freeze({
+        allowed: true,
+        decision: { allowed: true, reason: 'ok', humanVerified: true },
+        coreCheck: { allowed: true, platform: 'linux', mode: 'os-isolated', highRiskVerified: isHighRisk },
+        assessment: { riskLevel: 'mitigated', trusted: true, requiresOsHumanVerification: false, findings: [], summary: 'ok' },
+        attestation: {
+          attested: true,
+          session: {
+            sessionId: 'linux:session-2:1000:2000',
+            initiatorId: 'linux-uid:1000',
+            desktopSessionId: '2',
+            startTimeTicks: '777888',
+            subjectPid: 2000,
+            subjectStartTimeTicks: '777888',
+          },
+          assessment: { riskLevel: 'mitigated', trusted: true, requiresOsHumanVerification: false, findings: [], summary: 'ok' },
+        },
+        invalidationEpoch: 0,
+      });
+    },
+    async reverifyLiveSubjectForBotWrite() {
+      return Object.freeze({ allowed: true, reason: 'ok' });
+    },
+    invalidateSession() {},
+  };
+
+  const config = hostMod.parseLinuxBrokerHostCliArgs([
+    '--auth-socket', authSocket,
+    '--bot-socket', botSocket,
+    '--bot-pem-staging-dir', stagingDir,
+    '--enable-github-bot-transport',
+    '--helper-bin', helperBin,
+    '--expected-broker-uid', String(brokerUid),
+    '--trusted-client-uid', String(desktopUid),
+    '--trusted-client-exe', helperBin,
+    '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+    '--loginctl-bin', '/usr/bin/loginctl',
+    '--secret-dir', secretDir,
+    '--master-key-file', masterKeyFile,
+    '--human-verify-backend', 'polkit',
+    '--human-verify-bin', '/usr/bin/pkcheck',
+    '--agents-separate-uid',
+  ]);
+
+  const service = await hostMod.startStandaloneLinuxBrokerService(config, {
+    securityDeps: {
+      platform: 'linux',
+      currentUid: brokerUid,
+      statPath(targetPath: string) {
+        const rootFiles = new Set([helperBin, '/usr/lib/quest/quest-desktop', '/usr/bin/loginctl', '/usr/bin/pkcheck']);
+        if (rootFiles.has(targetPath)) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 };
+        }
+        if (targetPath === secretDir || targetPath === stagingDir) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid };
+        }
+        if (targetPath === masterKeyFile) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100600, uid: brokerUid };
+        }
+        if (targetPath === dir) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040750, uid: brokerUid };
+        }
+        return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040755, uid: 0 };
+      },
+      isExecutable(targetPath: string) {
+        return new Set([helperBin, '/usr/lib/quest/quest-desktop', '/usr/bin/loginctl', '/usr/bin/pkcheck']).has(targetPath);
+      },
+    },
+    botIsolationGateOverride: syntheticGate,
+    runtimeOverrides: {
+      botFetchImpl,
+      statSecretStoreDir: () => ({ isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid }),
+    },
+  });
+
+  try {
+    const botClient = hostMod.createDesktopGitHubBotServiceAdapter({
+      platform: 'linux',
+      linux: {
+        socketPath: botSocket,
+        helperBinaryPath: helperBin,
+        forbidSameUid: false,
+      },
+    }) as import('./github-bot-coordinator.js').IsolatedGitHubBotService;
+
+    // 1. Missing confirmStagedPemHandoff MUST fail closed (no silent import)
+    const noConfirmCoordinator = new DesktopGitHubBotCoordinator({
+      platform: 'linux',
+      service: botClient,
+      isWindowAlive: () => true,
+      getActiveSessionId: () => 'sess-desktop-1',
+      verifyActiveSession: async () => ({ valid: true, sessionId: 'sess-desktop-1' }),
+      selectPemFile: async () => {
+        throw new Error('selectPemFile must not be called in broker_staged_app_id mode');
+      },
+    });
+    const noConfirmRes = await noConfirmCoordinator.importAndBind({
+      profileId: 'gongshu',
+      role: 'executor',
+      appId: 7001,
+      repositories: ['alice/quest'],
+    });
+    assert.equal(noConfirmRes.status, 'unavailable');
+    assert.equal(noConfirmRes.code, 'confirmation_unavailable');
+
+    // 2. Full Desktop coordinator with protected confirmation dialog
+    const confirmRequests: Array<{ operation: string; profileId: string; appId: number; expectedStagedFileName: string; appSlug?: string }> = [];
+    let confirmDecision = false;
+    let filePickerCalled = false;
+
+    const coordinator = new DesktopGitHubBotCoordinator({
+      platform: 'linux',
+      service: botClient,
+      isWindowAlive: () => true,
+      getActiveSessionId: () => 'sess-desktop-1',
+      verifyActiveSession: async () => ({ valid: true, sessionId: 'sess-desktop-1' }),
+      selectPemFile: async () => {
+        filePickerCalled = true;
+        return null;
+      },
+      confirmStagedPemHandoff: async (req) => {
+        confirmRequests.push({
+          operation: req.operation,
+          profileId: req.profileId,
+          appId: req.appId,
+          appSlug: req.appSlug,
+          expectedStagedFileName: req.expectedStagedFileName,
+        });
+        return confirmDecision;
+      },
+    });
+
+    const status = await coordinator.getGitHubBotStatus();
+    assert.equal(status.state, 'ready');
+    assert.equal(status.pemHandoffMode, 'broker_staged_app_id');
+
+    // 2a. Renderer attempting to inject arbitrary path/filename MUST be rejected before confirmation
+    const injectedRes = await coordinator.importAndBind({
+      profileId: 'gongshu',
+      role: 'executor',
+      appId: 7001,
+      repositories: ['alice/quest'],
+      hostSelectedPemPath: '/etc/passwd',
+    });
+    assert.equal(injectedRes.status, 'rejected');
+    assert.equal(confirmRequests.length, 0);
+
+    // 2b. Missing appId in broker_staged_app_id mode MUST be rejected
+    const missingAppIdRes = await coordinator.importAndBind({
+      profileId: 'gongshu',
+      role: 'executor',
+      clientId: 'Iv1.7001gongshu',
+      repositories: ['alice/quest'],
+    });
+    assert.equal(missingAppIdRes.status, 'rejected');
+    assert.equal(confirmRequests.length, 0);
+
+    // 2c. User cancels protected confirmation -> staged github-app-7001.pem MUST NOT be deleted
+    const stagedPemPath = path.join(stagingDir, 'github-app-7001.pem');
+    writeFileSync(stagedPemPath, pem1, { mode: 0o600 });
+    chmodSync(stagedPemPath, 0o600);
+    confirmDecision = false;
+    const cancelRes = await coordinator.importAndBind({
+      profileId: 'gongshu',
+      role: 'executor',
+      appId: 7001,
+      repositories: ['alice/quest'],
+    });
+    assert.equal(cancelRes.status, 'cancelled');
+    assert.equal(existsSync(stagedPemPath), true, 'cancelled import MUST NOT delete staged file');
+    assert.equal(confirmRequests.length, 1);
+    assert.deepEqual(confirmRequests[0], {
+      operation: 'import_bind',
+      profileId: 'gongshu',
+      appId: 7001,
+      appSlug: undefined,
+      expectedStagedFileName: 'github-app-7001.pem',
+    });
+
+    // 2d. High-risk OS verification denied inside broker -> locked, staged file MUST NOT be deleted
+    confirmDecision = true;
+    allowHighRiskGate = false;
+    const deniedGateRes = await coordinator.importAndBind({
+      profileId: 'gongshu',
+      role: 'executor',
+      appId: 7001,
+      repositories: ['alice/quest'],
+    });
+    assert.equal(deniedGateRes.status, 'locked');
+    assert.equal(existsSync(stagedPemPath), true, 'denied OS high-risk auth MUST NOT delete staged file');
+
+    // 2e. Confirmed import + verified OS high-risk auth -> binds via real bot-host IPC and deletes staged copy
+    allowHighRiskGate = true;
+    const bindRes = await coordinator.importAndBind({
+      profileId: 'gongshu',
+      role: 'executor',
+      appId: 7001,
+      installationId: 88001,
+      repositories: ['alice/quest'],
+    });
+    assert.equal(bindRes.status, 'bound');
+    assert.equal(filePickerCalled, false);
+    assert.equal(existsSync(stagedPemPath), false, 'staged github-app-7001.pem MUST be deleted after import');
+    const bindingId = bindRes.status === 'bound' ? bindRes.binding.bindingId : '';
+    assert.ok(bindingId.length > 0);
+
+    // 2f. Rotate key: missing staged file returns clear guidance naming github-app-7001.pem
+    const missingRotateRes = await coordinator.rotateKey({
+      profileId: 'gongshu',
+      bindingId,
+      userConfirmedReplace: true,
+    });
+    assert.equal(missingRotateRes.status, 'rejected');
+    if (missingRotateRes.status === 'rejected') {
+      assert.match(missingRotateRes.message ?? '', /github-app-7001\.pem/);
+    }
+
+    // 2g. Rotate key with staged github-app-7001.pem -> server resolves appId=7001 from existing binding, rotates to v2
+    writeFileSync(stagedPemPath, pem2, { mode: 0o600 });
+    chmodSync(stagedPemPath, 0o600);
+    const rotateRes = await coordinator.rotateKey({
+      profileId: 'gongshu',
+      bindingId,
+      userConfirmedReplace: true,
+    });
+    assert.equal(rotateRes.status, 'rotated');
+    if (rotateRes.status === 'rotated') {
+      assert.equal(rotateRes.binding.version, 2);
+    }
+    assert.equal(existsSync(stagedPemPath), false);
+    assert.equal(confirmRequests[confirmRequests.length - 1]!.operation, 'rotate_key');
+    assert.equal(confirmRequests[confirmRequests.length - 1]!.appSlug, 'gongshu-ai');
+    assert.equal(confirmRequests[confirmRequests.length - 1]!.expectedStagedFileName, 'github-app-7001.pem');
+
+    // 2h. Unbind via real bot-host IPC
+    const unbindRes = await coordinator.unbind({
+      profileId: 'gongshu',
+      bindingId,
+    });
+    assert.equal(unbindRes.status, 'unbound');
+    const finalStatus = await coordinator.getGitHubBotStatus();
+    assert.equal(finalStatus.state, 'ready');
+    assert.equal(finalStatus.bindings.length, 0);
+  } finally {
+    await service.close();
+    hostMod.cleanupCachedLinuxPeerCredHelper();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+    rmSync(stagingDir, { recursive: true, force: true });
+  }
+});

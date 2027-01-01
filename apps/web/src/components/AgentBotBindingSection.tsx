@@ -612,7 +612,9 @@ export function AgentBotBindingSection({
 
           <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
             <span className="text-[11px] text-content-tertiary">
-              私钥仅通过系统原生文件选择器交由隔离服务读取，绝不进入渲染层或日志。
+              {snapshot?.status.pemHandoffMode === 'broker_staged_app_id'
+                ? '受控暂存模式：请填写明确的数字 App ID，并由管理员在独立服务 0700 暂存目录预置 0600 一次性副本 github-app-<AppID>.pem（原下载文件不受影响）。'
+                : '私钥仅通过系统原生文件选择器交由隔离服务读取，绝不进入渲染层或日志。'}
             </span>
             <button
               type="button"

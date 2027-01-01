@@ -249,7 +249,7 @@ Windows 待解决：`UserConsentVerifier` 的结果在客户端进程内产生�
 
 独立服务宿主通过 `startStandaloneLinuxBrokerService`（从 `credential-broker/host/index.ts` 导出）已完成 A+B 线默认装配，并为 D 线保留最小工厂注入点，**缺依赖即禁用，不写假成功**：
 
-- **A+B 线默认 Bot 宿主装配**：当同时配置 `--bot-socket`、`--bot-pem-staging-dir`（broker 独占 `0700`、与 `--secret-dir` 分离）与 `--master-key-file` 时，自动装配 B 线的 `createProtectedGitHubAppsCredentialService`（加密持久化至 `secretStoreDir/github-apps-bindings.enc.json`，与个人令牌文件 `github-user-tokens.enc.json` 隔离）、`createRestrictedGitHubHttpClient`（受独立开关 `--enable-github-bot-transport` 控制，默认关闭）及 `createTrustedPemImportFromProtectedFile`（仅允许专用 staging 目录下的 `0600` 文件且读后删除，绝不回退任意本地 PEM 路径）。仍保留 `botHostDependenciesFactory(ctx)` 供测试或定制覆盖。
+- **A+B 线默认 Bot 宿主装配**：当同时配置 `--bot-socket`、`--bot-pem-staging-dir`（broker 独占 `0700`、严禁与 `--secret-dir`/主密钥/套接字目录重合或嵌套）与 `--master-key-file` 时，自动装配 B 线的 `createProtectedGitHubAppsCredentialService`（加密持久化至 `secretStoreDir/github-apps-bindings.enc.json`，与个人令牌文件 `github-user-tokens.enc.json` 隔离）、`createRestrictedGitHubHttpClient`（受独立开关 `--enable-github-bot-transport` 控制，默认关闭）及受控暂存解析器 `stagedPemImporter`（`get_status` 宣告 `pemHandoffMode: 'broker_staged_app_id'`；导入按已确认目标 `appId`、轮换按服务端既有绑定的 `appId` 在暂存目录内固定解析 `github-app-<AppID>.pem`，校验 `0600` 与有效 RSA PEM 且核对同 inode 后删除一次性副本，绝不接受渲染层/客户端任意路径或降级；缺失副本时返回明确预置指引，详见 [github-bot-setup.md](../github-bot-setup.md) 及其中原生文件句柄 `SCM_RIGHTS` 后续待办）。仍保留 `botHostDependenciesFactory(ctx)` 供测试或定制覆盖。
 - **D 线变更 IPC 工厂注入**：`changeHostFactory(ctx)` 由 D 线提供变更审批/合入 IPC 宿主句柄（`{ socketPath, revokeSession?, close }`）；未注入或返回 `undefined` 时，变更 IPC 保持 `{ enabled: false, reason: 'missing_change_host_factory' }`，不绑定 `--change-socket`。
 
 B 线独立使用 `createBotIsolationGate`（从 `credential-broker/host/index.ts` 导出）给 Bot 凭据操作把关，无需修改宿主核心模块。

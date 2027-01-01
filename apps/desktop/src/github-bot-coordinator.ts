@@ -3,6 +3,20 @@ import { isSupportedDesktopPlatform, type GitHubAuthReason, type GitHubAuthState
 export type GitHubBotRole = 'executor' | 'reviewer';
 export type GitHubBotState = GitHubAuthState;
 export type GitHubBotReason = GitHubAuthReason;
+export type GitHubBotPemHandoffMode = 'broker_staged_app_id' | 'host_file_picker';
+export type GitHubBotPemSourceMode = 'broker_staged' | 'host_selected_path';
+
+export interface StagedPemHandoffConfirmRequest {
+  readonly operation: 'import_bind' | 'rotate_key';
+  readonly profileId: string;
+  readonly appId: number;
+  readonly appSlug?: string;
+  readonly bindingId?: string;
+  readonly expectedStagedFileName: string;
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+}
 
 export interface GitHubBotCommitIdentity {
   readonly name: string;
@@ -65,6 +79,7 @@ export interface GitHubBotStatus {
   readonly reason: GitHubBotReason;
   readonly bindings: readonly GitHubBotBindingRef[];
   readonly interactiveHumanVerificationAvailable?: boolean;
+  readonly pemHandoffMode?: GitHubBotPemHandoffMode;
 }
 
 export interface GitHubBotHumanVerificationResult {
@@ -128,11 +143,17 @@ export interface IsolatedGitHubBotService {
   getStatus(context: { readonly platform: string; readonly signal?: AbortSignal }): Promise<unknown>;
   verifyHuman?(context: { readonly platform: string; readonly signal?: AbortSignal }): Promise<unknown>;
   importAndBind(
-    payload: GitHubBotImportInput & { readonly hostSelectedPemPath: string },
+    payload: GitHubBotImportInput & {
+      readonly pemSourceMode?: GitHubBotPemSourceMode;
+      readonly hostSelectedPemPath?: string;
+    },
     context: { readonly platform: string; readonly signal?: AbortSignal },
   ): Promise<unknown>;
   rotateKey(
-    payload: GitHubBotRotateInput & { readonly hostSelectedPemPath: string },
+    payload: GitHubBotRotateInput & {
+      readonly pemSourceMode?: GitHubBotPemSourceMode;
+      readonly hostSelectedPemPath?: string;
+    },
     context: { readonly platform: string; readonly signal?: AbortSignal },
   ): Promise<unknown>;
   unbind(
@@ -148,6 +169,14 @@ export interface DesktopGitHubBotCoordinatorOptions {
   readonly getActiveSessionId: () => string | undefined;
   readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   readonly selectPemFile: (options: { readonly title: string }) => Promise<string | null>;
+  /**
+   * Protected Desktop main-process confirmation dialog used in production controlled
+   * staging mode (`pemHandoffMode === 'broker_staged_app_id'`).
+   * MUST explicitly show App ID, AgentProfile, operation, and required staged filename
+   * (`github-app-<appId>.pem`). Missing confirmation handler ALWAYS fails closed
+   * (no silent / unprompted import).
+   */
+  readonly confirmStagedPemHandoff?: (request: StagedPemHandoffConfirmRequest) => Promise<boolean>;
   readonly requestTimeoutMs?: number;
 }
 
@@ -563,7 +592,17 @@ export function sanitizeGitHubBotStatus(
       }
     }
   }
-  return { platform, state: 'ready', reason: 'ok', bindings };
+  const pemHandoffMode: GitHubBotPemHandoffMode | undefined =
+    raw.pemHandoffMode === 'broker_staged_app_id' || raw.pemHandoffMode === 'host_file_picker'
+      ? raw.pemHandoffMode
+      : undefined;
+  return {
+    platform,
+    state: 'ready',
+    reason: 'ok',
+    bindings,
+    ...(pemHandoffMode ? { pemHandoffMode } : {}),
+  };
 }
 
 export function sanitizeGitHubBotOperationResult(raw: unknown): GitHubBotOperationResult {
@@ -677,6 +716,7 @@ export class DesktopGitHubBotCoordinator {
   private readonly getActiveSessionId: () => string | undefined;
   private readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   private readonly selectPemFile: (options: { readonly title: string }) => Promise<string | null>;
+  private readonly confirmStagedPemHandoff?: (request: StagedPemHandoffConfirmRequest) => Promise<boolean>;
   private readonly requestTimeoutMs: number;
   private shuttingDown = false;
   private epoch = 0;
@@ -689,6 +729,7 @@ export class DesktopGitHubBotCoordinator {
     this.getActiveSessionId = options.getActiveSessionId;
     this.verifyActiveSession = options.verifyActiveSession;
     this.selectPemFile = options.selectPemFile;
+    this.confirmStagedPemHandoff = options.confirmStagedPemHandoff;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
   }
 
@@ -952,18 +993,62 @@ export class DesktopGitHubBotCoordinator {
       return { status: 'unavailable', code: 'service_missing', message: '凭据服务未连接' };
     }
 
-    let selectedPemPath: string | null;
-    try {
-      selectedPemPath = await this.selectPemFile({
-        title: input.role === 'executor' ? '选择公输 GitHub App 私钥 (.pem)' : '选择明鉴 GitHub App 私钥 (.pem)',
-      });
-    } catch {
-      return { status: 'failed', message: '无法打开系统文件选择器' };
+    const useBrokerStagedMode = precheck.pemHandoffMode === 'broker_staged_app_id';
+    let selectedPemPath: string | null = null;
+
+    if (useBrokerStagedMode) {
+      if (input.appId === undefined) {
+        return {
+          status: 'rejected',
+          code: 'IDENTITY_MISMATCH',
+          message: '受控暂存导入模式必须填写明确的数字 GitHub App ID，以便核对预置的 github-app-<AppID>.pem',
+        };
+      }
+      if (!this.confirmStagedPemHandoff) {
+        return {
+          status: 'unavailable',
+          code: 'confirmation_unavailable',
+          message: '桌面端未配置受保护确认对话框，已拒绝无提示导入',
+        };
+      }
+      const expectedStagedFileName = `github-app-${input.appId}.pem`;
+      const roleLabel = input.role === 'executor' ? '公输（执行者）' : '明鉴（独立审查者）';
+      let confirmed: boolean;
+      try {
+        confirmed = await this.confirmStagedPemHandoff({
+          operation: 'import_bind',
+          profileId: input.profileId,
+          appId: input.appId,
+          expectedStagedFileName,
+          title: '确认受控暂存导入 GitHub App 私钥',
+          message: `将为智能体 ${input.profileId}（${roleLabel}）导入并绑定 GitHub App #${input.appId}`,
+          detail: [
+            `操作：首次导入并绑定`,
+            `目标 Profile：${input.profileId}（${roleLabel}）`,
+            `目标 GitHub App ID：${input.appId}`,
+            `需由管理员在独立服务 0700 暂存目录预置 0600 一次性副本：${expectedStagedFileName}`,
+            '继续后将触发独立系统级高风险真人核验；原下载 PEM 文件不会被修改，取消不会触碰暂存文件。',
+          ].join('\n'),
+        });
+      } catch {
+        return { status: 'failed', message: '无法打开受保护确认对话框' };
+      }
+      if (!confirmed) {
+        return { status: 'cancelled', message: '已取消受控暂存导入（未接触或删除暂存文件）' };
+      }
+    } else {
+      try {
+        selectedPemPath = await this.selectPemFile({
+          title: input.role === 'executor' ? '选择公输 GitHub App 私钥 (.pem)' : '选择明鉴 GitHub App 私钥 (.pem)',
+        });
+      } catch {
+        return { status: 'failed', message: '无法打开系统文件选择器' };
+      }
+      if (!selectedPemPath) {
+        return { status: 'cancelled', message: '已取消选择 PEM 文件' };
+      }
     }
 
-    if (!selectedPemPath) {
-      return { status: 'cancelled', message: '已取消选择 PEM 文件' };
-    }
     if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
       return { status: 'cancelled', message: '窗口或会话状态已变化，已取消绑定操作' };
     }
@@ -977,10 +1062,15 @@ export class DesktopGitHubBotCoordinator {
         return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝导入' };
       }
       const rawResult = await service.importAndBind(
-        {
-          ...input,
-          hostSelectedPemPath: selectedPemPath,
-        },
+        useBrokerStagedMode
+          ? {
+            ...input,
+            pemSourceMode: 'broker_staged',
+          }
+          : {
+            ...input,
+            hostSelectedPemPath: selectedPemPath!,
+          },
         { platform: this.platform, signal: controller.signal },
       );
       if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive()) {
@@ -1017,18 +1107,66 @@ export class DesktopGitHubBotCoordinator {
       return { status: 'unavailable', code: 'service_missing', message: '凭据服务未连接' };
     }
 
-    let selectedPemPath: string | null;
-    try {
-      selectedPemPath = await this.selectPemFile({
-        title: '选择新的 GitHub App 私钥 (.pem) 以完成轮换',
-      });
-    } catch {
-      return { status: 'failed', message: '无法打开系统文件选择器' };
+    const useBrokerStagedMode = precheck.pemHandoffMode === 'broker_staged_app_id';
+    let selectedPemPath: string | null = null;
+
+    if (useBrokerStagedMode) {
+      const existingBinding = precheck.bindings.find(
+        (item) => item.bindingId === input.bindingId && item.profileId === input.profileId && item.status === 'active',
+      );
+      if (!existingBinding) {
+        return {
+          status: 'rejected',
+          code: 'IDENTITY_MISMATCH',
+          message: '未找到匹配的活跃 GitHub App 绑定记录，已拒绝轮换',
+        };
+      }
+      if (!this.confirmStagedPemHandoff) {
+        return {
+          status: 'unavailable',
+          code: 'confirmation_unavailable',
+          message: '桌面端未配置受保护确认对话框，已拒绝无提示轮换',
+        };
+      }
+      const expectedStagedFileName = `github-app-${existingBinding.appId}.pem`;
+      let confirmed: boolean;
+      try {
+        confirmed = await this.confirmStagedPemHandoff({
+          operation: 'rotate_key',
+          profileId: input.profileId,
+          appId: existingBinding.appId,
+          appSlug: existingBinding.appSlug,
+          bindingId: input.bindingId,
+          expectedStagedFileName,
+          title: '确认受控暂存轮换 GitHub App 私钥',
+          message: `将为智能体 ${input.profileId} 轮换 GitHub App「${existingBinding.appSlug}」(#${existingBinding.appId}) 私钥`,
+          detail: [
+            `操作：轮换已有绑定私钥`,
+            `目标 Profile：${input.profileId}`,
+            `目标 GitHub App：${existingBinding.appSlug}（App ID: ${existingBinding.appId}）`,
+            `需由管理员在独立服务 0700 暂存目录预置新密钥 0600 一次性副本：${expectedStagedFileName}`,
+            '继续后将触发独立系统级高风险真人核验；原下载 PEM 文件不会被修改，取消不会触碰暂存文件。',
+          ].join('\n'),
+        });
+      } catch {
+        return { status: 'failed', message: '无法打开受保护确认对话框' };
+      }
+      if (!confirmed) {
+        return { status: 'cancelled', message: '已取消受控暂存轮换（未接触或删除暂存文件）' };
+      }
+    } else {
+      try {
+        selectedPemPath = await this.selectPemFile({
+          title: '选择新的 GitHub App 私钥 (.pem) 以完成轮换',
+        });
+      } catch {
+        return { status: 'failed', message: '无法打开系统文件选择器' };
+      }
+      if (!selectedPemPath) {
+        return { status: 'cancelled', message: '已取消选择新 PEM 文件' };
+      }
     }
 
-    if (!selectedPemPath) {
-      return { status: 'cancelled', message: '已取消选择新 PEM 文件' };
-    }
     if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
       return { status: 'cancelled', message: '窗口或会话状态已变化，已取消轮换操作' };
     }
@@ -1042,10 +1180,15 @@ export class DesktopGitHubBotCoordinator {
         return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝轮换' };
       }
       const rawResult = await service.rotateKey(
-        {
-          ...input,
-          hostSelectedPemPath: selectedPemPath,
-        },
+        useBrokerStagedMode
+          ? {
+            ...input,
+            pemSourceMode: 'broker_staged',
+          }
+          : {
+            ...input,
+            hostSelectedPemPath: selectedPemPath!,
+          },
         { platform: this.platform, signal: controller.signal },
       );
       if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive()) {

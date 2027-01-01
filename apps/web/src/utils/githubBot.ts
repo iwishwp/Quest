@@ -310,9 +310,19 @@ export function normalizeGitHubBotStatus(
     if (!normalized) return fail();
     bindings.push(normalized);
   }
+  const pemHandoffMode =
+    obj.pemHandoffMode === 'broker_staged_app_id' || obj.pemHandoffMode === 'host_file_picker'
+      ? obj.pemHandoffMode
+      : undefined;
   return {
     valid: true,
-    status: { platform, state: 'ready', reason: 'ok', bindings },
+    status: {
+      platform,
+      state: 'ready',
+      reason: 'ok',
+      bindings,
+      ...(pemHandoffMode ? { pemHandoffMode } : {}),
+    },
   };
 }
 

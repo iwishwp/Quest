@@ -96,6 +96,7 @@ export interface GitHubBotStatus {
   reason: GitHubAuthReason;
   bindings: GitHubBotBindingRef[];
   interactiveHumanVerificationAvailable?: boolean;
+  pemHandoffMode?: 'broker_staged_app_id' | 'host_file_picker';
 }
 
 export interface GitHubBotHumanVerificationResult {

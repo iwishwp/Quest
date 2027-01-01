@@ -174,6 +174,8 @@ export function createBrokerTrustedChangeState(
   const now = options.now ?? (() => Date.now());
   const projects = new Map<string, TrustedProjectPolicyRecord>();
   const taskPins = new Map<string, TrustedTaskPinRecord>();
+  // M1: Enforce at most one active project ownership per taskId across the entire broker.
+  const activeProjectByTaskId = new Map<string, string>();
   const taskDecisionHints = new Map<string, {
     humanDecisionApprovedHeadSha?: string;
     humanMergeAuthorizedHeadSha?: string;
@@ -289,6 +291,9 @@ export function createBrokerTrustedChangeState(
               && pin.pinnedExecutorProfileId !== record.defaultExecutorProfileId);
           if (violates) {
             taskPins.set(key, Object.freeze({ ...pin, active: false }));
+            if (activeProjectByTaskId.get(tid) === input.projectId) {
+              activeProjectByTaskId.delete(tid);
+            }
           }
         }
         onProjectPolicyInvalidated?.({
@@ -306,6 +311,16 @@ export function createBrokerTrustedChangeState(
       projects.set(projectId, Object.freeze({ ...prev, active: false, updatedAtMs: now() }));
       clearProjectDecisionHints(projectId);
       const affectedTaskIds = listProjectTaskIds(projectId);
+      for (const tid of affectedTaskIds) {
+        const key = taskKey(projectId, tid);
+        const pin = taskPins.get(key);
+        if (pin && pin.active) {
+          taskPins.set(key, Object.freeze({ ...pin, active: false }));
+        }
+        if (activeProjectByTaskId.get(tid) === projectId) {
+          activeProjectByTaskId.delete(tid);
+        }
+      }
       onProjectPolicyInvalidated?.({
         projectId,
         affectedTaskIds: Object.freeze(affectedTaskIds),
@@ -355,6 +370,16 @@ export function createBrokerTrustedChangeState(
         };
       }
 
+      // M1: Each taskId may belong to at most ONE active project at a time.
+      const existingOwnerProject = activeProjectByTaskId.get(input.taskId);
+      if (existingOwnerProject !== undefined && existingOwnerProject !== input.projectId) {
+        return {
+          ok: false,
+          code: 'task_project_conflict',
+          message: '该任务已归属其他项目，改归前须显式撤销原项目的任务固定绑定',
+        };
+      }
+
       // Decision 1: Once a task is pinned, subsequent drift in executor/project/repo/PR is rejected.
       const key = taskKey(input.projectId, input.taskId);
       const existing = taskPins.get(key);
@@ -387,6 +412,7 @@ export function createBrokerTrustedChangeState(
         pinnedAtMs: now(),
       });
       taskPins.set(key, record);
+      activeProjectByTaskId.set(input.taskId, input.projectId);
       return { ok: true, record };
     },
 
@@ -395,6 +421,9 @@ export function createBrokerTrustedChangeState(
       const existing = taskPins.get(key);
       if (!existing || !existing.active) return false;
       taskPins.set(key, Object.freeze({ ...existing, active: false }));
+      if (activeProjectByTaskId.get(taskId) === projectId) {
+        activeProjectByTaskId.delete(taskId);
+      }
       taskDecisionHints.set(key, { humanDecisionRevoked: true });
       onTaskInvalidated?.({ projectId, taskId });
       return true;
@@ -438,7 +467,33 @@ export function createBrokerTrustedChangeState(
       });
       const dKey = desktopSubjectKey(subject);
 
-      // If this exact OS desktop subject was previously linked to a different Quest session, revoke the old link.
+      // B1: Enforce strict 1:1 session binding and forbid resurrecting revoked IDs.
+      const existingById = sessionsById.get(questSessionId);
+      if (existingById) {
+        if (!existingById.active || existingById.revokedAtMs !== undefined) {
+          return {
+            ok: false,
+            code: 'session_id_revoked',
+            message: '已撤销的会话标识不可复活或复用，换会话必须使用新标识',
+          };
+        }
+        const exactSameBinding =
+          desktopSubjectKey(existingById.desktopSubject) === dKey
+          && existingById.initiatorId === input.initiatorId
+          && existingById.humanId === input.humanId
+          && existingById.humanLogin === input.humanLogin;
+        if (exactSameBinding) {
+          return { ok: true, record: existingById };
+        }
+        return {
+          ok: false,
+          code: 'session_id_conflict',
+          message: '会话标识已绑定其他桌面主体或用户身份，禁止跨主体复用',
+        };
+      }
+
+      // If this exact OS desktop subject was previously linked to a different Quest session,
+      // revoke the old session link (new session MUST have a new questSessionId).
       const prevSessionId = sessionIdByDesktopKey.get(dKey);
       if (prevSessionId && prevSessionId !== questSessionId) {
         const prev = sessionsById.get(prevSessionId);
@@ -554,6 +609,8 @@ export function createBrokerTrustedChangeState(
       if (!questSessionId) return undefined;
       const rec = sessionsById.get(questSessionId);
       if (!rec || !rec.active || rec.revokedAtMs !== undefined) return undefined;
+      // B1: Reverse-verify that the stored record points back to this exact OS desktop subject.
+      if (desktopSubjectKey(rec.desktopSubject) !== dKey) return undefined;
       return rec.questSessionId;
     },
 
@@ -638,6 +695,7 @@ export function createBrokerTrustedChangeState(
       disposed = true;
       projects.clear();
       taskPins.clear();
+      activeProjectByTaskId.clear();
       taskDecisionHints.clear();
       sessionsById.clear();
       sessionIdByDesktopKey.clear();

@@ -490,6 +490,81 @@ export class DaemonManager {
     }
   }
 
+  async readAuthoritativeSnapshot<T = Record<string, unknown>>(signal?: AbortSignal): Promise<T | null> {
+    if (!this.baseUrl || !this.sessionToken) return null;
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/api/snapshot`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${this.sessionToken}`,
+        },
+        signal,
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async submitChangeApproval<T = Record<string, unknown>>(input: {
+    readonly changeId: string;
+    readonly expectedRevision: number;
+    readonly expectedHeadSha: string;
+    readonly clientMsgId: string;
+    readonly action: 'approve_only' | 'approve_and_merge';
+    readonly expectedMergeIdentityMode: 'human' | 'agent_profile';
+    readonly expectedMergePolicyRevision: number;
+    readonly signal?: AbortSignal;
+  }): Promise<
+    | { readonly ok: true; readonly change: T }
+    | { readonly ok: false; readonly definitiveNonWrite: boolean; readonly statusCode?: number; readonly message?: string }
+  > {
+    if (!this.baseUrl || !this.sessionToken) {
+      return { ok: false, definitiveNonWrite: true, message: '桌面端尚未建立可信 Daemon 会话' };
+    }
+    try {
+      const res = await this.fetchImpl(
+        `${this.baseUrl}/api/assistant/changes/${encodeURIComponent(input.changeId)}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.sessionToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            expectedRevision: input.expectedRevision,
+            expectedHeadSha: input.expectedHeadSha,
+            clientMsgId: input.clientMsgId,
+            action: input.action,
+            expectedMergeIdentityMode: input.expectedMergeIdentityMode,
+            expectedMergePolicyRevision: input.expectedMergePolicyRevision,
+          }),
+          signal: input.signal,
+        },
+      );
+      if (res.ok) {
+        const change = (await res.json()) as T;
+        return { ok: true, change };
+      }
+      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 409) {
+        return {
+          ok: false,
+          definitiveNonWrite: true,
+          statusCode: res.status,
+          message: '本次审批未获准，请刷新核对授权和版本后重试',
+        };
+      }
+      return {
+        ok: false,
+        definitiveNonWrite: false,
+        statusCode: res.status,
+      };
+    } catch {
+      return { ok: false, definitiveNonWrite: false };
+    }
+  }
+
   async stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {

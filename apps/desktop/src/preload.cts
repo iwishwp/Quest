@@ -168,6 +168,36 @@ export type GitHubBotOperationResult =
     message?: string;
   };
 
+export interface ChangeDecisionServiceStatus {
+  platform: string;
+  state: 'unavailable' | 'locked' | 'ready';
+  reason:
+    | 'ok'
+    | 'unsupported_platform'
+    | 'service_missing'
+    | 'isolation_unverified'
+    | 'human_verification_required'
+    | 'unreachable';
+}
+
+export interface DesktopChangeApprovalRequest {
+  changeId: string;
+  expectedRevision: number;
+  requestedAction: 'approve_only' | 'approve_and_merge' | 'authorize';
+}
+
+export type DesktopChangeApprovalResult =
+  | {
+    status: 'approved';
+    action: 'approve_only' | 'approve_and_merge';
+    change: Record<string, unknown>;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'uncertain' | 'failed';
+    code?: string;
+    message: string;
+  };
+
 export interface QuestDesktopBridge {
   readonly isDesktop: true;
   readonly platform: string;
@@ -181,6 +211,8 @@ export interface QuestDesktopBridge {
   importGitHubBotBinding(request: GitHubBotImportRequest): Promise<GitHubBotOperationResult>;
   rotateGitHubBotKey(request: GitHubBotRotateRequest): Promise<GitHubBotOperationResult>;
   unbindGitHubBotBinding(request: GitHubBotUnbindRequest): Promise<GitHubBotOperationResult>;
+  getChangeDecisionStatus(): Promise<ChangeDecisionServiceStatus>;
+  confirmAndApproveChange(request: DesktopChangeApprovalRequest): Promise<DesktopChangeApprovalResult>;
 }
 
 function isAllowedGitHubAuthAction(action: unknown): action is GitHubAuthAction {
@@ -225,6 +257,12 @@ const bridge: QuestDesktopBridge = Object.freeze({
     ipcRenderer.invoke('quest:github-bot-rotate-key', request) as Promise<GitHubBotOperationResult>,
   unbindGitHubBotBinding: (request: GitHubBotUnbindRequest): Promise<GitHubBotOperationResult> =>
     ipcRenderer.invoke('quest:github-bot-unbind', request) as Promise<GitHubBotOperationResult>,
+  getChangeDecisionStatus: (): Promise<ChangeDecisionServiceStatus> =>
+    ipcRenderer.invoke('quest:change-decision-status') as Promise<ChangeDecisionServiceStatus>,
+  confirmAndApproveChange: (
+    request: DesktopChangeApprovalRequest,
+  ): Promise<DesktopChangeApprovalResult> =>
+    ipcRenderer.invoke('quest:change-confirm-approve', request) as Promise<DesktopChangeApprovalResult>,
 });
 
 contextBridge.exposeInMainWorld('questDesktop', bridge);

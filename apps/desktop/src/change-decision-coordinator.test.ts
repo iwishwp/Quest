@@ -1,0 +1,338 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  DesktopChangeDecisionCoordinator,
+  parseDesktopChangeApprovalRequest,
+  type AuthoritativeChangeApprovalRecord,
+  type AuthoritativeDaemonSnapshot,
+  type NativeChangeConfirmationPrompt,
+} from './change-decision-coordinator.js';
+import {
+  resolveChangeDecisionClientModulePath,
+  type DesktopRecordHumanDecisionPayload,
+  type IsolatedChangeDecisionClientLike,
+} from './isolated-change-decision-bridge.js';
+
+const HEAD_SHA = 'a'.repeat(40);
+const BASE_SHA = 'b'.repeat(40);
+
+function makeChange(overrides?: Partial<AuthoritativeChangeApprovalRecord>): AuthoritativeChangeApprovalRecord {
+  return {
+    id: 'chg_1',
+    taskId: 'task_1',
+    provider: 'github',
+    repository: 'acme/quest',
+    number: 42,
+    url: 'https://github.com/acme/quest/pull/42',
+    title: 'Wire isolated change decisions',
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    review: 'Independent review passed with full isolation coverage.',
+    impact: 'Desktop Main exclusively registers decisions before Daemon approve.',
+    checks: 'passed',
+    independentReview: 'passed',
+    mergeable: true,
+    executorProfileId: 'gongshu',
+    executorName: '公输',
+    mergeIdentityMode: 'human',
+    mergePolicyRevision: 3,
+    mergeActorLabel: 'octocat',
+    status: 'pending',
+    revision: 5,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(change: AuthoritativeChangeApprovalRecord = makeChange()): AuthoritativeDaemonSnapshot {
+  return {
+    tasks: [
+      {
+        id: 'task_1',
+        code: 'Q-42',
+        projectId: 'proj_1',
+        memberProfiles: [{ id: 'gongshu', name: '公输' }],
+      },
+    ],
+    assistantState: {
+      changeApprovalEnabled: true,
+      changeApprovals: [change],
+    },
+  };
+}
+
+test('parseDesktopChangeApprovalRequest rejects renderer record/revoke/credential/snapshot smuggling', () => {
+  const forbidden = [
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge', record: true },
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge', revoke: 'dec_1' },
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge', decisionKind: 'approve_and_merge' },
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge', humanVerified: true },
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge', expectedSnapshot: {} },
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge', pemPath: '/tmp/a.pem' },
+    { changeId: 'chg_1', expectedRevision: -1, requestedAction: 'approve_and_merge' },
+    { changeId: 'chg_1', expectedRevision: 5, requestedAction: 'record' },
+  ];
+  for (const bad of forbidden) {
+    assert.equal(parseDesktopChangeApprovalRequest(bad), null);
+  }
+  const ok = parseDesktopChangeApprovalRequest({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.ok(ok);
+  assert.equal(ok.changeId, 'chg_1');
+});
+
+test('resolveChangeDecisionClientModulePath never falls back to cwd and rejects symlinks', () => {
+  const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-dec-empty-'));
+  const emptyDesktopDist = path.join(emptyRoot, 'apps', 'desktop', 'dist');
+  fs.mkdirSync(emptyDesktopDist, { recursive: true });
+  try {
+    assert.equal(resolveChangeDecisionClientModulePath(emptyDesktopDist), undefined);
+    const built = resolveChangeDecisionClientModulePath();
+    assert.ok(built, 'expected built decision-client.js to exist');
+    const linkDir = path.join(emptyRoot, 'apps', 'daemon', 'dist', 'credential-broker', 'change-ipc');
+    fs.mkdirSync(linkDir, { recursive: true });
+    fs.symlinkSync(built, path.join(linkDir, 'decision-client.js'));
+    assert.equal(resolveChangeDecisionClientModulePath(emptyDesktopDist), undefined);
+  } finally {
+    fs.rmSync(emptyRoot, { recursive: true, force: true });
+  }
+});
+
+test('DesktopChangeDecisionCoordinator: fails closed when disabled/non-Linux, cancels cleanly, and binds actual native user choice', async () => {
+  let dialogCalls = 0;
+  let recordCalls = 0;
+  let submitCalls = 0;
+  let capturedPrompt: NativeChangeConfirmationPrompt | undefined;
+  let capturedPayload: DesktopRecordHumanDecisionPayload | undefined;
+  let capturedSubmitAction: string | undefined;
+
+  // 1. Missing / disabled client -> unavailable, zero dialog/writes
+  const disabledCoord = new DesktopChangeDecisionCoordinator({
+    platform: 'linux',
+    client: null,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess-1',
+    readAuthoritativeSnapshot: async () => makeSnapshot(),
+    submitDaemonApproval: async () => {
+      submitCalls += 1;
+      return { ok: true, change: makeChange({ status: 'confirming', revision: 6 }) };
+    },
+    confirmNative: async () => {
+      dialogCalls += 1;
+      return 'approve_and_merge';
+    },
+  });
+  const unavail = await disabledCoord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(unavail.status, 'unavailable');
+  assert.equal(dialogCalls, 0);
+  assert.equal(submitCalls, 0);
+
+  // 2. Enabled client: native Cancel -> zero record/submit
+  const client: IsolatedChangeDecisionClientLike = {
+    enabled: true,
+    async getStatus() {
+      return { platform: 'linux', state: 'ready', reason: 'ok' };
+    },
+    async recordDecision(payload) {
+      recordCalls += 1;
+      capturedPayload = payload;
+      return {
+        ok: true,
+        receipt: {
+          decisionId: `dec_${recordCalls}`,
+          bindingId: 'bind_1',
+          decisionKind: payload.decisionKind,
+          headSha: payload.expectedSnapshot.headSha,
+          decidedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+      };
+    },
+    async revokeDecision() {
+      return { ok: true, revokedCount: 1 };
+    },
+  };
+
+  let nextChoice: 'cancel' | 'approve_only' | 'approve_and_merge' = 'cancel';
+  const coord = new DesktopChangeDecisionCoordinator({
+    platform: 'linux',
+    client,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'sess-1',
+    verifyActiveSession: async () => ({ valid: true, sessionId: 'sess-1' }),
+    readAuthoritativeSnapshot: async () => makeSnapshot(),
+    submitDaemonApproval: async (input) => {
+      submitCalls += 1;
+      capturedSubmitAction = input.action;
+      return { ok: true, change: makeChange({ status: 'confirming', revision: 6 }) };
+    },
+    confirmNative: async (prompt) => {
+      dialogCalls += 1;
+      capturedPrompt = prompt;
+      return nextChoice;
+    },
+  });
+
+  const cancelled = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 0);
+  assert.equal(submitCalls, 0);
+  assert.ok(capturedPrompt);
+  assert.equal(capturedPrompt.defaultId, 0);
+  assert.equal(capturedPrompt.cancelId, 0);
+  assert.match(capturedPrompt.detail, new RegExp(HEAD_SHA));
+  assert.match(capturedPrompt.detail, new RegExp(BASE_SHA));
+  assert.match(capturedPrompt.detail, /acme\/quest PR #42/);
+  assert.match(capturedPrompt.detail, /本人合入/);
+
+  // 3. User downgrades from approve_and_merge to approve_only in native dialog -> BOTH broker & Daemon receive approve_only!
+  nextChoice = 'approve_only';
+  const approvedOnly = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(approvedOnly.status, 'approved');
+  assert.equal(approvedOnly.action, 'approve_only');
+  assert.equal(capturedPayload?.decisionKind, 'approve_only');
+  assert.equal(capturedSubmitAction, 'approve_only');
+});
+
+test('DesktopChangeDecisionCoordinator: blocks drift, silent session switch, concurrent duplicates, and uncertain auto-replay', async () => {
+  let activeSession = 'sess-A';
+  let currentChange = makeChange();
+  let dialogCalls = 0;
+  let recordCalls = 0;
+  let revokeCalls = 0;
+  let submitCalls = 0;
+  let daemonResult: { ok: true; change: AuthoritativeChangeApprovalRecord } | { ok: false; definitiveNonWrite: boolean } = {
+    ok: true,
+    change: makeChange({ status: 'confirming', revision: 6 }),
+  };
+  let onDialog: (() => Promise<void>) | undefined;
+  let onRecord: (() => Promise<void>) | undefined;
+
+  const client: IsolatedChangeDecisionClientLike = {
+    enabled: true,
+    async getStatus() {
+      return { platform: 'linux', state: 'ready', reason: 'ok' };
+    },
+    async recordDecision(payload) {
+      recordCalls += 1;
+      if (onRecord) await onRecord();
+      return {
+        ok: true,
+        receipt: {
+          decisionId: `dec_${recordCalls}`,
+          bindingId: 'bind_1',
+          decisionKind: payload.decisionKind,
+          headSha: payload.expectedSnapshot.headSha,
+          decidedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+      };
+    },
+    async revokeDecision() {
+      revokeCalls += 1;
+      return { ok: true, revokedCount: 1 };
+    },
+  };
+
+  const coord = new DesktopChangeDecisionCoordinator({
+    platform: 'linux',
+    client,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSession,
+    verifyActiveSession: async () => ({ valid: true, sessionId: activeSession }),
+    readAuthoritativeSnapshot: async () => makeSnapshot(currentChange),
+    submitDaemonApproval: async () => {
+      submitCalls += 1;
+      return daemonResult;
+    },
+    confirmNative: async () => {
+      dialogCalls += 1;
+      if (onDialog) await onDialog();
+      return 'approve_and_merge';
+    },
+  });
+
+  // 1. Concurrent duplicate confirmAndApprove -> strictly one dialog/record/submit
+  const [c1, c2] = await Promise.all([
+    coord.confirmAndApprove({ changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge' }),
+    coord.confirmAndApprove({ changeId: 'chg_1', expectedRevision: 5, requestedAction: 'approve_and_merge' }),
+  ]);
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
+  assert.deepEqual([c1.status, c2.status].sort(), ['approved', 'rejected']);
+
+  // 2. Drift during confirmation dialog -> zero record, zero Daemon submit
+  recordCalls = 0;
+  submitCalls = 0;
+  onDialog = async () => {
+    currentChange = makeChange({ headSha: 'c'.repeat(40) });
+    onDialog = undefined;
+  };
+  const drifted = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(drifted.status, 'drifted');
+  assert.equal(recordCalls, 0);
+  assert.equal(submitCalls, 0);
+
+  // 3. Silent A->B session switch during recordDecision -> revokes decision, zero Daemon submit
+  currentChange = makeChange();
+  activeSession = 'sess-A';
+  revokeCalls = 0;
+  submitCalls = 0;
+  onRecord = async () => {
+    activeSession = 'sess-B';
+    onRecord = undefined;
+  };
+  const switched = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(switched.status, 'locked');
+  assert.equal(revokeCalls, 1);
+  assert.equal(submitCalls, 0);
+
+  // 4. Uncertain Daemon outcome -> returns uncertain and blocks blind duplicate replay on same revision
+  activeSession = 'sess-B';
+  submitCalls = 0;
+  daemonResult = { ok: false, definitiveNonWrite: false };
+  const uncertain1 = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(uncertain1.status, 'uncertain');
+  assert.equal(submitCalls, 1);
+
+  const replayBlocked = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(replayBlocked.status, 'uncertain');
+  assert.equal(replayBlocked.code, 'UNCERTAIN_PENDING_RECONCILE');
+  assert.equal(submitCalls, 1, 'must never auto-replay or re-submit on same uncertain revision');
+});

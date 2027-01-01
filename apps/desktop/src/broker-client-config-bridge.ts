@@ -3,6 +3,10 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { IsolatedGitHubAuthService } from './github-auth-coordinator.js';
 import type { IsolatedGitHubBotService } from './github-bot-coordinator.js';
+import {
+  loadDesktopIsolatedChangeDecisionClient,
+  type IsolatedChangeDecisionClientLike,
+} from './isolated-change-decision-bridge.js';
 import { loadDesktopIsolatedGitHubAuthService } from './isolated-github-auth-bridge.js';
 import { loadDesktopIsolatedGitHubBotService } from './isolated-github-bot-bridge.js';
 
@@ -13,6 +17,7 @@ export interface TrustedDesktopLinuxBrokerClientConfig {
   readonly authSocketPath: string;
   readonly botSocketPath: string;
   readonly changeSocketPath?: string;
+  readonly decisionSocketPath?: string;
 }
 
 export type DesktopBrokerClientConfigLoadResult =
@@ -50,6 +55,7 @@ export interface DesktopBrokerServicesResult {
   readonly statusSummary: string;
   readonly authService: IsolatedGitHubAuthService | null;
   readonly botService: IsolatedGitHubBotService | null;
+  readonly decisionClient: IsolatedChangeDecisionClientLike | null;
 }
 
 export interface LoadDesktopBrokerServicesOptions {
@@ -109,6 +115,33 @@ function createRejectedBotService(platform: string): IsolatedGitHubBotService {
     },
     async unbind() {
       return rejectedResult;
+    },
+  });
+}
+
+function createRejectedDecisionClient(platform: string): IsolatedChangeDecisionClientLike {
+  return Object.freeze({
+    enabled: false,
+    async getStatus() {
+      return Object.freeze({
+        platform,
+        state: 'unavailable' as const,
+        reason: 'isolation_unverified' as const,
+      });
+    },
+    async recordDecision() {
+      return {
+        ok: false as const,
+        code: 'isolation_unverified',
+        message: '受保护隔离配置未通过安全校验，已拒绝变更决定登记',
+      };
+    },
+    async revokeDecision() {
+      return {
+        ok: false as const,
+        code: 'isolation_unverified',
+        message: '受保护隔离配置未通过安全校验',
+      };
     },
   });
 }
@@ -233,6 +266,7 @@ export async function createDesktopBrokerServices(
       statusSummary,
       authService: createRejectedAuthService(platform),
       botService: createRejectedBotService(platform),
+      decisionClient: createRejectedDecisionClient(platform),
     });
   }
 
@@ -254,7 +288,16 @@ export async function createDesktopBrokerServices(
         }
       : undefined;
 
-  const [authService, botService] = await Promise.all([
+  const decisionConfig =
+    configResult.status === 'enabled' && configResult.config.decisionSocketPath
+      ? {
+          decisionSocketPath: configResult.config.decisionSocketPath,
+          brokerUid: configResult.config.brokerUid,
+          helperBinaryPath: configResult.config.helperBinaryPath,
+        }
+      : undefined;
+
+  const [authService, botService, decisionClient] = await Promise.all([
     loadDesktopIsolatedGitHubAuthService({
       platform,
       baseDir: options.baseDir,
@@ -265,6 +308,11 @@ export async function createDesktopBrokerServices(
       baseDir: options.baseDir,
       linux: botLinux,
     }),
+    loadDesktopIsolatedChangeDecisionClient({
+      platform,
+      baseDir: options.baseDir,
+      ...decisionConfig,
+    }),
   ]);
 
   return Object.freeze({
@@ -272,5 +320,6 @@ export async function createDesktopBrokerServices(
     statusSummary,
     authService,
     botService,
+    decisionClient,
   });
 }

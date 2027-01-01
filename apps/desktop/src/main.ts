@@ -14,6 +14,11 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron';
 import { createDesktopBrokerServices } from './broker-client-config-bridge.js';
+import {
+  DesktopChangeDecisionCoordinator,
+  type AuthoritativeChangeApprovalRecord,
+  type AuthoritativeDaemonSnapshot,
+} from './change-decision-coordinator.js';
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
 import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
@@ -93,6 +98,40 @@ const githubBotCoordinator = new DesktopGitHubBotCoordinator({
       return null;
     }
     return result.filePaths[0];
+  },
+});
+
+const changeDecisionCoordinator = new DesktopChangeDecisionCoordinator({
+  platform: config.platform,
+  client: null,
+  isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+  getActiveSessionId: () => daemonManager?.getSessionId(),
+  verifyActiveSession: (signal) =>
+    daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
+  readAuthoritativeSnapshot: (signal) =>
+    daemonManager
+      ? daemonManager.readAuthoritativeSnapshot<AuthoritativeDaemonSnapshot>(signal)
+      : Promise.resolve(null),
+  submitDaemonApproval: (input) =>
+    daemonManager
+      ? daemonManager.submitChangeApproval<AuthoritativeChangeApprovalRecord>(input)
+      : Promise.resolve({ ok: false, definitiveNonWrite: true, message: 'Daemon 未就绪' }),
+  confirmNative: async (prompt) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const options: Electron.MessageBoxOptions = {
+      type: 'question',
+      title: prompt.title,
+      message: prompt.message,
+      detail: prompt.detail,
+      buttons: [...prompt.buttons],
+      defaultId: prompt.defaultId,
+      cancelId: prompt.cancelId,
+      noLink: true,
+    };
+    const result = owner
+      ? await dialog.showMessageBox(owner, options)
+      : await dialog.showMessageBox(options);
+    return prompt.buttonDecisions[result.response] ?? 'cancel';
   },
 });
 
@@ -182,6 +221,20 @@ function registerNarrowIpcHandlers(): void {
       throw new Error('Untrusted IPC sender');
     }
     return githubBotCoordinator.unbind(rawInput);
+  });
+
+  ipcMain.handle('quest:change-decision-status', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeDecisionCoordinator.getStatus();
+  });
+
+  ipcMain.handle('quest:change-confirm-approve', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeDecisionCoordinator.confirmAndApprove(rawInput);
   });
 
   ipcMain.handle(
@@ -308,6 +361,7 @@ function ensureMainWindow(): BrowserWindow {
     if (isMainFrame && !isInPlace) {
       githubAuthCoordinator.handleMainDocumentReloaded();
       githubBotCoordinator.handleMainDocumentReloaded();
+      changeDecisionCoordinator.handleMainDocumentReloaded();
     }
   });
 
@@ -315,12 +369,14 @@ function ensureMainWindow(): BrowserWindow {
     if (!isAllowedDesktopNavigation(targetUrl, allowedOrigin)) {
       githubAuthCoordinator.handleWindowDestroyed();
       githubBotCoordinator.handleWindowDestroyed();
+      changeDecisionCoordinator.handleWindowDestroyed();
     }
   });
 
   win.webContents.on('render-process-gone', () => {
     githubAuthCoordinator.handleWindowDestroyed();
     githubBotCoordinator.handleWindowDestroyed();
+    changeDecisionCoordinator.handleWindowDestroyed();
   });
 
   win.on('closed', () => {
@@ -328,6 +384,7 @@ function ensureMainWindow(): BrowserWindow {
       mainWindow = null;
       githubAuthCoordinator.handleWindowDestroyed();
       githubBotCoordinator.handleWindowDestroyed();
+      changeDecisionCoordinator.handleWindowDestroyed();
     }
   });
 
@@ -458,6 +515,7 @@ async function shutdownAll(): Promise<void> {
   shuttingDown = true;
   githubAuthCoordinator.shutdown();
   githubBotCoordinator.shutdown();
+  changeDecisionCoordinator.shutdown();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -802,6 +860,9 @@ if (gotSingleInstanceLock) {
       if (brokerServices.botService) {
         githubBotCoordinator.setService(brokerServices.botService);
       }
+      if (brokerServices.decisionClient) {
+        changeDecisionCoordinator.setClient(brokerServices.decisionClient);
+      }
 
       registerNarrowIpcHandlers();
 
@@ -810,6 +871,7 @@ if (gotSingleInstanceLock) {
         onSessionInvalidated: (sessionId) => {
           githubAuthCoordinator.handleSessionInvalidated(sessionId);
           githubBotCoordinator.handleSessionInvalidated();
+          changeDecisionCoordinator.handleSessionInvalidated();
         },
       });
       const started = await daemonManager.start();

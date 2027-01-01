@@ -108,6 +108,13 @@ export interface GitHubBotStatus {
   state: GitHubAuthState;
   reason: GitHubAuthReason;
   bindings: GitHubBotBindingRef[];
+  interactiveHumanVerificationAvailable?: boolean;
+}
+
+export interface GitHubBotHumanVerificationResult {
+  status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  code?: string;
+  message?: string;
 }
 
 export interface GitHubBotImportRequest {
@@ -170,6 +177,7 @@ export interface QuestDesktopBridge {
   getGitHubAuthStatus(): Promise<GitHubAuthStatus>;
   requestGitHubAuthorization(action: GitHubAuthAction): Promise<GitHubAuthActionResult>;
   getGitHubBotStatus(): Promise<GitHubBotStatus>;
+  verifyGitHubBotHuman(): Promise<GitHubBotHumanVerificationResult>;
   importGitHubBotBinding(request: GitHubBotImportRequest): Promise<GitHubBotOperationResult>;
   rotateGitHubBotKey(request: GitHubBotRotateRequest): Promise<GitHubBotOperationResult>;
   unbindGitHubBotBinding(request: GitHubBotUnbindRequest): Promise<GitHubBotOperationResult>;
@@ -209,6 +217,8 @@ const bridge: QuestDesktopBridge = Object.freeze({
   },
   getGitHubBotStatus: (): Promise<GitHubBotStatus> =>
     ipcRenderer.invoke('quest:github-bot-status') as Promise<GitHubBotStatus>,
+  verifyGitHubBotHuman: (): Promise<GitHubBotHumanVerificationResult> =>
+    ipcRenderer.invoke('quest:github-bot-verify-human') as Promise<GitHubBotHumanVerificationResult>,
   importGitHubBotBinding: (request: GitHubBotImportRequest): Promise<GitHubBotOperationResult> =>
     ipcRenderer.invoke('quest:github-bot-import-bind', request) as Promise<GitHubBotOperationResult>,
   rotateGitHubBotKey: (request: GitHubBotRotateRequest): Promise<GitHubBotOperationResult> =>

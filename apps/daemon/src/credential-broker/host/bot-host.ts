@@ -52,9 +52,19 @@ export interface IsolatedGitHubBotHostOptions {
   readonly appsService?: GitHubAppsCredentialService;
   /**
    * Optional strict PEM importer injected by the standalone broker host
-   * (e.g. `createTrustedPemImportFromProtectedFile` pinned to a broker-owned `0700` staging dir).
+   * for legacy/dev path-based fixtures.
    */
   readonly pemImporter?: (hostSelectedPemPath: string) => Promise<TrustedPemSource>;
+  /**
+   * Production controlled staging importer: resolves `github-app-<appId>.pem` strictly
+   * inside the broker's dedicated `0700` staging directory using ONLY the confirmed
+   * target `appId` (on import) or the server-side existing binding's `appId` (on rotate).
+   * When set, `bot-host` NEVER accepts or falls back to arbitrary `hostSelectedPemPath`.
+   */
+  readonly stagedPemImporter?: (context: {
+    readonly operation: 'import_bind' | 'rotate_key';
+    readonly appId: number;
+  }) => Promise<TrustedPemSource>;
   readonly secretStoreDir?: string;
   readonly expectedBrokerUid?: number;
   readonly trustedClientUids?: readonly number[];
@@ -246,7 +256,14 @@ export async function startIsolatedGitHubBotHost(
     selfCred: KernelPeerCredentials,
     peerCred: KernelPeerCredentials,
     action: 'bot.get_status' | 'bot.get_identity_projection',
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: BotBrokerIpcErrorCode }> {
+  ): Promise<
+    | { readonly ok: true }
+    | {
+      readonly ok: false;
+      readonly code: BotBrokerIpcErrorCode;
+      readonly interactiveHumanVerificationAvailable?: boolean;
+    }
+  > {
     const gateDecision = await options.isolationGate!.verifyPeerForBotOperation({
       selfCred,
       peerCred,
@@ -257,14 +274,28 @@ export async function startIsolatedGitHubBotHost(
     if (closed) {
       return { ok: false, code: 'service_unavailable' };
     }
-    if (!gateDecision.allowed) {
-      return { ok: false, code: mapDecisionToIpcError(gateDecision.decision) };
-    }
     const attestedSession = gateDecision.attestation.session;
-    if (!attestedSession || typeof attestedSession.sessionId !== 'string' || attestedSession.sessionId.trim().length === 0) {
+    const validSessionId =
+      attestedSession && typeof attestedSession.sessionId === 'string' && attestedSession.sessionId.trim().length > 0
+        ? attestedSession.sessionId
+        : undefined;
+    if (!gateDecision.allowed) {
+      const code = mapDecisionToIpcError(gateDecision.decision);
+      const canAdvertiseInteractive =
+        action === 'bot.get_status'
+        && code === 'human_verification_required'
+        && gateDecision.attestation.attested === true
+        && Boolean(validSessionId)
+        && !revokedSessions.has(validSessionId!)
+        && gateDecision.humanVerification?.reason === 'interaction_required';
+      return canAdvertiseInteractive
+        ? { ok: false, code: 'human_verification_required', interactiveHumanVerificationAvailable: true }
+        : { ok: false, code };
+    }
+    if (!validSessionId) {
       return { ok: false, code: 'human_verification_required' };
     }
-    if (revokedSessions.has(attestedSession.sessionId)) {
+    if (revokedSessions.has(validSessionId)) {
       return { ok: false, code: 'human_verification_required' };
     }
     return { ok: true };
@@ -434,11 +465,21 @@ export async function startIsolatedGitHubBotHost(
             'bot.get_status',
           );
           if (!readCheck.ok) {
-            return serializeBotBrokerIpcMessage({
-              version: 1,
-              ok: false,
-              code: readCheck.code,
-            });
+            return serializeBotBrokerIpcMessage(
+              readCheck.code === 'human_verification_required'
+                && readCheck.interactiveHumanVerificationAvailable === true
+                ? {
+                  version: 1,
+                  ok: false,
+                  code: 'human_verification_required',
+                  interactiveHumanVerificationAvailable: true,
+                }
+                : {
+                  version: 1,
+                  ok: false,
+                  code: readCheck.code,
+                },
+            );
           }
         } else {
           const decision = evaluatePeer(selfCred, peerCred);
@@ -465,6 +506,7 @@ export async function startIsolatedGitHubBotHost(
             state: 'ready',
             reason: 'ok',
             bindings: setupService.listActiveBindingRefs(),
+            ...(options.stagedPemImporter ? { pemHandoffMode: 'broker_staged_app_id' as const } : {}),
           },
           process.platform,
         );
@@ -473,6 +515,100 @@ export async function startIsolatedGitHubBotHost(
           ok: true,
           method: 'github_bot.get_status',
           status,
+        });
+      }
+
+      if (req.method === 'github_bot.verify_human') {
+        // Explicit user-triggered routine verification ONLY (never satisfies high-risk
+        // import_bind / rotate_key / unbind, which always perform independent high_risk checks).
+        if (!options.isolationGate) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+
+        const gateDecision = await options.isolationGate.verifyPeerForBotOperation({
+          selfCred,
+          peerCred,
+          tier: 'routine',
+          action: 'bot.get_status',
+          allowUserInteraction: true,
+        });
+        if (closed) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'service_unavailable',
+          });
+        }
+        if (!gateDecision.allowed) {
+          if (gateDecision.humanVerification?.reason === 'cancelled') {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: true,
+              method: 'github_bot.verify_human',
+              result: {
+                status: 'cancelled',
+                code: 'cancelled',
+                message: '已取消系统级真人核验',
+              },
+            });
+          }
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: mapDecisionToIpcError(gateDecision.decision),
+          });
+        }
+
+        const attestedSession = gateDecision.attestation.session;
+        if (
+          !attestedSession
+          || typeof attestedSession.sessionId !== 'string'
+          || attestedSession.sessionId.trim().length === 0
+          || revokedSessions.has(attestedSession.sessionId)
+        ) {
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: 'human_verification_required',
+          });
+        }
+
+        // Confirm routine verification is actually readable non-interactively (prevents
+        // fake success or infinite prompt loops when routine cache TTL is 0 or revoked).
+        const liveReadRecheck = await verifyGateSessionForRead(
+          selfCred,
+          peerCred,
+          'bot.get_status',
+        );
+        if (!liveReadRecheck.ok) {
+          if (liveReadRecheck.code === 'human_verification_required') {
+            return serializeBotBrokerIpcMessage({
+              version: 1,
+              ok: true,
+              method: 'github_bot.verify_human',
+              result: {
+                status: 'locked',
+                code: 'routine_verification_not_cached',
+                message: '系统核验已完成但未保持会话有效状态，请检查例行核验缓存策略后重试',
+              },
+            });
+          }
+          return serializeBotBrokerIpcMessage({
+            version: 1,
+            ok: false,
+            code: liveReadRecheck.code,
+          });
+        }
+
+        return serializeBotBrokerIpcMessage({
+          version: 1,
+          ok: true,
+          method: 'github_bot.verify_human',
+          result: { status: 'verified' },
         });
       }
 
@@ -508,7 +644,7 @@ export async function startIsolatedGitHubBotHost(
           | { readonly bindingId: string; readonly version: number; readonly profileId: string }
           | undefined;
         let expectedExistingTarget:
-          | { readonly bindingId: string; readonly version: number; readonly profileId: string }
+          | { readonly bindingId: string; readonly version: number; readonly profileId: string; readonly appId: number }
           | undefined;
 
         if (req.method === 'github_bot.import_bind') {
@@ -528,6 +664,7 @@ export async function startIsolatedGitHubBotHost(
                 bindingId: existing.bindingId,
                 version: existing.version,
                 profileId: existing.profileId,
+                appId: existing.appId,
               }
               : undefined;
         }
@@ -665,11 +802,44 @@ export async function startIsolatedGitHubBotHost(
               verifiedByIsolationGate,
               expectedTargetBinding: expectedExistingImport,
             });
+            const liveActive = appsService.getActiveBindingByProfile(targetProfileId);
             // If there was no active binding at start, ensure none was created concurrently.
-            if (!expectedExistingImport && appsService.getActiveBindingByProfile(targetProfileId)) {
+            if (!expectedExistingImport && liveActive) {
               throw new GitHubAppSecurityError(
                 'PROFILE_CONFLICT',
-                '该 AgentProfile 在核验期间产生了新绑定，已阻止覆盖',
+                '该 AgentProfile 在核验期间产生了新绑定，已阻止覆盖且未触碰暂存文件',
+              );
+            }
+            // B2: Enforce caller-confirmed expected existing binding snapshot (empty vs exact bindingId+version)
+            // BEFORE reading or deleting any staged PEM file.
+            if (req.payload.expectedExistingBinding === null) {
+              if (liveActive) {
+                throw new GitHubAppSecurityError(
+                  'PROFILE_CONFLICT',
+                  '确认期间该 AgentProfile 已存在活跃绑定，禁止将首次导入降级为覆盖替换（未触碰暂存文件）',
+                );
+              }
+            } else if (req.payload.expectedExistingBinding !== undefined) {
+              if (
+                !liveActive
+                || liveActive.bindingId !== req.payload.expectedExistingBinding.bindingId
+                || liveActive.version !== req.payload.expectedExistingBinding.version
+              ) {
+                throw new GitHubAppSecurityError(
+                  'BINDING_NOT_ACTIVE',
+                  '确认期间原有绑定已变更或版本漂移，已拒绝替换且未触碰暂存文件',
+                );
+              }
+              if (req.payload.userConfirmedReplace !== true) {
+                throw new GitHubAppSecurityError(
+                  'CONFIRMATION_REQUIRED',
+                  '替换已有绑定必须先完成受保护确认',
+                );
+              }
+            } else if (options.stagedPemImporter) {
+              throw new GitHubAppSecurityError(
+                'CONFIRMATION_REQUIRED',
+                '受控暂存导入必须显式声明确认时的原绑定状态（为空或绑定 ID 与版本）',
               );
             }
           };
@@ -681,9 +851,33 @@ export async function startIsolatedGitHubBotHost(
           try {
             // Re-verify non-interactively BEFORE reading sensitive PEM file.
             await assertLiveAsync();
-            const pemSource = await importPemFromPath(
-              req.payload.hostSelectedPemPath,
-            );
+            let pemSource: TrustedPemSource;
+            if (options.stagedPemImporter) {
+              if (req.payload.hostSelectedPemPath !== undefined) {
+                throw new GitHubAppSecurityError(
+                  'UNTRUSTED_PEM_SOURCE',
+                  '生产隔离模式禁止传入任意本地 PEM 路径，请使用受控暂存副本 github-app-<AppID>.pem',
+                );
+              }
+              if (req.payload.appId === undefined) {
+                throw new GitHubAppSecurityError(
+                  'IDENTITY_MISMATCH',
+                  '受控暂存导入必须提供明确的 GitHub App ID，以便核对 github-app-<AppID>.pem',
+                );
+              }
+              pemSource = await options.stagedPemImporter({
+                operation: 'import_bind',
+                appId: req.payload.appId,
+              });
+            } else {
+              if (req.payload.pemSourceMode === 'broker_staged' || !req.payload.hostSelectedPemPath) {
+                throw new GitHubAppSecurityError(
+                  'ISOLATION_UNAVAILABLE',
+                  '当前凭据服务未配置受控暂存导入目录，无法执行受控暂存导入',
+                );
+              }
+              pemSource = await importPemFromPath(req.payload.hostSelectedPemPath);
+            }
             // Re-verify non-interactively after PEM read and again right before saveBinding.
             await assertLiveAsync();
             const outcome = await setupService.importAndBindExistingApp({
@@ -727,7 +921,7 @@ export async function startIsolatedGitHubBotHost(
             });
           }
           try {
-            const assertLiveSync = () =>
+            const assertLiveSync = () => {
               assertHighRiskWriteLive({
                 selfCred,
                 peerCred,
@@ -736,15 +930,49 @@ export async function startIsolatedGitHubBotHost(
                 verifiedByIsolationGate,
                 expectedTargetBinding: expectedExistingTarget,
               });
+              if (
+                req.payload.expectedBindingVersion !== undefined
+                && expectedExistingTarget.version !== req.payload.expectedBindingVersion
+              ) {
+                throw new GitHubAppSecurityError(
+                  'BINDING_NOT_ACTIVE',
+                  '确认期间绑定版本已漂移，已拒绝轮换且未触碰暂存文件',
+                );
+              }
+              if (options.stagedPemImporter && req.payload.expectedBindingVersion === undefined) {
+                throw new GitHubAppSecurityError(
+                  'CONFIRMATION_REQUIRED',
+                  '受控暂存轮换必须显式声明确认时的原绑定版本',
+                );
+              }
+            };
             const assertLiveAsync = async () => {
               await reverifyGateNonInteractive();
               assertLiveSync();
             };
 
             await assertLiveAsync();
-            const pemSource = await importPemFromPath(
-              req.payload.hostSelectedPemPath,
-            );
+            let pemSource: TrustedPemSource;
+            if (options.stagedPemImporter) {
+              if (req.payload.hostSelectedPemPath !== undefined) {
+                throw new GitHubAppSecurityError(
+                  'UNTRUSTED_PEM_SOURCE',
+                  '生产隔离模式禁止传入任意本地 PEM 路径，轮换仅按服务端既有绑定读取 github-app-<AppID>.pem',
+                );
+              }
+              pemSource = await options.stagedPemImporter({
+                operation: 'rotate_key',
+                appId: expectedExistingTarget.appId,
+              });
+            } else {
+              if (req.payload.pemSourceMode === 'broker_staged' || !req.payload.hostSelectedPemPath) {
+                throw new GitHubAppSecurityError(
+                  'ISOLATION_UNAVAILABLE',
+                  '当前凭据服务未配置受控暂存导入目录，无法执行受控暂存轮换',
+                );
+              }
+              pemSource = await importPemFromPath(req.payload.hostSelectedPemPath);
+            }
             await assertLiveAsync();
             const outcome = await setupService.rotateBindingKey({
               bindingId: req.payload.bindingId,

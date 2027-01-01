@@ -46,22 +46,25 @@
 
 生产模式下隔离凭据服务以独立系统账号（例如 `quest-broker`）运行，通常无法直接读取用户家目录下 `0600` 权限的 `.pem` 文件。**严禁**为迁就读取而对原 `.pem` 执行 `chmod o+r`、`chmod 644` 或将其复制到 `/tmp` 等共享目录；受保护导入校验（`createTrustedPemImportFromProtectedFile`）在 POSIX 上会直接拒绝任何 group/other 可读写的导入源与符号链接。
 
-以下明确区分**当前已实现**与**仍为部署设想（未落地）**的导入及清理方式：
+以下明确区分**当前已实现**与**后续待办（未落地）**的导入及清理方式：
 
-- **已实现（当前代码可用）：受控一次性 Staging 文件导入**
-  - 在独立服务专属的 `0700` 导入目录（`allowedBaseDir`，属主为 `quest-broker`）中由管理员或受控部署脚本创建 `0600` 一次性副本：
+- **已实现（当前生产模式可用）：按 App ID 固定命名的受控一次性 Staging 交接**
+  - 独立服务账号（如 `quest-broker`）独占 `0700` 专用暂存目录（`--bot-pem-staging-dir`，严禁与 `--secret-dir`、主密钥或套接字目录重合/嵌套）；桌面账号无需浏览该目录。
+  - 管理员或受控部署脚本将下载的 `.pem` 复制为按 **GitHub App ID** 固定命名的 `0600` 一次性副本 `github-app-<AppID>.pem`（例如 App ID 为 `7001` 时命名为 `github-app-7001.pem`）：
     ```text
     install -m 0600 -o quest-broker -g quest-broker \
       /path/to/downloaded-app.pem \
-      /var/lib/quest-broker/inbox/import-once.pem
+      /var/lib/quest-broker/staging/github-app-7001.pem
     ```
-  - 隔离服务通过 `createTrustedPemImportFromProtectedFile(filePath, { allowedBaseDir, expectedOwnerUid, requireStrictPrivateMode: true, deleteStagingFileAfterRead })` 读取：
-    - 默认 `deleteStagingFileAfterRead: false`，保留该副本不删除；
-    - 仅当显式指定 `allowedBaseDir` 且开启 `deleteStagingFileAfterRead: true` 时，读取入内存后尽力删除该一次性 staging 副本；未设置 `allowedBaseDir` 时禁止开启该选项，绝不删除用户原下载文件。
+  - 桌面端在 `pemHandoffMode: 'broker_staged_app_id'` 下**不打开文件选择器浏览 `0700` 目录**，而是由桌面主进程弹出**受保护确认对话框**，明确展示目标 Profile、操作（导入绑定 / 轮换私钥）、目标 App ID 及所需预置文件名 `github-app-<AppID>.pem`：
+    - 禁止无提示导入；用户取消时不调用 Broker、不接触也不删除暂存文件；
+    - 确认后仍须在 Broker 侧完成独立的系统级高风险真人核验（Polkit/PAM）；
+    - 导入时 Broker 仅根据已确认目标 `App ID` 在专用目录内解析 `github-app-<AppID>.pem`；轮换时仅根据**服务端既有活跃绑定**的 `appId` 解析，绝不接收渲染层或客户端传入的任意路径、私钥文本或自定义文件名；
+    - 读取校验为有效未加密 `>=2048` 位 RSA PEM 并核对同一 `(dev, ino)` 非符号链接后，仅删除该一次性 staging 副本并报告清理失败，用户原下载文件绝不修改；旧版/开发夹具仍保持兼容，但生产宿主绝不降级到任意路径导入。
 - **已实现（当前代码可用）：受保护主密钥加载**
-  - 支持直接传入 32 字节 `masterKey`（如由 `systemd` `LoadCredential` 读取后注入）或 `0600` 属主 `quest-broker` 的 `masterKeyFile`。
-- **仍为部署设想（尚未在桌面端/IPC 落地）：Unix Socket `SCM_RIGHTS` 文件句柄传递**
-  - 未来桌面端文件选择器可在当前用户上下文打开只读文件描述符并经 `SCM_RIGHTS` 传给独立服务，使原 `.pem` 无需任何副本即可被读取；当前版本尚未实现 `SCM_RIGHTS` 句柄传递，生产独立账号部署前仍需采用上述 `0700` 专属 staging 目录方案。
+  - 支持直接传入 32 字节 `masterKey`（如由 `systemd` `LoadCredential` 读取后注入）或 `0400`/`0600` 属主 `quest-broker` 的 `masterKeyFile`。
+- **后续待办（尚未在桌面端/IPC 落地）：原生文件句柄传递（Unix Socket `SCM_RIGHTS` / OS Handle）**
+  - 后续计划由桌面主进程在当前用户上下文打开只读文件描述符并经 `SCM_RIGHTS`（Linux/macOS）或等价原生句柄（Windows）直接传给独立服务，使原 `.pem` 无需管理员预置一次性副本即可被安全读取；在该原生句柄方案落地前，生产独立账号部署统一采用上述 `0700` 专用 staging 目录 + `github-app-<AppID>.pem` 交接方案。
 
 ### 4.2 受保护持久化存储、跨进程锁、受限传输与重启行为
 

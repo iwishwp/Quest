@@ -1592,7 +1592,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
     });
     try {
       assert.equal(offService.readiness.botHost.enabled, true);
-      const stagedOffPem = path.join(stagingDir, 'off-test.pem');
+      const stagedOffPem = path.join(stagingDir, 'github-app-7001.pem');
       writeFileSync(stagedOffPem, pem1, { mode: 0o600 });
       chmodSync(stagedOffPem, 0o600);
 
@@ -1602,7 +1602,8 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         payload: {
           profileId: 'gongshu',
           role: 'executor',
-          hostSelectedPemPath: stagedOffPem,
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
           appId: 7001,
           clientId: 'Iv1.7001gongshu',
           installationId: 88001,
@@ -1658,13 +1659,20 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         },
       });
 
-    // Run 1: Negative B1 misdeletion checks + positive import_bind via real bot-host IPC
+    // Run 1: Negative B1 misdeletion checks + arbitrary-path rejection + positive broker_staged import_bind via real bot-host IPC
     const svc1 = await startWiredService();
     let bindingId: string;
     try {
       assert.equal(svc1.readiness.botHost.enabled, true);
 
-      // Prepare B1 non-staging/invalid files that MUST all be rejected and NEVER deleted
+      // Verify get_status advertises production broker_staged_app_id mode
+      const initStatus = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
+      assert.equal(initStatus.ok, true);
+      if (initStatus.ok && initStatus.method === 'github_bot.get_status') {
+        assert.equal(initStatus.status.pemHandoffMode, 'broker_staged_app_id');
+      }
+
+      // 1a. Production broker MUST reject arbitrary hostSelectedPemPath (never downgrade) and NEVER delete files
       const outsidePem = path.join(outsideDir, 'arbitrary.pem');
       writeFileSync(outsidePem, pem1, { mode: 0o600 });
       chmodSync(outsidePem, 0o600);
@@ -1679,19 +1687,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       writeFileSync(directJson, '{"keep":true}', { mode: 0o600 });
       chmodSync(directJson, 0o600);
 
-      const mode0700Pem = path.join(stagingDir, 'mock0700.pem');
-      writeFileSync(mode0700Pem, pem1, { mode: 0o700 });
-      chmodSync(mode0700Pem, 0o700);
-
-      const mode0400Pem = path.join(stagingDir, 'other0400.pem');
-      writeFileSync(mode0400Pem, pem1, { mode: 0o400 });
-      chmodSync(mode0400Pem, 0o400);
-
-      const invalidContentPem = path.join(stagingDir, 'not-a-key.pem');
-      writeFileSync(invalidContentPem, '{"not":"a pem"}', { mode: 0o600 });
-      chmodSync(invalidContentPem, 0o600);
-
-      for (const badPath of [outsidePem, nestedJson, directJson, mode0700Pem, mode0400Pem, invalidContentPem]) {
+      for (const badPath of [outsidePem, nestedJson, directJson]) {
         const badResp = await sendBotRequest({
           version: 1,
           method: 'github_bot.import_bind',
@@ -1711,12 +1707,65 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         }
         assert.equal(existsSync(badPath), true, `rejected file MUST NEVER be deleted: ${badPath}`);
       }
+
+      // 1b. Missing github-app-7001.pem returns clear preparation guidance naming github-app-7001.pem
+      const missingResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'gongshu',
+          role: 'executor',
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
+          appId: 7001,
+          clientId: 'Iv1.7001gongshu',
+          installationId: 88001,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(missingResp.ok, true);
+      if (missingResp.ok && missingResp.method === 'github_bot.import_bind') {
+        assert.equal(missingResp.result.status, 'rejected');
+        if ('message' in missingResp.result) {
+          assert.match(missingResp.result.message ?? '', /github-app-7001\.pem/);
+        }
+      }
+
+      // 1c. Staged github-app-7001.pem with 0700 / 0400 / invalid non-PEM content MUST be rejected and NOT deleted
+      const stagedPemPath = path.join(stagingDir, 'github-app-7001.pem');
+      for (const [content, mode] of [
+        [pem1, 0o700],
+        [pem1, 0o400],
+        ['{"not":"a pem"}', 0o600],
+      ] as const) {
+        writeFileSync(stagedPemPath, content, { mode });
+        chmodSync(stagedPemPath, mode);
+        const badStagedResp = await sendBotRequest({
+          version: 1,
+          method: 'github_bot.import_bind',
+          payload: {
+            profileId: 'gongshu',
+            role: 'executor',
+            pemSourceMode: 'broker_staged',
+            expectedExistingBinding: null,
+            appId: 7001,
+            clientId: 'Iv1.7001gongshu',
+            installationId: 88001,
+            repositories: ['alice/quest'],
+          },
+        });
+        assert.equal(badStagedResp.ok, true);
+        if (badStagedResp.ok && badStagedResp.method === 'github_bot.import_bind') {
+          assert.equal(badStagedResp.result.status, 'rejected');
+        }
+        assert.equal(existsSync(stagedPemPath), true, `invalid staged file (mode ${mode.toString(8)}) MUST NOT be deleted`);
+        rmSync(stagedPemPath, { force: true });
+      }
       assert.equal(fetchCalls, 0, 'rejected PEM imports must not trigger upstream HTTP');
 
-      // Positive import_bind: strict 0600 direct .pem inside stagingDir via real bot-host IPC
-      const stagedPem1 = path.join(stagingDir, 'bind-key1.pem');
-      writeFileSync(stagedPem1, pem1, { mode: 0o600 });
-      chmodSync(stagedPem1, 0o600);
+      // 1d. Positive import_bind: strict 0600 github-app-7001.pem resolved by broker from appId=7001
+      writeFileSync(stagedPemPath, pem1, { mode: 0o600 });
+      chmodSync(stagedPemPath, 0o600);
 
       const bindResp = await sendBotRequest({
         version: 1,
@@ -1724,7 +1773,8 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         payload: {
           profileId: 'gongshu',
           role: 'executor',
-          hostSelectedPemPath: stagedPem1,
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
           appId: 7001,
           clientId: 'Iv1.7001gongshu',
           installationId: 88001,
@@ -1740,7 +1790,8 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         assert.equal(bindResp.result.binding.version, 1);
         assert.equal(bindResp.result.binding.commitIdentity.botLogin, 'gongshu-ai[bot]');
       }
-      assert.equal(existsSync(stagedPem1), false, 'valid staging PEM MUST be deleted after read');
+      assert.equal(existsSync(stagedPemPath), false, 'valid staged github-app-7001.pem MUST be deleted after read');
+      assert.equal(existsSync(outsidePem), true, 'original outside PEM file MUST be preserved');
       assert.equal(
         existsSync(path.join(secretDir, 'github-apps-bindings.enc.json')),
         true,
@@ -1756,7 +1807,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
       await svc1.close();
     }
 
-    // Run 2: Restart recovery via real github_bot.get_status IPC + key rotation via real github_bot.rotate_key IPC
+    // Run 2: Restart recovery via real github_bot.get_status IPC + key rotation via broker_staged (server resolves appId=7001 from existing binding)
     const svc2 = await startWiredService();
     try {
       const statusResp = await sendBotRequest({ version: 1, method: 'github_bot.get_status' });
@@ -1769,9 +1820,53 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         assert.equal(statusResp.status.bindings[0]!.commitIdentity.botLogin, 'gongshu-ai[bot]');
       }
 
-      const stagedPem2 = path.join(stagingDir, 'rotate-key2.pem');
-      writeFileSync(stagedPem2, pem2, { mode: 0o600 });
-      chmodSync(stagedPem2, 0o600);
+      const stagedRotatePath = path.join(stagingDir, 'github-app-7001.pem');
+      writeFileSync(stagedRotatePath, pem2, { mode: 0o600 });
+      chmodSync(stagedRotatePath, 0o600);
+
+      // B2 drift check: first-import (expectedExistingBinding: null) when binding already exists MUST reject without deleting staged file
+      const driftImportResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.import_bind',
+        payload: {
+          profileId: 'gongshu',
+          role: 'executor',
+          pemSourceMode: 'broker_staged',
+          expectedExistingBinding: null,
+          userConfirmedReplace: true,
+          appId: 7001,
+          clientId: 'Iv1.7001gongshu',
+          installationId: 88001,
+          repositories: ['alice/quest'],
+        },
+      });
+      assert.equal(driftImportResp.ok, true);
+      if (driftImportResp.ok && driftImportResp.method === 'github_bot.import_bind') {
+        assert.equal(driftImportResp.result.status, 'rejected');
+        assert.equal(driftImportResp.result.code, 'PROFILE_CONFLICT');
+      }
+      assert.equal(existsSync(stagedRotatePath), true, 'drifted import MUST NOT delete staged file');
+
+      // B2 drift check: rotate with stale expectedBindingVersion MUST reject without deleting staged file
+      const driftRotateResp = await sendBotRequest({
+        version: 1,
+        method: 'github_bot.rotate_key',
+        payload: {
+          profileId: 'gongshu',
+          bindingId: bindingId!,
+          pemSourceMode: 'broker_staged',
+          expectedBindingVersion: 99,
+          installationId: 88001,
+          repositories: ['alice/quest'],
+          userConfirmedReplace: true,
+        },
+      });
+      assert.equal(driftRotateResp.ok, true);
+      if (driftRotateResp.ok && driftRotateResp.method === 'github_bot.rotate_key') {
+        assert.equal(driftRotateResp.result.status, 'rejected');
+        assert.equal(driftRotateResp.result.code, 'BINDING_NOT_ACTIVE');
+      }
+      assert.equal(existsSync(stagedRotatePath), true, 'drifted rotate MUST NOT delete staged file');
 
       const rotateResp = await sendBotRequest({
         version: 1,
@@ -1779,7 +1874,8 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         payload: {
           profileId: 'gongshu',
           bindingId: bindingId!,
-          hostSelectedPemPath: stagedPem2,
+          pemSourceMode: 'broker_staged',
+          expectedBindingVersion: 1,
           installationId: 88001,
           repositories: ['alice/quest'],
           userConfirmedReplace: true,
@@ -1790,7 +1886,7 @@ test('A+B standalone integration: default disabled Bot HTTP, strict staging-only
         assert.equal(rotateResp.result.status, 'rotated');
         assert.equal(rotateResp.result.binding?.version, 2);
       }
-      assert.equal(existsSync(stagedPem2), false, 'rotated staging PEM MUST be deleted after read');
+      assert.equal(existsSync(stagedRotatePath), false, 'rotated staging github-app-7001.pem MUST be deleted after read');
     } finally {
       await svc2.close();
     }

@@ -3,6 +3,32 @@ import { isSupportedDesktopPlatform, type GitHubAuthReason, type GitHubAuthState
 export type GitHubBotRole = 'executor' | 'reviewer';
 export type GitHubBotState = GitHubAuthState;
 export type GitHubBotReason = GitHubAuthReason;
+export type GitHubBotPemHandoffMode = 'broker_staged_app_id' | 'host_file_picker';
+export type GitHubBotPemSourceMode = 'broker_staged' | 'host_selected_path';
+
+export interface GitHubBotExpectedExistingBinding {
+  readonly bindingId: string;
+  readonly version: number;
+}
+
+export interface StagedPemHandoffConfirmRequest {
+  readonly operation: 'import_bind' | 'replace_bind' | 'rotate_key';
+  readonly profileId: string;
+  readonly appId: number;
+  readonly appSlug?: string;
+  readonly bindingId?: string;
+  readonly existingBinding?: {
+    readonly bindingId: string;
+    readonly version: number;
+    readonly appId: number;
+    readonly appSlug: string;
+  };
+  readonly repositories: readonly string[];
+  readonly expectedStagedFileName: string;
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+}
 
 export interface GitHubBotCommitIdentity {
   readonly name: string;
@@ -64,6 +90,14 @@ export interface GitHubBotStatus {
   readonly state: GitHubBotState;
   readonly reason: GitHubBotReason;
   readonly bindings: readonly GitHubBotBindingRef[];
+  readonly interactiveHumanVerificationAvailable?: boolean;
+  readonly pemHandoffMode?: GitHubBotPemHandoffMode;
+}
+
+export interface GitHubBotHumanVerificationResult {
+  readonly status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  readonly code?: string;
+  readonly message?: string;
 }
 
 export interface GitHubBotImportInput {
@@ -119,12 +153,21 @@ export type GitHubBotOperationResult =
 
 export interface IsolatedGitHubBotService {
   getStatus(context: { readonly platform: string; readonly signal?: AbortSignal }): Promise<unknown>;
+  verifyHuman?(context: { readonly platform: string; readonly signal?: AbortSignal }): Promise<unknown>;
   importAndBind(
-    payload: GitHubBotImportInput & { readonly hostSelectedPemPath: string },
+    payload: GitHubBotImportInput & {
+      readonly expectedExistingBinding?: GitHubBotExpectedExistingBinding | null;
+      readonly pemSourceMode?: GitHubBotPemSourceMode;
+      readonly hostSelectedPemPath?: string;
+    },
     context: { readonly platform: string; readonly signal?: AbortSignal },
   ): Promise<unknown>;
   rotateKey(
-    payload: GitHubBotRotateInput & { readonly hostSelectedPemPath: string },
+    payload: GitHubBotRotateInput & {
+      readonly expectedBindingVersion?: number;
+      readonly pemSourceMode?: GitHubBotPemSourceMode;
+      readonly hostSelectedPemPath?: string;
+    },
     context: { readonly platform: string; readonly signal?: AbortSignal },
   ): Promise<unknown>;
   unbind(
@@ -140,6 +183,14 @@ export interface DesktopGitHubBotCoordinatorOptions {
   readonly getActiveSessionId: () => string | undefined;
   readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   readonly selectPemFile: (options: { readonly title: string }) => Promise<string | null>;
+  /**
+   * Protected Desktop main-process confirmation dialog used in production controlled
+   * staging mode (`pemHandoffMode === 'broker_staged_app_id'`).
+   * MUST explicitly show App ID, AgentProfile, operation, and required staged filename
+   * (`github-app-<appId>.pem`). Missing confirmation handler ALWAYS fails closed
+   * (no silent / unprompted import).
+   */
+  readonly confirmStagedPemHandoff?: (request: StagedPemHandoffConfirmRequest) => Promise<boolean>;
   readonly requestTimeoutMs?: number;
 }
 
@@ -526,11 +577,16 @@ export function sanitizeGitHubBotStatus(
   }
 
   if (raw.state === 'locked') {
+    const canInteractive =
+      hasLiveSession
+      && raw.reason === 'human_verification_required'
+      && raw.interactiveHumanVerificationAvailable === true;
     return {
       platform,
       state: 'locked',
       reason: 'human_verification_required',
       bindings: [],
+      ...(canInteractive ? { interactiveHumanVerificationAvailable: true } : {}),
     };
   }
 
@@ -550,7 +606,17 @@ export function sanitizeGitHubBotStatus(
       }
     }
   }
-  return { platform, state: 'ready', reason: 'ok', bindings };
+  const pemHandoffMode: GitHubBotPemHandoffMode | undefined =
+    raw.pemHandoffMode === 'broker_staged_app_id' || raw.pemHandoffMode === 'host_file_picker'
+      ? raw.pemHandoffMode
+      : undefined;
+  return {
+    platform,
+    state: 'ready',
+    reason: 'ok',
+    bindings,
+    ...(pemHandoffMode ? { pemHandoffMode } : {}),
+  };
 }
 
 export function sanitizeGitHubBotOperationResult(raw: unknown): GitHubBotOperationResult {
@@ -624,6 +690,28 @@ export function sanitizeGitHubBotOperationResult(raw: unknown): GitHubBotOperati
   return { status: 'failed', message: '操作失败' };
 }
 
+export function sanitizeGitHubBotHumanVerificationResult(
+  raw: unknown,
+): GitHubBotHumanVerificationResult {
+  if (!isPlainRecord(raw) || typeof raw.status !== 'string') {
+    return { status: 'failed', message: '系统核验返回了无效结果' };
+  }
+  if (
+    raw.status === 'verified'
+    || raw.status === 'cancelled'
+    || raw.status === 'locked'
+    || raw.status === 'unavailable'
+    || raw.status === 'failed'
+  ) {
+    return {
+      status: raw.status,
+      ...(isSafeText(raw.code, 64) ? { code: raw.code } : {}),
+      ...(isSafeText(raw.message, 300) ? { message: raw.message } : {}),
+    };
+  }
+  return { status: 'failed', message: '系统核验失败' };
+}
+
 /**
  * Coordinates GitHub Bot (GitHub App) configuration, native PEM file selection,
  * key rotation, and unbinding between the Electron main window and the OS-isolated
@@ -642,9 +730,11 @@ export class DesktopGitHubBotCoordinator {
   private readonly getActiveSessionId: () => string | undefined;
   private readonly verifyActiveSession?: (signal: AbortSignal) => Promise<SessionVerificationResult>;
   private readonly selectPemFile: (options: { readonly title: string }) => Promise<string | null>;
+  private readonly confirmStagedPemHandoff?: (request: StagedPemHandoffConfirmRequest) => Promise<boolean>;
   private readonly requestTimeoutMs: number;
   private shuttingDown = false;
   private epoch = 0;
+  private verifyInFlight = false;
 
   constructor(options: DesktopGitHubBotCoordinatorOptions) {
     this.platform = options.platform ?? process.platform;
@@ -653,6 +743,7 @@ export class DesktopGitHubBotCoordinator {
     this.getActiveSessionId = options.getActiveSessionId;
     this.verifyActiveSession = options.verifyActiveSession;
     this.selectPemFile = options.selectPemFile;
+    this.confirmStagedPemHandoff = options.confirmStagedPemHandoff;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
   }
 
@@ -679,18 +770,25 @@ export class DesktopGitHubBotCoordinator {
     this.epoch += 1;
   }
 
-  private async hasLiveSession(signal: AbortSignal): Promise<boolean> {
-    if (this.shuttingDown || !this.isWindowAlive()) return false;
+  private async verifyLiveSessionId(signal: AbortSignal): Promise<string | null> {
+    if (this.shuttingDown || !this.isWindowAlive()) return null;
     if (!this.verifyActiveSession) {
       const id = this.getActiveSessionId();
-      return typeof id === 'string' && id.trim().length > 0;
+      return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
     }
     try {
       const verified = await this.verifyActiveSession(signal);
-      return verified.valid === true && typeof verified.sessionId === 'string' && verified.sessionId.trim().length > 0;
+      if (verified.valid === true && typeof verified.sessionId === 'string' && verified.sessionId.trim().length > 0) {
+        return verified.sessionId.trim();
+      }
+      return null;
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  private async hasLiveSession(signal: AbortSignal): Promise<boolean> {
+    return (await this.verifyLiveSessionId(signal)) !== null;
   }
 
   async getGitHubBotStatus(): Promise<GitHubBotStatus> {
@@ -728,6 +826,242 @@ export class DesktopGitHubBotCoordinator {
     }
   }
 
+  /**
+   * Explicit user-triggered routine system verification for Bot settings.
+   * Never invoked automatically on passive status refresh.
+   * Re-reads live status after completion to prevent fake success or uncached loops,
+   * and discards any late result if the window, service, or human session changed.
+   */
+  async verifyHuman(): Promise<GitHubBotHumanVerificationResult> {
+    if (!isSupportedDesktopPlatform(this.platform)) {
+      return { status: 'unavailable', code: 'unsupported', message: '当前平台暂不支持受保护 Bot 凭据托管' };
+    }
+    if (this.shuttingDown || !this.isWindowAlive()) {
+      return { status: 'cancelled', message: '窗口不可用，已取消核验' };
+    }
+    const service = this.service;
+    if (!service || typeof service.verifyHuman !== 'function') {
+      return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用' };
+    }
+    if (this.verifyInFlight) {
+      return { status: 'failed', code: 'VERIFY_IN_PROGRESS', message: '系统级真人核验正在进行中，请完成当前验证' };
+    }
+
+    // Acquire single-flight lock and pin context synchronously BEFORE any await.
+    this.verifyInFlight = true;
+    const startEpoch = this.epoch;
+    const verifyHumanFn = service.verifyHuman.bind(service);
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(this.requestTimeoutMs, 35_000));
+    timer.unref();
+
+    const isHostContextUnchanged = (): boolean =>
+      !this.shuttingDown
+      && this.epoch === startEpoch
+      && this.isWindowAlive()
+      && this.service === service;
+
+    const isSyncSessionPinned = (pinnedSessionId: string): boolean => {
+      const currentSyncId = this.getActiveSessionId()?.trim() || null;
+      if (initialSyncSessionId !== null) {
+        return currentSyncId === pinnedSessionId;
+      }
+      return currentSyncId === null || currentSyncId === pinnedSessionId;
+    };
+
+    const assertPinnedSessionLive = async (
+      pinnedSessionId: string,
+    ): Promise<GitHubBotHumanVerificationResult | null> => {
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      }
+      if (!isSyncSessionPinned(pinnedSessionId)) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      }
+      const liveId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已忽略核验结果' };
+      }
+      if (!liveId || liveId !== pinnedSessionId || !isSyncSessionPinned(pinnedSessionId)) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效或切换，已拒绝放行' };
+      }
+      return null;
+    };
+
+    try {
+      const verifiedStartSessionId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已取消核验' };
+      }
+      const pinnedSessionId = initialSyncSessionId ?? verifiedStartSessionId;
+      if (
+        !pinnedSessionId
+        || !verifiedStartSessionId
+        || verifiedStartSessionId !== pinnedSessionId
+        || !isSyncSessionPinned(pinnedSessionId)
+      ) {
+        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝核验' };
+      }
+
+      const precheck = await this.getGitHubBotStatus();
+      const afterPrecheckErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPrecheckErr) {
+        return afterPrecheckErr;
+      }
+
+      if (precheck.state === 'ready' && precheck.reason === 'ok') {
+        return { status: 'verified' };
+      }
+      if (precheck.state === 'unavailable') {
+        return {
+          status: 'unavailable',
+          code: precheck.reason,
+          message: '受保护 GitHub Bot 凭据服务不可用',
+        };
+      }
+      if (
+        precheck.state !== 'locked'
+        || precheck.reason !== 'human_verification_required'
+        || precheck.interactiveHumanVerificationAvailable !== true
+      ) {
+        return {
+          status: 'locked',
+          code: 'human_verification_required',
+          message: '当前环境不支持交互式系统核验或会话已锁定',
+        };
+      }
+
+      const rawResult = await verifyHumanFn({
+        platform: this.platform,
+        signal: controller.signal,
+      });
+      const afterPromptErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPromptErr) {
+        return afterPromptErr;
+      }
+
+      const sanitized = sanitizeGitHubBotHumanVerificationResult(rawResult);
+      if (sanitized.status !== 'verified') {
+        return sanitized;
+      }
+
+      const postStatus = await this.getGitHubBotStatus();
+      const afterPostStatusErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPostStatusErr) {
+        return afterPostStatusErr;
+      }
+
+      if (postStatus.state === 'ready' && postStatus.reason === 'ok') {
+        return { status: 'verified' };
+      }
+      if (postStatus.state === 'locked') {
+        return {
+          status: 'locked',
+          code: 'routine_verification_not_cached',
+          message: '系统核验已完成但未保持会话有效状态，请检查系统例行核验缓存策略后重试',
+        };
+      }
+      return {
+        status: 'unavailable',
+        code: postStatus.reason,
+        message: '受保护 GitHub Bot 凭据服务不可用',
+      };
+    } catch {
+      return { status: 'failed', message: '系统级真人核验失败，请稍后重试' };
+    } finally {
+      this.verifyInFlight = false;
+      clearTimeout(timer);
+    }
+  }
+
+  private createPinnedMutationGuard(
+    startEpoch: number,
+    service: IsolatedGitHubBotService,
+    initialSyncSessionId: string | null,
+    signal: AbortSignal,
+  ): {
+    readonly isHostContextUnchanged: () => boolean;
+    readonly resolvePinnedSessionId: () => Promise<
+      | { readonly ok: true; readonly pinnedSessionId: string }
+      | { readonly ok: false; readonly result: GitHubBotOperationResult }
+    >;
+    readonly assertPinnedSessionLive: (pinnedSessionId: string) => Promise<GitHubBotOperationResult | null>;
+  } {
+    const isHostContextUnchanged = (): boolean =>
+      !this.shuttingDown
+      && this.epoch === startEpoch
+      && this.isWindowAlive()
+      && this.service === service;
+
+    const isSyncSessionPinned = (pinnedSessionId: string): boolean => {
+      const currentSyncId = this.getActiveSessionId()?.trim() || null;
+      if (initialSyncSessionId !== null) {
+        return currentSyncId === pinnedSessionId;
+      }
+      return currentSyncId === null || currentSyncId === pinnedSessionId;
+    };
+
+    const resolvePinnedSessionId = async (): Promise<
+      | { readonly ok: true; readonly pinnedSessionId: string }
+      | { readonly ok: false; readonly result: GitHubBotOperationResult }
+    > => {
+      const verifiedStartSessionId = await this.verifyLiveSessionId(signal);
+      if (!isHostContextUnchanged()) {
+        return {
+          ok: false,
+          result: { status: 'cancelled', message: '窗口或会话状态已变化，已取消操作（未触碰或删除暂存文件）' },
+        };
+      }
+      const pinnedSessionId = initialSyncSessionId ?? verifiedStartSessionId;
+      if (
+        !pinnedSessionId
+        || !verifiedStartSessionId
+        || verifiedStartSessionId !== pinnedSessionId
+        || !isSyncSessionPinned(pinnedSessionId)
+      ) {
+        return {
+          ok: false,
+          result: {
+            status: 'locked',
+            code: 'human_verification_required',
+            message: '人类会话已失效或切换，已拒绝操作（未触碰或删除暂存文件）',
+          },
+        };
+      }
+      return { ok: true, pinnedSessionId };
+    };
+
+    const assertPinnedSessionLive = async (
+      pinnedSessionId: string,
+    ): Promise<GitHubBotOperationResult | null> => {
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已取消操作（未触碰或删除暂存文件）' };
+      }
+      if (!isSyncSessionPinned(pinnedSessionId)) {
+        return {
+          status: 'locked',
+          code: 'human_verification_required',
+          message: '人类会话已失效或切换，已拒绝派发（未触碰或删除暂存文件）',
+        };
+      }
+      const liveId = await this.verifyLiveSessionId(signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已取消操作（未触碰或删除暂存文件）' };
+      }
+      if (!liveId || liveId !== pinnedSessionId || !isSyncSessionPinned(pinnedSessionId)) {
+        return {
+          status: 'locked',
+          code: 'human_verification_required',
+          message: '人类会话已失效或切换，已拒绝派发（未触碰或删除暂存文件）',
+        };
+      }
+      return null;
+    };
+
+    return { isHostContextUnchanged, resolvePinnedSessionId, assertPinnedSessionLive };
+  }
+
   async importAndBind(rawInput: unknown): Promise<GitHubBotOperationResult> {
     const input = parseGitHubBotImportInput(rawInput);
     if (!input) {
@@ -738,65 +1072,181 @@ export class DesktopGitHubBotCoordinator {
       };
     }
 
-    const precheck = await this.getGitHubBotStatus();
-    if (precheck.state === 'unavailable') {
-      return {
-        status: 'unavailable',
-        code: precheck.reason,
-        message: '受保护 GitHub Bot 凭据服务不可用，已禁用导入绑定',
-      };
-    }
-    if (precheck.state === 'locked') {
-      return {
-        status: 'locked',
-        code: 'human_verification_required',
-        message: '请先完成系统级真人核验后再导入 GitHub App 私钥',
-      };
-    }
-
+    // B1: Pin epoch, service, and sync session identity BEFORE the first await.
     const startEpoch = this.epoch;
     const service = this.service;
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
+    if (this.shuttingDown || !this.isWindowAlive()) {
+      return { status: 'cancelled', message: '窗口已关闭或正在退出，已取消导入' };
+    }
     if (!service) {
-      return { status: 'unavailable', code: 'service_missing', message: '凭据服务未连接' };
-    }
-
-    let selectedPemPath: string | null;
-    try {
-      selectedPemPath = await this.selectPemFile({
-        title: input.role === 'executor' ? '选择公输 GitHub App 私钥 (.pem)' : '选择明鉴 GitHub App 私钥 (.pem)',
-      });
-    } catch {
-      return { status: 'failed', message: '无法打开系统文件选择器' };
-    }
-
-    if (!selectedPemPath) {
-      return { status: 'cancelled', message: '已取消选择 PEM 文件' };
-    }
-    if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
-      return { status: 'cancelled', message: '窗口或会话状态已变化，已取消绑定操作' };
+      return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用，已禁用导入绑定' };
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(this.requestTimeoutMs, 35_000));
     timer.unref();
+    const guard = this.createPinnedMutationGuard(startEpoch, service, initialSyncSessionId, controller.signal);
+
+    let dispatched = false;
     try {
-      const liveSession = await this.hasLiveSession(controller.signal);
-      if (!liveSession) {
-        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝导入' };
+      const pinned = await guard.resolvePinnedSessionId();
+      if (!pinned.ok) return pinned.result;
+      const pinnedSessionId = pinned.pinnedSessionId;
+
+      const precheck = await this.getGitHubBotStatus();
+      const afterPrecheckErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (afterPrecheckErr) return afterPrecheckErr;
+
+      if (precheck.state === 'unavailable') {
+        return {
+          status: 'unavailable',
+          code: precheck.reason,
+          message: '受保护 GitHub Bot 凭据服务不可用，已禁用导入绑定',
+        };
       }
+      if (precheck.state === 'locked') {
+        return {
+          status: 'locked',
+          code: 'human_verification_required',
+          message: '请先完成系统级真人核验后再导入 GitHub App 私钥',
+        };
+      }
+
+      // B2: Derive actual operation (first import vs replace) strictly from trusted precheck bindings;
+      // NEVER rely on renderer's `userConfirmedReplace` boolean alone.
+      const existingBinding = precheck.bindings.find(
+        (item) => item.profileId === input.profileId && item.status === 'active',
+      );
+      const isReplace = existingBinding !== undefined;
+      const expectedExistingBinding: GitHubBotExpectedExistingBinding | null = existingBinding
+        ? { bindingId: existingBinding.bindingId, version: existingBinding.version }
+        : null;
+
+      const useBrokerStagedMode = precheck.pemHandoffMode === 'broker_staged_app_id';
+      let selectedPemPath: string | null = null;
+
+      if (useBrokerStagedMode) {
+        if (input.appId === undefined) {
+          return {
+            status: 'rejected',
+            code: 'IDENTITY_MISMATCH',
+            message: '受控暂存导入模式必须填写明确的数字 GitHub App ID，以便核对预置的 github-app-<AppID>.pem',
+          };
+        }
+        if (!this.confirmStagedPemHandoff) {
+          return {
+            status: 'unavailable',
+            code: 'confirmation_unavailable',
+            message: '桌面端未配置受保护确认对话框，已拒绝无提示导入',
+          };
+        }
+        const expectedStagedFileName = `github-app-${input.appId}.pem`;
+        const roleLabel = input.role === 'executor' ? '公输（执行者）' : '明鉴（独立审查者）';
+        const repoListText = input.repositories.join(', ');
+        let confirmed: boolean;
+        try {
+          confirmed = await this.confirmStagedPemHandoff({
+            operation: isReplace ? 'replace_bind' : 'import_bind',
+            profileId: input.profileId,
+            appId: input.appId,
+            ...(existingBinding
+              ? {
+                existingBinding: {
+                  bindingId: existingBinding.bindingId,
+                  version: existingBinding.version,
+                  appId: existingBinding.appId,
+                  appSlug: existingBinding.appSlug,
+                },
+              }
+              : {}),
+            repositories: [...input.repositories],
+            expectedStagedFileName,
+            title: isReplace ? '确认覆盖替换 GitHub App 绑定' : '确认受控暂存导入 GitHub App 私钥',
+            message: isReplace
+              ? `将为智能体 ${input.profileId}（${roleLabel}）覆盖替换既有绑定为 GitHub App #${input.appId}`
+              : `将为智能体 ${input.profileId}（${roleLabel}）首次导入并绑定 GitHub App #${input.appId}`,
+            detail: [
+              isReplace ? '操作：替换已有绑定（将停用并覆盖旧绑定）' : '操作：首次导入并绑定',
+              `目标 Profile：${input.profileId}（${roleLabel}）`,
+              ...(existingBinding
+                ? [`原有绑定：${existingBinding.appSlug}（App ID: ${existingBinding.appId}, v${existingBinding.version}）`]
+                : []),
+              `新目标 GitHub App ID：${input.appId}`,
+              `授权目标仓库：${repoListText}`,
+              `需由管理员在独立服务 0700 暂存目录预置 0600 一次性副本：${expectedStagedFileName}`,
+              '继续后将触发独立系统级高风险真人核验；原下载 PEM 文件不会被修改，取消不会触碰暂存文件。',
+            ].join('\n'),
+          });
+        } catch {
+          return { status: 'failed', message: '无法打开受保护确认对话框' };
+        }
+        if (!confirmed) {
+          return { status: 'cancelled', message: '已取消受控暂存导入（未接触或删除暂存文件）' };
+        }
+      } else {
+        if (isReplace && input.userConfirmedReplace !== true) {
+          return {
+            status: 'rejected',
+            code: 'CONFIRMATION_REQUIRED',
+            message: '该 AgentProfile 已存在活跃绑定，需要明确确认后才可替换',
+          };
+        }
+        try {
+          selectedPemPath = await this.selectPemFile({
+            title: isReplace
+              ? `选择新 GitHub App 私钥 (.pem) 以替换 ${existingBinding!.appSlug}`
+              : input.role === 'executor'
+                ? '选择公输 GitHub App 私钥 (.pem)'
+                : '选择明鉴 GitHub App 私钥 (.pem)',
+          });
+        } catch {
+          return { status: 'failed', message: '无法打开系统文件选择器' };
+        }
+        if (!selectedPemPath) {
+          return { status: 'cancelled', message: '已取消选择 PEM 文件' };
+        }
+      }
+
+      // B1: Re-verify pinned session (both sync & async) right BEFORE dispatching IPC write!
+      const beforeDispatchErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (beforeDispatchErr) return beforeDispatchErr;
+
+      dispatched = true;
       const rawResult = await service.importAndBind(
-        {
-          ...input,
-          hostSelectedPemPath: selectedPemPath,
-        },
+        useBrokerStagedMode
+          ? {
+            ...input,
+            userConfirmedReplace: isReplace,
+            expectedExistingBinding,
+            pemSourceMode: 'broker_staged',
+          }
+          : {
+            ...input,
+            userConfirmedReplace: isReplace,
+            expectedExistingBinding,
+            hostSelectedPemPath: selectedPemPath!,
+          },
         { platform: this.platform, signal: controller.signal },
       );
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive()) {
-        return { status: 'cancelled', message: '窗口或会话状态已变化' };
+
+      // B1: If session/window changed AFTER dispatch, report truthfully so user re-checks binding state.
+      const afterDispatchErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (afterDispatchErr) {
+        return {
+          status: 'failed',
+          code: 'SESSION_CHANGED_AFTER_DISPATCH',
+          message: '导入请求已提交至凭据服务，但窗口或会话状态随后发生变化，请重新核对最新绑定状态',
+        };
       }
       return sanitizeGitHubBotOperationResult(rawResult);
     } catch {
-      return { status: 'failed', message: '核验或绑定 GitHub App 失败，请稍后重试' };
+      return {
+        status: 'failed',
+        message: dispatched
+          ? '导入请求已派发但未确认结果，请重新核对最新绑定状态'
+          : '核验或绑定 GitHub App 失败，请稍后重试',
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -811,57 +1261,147 @@ export class DesktopGitHubBotCoordinator {
       return { status: 'rejected', code: 'CONFIRMATION_REQUIRED', message: '轮换私钥需要明确确认' };
     }
 
-    const precheck = await this.getGitHubBotStatus();
-    if (precheck.state === 'unavailable') {
-      return { status: 'unavailable', code: precheck.reason, message: '受保护 GitHub Bot 凭据服务不可用' };
-    }
-    if (precheck.state === 'locked') {
-      return { status: 'locked', code: 'human_verification_required', message: '请先完成系统级真人核验后再轮换私钥' };
-    }
-
+    // B1: Pin epoch, service, and sync session identity BEFORE the first await.
     const startEpoch = this.epoch;
     const service = this.service;
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
+    if (this.shuttingDown || !this.isWindowAlive()) {
+      return { status: 'cancelled', message: '窗口已关闭或正在退出，已取消轮换' };
+    }
     if (!service) {
-      return { status: 'unavailable', code: 'service_missing', message: '凭据服务未连接' };
-    }
-
-    let selectedPemPath: string | null;
-    try {
-      selectedPemPath = await this.selectPemFile({
-        title: '选择新的 GitHub App 私钥 (.pem) 以完成轮换',
-      });
-    } catch {
-      return { status: 'failed', message: '无法打开系统文件选择器' };
-    }
-
-    if (!selectedPemPath) {
-      return { status: 'cancelled', message: '已取消选择新 PEM 文件' };
-    }
-    if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.service !== service) {
-      return { status: 'cancelled', message: '窗口或会话状态已变化，已取消轮换操作' };
+      return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用' };
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(this.requestTimeoutMs, 35_000));
     timer.unref();
+    const guard = this.createPinnedMutationGuard(startEpoch, service, initialSyncSessionId, controller.signal);
+
+    let dispatched = false;
     try {
-      const liveSession = await this.hasLiveSession(controller.signal);
-      if (!liveSession) {
-        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝轮换' };
+      const pinned = await guard.resolvePinnedSessionId();
+      if (!pinned.ok) return pinned.result;
+      const pinnedSessionId = pinned.pinnedSessionId;
+
+      const precheck = await this.getGitHubBotStatus();
+      const afterPrecheckErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (afterPrecheckErr) return afterPrecheckErr;
+
+      if (precheck.state === 'unavailable') {
+        return { status: 'unavailable', code: precheck.reason, message: '受保护 GitHub Bot 凭据服务不可用' };
       }
+      if (precheck.state === 'locked') {
+        return { status: 'locked', code: 'human_verification_required', message: '请先完成系统级真人核验后再轮换私钥' };
+      }
+
+      const existingBinding = precheck.bindings.find(
+        (item) => item.bindingId === input.bindingId && item.profileId === input.profileId && item.status === 'active',
+      );
+      const useBrokerStagedMode = precheck.pemHandoffMode === 'broker_staged_app_id';
+      let selectedPemPath: string | null = null;
+
+      if (useBrokerStagedMode) {
+        if (!existingBinding) {
+          return {
+            status: 'rejected',
+            code: 'IDENTITY_MISMATCH',
+            message: '未找到匹配的活跃 GitHub App 绑定记录，已拒绝轮换',
+          };
+        }
+        if (!this.confirmStagedPemHandoff) {
+          return {
+            status: 'unavailable',
+            code: 'confirmation_unavailable',
+            message: '桌面端未配置受保护确认对话框，已拒绝无提示轮换',
+          };
+        }
+        const expectedStagedFileName = `github-app-${existingBinding.appId}.pem`;
+        const effectiveRepos =
+          input.repositories && input.repositories.length > 0
+            ? [...input.repositories]
+            : existingBinding.repositories.map((r) => r.fullName);
+        let confirmed: boolean;
+        try {
+          confirmed = await this.confirmStagedPemHandoff({
+            operation: 'rotate_key',
+            profileId: input.profileId,
+            appId: existingBinding.appId,
+            appSlug: existingBinding.appSlug,
+            bindingId: input.bindingId,
+            existingBinding: {
+              bindingId: existingBinding.bindingId,
+              version: existingBinding.version,
+              appId: existingBinding.appId,
+              appSlug: existingBinding.appSlug,
+            },
+            repositories: effectiveRepos,
+            expectedStagedFileName,
+            title: '确认受控暂存轮换 GitHub App 私钥',
+            message: `将为智能体 ${input.profileId} 轮换 GitHub App「${existingBinding.appSlug}」(#${existingBinding.appId}, v${existingBinding.version}) 私钥`,
+            detail: [
+              `操作：轮换已有绑定私钥（将覆盖旧私钥版本 v${existingBinding.version}）`,
+              `目标 Profile：${input.profileId}`,
+              `目标 GitHub App：${existingBinding.appSlug}（App ID: ${existingBinding.appId}）`,
+              `授权目标仓库：${effectiveRepos.join(', ')}`,
+              `需由管理员在独立服务 0700 暂存目录预置新密钥 0600 一次性副本：${expectedStagedFileName}`,
+              '继续后将触发独立系统级高风险真人核验；原下载 PEM 文件不会被修改，取消不会触碰暂存文件。',
+            ].join('\n'),
+          });
+        } catch {
+          return { status: 'failed', message: '无法打开受保护确认对话框' };
+        }
+        if (!confirmed) {
+          return { status: 'cancelled', message: '已取消受控暂存轮换（未接触或删除暂存文件）' };
+        }
+      } else {
+        try {
+          selectedPemPath = await this.selectPemFile({
+            title: '选择新的 GitHub App 私钥 (.pem) 以完成轮换',
+          });
+        } catch {
+          return { status: 'failed', message: '无法打开系统文件选择器' };
+        }
+        if (!selectedPemPath) {
+          return { status: 'cancelled', message: '已取消选择新 PEM 文件' };
+        }
+      }
+
+      // B1: Re-verify pinned session right BEFORE dispatching IPC write!
+      const beforeDispatchErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (beforeDispatchErr) return beforeDispatchErr;
+
+      dispatched = true;
       const rawResult = await service.rotateKey(
-        {
-          ...input,
-          hostSelectedPemPath: selectedPemPath,
-        },
+        useBrokerStagedMode
+          ? {
+            ...input,
+            expectedBindingVersion: existingBinding!.version,
+            pemSourceMode: 'broker_staged',
+          }
+          : {
+            ...input,
+            ...(existingBinding ? { expectedBindingVersion: existingBinding.version } : {}),
+            hostSelectedPemPath: selectedPemPath!,
+          },
         { platform: this.platform, signal: controller.signal },
       );
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive()) {
-        return { status: 'cancelled', message: '窗口或会话状态已变化' };
+
+      const afterDispatchErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (afterDispatchErr) {
+        return {
+          status: 'failed',
+          code: 'SESSION_CHANGED_AFTER_DISPATCH',
+          message: '轮换请求已提交至凭据服务，但窗口或会话状态随后发生变化，请重新核对最新绑定状态',
+        };
       }
       return sanitizeGitHubBotOperationResult(rawResult);
     } catch {
-      return { status: 'failed', message: '轮换 GitHub App 私钥失败，请稍后重试' };
+      return {
+        status: 'failed',
+        message: dispatched
+          ? '轮换请求已派发但未确认结果，请重新核对最新绑定状态'
+          : '轮换 GitHub App 私钥失败，请稍后重试',
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -873,38 +1413,64 @@ export class DesktopGitHubBotCoordinator {
       return { status: 'rejected', code: 'INVALID_REQUEST', message: '解绑请求参数无效' };
     }
 
-    const precheck = await this.getGitHubBotStatus();
-    if (precheck.state === 'unavailable') {
-      return { status: 'unavailable', code: precheck.reason, message: '受保护 GitHub Bot 凭据服务不可用' };
-    }
-    if (precheck.state === 'locked') {
-      return { status: 'locked', code: 'human_verification_required', message: '请先完成系统级真人核验后再解绑' };
-    }
-
+    // B1: Pin epoch, service, and sync session identity BEFORE the first await.
     const startEpoch = this.epoch;
     const service = this.service;
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
+    if (this.shuttingDown || !this.isWindowAlive()) {
+      return { status: 'cancelled', message: '窗口已关闭或正在退出，已取消解绑' };
+    }
     if (!service) {
-      return { status: 'unavailable', code: 'service_missing', message: '凭据服务未连接' };
+      return { status: 'unavailable', code: 'service_missing', message: '受保护 GitHub Bot 凭据服务不可用' };
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(this.requestTimeoutMs, 35_000));
     timer.unref();
+    const guard = this.createPinnedMutationGuard(startEpoch, service, initialSyncSessionId, controller.signal);
+
+    let dispatched = false;
     try {
-      const liveSession = await this.hasLiveSession(controller.signal);
-      if (!liveSession) {
-        return { status: 'locked', code: 'human_verification_required', message: '人类会话已失效，已拒绝解绑' };
+      const pinned = await guard.resolvePinnedSessionId();
+      if (!pinned.ok) return pinned.result;
+      const pinnedSessionId = pinned.pinnedSessionId;
+
+      const precheck = await this.getGitHubBotStatus();
+      const afterPrecheckErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (afterPrecheckErr) return afterPrecheckErr;
+
+      if (precheck.state === 'unavailable') {
+        return { status: 'unavailable', code: precheck.reason, message: '受保护 GitHub Bot 凭据服务不可用' };
       }
+      if (precheck.state === 'locked') {
+        return { status: 'locked', code: 'human_verification_required', message: '请先完成系统级真人核验后再解绑' };
+      }
+
+      const beforeDispatchErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (beforeDispatchErr) return beforeDispatchErr;
+
+      dispatched = true;
       const rawResult = await service.unbind(input, {
         platform: this.platform,
         signal: controller.signal,
       });
-      if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive()) {
-        return { status: 'cancelled', message: '窗口或会话状态已变化' };
+
+      const afterDispatchErr = await guard.assertPinnedSessionLive(pinnedSessionId);
+      if (afterDispatchErr) {
+        return {
+          status: 'failed',
+          code: 'SESSION_CHANGED_AFTER_DISPATCH',
+          message: '解绑请求已提交至凭据服务，但窗口或会话状态随后发生变化，请重新核对最新绑定状态',
+        };
       }
       return sanitizeGitHubBotOperationResult(rawResult);
     } catch {
-      return { status: 'failed', message: '解绑 GitHub App 失败，请稍后重试' };
+      return {
+        status: 'failed',
+        message: dispatched
+          ? '解绑请求已派发但未确认结果，请重新核对最新绑定状态'
+          : '解绑 GitHub App 失败，请稍后重试',
+      };
     } finally {
       clearTimeout(timer);
     }

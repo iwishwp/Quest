@@ -155,6 +155,36 @@ export type GitHubBotOperationResult =
     message?: string;
   };
 
+export interface ChangeDecisionServiceStatus {
+  platform: string;
+  state: 'unavailable' | 'locked' | 'ready';
+  reason:
+    | 'ok'
+    | 'unsupported_platform'
+    | 'service_missing'
+    | 'isolation_unverified'
+    | 'human_verification_required'
+    | 'unreachable';
+}
+
+export interface DesktopChangeApprovalRequest {
+  changeId: string;
+  expectedRevision: number;
+  requestedAction: 'approve_only' | 'approve_and_merge' | 'authorize';
+}
+
+export type DesktopChangeApprovalResult =
+  | {
+    status: 'approved';
+    action: 'approve_only' | 'approve_and_merge';
+    change: Record<string, unknown>;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'uncertain' | 'failed';
+    code?: string;
+    message: string;
+  };
+
 export interface QuestDesktopBridge {
   readonly isDesktop?: true;
   readonly platform?: string;
@@ -167,6 +197,8 @@ export interface QuestDesktopBridge {
   importGitHubBotBinding?: (request: GitHubBotImportRequest) => Promise<GitHubBotOperationResult>;
   rotateGitHubBotKey?: (request: GitHubBotRotateRequest) => Promise<GitHubBotOperationResult>;
   unbindGitHubBotBinding?: (request: GitHubBotUnbindRequest) => Promise<GitHubBotOperationResult>;
+  getChangeDecisionStatus?: () => Promise<ChangeDecisionServiceStatus>;
+  confirmAndApproveChange?: (request: DesktopChangeApprovalRequest) => Promise<DesktopChangeApprovalResult>;
 }
 
 declare global {

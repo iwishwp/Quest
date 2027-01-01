@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import {
-  canApprove, changeLink, changesOf, displayableChange, matchesResponse, receipt, restoreChanges, reviewIssue, upsertChange,
+  canApprove, changeLink, changesOf, displayableChange, matchesResponse,
+  normalizeDesktopChangeApprovalResult, receipt, resolveDesktopChangeApprovalRoute,
+  restoreChanges, reviewIssue, upsertChange,
 } from './changeApprovals';
 
 const empty: AssistantState = {
@@ -171,4 +173,32 @@ test('项目合入身份策略字段校验、策略变更冲突阻断与仅批�
   const approvedOnlyReply: ChangeApproval = { ...humanCard, revision: 2, status: 'pending', approvedBy: 'owner-login' };
   assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_only'), true);
   assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_and_merge'), false);
+});
+
+test('Desktop GitHub 变更走受保护确认路由，普通 Web、旧桌面端和 GitLab 保持原边界', () => {
+  const desktopBridge = {
+    isDesktop: true as const,
+    platform: 'linux',
+    confirmAndApproveChange: async () => ({ status: 'cancelled' as const, message: '已取消' }),
+  };
+  const legacyDesktopBridge = {
+    isDesktop: true as const,
+    platform: 'linux',
+  };
+  assert.equal(resolveDesktopChangeApprovalRoute(change, desktopBridge), 'desktop_protected');
+  assert.equal(resolveDesktopChangeApprovalRoute(change, undefined), 'legacy_direct');
+  assert.equal(resolveDesktopChangeApprovalRoute(change, legacyDesktopBridge), 'legacy_direct');
+  assert.equal(
+    resolveDesktopChangeApprovalRoute({ provider: 'gitlab' }, desktopBridge),
+    'legacy_direct',
+  );
+
+  assert.equal(normalizeDesktopChangeApprovalResult(null).status, 'uncertain');
+  assert.equal(normalizeDesktopChangeApprovalResult({ status: 'cancelled', message: '已取消' }).status, 'cancelled');
+  const approved = normalizeDesktopChangeApprovalResult({
+    status: 'approved',
+    action: 'approve_only',
+    change: { ...change, revision: 2, approvedBy: 'owner' },
+  });
+  assert.equal(approved.status, 'approved');
 });

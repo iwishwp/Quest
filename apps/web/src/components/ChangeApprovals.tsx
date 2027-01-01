@@ -3,8 +3,10 @@ import type { AssistantState, ChangeApproval, Task, TrackChangeInput } from '@qu
 import { useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import {
   canApprove, changeLink, changesOf, displayableChange, executors,
-  matchesResponse, receipt, reviewIssue, upsertChange,
+  matchesResponse, normalizeDesktopChangeApprovalResult, receipt,
+  resolveDesktopChangeApprovalRoute, reviewIssue, upsertChange,
 } from '../utils/changeApprovals';
+import { getWindowDesktopBridge } from '../utils/githubAuth';
 import { redactDispatchText as redact } from '../utils/operationApprovals';
 import { CompactSelect } from './CompactSelect';
 
@@ -59,6 +61,44 @@ export function useChangeApprovals(
     const session = client.current;
     const update = (value: RequestState) => setRequests((prev) => ({ ...prev, [key]: value }));
     update({ busy: true });
+
+    const desktopBridge = getWindowDesktopBridge();
+    if (approve && item && resolveDesktopChangeApprovalRoute(item, desktopBridge) === 'desktop_protected') {
+      try {
+        const raw = await desktopBridge!.confirmAndApproveChange!({
+          changeId: item.id,
+          expectedRevision: item.revision,
+          requestedAction: action,
+        });
+        if (session !== client.current) return;
+        const result = normalizeDesktopChangeApprovalResult(raw);
+        if (result.status === 'cancelled') {
+          update({});
+          return;
+        }
+        if (result.status === 'approved') {
+          const reply = result.change as unknown as ChangeApproval;
+          if (!matchesResponse(item, reply, true, result.action) || !displayableChange(reply) || !Object.hasOwn(labels, reply.status)) {
+            update({ uncertain: true, revision: item.revision, error: '结果待核实，请刷新核对。' + auth });
+            return;
+          }
+          setState((prev) => upsertChange(prev, reply, true));
+          update({});
+          return;
+        }
+        if (result.status === 'uncertain' || result.status === 'failed') {
+          update({ uncertain: true, revision: item.revision, error: result.message + auth });
+          return;
+        }
+        update({ revision: item.revision, error: result.message });
+        return;
+      } catch {
+        if (session !== client.current) return;
+        update({ uncertain: true, revision: item.revision, error: '结果待核实，请刷新核对。' + auth });
+        return;
+      }
+    }
+
     let timer: number | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = window.setTimeout(() => reject(Error()), 30000);

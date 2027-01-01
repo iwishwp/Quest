@@ -111,6 +111,17 @@ export interface ResolveVerifiedHumanBindingInput {
   readonly repository: string;
 }
 
+export type ResolveVerifiedHumanSessionInput = Omit<ResolveVerifiedHumanBindingInput, 'repository'>;
+
+export interface VerifiedHumanSessionResolution {
+  readonly osSessionId: string;
+  readonly initiatorId: string;
+  readonly humanId: string;
+  readonly humanLogin: string;
+  readonly bindingId: string;
+  readonly authorizedRepositories: readonly string[];
+}
+
 export interface VerifiedHumanBindingResolution {
   readonly sessionId: string;
   readonly initiatorId: string;
@@ -158,6 +169,17 @@ export interface IsolatedBrokerHostHandle {
    * Explicit live session & OS desktop subject verifier for the trusted in-process `changeHost`.
    */
   readonly sessionVerifier: TrustedInProcessSessionVerifier;
+  /**
+   * Synchronous read-only session & unique active binding resolver for trusted
+   * in-process `changeHost` (`linkSession` and binding snapshot checks).
+   * Strictly matches the verified live OS desktop subject without making any
+   * network request; allows linking when `authorizedRepositories` is empty
+   * without granting any repository permissions. Caller (Track D) remains
+   * responsible for active OS liveness re-verification.
+   */
+  resolveVerifiedHumanSession(
+    input: ResolveVerifiedHumanSessionInput,
+  ): VerifiedHumanSessionResolution | undefined;
   /**
    * Minimal in-process binding resolver exclusively for the trusted in-process `changeHost`.
    * Matches the exact OS desktop subject (`osSessionId`, `desktopSessionId`, `uid`,
@@ -1211,9 +1233,9 @@ export async function startIsolatedBrokerHost(
     inProcessChangeUserServiceImpl,
   );
 
-  async function resolveVerifiedHumanBinding(
-    input: ResolveVerifiedHumanBindingInput,
-  ): Promise<VerifiedHumanBindingResolution | undefined> {
+  function resolveExactAttestedOsContext(
+    input: ResolveVerifiedHumanSessionInput | undefined,
+  ): BoundPeerContext | undefined {
     if (
       closed
       || !input
@@ -1229,8 +1251,6 @@ export async function startIsolatedBrokerHost(
       || input.subjectPid <= 0
       || typeof input.subjectStartTimeTicks !== 'string'
       || input.subjectStartTimeTicks.trim().length === 0
-      || typeof input.repository !== 'string'
-      || input.repository.trim().length === 0
       || revokedSessions.has(input.osSessionId)
     ) {
       return undefined;
@@ -1246,6 +1266,57 @@ export async function startIsolatedBrokerHost(
       || ctx.subjectPid !== input.subjectPid
       || ctx.subjectStartTimeTicks !== input.subjectStartTimeTicks
     ) {
+      return undefined;
+    }
+
+    if (!isLiveBoundContext(ctx)) {
+      return undefined;
+    }
+    return ctx;
+  }
+
+  function resolveVerifiedHumanSession(
+    input: ResolveVerifiedHumanSessionInput,
+  ): VerifiedHumanSessionResolution | undefined {
+    const ctx = resolveExactAttestedOsContext(input);
+    if (!ctx) return undefined;
+
+    return sessionContextStorage.run(ctx, () => {
+      try {
+        const refs = userService.listBindingRefs(ctx.sessionId, ctx.initiatorId);
+        const activeRefs = refs.filter((ref) => ref.status === 'active');
+        // Strictly require a unique active binding; never guess when 0 or >1.
+        if (activeRefs.length !== 1) {
+          return undefined;
+        }
+        const activeBinding = activeRefs[0]!;
+        return Object.freeze({
+          osSessionId: ctx.sessionId,
+          initiatorId: ctx.initiatorId,
+          humanId: activeBinding.humanId,
+          humanLogin: activeBinding.humanLogin,
+          bindingId: activeBinding.bindingId,
+          authorizedRepositories: Object.freeze([...activeBinding.authorizedRepositories]),
+        });
+      } catch {
+        return undefined;
+      }
+    });
+  }
+
+  async function resolveVerifiedHumanBinding(
+    input: ResolveVerifiedHumanBindingInput,
+  ): Promise<VerifiedHumanBindingResolution | undefined> {
+    if (
+      !input
+      || typeof input.repository !== 'string'
+      || input.repository.trim().length === 0
+    ) {
+      return undefined;
+    }
+
+    const ctx = resolveExactAttestedOsContext(input);
+    if (!ctx) {
       return undefined;
     }
 
@@ -1307,6 +1378,7 @@ export async function startIsolatedBrokerHost(
     activeFlowId: () => activeFlow?.flowId,
     githubUserService: inProcessChangeUserService,
     sessionVerifier: inProcessSessionVerifier,
+    resolveVerifiedHumanSession,
     resolveVerifiedHumanBinding,
     pollActiveFlowOnce,
     async verifyRepositoryAccess(

@@ -81,8 +81,10 @@ export {
   type IsolatedBrokerHostHandle,
   type IsolatedBrokerHostOptions,
   type ResolveVerifiedHumanBindingInput,
+  type ResolveVerifiedHumanSessionInput,
   type TrustedInProcessSessionVerifier,
   type VerifiedHumanBindingResolution,
+  type VerifiedHumanSessionResolution,
 } from './broker-host.js';
 
 export {

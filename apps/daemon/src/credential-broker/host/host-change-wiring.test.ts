@@ -233,6 +233,7 @@ test('standalone Linux broker wires ChangeHostFactoryContext accurately, enforce
     const daemonExe = '/usr/lib/quest/quest-daemon';
 
     let desktopLocked = false;
+    let deviceFetchCalls = 0;
     let changeFetchCalls = 0;
 
     // Unprivileged sandbox runs both Unix socket ends under `selfUid`, so `SO_PEERCRED`
@@ -290,6 +291,7 @@ test('standalone Linux broker wires ChangeHostFactoryContext accurately, enforce
     };
 
     const deviceFetch: FetchLike = async (rawUrl, init) => {
+      deviceFetchCalls += 1;
       if (init.method === 'POST' && rawUrl === 'https://github.com/login/device/code') {
         return {
           status: 200,
@@ -575,6 +577,17 @@ test('standalone Linux broker wires ChangeHostFactoryContext accurately, enforce
       assert.equal(guardBeforeAuth.code, 'peer_auth_unverified');
 
       assert.equal(
+        capturedCtx.authHost.resolveVerifiedHumanSession({
+          osSessionId: expectedSessionId,
+          desktopSessionId: '7',
+          uid: clientUid,
+          subjectPid: 9001,
+          subjectStartTimeTicks: '1000',
+        }),
+        undefined,
+      );
+
+      assert.equal(
         await capturedCtx.authHost.resolveVerifiedHumanBinding({
           osSessionId: expectedSessionId,
           desktopSessionId: '7',
@@ -628,11 +641,67 @@ test('standalone Linux broker wires ChangeHostFactoryContext accurately, enforce
       nowMs += 6_000;
       await entryResult.service.authHost.pollActiveFlowOnce();
 
+      // Synchronous read-only resolveVerifiedHumanSession works BEFORE repo verification (empty authorizedRepositories, ZERO network calls!)
+      const deviceCallsBeforeSessionResolve = deviceFetchCalls;
+      const changeCallsBeforeSessionResolve = changeFetchCalls;
+      const sessionBeforeRepo = capturedCtx.authHost.resolveVerifiedHumanSession({
+        osSessionId: expectedSessionId,
+        desktopSessionId: '7',
+        uid: clientUid,
+        subjectPid: 9001,
+        subjectStartTimeTicks: '1000',
+      });
+      assert.ok(sessionBeforeRepo);
+      assert.equal(sessionBeforeRepo.osSessionId, expectedSessionId);
+      assert.equal(sessionBeforeRepo.initiatorId, expectedInitiatorId);
+      assert.equal(sessionBeforeRepo.humanId, 'U_human_wiring_1');
+      assert.equal(sessionBeforeRepo.humanLogin, 'alice-human');
+      assert.deepEqual(sessionBeforeRepo.authorizedRepositories, []);
+      assert.ok(!JSON.stringify(sessionBeforeRepo).includes(SYNTHETIC_TOKEN));
+      assert.equal(deviceFetchCalls, deviceCallsBeforeSessionResolve);
+      assert.equal(changeFetchCalls, changeCallsBeforeSessionResolve);
+
+      // Mismatched OS subject fields on resolveVerifiedHumanSession MUST return undefined
+      assert.equal(
+        capturedCtx.authHost.resolveVerifiedHumanSession({
+          osSessionId: expectedSessionId,
+          desktopSessionId: '8',
+          uid: clientUid,
+          subjectPid: 9001,
+          subjectStartTimeTicks: '1000',
+        }),
+        undefined,
+      );
+      assert.equal(
+        capturedCtx.authHost.resolveVerifiedHumanSession({
+          osSessionId: expectedSessionId,
+          desktopSessionId: '7',
+          uid: clientUid + 1,
+          subjectPid: 9001,
+          subjectStartTimeTicks: '1000',
+        }),
+        undefined,
+      );
+
       const repoOk = await entryResult.service.authHost.verifyRepositoryAccess('acme/quest', {
         sessionId: expectedSessionId,
         initiatorId: expectedInitiatorId,
       });
       assert.equal(repoOk, true);
+
+      // After verifyRepositoryAccess, resolveVerifiedHumanSession reflects authorizedRepositories with ZERO network calls
+      const deviceCallsAfterRepo = deviceFetchCalls;
+      const sessionAfterRepo = capturedCtx.authHost.resolveVerifiedHumanSession({
+        osSessionId: expectedSessionId,
+        desktopSessionId: '7',
+        uid: clientUid,
+        subjectPid: 9001,
+        subjectStartTimeTicks: '1000',
+      });
+      assert.ok(sessionAfterRepo);
+      assert.equal(sessionAfterRepo.bindingId, sessionBeforeRepo.bindingId);
+      assert.deepEqual(sessionAfterRepo.authorizedRepositories, ['acme/quest']);
+      assert.equal(deviceFetchCalls, deviceCallsAfterRepo);
 
       // 3. Cross-request calls from in-process changeHost (outside auth socket AsyncLocalStorage!)
       //    Real-time isolationGuard now allows routine operations, still denies high-risk operations.
@@ -843,11 +912,21 @@ test('standalone Linux broker wires ChangeHostFactoryContext accurately, enforce
       chmodSync(secretStoreDir, 0o700);
       assert.equal(capturedCtx.isolationGuard.verify().allowed, true);
 
-      // 6. Revoke session -> immediately denies isolationGuard, resolveVerifiedHumanBinding, and all cross-request reads/refs
+      // 6. Revoke session -> immediately denies isolationGuard, resolveVerifiedHumanSession, resolveVerifiedHumanBinding, and all cross-request reads/refs
       entryResult.service.revokeSession(expectedSessionId);
       const guardAfterRevoke = capturedCtx.isolationGuard.verify();
       assert.equal(guardAfterRevoke.allowed, false);
       assert.equal(guardAfterRevoke.code, 'peer_auth_unverified');
+      assert.equal(
+        capturedCtx.authHost.resolveVerifiedHumanSession({
+          osSessionId: expectedSessionId,
+          desktopSessionId: '7',
+          uid: clientUid,
+          subjectPid: 9001,
+          subjectStartTimeTicks: '1000',
+        }),
+        undefined,
+      );
       assert.equal(
         await capturedCtx.authHost.resolveVerifiedHumanBinding({
           osSessionId: expectedSessionId,

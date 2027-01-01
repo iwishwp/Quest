@@ -1,5 +1,6 @@
 import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { createLinuxChangeHostFactory } from '../change-ipc/index.js';
 import type { HighRiskOperation, IsolationCheckResult, IsolationGuard } from '../core/isolation.js';
 import {
   createProtectedGitHubAppsCredentialService,
@@ -1729,6 +1730,12 @@ export interface StandaloneLinuxBrokerServiceOptions {
    */
   readonly botEvaluatePeerPolicy?: IsolatedGitHubBotHostOptions['evaluatePeerPolicy'];
   /**
+   * Programmatic test-only Daemon peer evaluator override for verifying real Unix socket IPC ->
+   * changeHost wiring in non-root sandboxes. Never wired to env vars or CLI flags; production
+   * entrypoints MUST leave this undefined.
+   */
+  readonly changeDaemonPeerEvaluatorOverride?: ChangeHostFactoryContext['daemonPeerEvaluator'];
+  /**
    * Programmatic test-only BotIsolationGate override for verifying real Unix socket IPC ->
    * bot-host -> pemImporter -> protected store wiring in non-root sandboxes.
    * Production entrypoints MUST leave this undefined.
@@ -2046,7 +2053,35 @@ export async function startStandaloneLinuxBrokerService(
       }
     }
 
-    if (config.changeSocketPath && options.changeHostFactory) {
+    const effectiveChangeHostFactory: ChangeHostFactory | undefined =
+      options.changeHostFactory
+      ?? (
+        config.changeSocketPath
+        && config.decisionSocketPath
+        && botHost
+        && protectedReviewerStore?.enabled
+        && daemonProjectionEvaluator.enabled
+          ? createLinuxChangeHostFactory({
+            platform: effectivePlatform,
+            statSecretStoreDir: options.runtimeOverrides?.statSecretStoreDir,
+          })
+          : undefined
+      );
+
+    if (config.changeSocketPath && !effectiveChangeHostFactory) {
+      changeHostReadiness = Object.freeze({
+        enabled: false,
+        reason: !config.decisionSocketPath
+          ? 'missing_decision_socket_path'
+          : !botHost
+            ? 'bot_host_disabled'
+            : !protectedReviewerStore?.enabled
+              ? 'protected_reviewer_store_disabled'
+              : 'daemon_peer_evaluator_disabled',
+      });
+    }
+
+    if (config.changeSocketPath && effectiveChangeHostFactory) {
       const liveSecretDirStat: (dir: string) => SecretStoreDirStat | undefined =
         options.runtimeOverrides?.statSecretStoreDir
         ?? ((dir: string) => {
@@ -2120,7 +2155,7 @@ export async function startStandaloneLinuxBrokerService(
         },
       });
 
-      const handle = await options.changeHostFactory({
+      const handle = await effectiveChangeHostFactory({
         config,
         socketPath: config.changeSocketPath,
         socketModeOctal: config.changeSocketModeOctal ?? '0600',
@@ -2138,7 +2173,7 @@ export async function startStandaloneLinuxBrokerService(
         isolationGate: botIsolationGate,
         isolationGuard: liveChangeIsolationGuard,
         daemonPeerEvaluator: daemonProjectionEvaluator.enabled
-          ? daemonProjectionEvaluator.evaluateProjectionPeer
+          ? (options.changeDaemonPeerEvaluatorOverride ?? daemonProjectionEvaluator.evaluateProjectionPeer)
           : undefined,
         authHost,
         botHost,
@@ -2149,6 +2184,11 @@ export async function startStandaloneLinuxBrokerService(
         changeHost = handle;
         startedClosers.push(() => changeHost!.close());
         changeHostReadiness = Object.freeze({ enabled: true, reason: 'ok' });
+      } else {
+        changeHostReadiness = Object.freeze({
+          enabled: false,
+          reason: 'missing_change_host_prerequisites',
+        });
       }
     }
   } catch (error) {

@@ -108,11 +108,11 @@ export interface SetTrackReviewerPayload {
   readonly expectedRevision: number;
   readonly executorProfileId?: string;
   /**
-   * Optional immutable GitHub App/Bot binding identity confirmed by the user in Desktop UI.
-   * Verified BEFORE OS high-risk prompt and again right before atomic commit so a concurrent
-   * rebind of the same `reviewerProfileId` to another GitHub App can NEVER be silently confirmed.
+   * Required immutable GitHub App/Bot binding identity confirmed by the user in Desktop UI.
+   * Missing or mismatched binding fails closed with ZERO writes and prompts re-selection so a
+   * concurrent rebind of the same `reviewerProfileId` to another GitHub App can NEVER be silently confirmed.
    */
-  readonly expectedReviewerBinding?: ExpectedReviewerBindingPayload;
+  readonly expectedReviewerBinding: ExpectedReviewerBindingPayload;
 }
 
 export interface SetTrackReviewerReceipt {
@@ -584,46 +584,43 @@ export function parseChangeDecisionIpcRequest(
     if (!Object.keys(p).every((k) => allowed.has(k))) {
       return { ok: false, code: 'invalid_request' };
     }
-    let expectedReviewerBinding: ExpectedReviewerBindingPayload | undefined;
-    if (p.expectedReviewerBinding !== undefined) {
-      const eb = p.expectedReviewerBinding;
-      if (!isPlainObject(eb)) {
-        return { ok: false, code: 'invalid_request' };
-      }
-      const allowedEb = new Set([
-        'bindingId',
-        'appId',
-        'appNodeId',
-        'botId',
-        'botNodeId',
-        'installationId',
-      ]);
-      if (
-        !Object.keys(eb).every((k) => allowedEb.has(k))
-        || !isSafeId(eb.bindingId)
-        || typeof eb.appId !== 'number'
-        || !Number.isSafeInteger(eb.appId)
-        || eb.appId <= 0
-        || !isSafeSingleLine(eb.appNodeId, 128)
-        || typeof eb.botId !== 'number'
-        || !Number.isSafeInteger(eb.botId)
-        || eb.botId <= 0
-        || !isSafeSingleLine(eb.botNodeId, 128)
-        || typeof eb.installationId !== 'number'
-        || !Number.isSafeInteger(eb.installationId)
-        || eb.installationId <= 0
-      ) {
-        return { ok: false, code: 'invalid_request' };
-      }
-      expectedReviewerBinding = Object.freeze({
-        bindingId: eb.bindingId,
-        appId: eb.appId,
-        appNodeId: eb.appNodeId,
-        botId: eb.botId,
-        botNodeId: eb.botNodeId,
-        installationId: eb.installationId,
-      });
+    const eb = p.expectedReviewerBinding;
+    if (!isPlainObject(eb)) {
+      return { ok: false, code: 'invalid_request' };
     }
+    const allowedEb = new Set([
+      'bindingId',
+      'appId',
+      'appNodeId',
+      'botId',
+      'botNodeId',
+      'installationId',
+    ]);
+    if (
+      !Object.keys(eb).every((k) => allowedEb.has(k))
+      || !isSafeId(eb.bindingId)
+      || typeof eb.appId !== 'number'
+      || !Number.isSafeInteger(eb.appId)
+      || eb.appId <= 0
+      || !isSafeSingleLine(eb.appNodeId, 128)
+      || typeof eb.botId !== 'number'
+      || !Number.isSafeInteger(eb.botId)
+      || eb.botId <= 0
+      || !isSafeSingleLine(eb.botNodeId, 128)
+      || typeof eb.installationId !== 'number'
+      || !Number.isSafeInteger(eb.installationId)
+      || eb.installationId <= 0
+    ) {
+      return { ok: false, code: 'invalid_request' };
+    }
+    const expectedReviewerBinding: ExpectedReviewerBindingPayload = Object.freeze({
+      bindingId: eb.bindingId,
+      appId: eb.appId,
+      appNodeId: eb.appNodeId,
+      botId: eb.botId,
+      botNodeId: eb.botNodeId,
+      installationId: eb.installationId,
+    });
     if (
       !isSafeId(p.projectId)
       || !isValidGitHubRepo(p.repository)
@@ -646,7 +643,7 @@ export function parseChangeDecisionIpcRequest(
           reviewerProfileId: p.reviewerProfileId,
           expectedRevision: p.expectedRevision,
           ...(p.executorProfileId !== undefined ? { executorProfileId: p.executorProfileId } : {}),
-          ...(expectedReviewerBinding !== undefined ? { expectedReviewerBinding } : {}),
+          expectedReviewerBinding,
         },
       },
     };

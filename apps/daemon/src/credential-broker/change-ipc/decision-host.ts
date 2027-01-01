@@ -738,32 +738,39 @@ export async function startIsolatedChangeDecisionHost(
           const preInvalidationEpoch = preAttest.invalidationEpoch;
           const preLinkedQuestSessionId = prep.trustedState.resolveQuestSessionId(preAttest);
 
-          // B1: Snapshot the active reviewer's immutable binding identity BEFORE the high-risk OS
-          // prompt (and verify caller's `expectedReviewerBinding` if provided) so a concurrent
-          // rebind of the same `reviewerProfileId` to a different GitHub App during the OS prompt
-          // can NEVER be silently confirmed! Pure PEM key rotation on the same App keeps the same
+          // B1: Strictly require `resolveActiveReviewerBindingIdentity` and `expectedReviewerBinding`
+          // BEFORE the high-risk OS prompt so a missing/mismatched or concurrently rebound App can
+          // NEVER be silently confirmed! Pure PEM key rotation on the same App keeps the same
           // immutable identity and remains allowed.
-          const prePromptReviewerBinding = prep.resolveActiveReviewerBindingIdentity?.({
+          if (!prep.resolveActiveReviewerBindingIdentity) {
+            return respond({
+              version: 1,
+              ok: false,
+              code: 'service_unavailable',
+              message: '缺少审查者不可变绑定身份核验来源，已拒绝修改',
+            });
+          }
+          const prePromptReviewerBinding = prep.resolveActiveReviewerBindingIdentity({
             reviewerProfileId: p.reviewerProfileId,
             repository: p.repository,
           });
-          if (prep.resolveActiveReviewerBindingIdentity && !prePromptReviewerBinding) {
+          if (!prePromptReviewerBinding) {
             return respond({
               version: 1,
               ok: false,
               code: 'unauthorized',
-              message: '所选审查者当前未绑定该仓库的活跃 Reviewer Bot，已拒绝修改',
+              message: '所选审查者当前未绑定该仓库的活跃 Reviewer Bot，请重新选择',
             });
           }
           if (
-            p.expectedReviewerBinding
-            && (!prePromptReviewerBinding || !pinnedBindingsEqual(prePromptReviewerBinding, p.expectedReviewerBinding))
+            !p.expectedReviewerBinding
+            || !pinnedBindingsEqual(prePromptReviewerBinding, p.expectedReviewerBinding)
           ) {
             return respond({
               version: 1,
               ok: false,
               code: 'policy_conflict',
-              message: '所选审查者的不可变绑定身份与界面确认目标不一致，请刷新后重新确认',
+              message: '所选审查者的不可变绑定身份缺失或与当前活跃绑定不一致，请刷新并重新选择确认',
             });
           }
 

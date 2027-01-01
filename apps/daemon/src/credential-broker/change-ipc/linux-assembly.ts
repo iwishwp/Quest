@@ -28,7 +28,10 @@ import {
   type IsolatedChangeIpcHostHandle,
 } from './host.js';
 import { createSessionMappedGitHubUserService } from './session-user-bridge.js';
-import type { BrokerTrustedChangeState } from './trusted-state.js';
+import {
+  createBrokerTrustedChangeState,
+  type BrokerTrustedChangeState,
+} from './trusted-state.js';
 
 /**
  * Structural context compatible with Track A's `ChangeHostFactoryContext` on
@@ -186,7 +189,8 @@ export function createLinuxChangeHostFactory(
 
     const githubUserService = deps.githubUserService ?? ctx.authHost?.githubUserService;
     const appsService = deps.appsService ?? ctx.botHost?.appsService;
-    const trustedState = deps.trustedState;
+    const now = ctx.clock ?? (() => Date.now());
+    const trustedState = deps.trustedState ?? createBrokerTrustedChangeState({ now });
     const isolationGate = ctx.isolationGate;
     const daemonPeerEvaluator = deps.daemonPeerEvaluator ?? ctx.daemonPeerEvaluator;
     // B3: Require a real live IsolationGuard; NEVER default to `allowed: true`.
@@ -196,7 +200,6 @@ export function createLinuxChangeHostFactory(
     if (
       !githubUserService
       || !appsService
-      || !trustedState
       || !isolationGate
       || !daemonPeerEvaluator
       || !rawIsolationGuard
@@ -209,7 +212,6 @@ export function createLinuxChangeHostFactory(
       return undefined;
     }
 
-    const now = ctx.clock ?? (() => Date.now());
     const brokerEpochId = deps.brokerEpochId ?? `epoch_${randomUUID()}`;
     const grantJournalPath = path.join(ctx.secretStoreDir, 'change-grants.journal.json');
     const grantJournal = new FileGrantJournal(grantJournalPath, brokerEpochId, now());
@@ -447,6 +449,9 @@ export function createLinuxChangeHostFactory(
       revokeSession(sessionId: string): void {
         if (typeof sessionId !== 'string' || sessionId.length === 0) return;
         trustedState.revokeSession(sessionId);
+        // Also revoke any hsess-* links bound to an OS session ID (e.g., linux-logind:*)
+        // when `startStandaloneLinuxBrokerService.revokeSession(osSessionId)` is called.
+        trustedState.revokeOsDesktopSession(sessionId);
         authority.revokeSession(sessionId);
         broker.revokeSession(sessionId);
       },

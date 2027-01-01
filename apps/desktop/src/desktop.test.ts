@@ -1005,3 +1005,79 @@ test('Linux display launch helper defaults Wayland sessions to ozone-platform-hi
   });
   assert.equal(cliGpuCfg.disableGpu, true);
 });
+
+test('DaemonManager.rotateHumanSession rotates managed hsess-*, invokes onSessionRotated, revokes old token, and refuses external daemon', async () => {
+  const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quest-rotate-mgr-'));
+  const tmpHome = path.join(rootTmp, 'home');
+  const emptyBinDir = path.join(rootTmp, 'empty-bin');
+  fs.mkdirSync(tmpHome, { recursive: true });
+  fs.mkdirSync(emptyBinDir, { recursive: true });
+  const daemonEnv = buildIsolatedTestDaemonEnv(tmpHome, emptyBinDir);
+
+  const cfg = resolveDesktopConfig({
+    env: {
+      HOME: tmpHome,
+      QUEST_NODE_BIN: process.execPath,
+      QUEST_DESKTOP_MODE: 'dev',
+      QUEST_DESKTOP_PROFILE: 'rotate-test',
+      QUEST_DESKTOP_USER_DATA_DIR: path.join(rootTmp, 'userData'),
+    },
+    argv: [],
+    homeDir: tmpHome,
+  });
+
+  const rotationStates: Array<{ state: 'started' | 'failed'; rotationId: string }> = [];
+  const rotated: Array<{ previousSessionId: string; sessionId: string; token: string; rotationId: string }> = [];
+  const mgr = new DaemonManager({
+    config: cfg,
+    env: daemonEnv,
+    onSessionRotationState: (info) => rotationStates.push(info),
+    onSessionRotated: (info) => rotated.push(info),
+  });
+
+  try {
+    const started = await mgr.start();
+    assert.equal(started.managed, true);
+    const oldSessionId = started.sessionId!;
+    const oldToken = started.sessionToken!;
+
+    const rotRes = await mgr.rotateHumanSession();
+    assert.equal(rotRes.valid, true);
+    assert.ok(rotRes.sessionId && rotRes.sessionId.startsWith('hsess-'));
+    assert.notEqual(rotRes.sessionId, oldSessionId);
+    assert.equal(rotationStates.length, 1);
+    assert.equal(rotationStates[0]!.state, 'started');
+    assert.equal(rotated.length, 1);
+    assert.equal(rotated[0]!.rotationId, rotationStates[0]!.rotationId);
+    assert.equal(rotated[0]!.previousSessionId, oldSessionId);
+    assert.equal(rotated[0]!.sessionId, rotRes.sessionId);
+    assert.ok(rotated[0]!.token.startsWith('qhs_'));
+    assert.notEqual(rotated[0]!.token, oldToken);
+
+    const oldCheck = await fetch(`${started.baseUrl}/api/auth/grants`, {
+      headers: { Authorization: `Bearer ${oldToken}` },
+    });
+    assert.equal(oldCheck.status, 401);
+
+    const newCheck = await fetch(`${started.baseUrl}/api/auth/grants`, {
+      headers: { Authorization: `Bearer ${rotated[0]!.token}` },
+    });
+    assert.equal(newCheck.status, 200);
+
+    // Revoke current session then attempt rotate -> must emit started + failed!
+    const revokeRes = await fetch(`${started.baseUrl}/api/auth/sessions/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rotated[0]!.token}` },
+    });
+    assert.equal(revokeRes.status, 200);
+    const failedRot = await mgr.rotateHumanSession();
+    assert.equal(failedRot.valid, false);
+    assert.equal(rotationStates.length, 3);
+    assert.equal(rotationStates[1]!.state, 'started');
+    assert.equal(rotationStates[2]!.state, 'failed');
+    assert.equal(rotationStates[2]!.rotationId, rotationStates[1]!.rotationId);
+  } finally {
+    await mgr.stop();
+    removeTempDir(rootTmp);
+  }
+});

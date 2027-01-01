@@ -1,4 +1,12 @@
-import { randomUUID, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, randomUUID, type KeyObject } from 'node:crypto';
+import {
+  validateGitHubNodeId,
+  validateGitHubSlug,
+  validateNonEmptyString,
+  validatePermissionsForRole,
+  validatePositiveSafeInt,
+  validateRepositoryFullName,
+} from './policy.js';
 import {
   GitHubAppSecurityError,
   type GitHubAppBindingMetadata,
@@ -8,6 +16,16 @@ import {
   type GitHubRepositoryBinding,
   type PublicGitHubAppBinding,
 } from './types.js';
+
+export interface PersistedGitHubAppBindingRecord {
+  readonly metadata: GitHubAppBindingMetadata;
+  readonly privateKey?: KeyObject;
+}
+
+export interface GitHubAppBindingPersistence {
+  load(): readonly PersistedGitHubAppBindingRecord[];
+  save(records: readonly PersistedGitHubAppBindingRecord[]): void;
+}
 
 export interface VerifiedAppSnapshot {
   readonly appId: number;
@@ -34,6 +52,7 @@ export interface SaveBindingParams {
   readonly publicKeyFingerprint: string;
   readonly shouldRemindUserToHandleDownload: boolean;
   readonly userConfirmedReplace?: boolean;
+  readonly expectedReplacedVersion?: number;
   readonly nowIso?: string;
 }
 
@@ -50,6 +69,7 @@ export interface RotateKeyParams {
   readonly publicKeyFingerprint: string;
   readonly shouldRemindUserToHandleDownload: boolean;
   readonly userConfirmedReplace: boolean;
+  readonly expectedVersion?: number;
   readonly nowIso?: string;
 }
 
@@ -70,18 +90,176 @@ function freezeBinding(binding: GitHubAppBindingMetadata): PublicGitHubAppBindin
   });
 }
 
+function computePublicKeyFingerprint(privateKey: KeyObject): string {
+  const publicKey = createPublicKey(privateKey);
+  const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+  return `sha256:${createHash('sha256').update(spkiDer).digest('hex')}`;
+}
+
+function cloneBinding(binding: GitHubAppBindingMetadata): GitHubAppBindingMetadata {
+  return {
+    ...binding,
+    owner: { ...binding.owner },
+    installationAccount: { ...binding.installationAccount },
+    repositories: binding.repositories.map((repo) => ({ ...repo })),
+    permissions: { ...binding.permissions },
+    originalFileHandling: { ...binding.originalFileHandling },
+  };
+}
+
+function toPersistedRecords(
+  bindings: ReadonlyMap<string, GitHubAppBindingMetadata>,
+  keys: ReadonlyMap<string, KeyObject>,
+): readonly PersistedGitHubAppBindingRecord[] {
+  const records: PersistedGitHubAppBindingRecord[] = [];
+  for (const [bindingId, metadata] of bindings.entries()) {
+    const privateKey = metadata.status === 'unbound' ? undefined : keys.get(bindingId);
+    records.push({
+      metadata: cloneBinding(metadata),
+      ...(privateKey ? { privateKey } : {}),
+    });
+  }
+  return records;
+}
+
+function validateHydratedRecord(record: PersistedGitHubAppBindingRecord): GitHubAppBindingMetadata {
+  const meta = record.metadata;
+  if (!meta || typeof meta !== 'object') {
+    throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储记录格式无效');
+  }
+  const bindingId = validateNonEmptyString(meta.bindingId, 'bindingId');
+  const version = validatePositiveSafeInt(meta.version, 'version');
+  const profileId = validateNonEmptyString(meta.profileId, 'profileId');
+  if (meta.role !== 'executor' && meta.role !== 'reviewer') {
+    throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储包含无效的角色标识');
+  }
+  if (meta.status !== 'active' && meta.status !== 'disabled' && meta.status !== 'unbound') {
+    throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储包含无效的绑定状态');
+  }
+  validatePositiveSafeInt(meta.appId, 'appId');
+  validateGitHubNodeId(meta.appNodeId, 'appNodeId');
+  validateNonEmptyString(meta.clientId, 'clientId');
+  validateGitHubSlug(meta.appSlug);
+  validateNonEmptyString(meta.appName, 'appName');
+  validatePositiveSafeInt(meta.botId, 'botId');
+  validateGitHubNodeId(meta.botNodeId, 'botNodeId');
+  validateNonEmptyString(meta.botLogin, 'botLogin');
+  validatePositiveSafeInt(meta.installationId, 'installationId');
+  validateNonEmptyString(meta.publicKeyFingerprint, 'publicKeyFingerprint');
+  validateNonEmptyString(meta.createdAt, 'createdAt');
+  validateNonEmptyString(meta.updatedAt, 'updatedAt');
+
+  if (!Array.isArray(meta.repositories) || meta.repositories.length === 0) {
+    throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储中的仓库绑定列表无效');
+  }
+  const repositories: GitHubRepositoryBinding[] = meta.repositories.map((repo) => ({
+    id: validatePositiveSafeInt(repo.id, 'repository.id'),
+    nodeId: validateGitHubNodeId(repo.nodeId, 'repository.nodeId'),
+    fullName: validateRepositoryFullName(repo.fullName),
+    ownerNodeId: validateGitHubNodeId(repo.ownerNodeId, 'repository.ownerNodeId'),
+    ownerLogin: validateNonEmptyString(repo.ownerLogin, 'repository.ownerLogin'),
+  }));
+
+  const permissions = validatePermissionsForRole(
+    meta.role,
+    meta.permissions as Record<string, unknown>,
+  );
+
+  if (meta.status === 'unbound' && record.privateKey !== undefined) {
+    throw new GitHubAppSecurityError('STORE_CORRUPTED', '已解绑记录不应包含私钥材料');
+  }
+  if (meta.status === 'active') {
+    if (!record.privateKey || record.privateKey.type !== 'private' || record.privateKey.asymmetricKeyType !== 'rsa') {
+      throw new GitHubAppSecurityError('STORE_CORRUPTED', '活跃绑定缺少有效的 RSA 私钥材料');
+    }
+    const derivedFingerprint = computePublicKeyFingerprint(record.privateKey);
+    if (derivedFingerprint !== meta.publicKeyFingerprint) {
+      throw new GitHubAppSecurityError('STORE_CORRUPTED', '存储的私钥指纹与绑定元数据不匹配');
+    }
+  }
+
+  return {
+    ...cloneBinding(meta),
+    bindingId,
+    version,
+    profileId,
+    repositories,
+    permissions,
+  };
+}
+
 /**
- * Isolated in-memory binding metadata and private-key vault.
- * Private keys stay inside #keys and are never serialized or exposed in public binding views.
+ * Isolated binding metadata and private-key vault.
+ * Supports optional encrypted persistence backend; private keys stay inside #keys
+ * and are never serialized or exposed in public binding views.
  */
 export class GitHubAppBindingStore {
-  readonly #bindings = new Map<string, GitHubAppBindingMetadata>();
-  readonly #keys = new Map<string, KeyObject>();
-  readonly #activeByProfile = new Map<string, string>();
+  #bindings = new Map<string, GitHubAppBindingMetadata>();
+  #keys = new Map<string, KeyObject>();
+  #activeByProfile = new Map<string, string>();
   readonly #onInvalidate?: (bindingId: string) => void;
+  readonly #persistence?: GitHubAppBindingPersistence;
 
-  constructor(options?: { readonly onInvalidate?: (bindingId: string) => void }) {
+  constructor(options?: {
+    readonly onInvalidate?: (bindingId: string) => void;
+    readonly persistence?: GitHubAppBindingPersistence;
+  }) {
     this.#onInvalidate = options?.onInvalidate;
+    this.#persistence = options?.persistence;
+    if (this.#persistence) {
+      this.#hydrate(this.#persistence.load());
+    }
+  }
+
+  #hydrate(records: readonly PersistedGitHubAppBindingRecord[]): void {
+    const nextBindings = new Map<string, GitHubAppBindingMetadata>();
+    const nextKeys = new Map<string, KeyObject>();
+    const nextActiveByProfile = new Map<string, string>();
+    const activeAppIds = new Set<number>();
+    const activeAppNodeIds = new Set<string>();
+    const activeBotNodeIds = new Set<string>();
+
+    for (const record of records) {
+      let validated: GitHubAppBindingMetadata;
+      try {
+        validated = validateHydratedRecord(record);
+      } catch (error) {
+        if (error instanceof GitHubAppSecurityError && error.code === 'STORE_CORRUPTED') {
+          throw error;
+        }
+        throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储内容校验失败，已拒绝加载');
+      }
+
+      if (nextBindings.has(validated.bindingId)) {
+        throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储包含重复的 bindingId');
+      }
+
+      if (validated.status === 'active') {
+        if (nextActiveByProfile.has(validated.profileId)) {
+          throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储中同一 AgentProfile 存在多个活跃绑定');
+        }
+        if (
+          activeAppIds.has(validated.appId)
+          || activeAppNodeIds.has(validated.appNodeId)
+          || activeBotNodeIds.has(validated.botNodeId)
+        ) {
+          throw new GitHubAppSecurityError('STORE_CORRUPTED', '凭据存储中存在跨 Profile 共用的活跃 GitHub App');
+        }
+        nextActiveByProfile.set(validated.profileId, validated.bindingId);
+        activeAppIds.add(validated.appId);
+        activeAppNodeIds.add(validated.appNodeId);
+        activeBotNodeIds.add(validated.botNodeId);
+      }
+
+      nextBindings.set(validated.bindingId, validated);
+      if (record.privateKey && validated.status !== 'unbound') {
+        nextKeys.set(validated.bindingId, record.privateKey);
+      }
+    }
+
+    this.#bindings = nextBindings;
+    this.#keys = nextKeys;
+    this.#activeByProfile = nextActiveByProfile;
   }
 
   getBinding(bindingId: string): PublicGitHubAppBinding | undefined {
@@ -146,6 +324,19 @@ export class GitHubAppBindingStore {
     let replacedBindingId: string | undefined;
     let previousPublicKeyFingerprint: string | undefined;
 
+    if (params.expectedReplacedVersion !== undefined) {
+      if (!existing || existing.status !== 'active' || existing.version !== params.expectedReplacedVersion) {
+        throw new GitHubAppSecurityError(
+          'VERSION_CONFLICT',
+          '目标 AgentProfile 的现有绑定版本已变更，存在版本冲突，已拒绝替换',
+        );
+      }
+    }
+
+    const nextBindings = new Map(this.#bindings);
+    const nextKeys = new Map(this.#keys);
+    const nextActiveByProfile = new Map(this.#activeByProfile);
+
     if (existing && existing.status === 'active') {
       if (!params.userConfirmedReplace) {
         throw new GitHubAppSecurityError(
@@ -156,15 +347,14 @@ export class GitHubAppBindingStore {
       replacedBindingId = existing.bindingId;
       previousPublicKeyFingerprint = existing.publicKeyFingerprint;
       const nowIso = params.nowIso ?? new Date().toISOString();
-      this.#bindings.set(existing.bindingId, {
+      nextBindings.set(existing.bindingId, {
         ...existing,
         status: 'unbound',
         version: existing.version + 1,
         updatedAt: nowIso,
         unboundAt: nowIso,
       });
-      this.#keys.delete(existing.bindingId);
-      this.#onInvalidate?.(existing.bindingId);
+      nextKeys.delete(existing.bindingId);
     }
 
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -200,9 +390,21 @@ export class GitHubAppBindingStore {
       },
     };
 
-    this.#bindings.set(bindingId, binding);
-    this.#keys.set(bindingId, params.privateKey);
-    this.#activeByProfile.set(profileId, bindingId);
+    nextBindings.set(bindingId, binding);
+    nextKeys.set(bindingId, params.privateKey);
+    nextActiveByProfile.set(profileId, bindingId);
+
+    // Granting/replacing mutation: persist durably BEFORE publishing in-memory state.
+    if (this.#persistence) {
+      this.#persistence.save(toPersistedRecords(nextBindings, nextKeys));
+    }
+
+    this.#bindings = nextBindings;
+    this.#keys = nextKeys;
+    this.#activeByProfile = nextActiveByProfile;
+    if (replacedBindingId) {
+      this.#onInvalidate?.(replacedBindingId);
+    }
 
     return {
       binding: freezeBinding(binding),
@@ -222,6 +424,13 @@ export class GitHubAppBindingStore {
     const existing = this.#bindings.get(params.bindingId);
     if (!existing || existing.status !== 'active') {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '仅可轮换处于活跃状态的绑定密钥');
+    }
+
+    if (params.expectedVersion !== undefined && existing.version !== params.expectedVersion) {
+      throw new GitHubAppSecurityError(
+        'VERSION_CONFLICT',
+        'GitHub App 绑定版本已变更，存在版本冲突，已拒绝轮换',
+      );
     }
 
     if (
@@ -260,8 +469,18 @@ export class GitHubAppBindingStore {
       },
     };
 
-    this.#bindings.set(existing.bindingId, updated);
-    this.#keys.set(existing.bindingId, params.privateKey);
+    const nextBindings = new Map(this.#bindings);
+    const nextKeys = new Map(this.#keys);
+    nextBindings.set(existing.bindingId, updated);
+    nextKeys.set(existing.bindingId, params.privateKey);
+
+    // Rotating mutation: persist durably BEFORE publishing in-memory state.
+    if (this.#persistence) {
+      this.#persistence.save(toPersistedRecords(nextBindings, nextKeys));
+    }
+
+    this.#bindings = nextBindings;
+    this.#keys = nextKeys;
     this.#onInvalidate?.(existing.bindingId);
 
     return {
@@ -271,13 +490,23 @@ export class GitHubAppBindingStore {
     };
   }
 
-  disableBinding(bindingId: string, nowIso = new Date().toISOString()): PublicGitHubAppBinding {
+  disableBinding(
+    bindingId: string,
+    nowIso = new Date().toISOString(),
+    options?: { readonly expectedVersion?: number },
+  ): PublicGitHubAppBinding {
     const existing = this.#bindings.get(bindingId);
     if (!existing) {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '未找到指定的 GitHub App 绑定');
     }
     if (existing.status === 'unbound') {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '已解绑的凭据不可再次停用');
+    }
+    if (options?.expectedVersion !== undefined && existing.version !== options.expectedVersion) {
+      throw new GitHubAppSecurityError(
+        'VERSION_CONFLICT',
+        'GitHub App 绑定版本已变更，存在版本冲突，已拒绝停用',
+      );
     }
 
     const updated: GitHubAppBindingMetadata = {
@@ -287,21 +516,41 @@ export class GitHubAppBindingStore {
       updatedAt: nowIso,
       disabledAt: nowIso,
     };
-    this.#bindings.set(bindingId, updated);
-    if (this.#activeByProfile.get(existing.profileId) === bindingId) {
-      this.#activeByProfile.delete(existing.profileId);
+    const nextBindings = new Map(this.#bindings);
+    const nextActiveByProfile = new Map(this.#activeByProfile);
+    nextBindings.set(bindingId, updated);
+    if (nextActiveByProfile.get(existing.profileId) === bindingId) {
+      nextActiveByProfile.delete(existing.profileId);
     }
+
+    // Revoking mutation: narrow in-memory state & invalidate tokens immediately,
+    // then persist durably (throwing on persist failure so caller never sees fake durable success).
+    this.#bindings = nextBindings;
+    this.#activeByProfile = nextActiveByProfile;
     this.#onInvalidate?.(bindingId);
+    if (this.#persistence) {
+      this.#persistence.save(toPersistedRecords(this.#bindings, this.#keys));
+    }
     return freezeBinding(updated);
   }
 
-  unbindBinding(bindingId: string, nowIso = new Date().toISOString()): {
+  unbindBinding(
+    bindingId: string,
+    nowIso = new Date().toISOString(),
+    options?: { readonly expectedVersion?: number },
+  ): {
     readonly binding: PublicGitHubAppBinding;
     readonly gitHubRevocationPrompt: string;
   } {
     const existing = this.#bindings.get(bindingId);
     if (!existing) {
       throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '未找到指定的 GitHub App 绑定');
+    }
+    if (options?.expectedVersion !== undefined && existing.version !== options.expectedVersion) {
+      throw new GitHubAppSecurityError(
+        'VERSION_CONFLICT',
+        'GitHub App 绑定版本已变更，存在版本冲突，已拒绝解绑',
+      );
     }
 
     const gitHubRevocationPrompt =
@@ -318,12 +567,23 @@ export class GitHubAppBindingStore {
         gitHubRevocationNote: gitHubRevocationPrompt,
       },
     };
-    this.#bindings.set(bindingId, updated);
-    this.#keys.delete(bindingId);
-    if (this.#activeByProfile.get(existing.profileId) === bindingId) {
-      this.#activeByProfile.delete(existing.profileId);
+    const nextBindings = new Map(this.#bindings);
+    const nextKeys = new Map(this.#keys);
+    const nextActiveByProfile = new Map(this.#activeByProfile);
+    nextBindings.set(bindingId, updated);
+    nextKeys.delete(bindingId);
+    if (nextActiveByProfile.get(existing.profileId) === bindingId) {
+      nextActiveByProfile.delete(existing.profileId);
     }
+
+    // Revoking mutation: delete key & invalidate tokens immediately, then persist durably.
+    this.#bindings = nextBindings;
+    this.#keys = nextKeys;
+    this.#activeByProfile = nextActiveByProfile;
     this.#onInvalidate?.(bindingId);
+    if (this.#persistence) {
+      this.#persistence.save(toPersistedRecords(this.#bindings, this.#keys));
+    }
 
     return {
       binding: freezeBinding(updated),

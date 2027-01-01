@@ -95,6 +95,14 @@ export interface GitHubBotStatus {
   state: GitHubAuthState;
   reason: GitHubAuthReason;
   bindings: GitHubBotBindingRef[];
+  interactiveHumanVerificationAvailable?: boolean;
+  pemHandoffMode?: 'broker_staged_app_id' | 'host_file_picker';
+}
+
+export interface GitHubBotHumanVerificationResult {
+  status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  code?: string;
+  message?: string;
 }
 
 export interface GitHubBotImportRequest {
@@ -148,6 +156,69 @@ export type GitHubBotOperationResult =
     message?: string;
   };
 
+export interface ChangeDecisionServiceStatus {
+  platform: string;
+  state: 'unavailable' | 'locked' | 'ready';
+  reason:
+    | 'ok'
+    | 'unsupported_platform'
+    | 'service_missing'
+    | 'isolation_unverified'
+    | 'human_verification_required'
+    | 'unreachable';
+}
+
+export interface DesktopChangeApprovalRequest {
+  changeId: string;
+  expectedRevision: number;
+  requestedAction: 'approve_only' | 'approve_and_merge' | 'authorize';
+}
+
+export type DesktopChangeApprovalResult =
+  | {
+    status: 'approved';
+    action: 'approve_only' | 'approve_and_merge';
+    change: Record<string, unknown>;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'uncertain' | 'failed';
+    code?: string;
+    pendingRevision?: number;
+    message: string;
+  };
+
+export interface DesktopRetryPendingRevocationRequest {
+  changeId: string;
+  expectedRevision: number;
+}
+
+export interface DesktopRetryPendingRevocationResult {
+  status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
+  code?: string;
+  pendingRevision?: number;
+  message: string;
+}
+
+export interface DesktopTrackChangeRequest {
+  taskId: string;
+  url: string;
+  executorProfileId: string;
+  clientMsgId: string;
+  changeReviewer?: boolean;
+}
+
+export type DesktopTrackChangeResult =
+  | {
+    status: 'tracked';
+    change: Record<string, unknown>;
+    reviewerProfileId: string;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'failed';
+    code?: string;
+    message: string;
+  };
+
 export interface QuestDesktopBridge {
   readonly isDesktop?: true;
   readonly platform?: string;
@@ -156,9 +227,22 @@ export interface QuestDesktopBridge {
   getGitHubAuthStatus?: () => Promise<GitHubAuthStatus>;
   requestGitHubAuthorization?: (action: GitHubAuthAction) => Promise<GitHubAuthRequestResult>;
   getGitHubBotStatus?: () => Promise<GitHubBotStatus>;
+  verifyGitHubBotHuman?: () => Promise<GitHubBotHumanVerificationResult>;
   importGitHubBotBinding?: (request: GitHubBotImportRequest) => Promise<GitHubBotOperationResult>;
   rotateGitHubBotKey?: (request: GitHubBotRotateRequest) => Promise<GitHubBotOperationResult>;
   unbindGitHubBotBinding?: (request: GitHubBotUnbindRequest) => Promise<GitHubBotOperationResult>;
+  getChangeDecisionStatus?: () => Promise<ChangeDecisionServiceStatus>;
+  confirmAndApproveChange?: (request: DesktopChangeApprovalRequest) => Promise<DesktopChangeApprovalResult>;
+  retryPendingChangeRevocation?: (
+    request: DesktopRetryPendingRevocationRequest,
+  ) => Promise<DesktopRetryPendingRevocationResult>;
+  prepareAndTrackChange?: (
+    request: DesktopTrackChangeRequest,
+  ) => Promise<DesktopTrackChangeResult>;
+  onSessionRotationState?: (
+    listener: (payload: { readonly state: 'started' | 'failed'; readonly rotationId: string }) => void,
+  ) => () => void;
+  onSessionRotated?: (listener: (payload: { readonly token: string; readonly rotationId?: string }) => void) => () => void;
 }
 
 declare global {

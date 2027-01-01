@@ -11,7 +11,7 @@
 
 ## Phase 3 进度
 
-已交付项核对至 `main` 的 `b9d4423`。
+已交付项核对至 `main` 的 `e169e1a`。
 
 | 工作 | 状态 | 证据与剩余工作 |
 |---|---|---|
@@ -36,7 +36,9 @@
 | M3.6.4 后台回报与侧栏队列 | 已合入 | [PR #14](https://github.com/iwishwp/Quest/pull/14)（`d2fc2eb`）已合入 `main`。[回报与待办](../specs/personal-assistant.md)已接入共享协议。Linux Chrome 双窗口使用真实 Daemon 与模拟 Runtime 验证原处续办、重连和任务完成后的验收。Windows、macOS 待实测。 |
 | M3.6.5 PR/MR 站内批准与合入 | 已合入，默认关闭 | [PR #15](https://github.com/iwishwp/Quest/pull/15)（`136f97f`）已合入 `main`。[本人批准，Agent 合入](../specs/change-approval.md)已接通 Web、Client、Daemon、SQLite 和两种适配器。Linux Chrome 明暗双窗验证审批与合入、撤销和重启防重。平台传输与受信服务使用夹具。真实授权、平台与 Windows、macOS 未验证。 |
 | M3.6.6 凭据隔离与身份托管 | 第一批、第二批均已合入，默认关闭 | 第一批已通过 [PR #16](https://github.com/iwishwp/Quest/pull/16)（`799af4a`）合入 `main`，落地 GitHub 三线核心组件与合成整合验证。第二批已通过 [PR #17](https://github.com/iwishwp/Quest/pull/17)（`b9d4423`）合入 `main`，完成独立 broker 宿主（Linux 原生双向 `SO_PEERCRED`、三平台保守适配边界与零宿主依赖 `desktop-client`）、Electron 主进程窄桥接与设置页本人授权交互，并通过全量工作区构建/测试及 Linux 真实 Electron 主窗口 + Unix socket 合成验收。生产保持默认禁用；Windows/macOS 实机及真实 GitHub/GitLab 账号均待后续验证。 |
-| M3.6.7 项目级 GitHub 合入身份策略与并行项 | 在研（B+C+D 开发分支本地整合，默认关闭） | B 线（[GitHub Bot 独立 App 配置与绑定](../github-bot-setup.md)）、C 线（[项目级 GitHub 合入身份策略](../specs/change-approval.md)）与 D 线（[Linux 隔离凭据服务部署路径](credential-broker-deployment.md)）已在开发分支完成本地合流：桌面端与 Web 端按 `interactiveHumanVerificationAvailable` 精确放行首次/过期 `locked` 交互核验（被动刷新不弹窗、无能力/非隔离仍禁用、已有绑定 `connect` 同人替换/错人拒绝）；Bot 宿主接入 `createBotIsolationGate` 执行核验前锁目标/版本快照、每操作高危核验及 PEM 读取前/落盘前无交互 OS 存活与隔离复核；Daemon 通过 `createCrossProcessBotIdentitySource`（`github_bot.get_identity_projection`）经 `linux-peercred-helper` Unix socket 只读非秘密 Bot 身份投影（均以测试进程托管 Unix socket 合成验证，区别于独立 OS 服务进程；生产入口 `apps/daemon/src/index.ts` 尚未默认装配 Bot 宿主/投影，缺失前置保持默认禁用），并辅以原 B+C 真实模块联调与独立 ChangeFlow 策略模拟测试验证明鉴独审、仅批准与本人/指定 Bot 策略分流。已完成全量单测及 Linux 隔离 Electron 明暗自检；独立 OS 服务进程部署、systemd/Polkit 实机、真实 GitHub 账号、Windows/macOS 实机及展示/派发等并行项待后续验证。 |
+| M3.6.7 Linux Wayland 桌面启动修复 | 已合入，部分验证 | [PR #18](https://github.com/iwishwp/Quest/pull/18)（`6368fc0`）已合入 `main`，修复 Linux Wayland 下桌面启动黑屏与 GPU 回退策略并同步 [desktop.md](../desktop.md)；Windows、macOS 实机待验证。 |
+| M3.6.7 个人助理 Git 任务默认独立工作树 | 已合入，部分验证 | [PR #19](https://github.com/iwishwp/Quest/pull/19)（`b5caf96`）已合入 `main`，个人助理委派 Git 任务时默认使用独立工作树并同步 [personal-assistant.md](../specs/personal-assistant.md)；Windows、macOS 实机待验证。 |
+| M3.6.7 GitHub Bot 身份设置、合入策略与隔离校验 | 已合入，默认关闭 | [PR #20](https://github.com/iwishwp/Quest/pull/20)（`e169e1a`）已合入 `main`，完成 [GitHub Bot 独立 App 配置与绑定](../github-bot-setup.md)、[项目级 GitHub 合入身份策略](../specs/change-approval.md)与 [Linux 隔离凭据服务部署路径](credential-broker-deployment.md)整合：桌面端与 Web 端按 `interactiveHumanVerificationAvailable` 精确放行首次/过期 `locked` 交互核验（被动刷新不弹窗、无能力/非隔离仍禁用、已有绑定 `connect` 同人替换/错人拒绝）；Bot 宿主接入 `createBotIsolationGate` 执行核验前锁目标/版本快照、每操作高危核验及 PEM 读取前/落盘前无交互 OS 存活与隔离复核；Daemon 通过 `createCrossProcessBotIdentitySource`（`github_bot.get_identity_projection`）经 `linux-peercred-helper` Unix socket 只读非秘密 Bot 身份投影（均为测试进程托管 Unix socket 合成验证），并完成隔离 Electron 明暗自检。**真实缺口（M3.6.8 推进中）**：独立 OS 服务进程尚未完成信任前置门禁、Bot 宿主装配、Daemon 只读投影（含同 UID/通用 `node` 冒充防护）及 B/D 线加密持久化/专用 HTTP/变更执行 IPC 接线；生产 Daemon 与桌面入口尚未默认加载跨线非秘密配置（`/etc/quest/broker-client.json`）；真实服务账号、systemd/Polkit 实机、真实 GitHub 账号与 Windows/macOS 实机待后续验证。 |
 
 密钥与公司信息保护必须阻断。规则按 Observe、Warn、Block 分级，回测区分历史实测与事后重放。
 

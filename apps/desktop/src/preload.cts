@@ -108,6 +108,13 @@ export interface GitHubBotStatus {
   state: GitHubAuthState;
   reason: GitHubAuthReason;
   bindings: GitHubBotBindingRef[];
+  interactiveHumanVerificationAvailable?: boolean;
+}
+
+export interface GitHubBotHumanVerificationResult {
+  status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  code?: string;
+  message?: string;
 }
 
 export interface GitHubBotImportRequest {
@@ -161,6 +168,69 @@ export type GitHubBotOperationResult =
     message?: string;
   };
 
+export interface ChangeDecisionServiceStatus {
+  platform: string;
+  state: 'unavailable' | 'locked' | 'ready';
+  reason:
+    | 'ok'
+    | 'unsupported_platform'
+    | 'service_missing'
+    | 'isolation_unverified'
+    | 'human_verification_required'
+    | 'unreachable';
+}
+
+export interface DesktopChangeApprovalRequest {
+  changeId: string;
+  expectedRevision: number;
+  requestedAction: 'approve_only' | 'approve_and_merge' | 'authorize';
+}
+
+export type DesktopChangeApprovalResult =
+  | {
+    status: 'approved';
+    action: 'approve_only' | 'approve_and_merge';
+    change: Record<string, unknown>;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'uncertain' | 'failed';
+    code?: string;
+    pendingRevision?: number;
+    message: string;
+  };
+
+export interface DesktopRetryPendingRevocationRequest {
+  changeId: string;
+  expectedRevision: number;
+}
+
+export interface DesktopRetryPendingRevocationResult {
+  status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
+  code?: string;
+  pendingRevision?: number;
+  message: string;
+}
+
+export interface DesktopTrackChangeRequest {
+  taskId: string;
+  url: string;
+  executorProfileId: string;
+  clientMsgId: string;
+  changeReviewer?: boolean;
+}
+
+export type DesktopTrackChangeResult =
+  | {
+    status: 'tracked';
+    change: Record<string, unknown>;
+    reviewerProfileId: string;
+  }
+  | {
+    status: 'cancelled' | 'unavailable' | 'locked' | 'drifted' | 'rejected' | 'failed';
+    code?: string;
+    message: string;
+  };
+
 export interface QuestDesktopBridge {
   readonly isDesktop: true;
   readonly platform: string;
@@ -170,9 +240,22 @@ export interface QuestDesktopBridge {
   getGitHubAuthStatus(): Promise<GitHubAuthStatus>;
   requestGitHubAuthorization(action: GitHubAuthAction): Promise<GitHubAuthActionResult>;
   getGitHubBotStatus(): Promise<GitHubBotStatus>;
+  verifyGitHubBotHuman(): Promise<GitHubBotHumanVerificationResult>;
   importGitHubBotBinding(request: GitHubBotImportRequest): Promise<GitHubBotOperationResult>;
   rotateGitHubBotKey(request: GitHubBotRotateRequest): Promise<GitHubBotOperationResult>;
   unbindGitHubBotBinding(request: GitHubBotUnbindRequest): Promise<GitHubBotOperationResult>;
+  getChangeDecisionStatus(): Promise<ChangeDecisionServiceStatus>;
+  confirmAndApproveChange(request: DesktopChangeApprovalRequest): Promise<DesktopChangeApprovalResult>;
+  retryPendingChangeRevocation(
+    request: DesktopRetryPendingRevocationRequest,
+  ): Promise<DesktopRetryPendingRevocationResult>;
+  prepareAndTrackChange(
+    request: DesktopTrackChangeRequest,
+  ): Promise<DesktopTrackChangeResult>;
+  onSessionRotationState(
+    listener: (payload: { readonly state: 'started' | 'failed'; readonly rotationId: string }) => void,
+  ): () => void;
+  onSessionRotated(listener: (payload: { readonly token: string; readonly rotationId?: string }) => void): () => void;
 }
 
 function isAllowedGitHubAuthAction(action: unknown): action is GitHubAuthAction {
@@ -209,12 +292,83 @@ const bridge: QuestDesktopBridge = Object.freeze({
   },
   getGitHubBotStatus: (): Promise<GitHubBotStatus> =>
     ipcRenderer.invoke('quest:github-bot-status') as Promise<GitHubBotStatus>,
+  verifyGitHubBotHuman: (): Promise<GitHubBotHumanVerificationResult> =>
+    ipcRenderer.invoke('quest:github-bot-verify-human') as Promise<GitHubBotHumanVerificationResult>,
   importGitHubBotBinding: (request: GitHubBotImportRequest): Promise<GitHubBotOperationResult> =>
     ipcRenderer.invoke('quest:github-bot-import-bind', request) as Promise<GitHubBotOperationResult>,
   rotateGitHubBotKey: (request: GitHubBotRotateRequest): Promise<GitHubBotOperationResult> =>
     ipcRenderer.invoke('quest:github-bot-rotate-key', request) as Promise<GitHubBotOperationResult>,
   unbindGitHubBotBinding: (request: GitHubBotUnbindRequest): Promise<GitHubBotOperationResult> =>
     ipcRenderer.invoke('quest:github-bot-unbind', request) as Promise<GitHubBotOperationResult>,
+  getChangeDecisionStatus: (): Promise<ChangeDecisionServiceStatus> =>
+    ipcRenderer.invoke('quest:change-decision-status') as Promise<ChangeDecisionServiceStatus>,
+  confirmAndApproveChange: (
+    request: DesktopChangeApprovalRequest,
+  ): Promise<DesktopChangeApprovalResult> =>
+    ipcRenderer.invoke('quest:change-confirm-approve', request) as Promise<DesktopChangeApprovalResult>,
+  retryPendingChangeRevocation: (
+    request: DesktopRetryPendingRevocationRequest,
+  ): Promise<DesktopRetryPendingRevocationResult> =>
+    ipcRenderer.invoke('quest:change-retry-pending-revoke', request) as Promise<DesktopRetryPendingRevocationResult>,
+  prepareAndTrackChange: (
+    request: DesktopTrackChangeRequest,
+  ): Promise<DesktopTrackChangeResult> =>
+    ipcRenderer.invoke('quest:change-prepare-and-track', request) as Promise<DesktopTrackChangeResult>,
+  onSessionRotationState: (
+    listener: (payload: { readonly state: 'started' | 'failed'; readonly rotationId: string }) => void,
+  ): (() => void) => {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+      if (
+        raw
+        && typeof raw === 'object'
+        && !Array.isArray(raw)
+        && ((raw as { state?: unknown }).state === 'started' || (raw as { state?: unknown }).state === 'failed')
+        && typeof (raw as { rotationId?: unknown }).rotationId === 'string'
+        && (raw as { rotationId: string }).rotationId.trim().length > 0
+        && (raw as { rotationId: string }).rotationId.length <= 128
+      ) {
+        listener({
+          state: (raw as { state: 'started' | 'failed' }).state,
+          rotationId: (raw as { rotationId: string }).rotationId.trim(),
+        });
+      }
+    };
+    ipcRenderer.on('quest:session-rotation-state', handler);
+    return () => {
+      ipcRenderer.removeListener('quest:session-rotation-state', handler);
+    };
+  },
+  onSessionRotated: (listener: (payload: { readonly token: string; readonly rotationId?: string }) => void): (() => void) => {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+      if (
+        raw
+        && typeof raw === 'object'
+        && !Array.isArray(raw)
+        && typeof (raw as { token?: unknown }).token === 'string'
+        && (raw as { token: string }).token.startsWith('qhs_')
+      ) {
+        const rotationId =
+          typeof (raw as { rotationId?: unknown }).rotationId === 'string'
+          && (raw as { rotationId: string }).rotationId.trim().length > 0
+            ? (raw as { rotationId: string }).rotationId.trim()
+            : undefined;
+        listener({
+          token: (raw as { token: string }).token,
+          ...(rotationId ? { rotationId } : {}),
+        });
+      }
+    };
+    ipcRenderer.on('quest:session-rotated', handler);
+    return () => {
+      ipcRenderer.removeListener('quest:session-rotated', handler);
+    };
+  },
 });
 
 contextBridge.exposeInMainWorld('questDesktop', bridge);

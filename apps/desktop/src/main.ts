@@ -8,17 +8,27 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   safeStorage,
   shell,
   Tray,
   type IpcMainInvokeEvent,
 } from 'electron';
+import { createDesktopBrokerServices } from './broker-client-config-bridge.js';
+import {
+  DesktopChangeDecisionCoordinator,
+  type AuthoritativeChangeApprovalRecord,
+  type AuthoritativeDaemonSnapshot,
+} from './change-decision-coordinator.js';
+import {
+  DesktopChangeTrackCoordinator,
+  type TrackAuthoritativeSnapshot,
+} from './change-track-coordinator.js';
+import { isFullTrackDecisionClient } from './isolated-change-decision-bridge.js';
 import { resolveDesktopConfig, type DesktopConfig } from './config.js';
 import { DaemonManager, type ActiveTasksReport } from './daemon-manager.js';
 import { DesktopGitHubAuthCoordinator } from './github-auth-coordinator.js';
 import { DesktopGitHubBotCoordinator } from './github-bot-coordinator.js';
-import { loadDesktopIsolatedGitHubAuthService } from './isolated-github-auth-bridge.js';
-import { loadDesktopIsolatedGitHubBotService } from './isolated-github-bot-bridge.js';
 import { isTrustedMainWindowIpcEvent, parseGitHubAuthAction } from './ipc-guard.js';
 import { DesktopLifecycleController } from './lifecycle.js';
 import {
@@ -95,6 +105,96 @@ const githubBotCoordinator = new DesktopGitHubBotCoordinator({
     }
     return result.filePaths[0];
   },
+  confirmStagedPemHandoff: async ({ title, message, detail }) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const msgOpts: Electron.MessageBoxOptions = {
+      type: 'question',
+      title,
+      message,
+      detail,
+      buttons: ['确认并核验', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    };
+    const result = owner
+      ? await dialog.showMessageBox(owner, msgOpts)
+      : await dialog.showMessageBox(msgOpts);
+    return result.response === 0;
+  },
+});
+
+const changeTrackCoordinator = new DesktopChangeTrackCoordinator({
+  platform: config.platform,
+  client: null,
+  isManagedDaemon: () => daemonManager?.isManaged() ?? false,
+  isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+  getActiveSessionId: () => daemonManager?.getSessionId(),
+  verifyActiveSession: (signal) =>
+    daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
+  rotateHumanSession: (signal) =>
+    daemonManager ? daemonManager.rotateHumanSession(signal) : Promise.resolve({ valid: false }),
+  getBotStatus: () => githubBotCoordinator.getGitHubBotStatus(),
+  readAuthoritativeSnapshot: (signal) =>
+    daemonManager
+      ? daemonManager.readAuthoritativeSnapshot<TrackAuthoritativeSnapshot>(signal)
+      : Promise.resolve(null),
+  selectReviewerNative: async (prompt) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const options: Electron.MessageBoxOptions = {
+      type: 'question',
+      title: prompt.title,
+      message: prompt.message,
+      detail: prompt.detail,
+      buttons: [...prompt.buttons],
+      defaultId: prompt.defaultId,
+      cancelId: prompt.cancelId,
+      noLink: true,
+    };
+    const result = owner
+      ? await dialog.showMessageBox(owner, options)
+      : await dialog.showMessageBox(options);
+    return prompt.buttonProfileIds[result.response] ?? 'cancel';
+  },
+  submitDaemonTrack: (input) =>
+    daemonManager
+      ? daemonManager.submitTrackChange(input)
+      : Promise.resolve({ ok: false, message: 'Daemon 未就绪' }),
+});
+
+const changeDecisionCoordinator = new DesktopChangeDecisionCoordinator({
+  platform: config.platform,
+  client: null,
+  isWindowAlive: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+  getActiveSessionId: () => daemonManager?.getSessionId(),
+  verifyActiveSession: (signal) =>
+    daemonManager ? daemonManager.verifyHumanSession(signal) : Promise.resolve({ valid: false }),
+  ensureSessionLinked: (signal) => changeTrackCoordinator.ensureSessionLinked(signal),
+  readAuthoritativeSnapshot: (signal) =>
+    daemonManager
+      ? daemonManager.readAuthoritativeSnapshot<AuthoritativeDaemonSnapshot>(signal)
+      : Promise.resolve(null),
+  submitDaemonApproval: (input) =>
+    daemonManager
+      ? daemonManager.submitChangeApproval<AuthoritativeChangeApprovalRecord>(input)
+      : Promise.resolve({ ok: false, definitiveNonWrite: true, message: 'Daemon 未就绪' }),
+  confirmNative: async (prompt) => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const options: Electron.MessageBoxOptions = {
+      type: 'question',
+      title: prompt.title,
+      message: prompt.message,
+      detail: prompt.detail,
+      buttons: [...prompt.buttons],
+      defaultId: prompt.defaultId,
+      cancelId: prompt.cancelId,
+      noLink: true,
+    };
+    const result = owner
+      ? await dialog.showMessageBox(owner, options)
+      : await dialog.showMessageBox(options);
+    return prompt.buttonDecisions[result.response] ?? 'cancel';
+  },
 });
 
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
@@ -157,6 +257,13 @@ function registerNarrowIpcHandlers(): void {
     return githubBotCoordinator.getGitHubBotStatus();
   });
 
+  ipcMain.handle('quest:github-bot-verify-human', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return githubBotCoordinator.verifyHuman();
+  });
+
   ipcMain.handle('quest:github-bot-import-bind', async (event, rawInput: unknown) => {
     if (!isTrustedSender(event)) {
       throw new Error('Untrusted IPC sender');
@@ -176,6 +283,34 @@ function registerNarrowIpcHandlers(): void {
       throw new Error('Untrusted IPC sender');
     }
     return githubBotCoordinator.unbind(rawInput);
+  });
+
+  ipcMain.handle('quest:change-decision-status', async (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeDecisionCoordinator.getStatus();
+  });
+
+  ipcMain.handle('quest:change-confirm-approve', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeDecisionCoordinator.confirmAndApprove(rawInput);
+  });
+
+  ipcMain.handle('quest:change-retry-pending-revoke', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeDecisionCoordinator.retryPendingRevocation(rawInput);
+  });
+
+  ipcMain.handle('quest:change-prepare-and-track', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeTrackCoordinator.prepareAndTrack(rawInput);
   });
 
   ipcMain.handle(
@@ -302,6 +437,7 @@ function ensureMainWindow(): BrowserWindow {
     if (isMainFrame && !isInPlace) {
       githubAuthCoordinator.handleMainDocumentReloaded();
       githubBotCoordinator.handleMainDocumentReloaded();
+      changeDecisionCoordinator.handleMainDocumentReloaded();
     }
   });
 
@@ -309,12 +445,16 @@ function ensureMainWindow(): BrowserWindow {
     if (!isAllowedDesktopNavigation(targetUrl, allowedOrigin)) {
       githubAuthCoordinator.handleWindowDestroyed();
       githubBotCoordinator.handleWindowDestroyed();
+      changeDecisionCoordinator.handleWindowDestroyed();
+      void changeTrackCoordinator.handleWindowDestroyed();
     }
   });
 
   win.webContents.on('render-process-gone', () => {
     githubAuthCoordinator.handleWindowDestroyed();
     githubBotCoordinator.handleWindowDestroyed();
+    changeDecisionCoordinator.handleWindowDestroyed();
+    void changeTrackCoordinator.handleWindowDestroyed();
   });
 
   win.on('closed', () => {
@@ -322,6 +462,8 @@ function ensureMainWindow(): BrowserWindow {
       mainWindow = null;
       githubAuthCoordinator.handleWindowDestroyed();
       githubBotCoordinator.handleWindowDestroyed();
+      changeDecisionCoordinator.handleWindowDestroyed();
+      void changeTrackCoordinator.handleWindowDestroyed();
     }
   });
 
@@ -452,6 +594,8 @@ async function shutdownAll(): Promise<void> {
   shuttingDown = true;
   githubAuthCoordinator.shutdown();
   githubBotCoordinator.shutdown();
+  changeDecisionCoordinator.shutdown();
+  await changeTrackCoordinator.shutdown();
   if (tray) {
     tray.destroy();
     tray = null;
@@ -684,16 +828,34 @@ async function runOptionalSmokeCheck(win: BrowserWindow): Promise<void> {
         const connectValid =
           connectResult.status === 'unavailable' &&
           connectKeys === 'status';
+        const hasBotBridge =
+          typeof window.questDesktop.getGitHubBotStatus === 'function' &&
+          typeof window.questDesktop.importGitHubBotBinding === 'function';
+        const botStatus = hasBotBridge ? await window.questDesktop.getGitHubBotStatus() : null;
+        const botStatusValid = Boolean(
+          botStatus &&
+          botStatus.state === 'unavailable' &&
+          botStatus.reason === 'service_missing' &&
+          Array.isArray(botStatus.bindings) &&
+          botStatus.bindings.length === 0,
+        );
         return {
           githubAuthBridgeVerified:
-            statusValid && connectValid && unknownRejected && unknownErrorClean && !subframeHasBridge,
+            statusValid &&
+            connectValid &&
+            botStatusValid &&
+            unknownRejected &&
+            unknownErrorClean &&
+            !subframeHasBridge,
           statusValid,
           connectValid,
+          botStatusValid,
           unknownRejected,
           unknownErrorClean,
           subframeHasBridge,
           githubAuthStatus: status,
           githubAuthConnectResult: connectResult,
+          githubBotStatus: botStatus,
         };
       })()`)) as Record<string, unknown>;
       Object.assign(report, githubAuthBridgeCheck);
@@ -765,20 +927,30 @@ if (gotSingleInstanceLock) {
   void app
     .whenReady()
     .then(async () => {
-      // Wire Track A narrow desktop-client adapter with conservative fail-closed defaults
-      // (no env bypass flags, no auto-compile; stays disabled when no verified OS service is deployed).
-      const isolatedAuthService = await loadDesktopIsolatedGitHubAuthService({
+      // Wire narrow desktop-client adapters (personal auth + Bot) from admin-provisioned
+      // non-secret Linux client config (/etc/quest/broker-client.json).
+      // Fail-closed: no env/cwd/renderer overrides, no private keys/broker host in main process,
+      // disabled on Windows/macOS and when config is absent, rejected on untrusted config.
+      const brokerServices = await createDesktopBrokerServices({
         platform: config.platform,
       });
-      if (isolatedAuthService) {
-        githubAuthCoordinator.setService(isolatedAuthService);
+      if (brokerServices.authService) {
+        githubAuthCoordinator.setService(brokerServices.authService);
       }
-      const isolatedBotService = await loadDesktopIsolatedGitHubBotService({
-        platform: config.platform,
+      if (brokerServices.botService) {
+        githubBotCoordinator.setService(brokerServices.botService);
+      }
+      if (brokerServices.decisionClient) {
+        changeDecisionCoordinator.setClient(brokerServices.decisionClient);
+        if (isFullTrackDecisionClient(brokerServices.decisionClient)) {
+          changeTrackCoordinator.setClient(brokerServices.decisionClient);
+        }
+      }
+
+      powerMonitor.on('lock-screen', () => {
+        changeDecisionCoordinator.handleSessionInvalidated();
+        void changeTrackCoordinator.handleScreenLocked();
       });
-      if (isolatedBotService) {
-        githubBotCoordinator.setService(isolatedBotService);
-      }
 
       registerNarrowIpcHandlers();
 
@@ -787,6 +959,28 @@ if (gotSingleInstanceLock) {
         onSessionInvalidated: (sessionId) => {
           githubAuthCoordinator.handleSessionInvalidated(sessionId);
           githubBotCoordinator.handleSessionInvalidated();
+          changeDecisionCoordinator.handleSessionInvalidated();
+          void changeTrackCoordinator.handleSessionInvalidated(sessionId);
+        },
+        onSessionRotationState: ({ state, rotationId }) => {
+          if (
+            uiBridge
+            && mainWindow
+            && !mainWindow.isDestroyed()
+            && isAllowedDesktopNavigation(mainWindow.webContents.getURL(), uiBridge.baseUrl)
+          ) {
+            mainWindow.webContents.send('quest:session-rotation-state', { state, rotationId });
+          }
+        },
+        onSessionRotated: ({ token, rotationId }) => {
+          if (
+            uiBridge
+            && mainWindow
+            && !mainWindow.isDestroyed()
+            && isAllowedDesktopNavigation(mainWindow.webContents.getURL(), uiBridge.baseUrl)
+          ) {
+            mainWindow.webContents.send('quest:session-rotated', { token, rotationId });
+          }
         },
       });
       const started = await daemonManager.start();

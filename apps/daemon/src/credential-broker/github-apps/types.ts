@@ -219,6 +219,9 @@ export type GitHubAppErrorCode =
   | 'SESSION_INVALID'
   | 'REQUEST_FORBIDDEN'
   | 'GRANT_CONSUMED'
+  | 'VERSION_CONFLICT'
+  | 'STORE_CORRUPTED'
+  | 'STORE_PERSIST_FAILED'
   | 'UPSTREAM_ERROR';
 
 export class GitHubAppSecurityError extends Error {

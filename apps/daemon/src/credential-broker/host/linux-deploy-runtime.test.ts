@@ -36,6 +36,7 @@ test('parseLinuxBrokerHostCliArgs and buildLinuxBrokerHostRuntime stay strictly 
   ]);
   assert.equal(minimal.humanVerifyBackend, 'disabled');
   assert.equal(minimal.enableGitHubTransport, false);
+  assert.equal(minimal.enableGitHubChangeTransport, false);
   assert.equal(minimal.agentsRunUnderSeparateUid, false);
   assert.equal(minimal.allowElevatedWithOsHumanVerification, false);
   assert.equal(minimal.appClientId, 'quest-unconfigured-client');
@@ -47,6 +48,7 @@ test('parseLinuxBrokerHostCliArgs and buildLinuxBrokerHostRuntime stay strictly 
     persistentTokenStoreConfigured: false,
     protectedPromptConfigured: false,
     upstreamGitHubTransportEnabled: false,
+    upstreamGitHubChangeTransportEnabled: false,
     agentsRunUnderSeparateUid: false,
     allowElevatedWithOsHumanVerification: false,
   });

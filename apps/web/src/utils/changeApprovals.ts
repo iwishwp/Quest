@@ -1,5 +1,11 @@
 import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import { getTaskPinnedProfiles } from './agentProfiles';
+import type {
+  DesktopChangeApprovalResult,
+  DesktopRetryPendingRevocationResult,
+  DesktopTrackChangeResult,
+  QuestDesktopBridge,
+} from './desktopBridge';
 import { hasRedactionOrTruncation, redactDispatchText } from './operationApprovals';
 
 export function changesOf(state: AssistantState) {
@@ -142,4 +148,183 @@ export function matchesResponse(
   if (reply.status === 'pending') return false;
   // 平台完成合入后回读的目标分支可能已经前移。
   return reply.status === 'merged' ? !!receipt(reply) : reply.baseSha === input.baseSha;
+}
+
+export type DesktopChangeApprovalRoute = 'desktop_protected' | 'legacy_direct';
+
+/**
+ * Selects protected Desktop Main confirmation + broker decision registration for GitHub PRs
+ * when running inside Quest Desktop with the narrow confirmation IPC.
+ * Ordinary Web browsers, legacy Desktop shells, and GitLab MRs stay on the existing path.
+ */
+export function resolveDesktopTrackChangeRoute(
+  url: string,
+  bridge?: QuestDesktopBridge | null,
+): DesktopChangeApprovalRoute {
+  const link = changeLink(url);
+  if (
+    link?.hostname === 'github.com' &&
+    bridge?.isDesktop === true &&
+    typeof bridge.prepareAndTrackChange === 'function'
+  ) {
+    return 'desktop_protected';
+  }
+  return 'legacy_direct';
+}
+
+export function normalizeDesktopTrackChangeResult(
+  raw: unknown,
+): DesktopTrackChangeResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'failed', message: '未能确认追踪，请核对地址和服务状态。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.status === 'tracked' &&
+    obj.change &&
+    typeof obj.change === 'object' &&
+    !Array.isArray(obj.change) &&
+    typeof obj.reviewerProfileId === 'string' &&
+    obj.reviewerProfileId.trim().length > 0 &&
+    obj.reviewerProfileId.length <= 128
+  ) {
+    return {
+      status: 'tracked',
+      change: obj.change as Record<string, unknown>,
+      reviewerProfileId: obj.reviewerProfileId.trim(),
+    };
+  }
+  if (
+    obj.status === 'cancelled' ||
+    obj.status === 'unavailable' ||
+    obj.status === 'locked' ||
+    obj.status === 'drifted' ||
+    obj.status === 'rejected' ||
+    obj.status === 'failed'
+  ) {
+    const message =
+      typeof obj.message === 'string' && obj.message.trim().length > 0 && obj.message.length <= 400
+        ? redactDispatchText(obj.message.trim())
+        : '本次 PR 追踪未完成，请刷新核对。';
+    const code =
+      typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
+        ? obj.code.trim()
+        : undefined;
+    return {
+      status: obj.status,
+      ...(code ? { code } : {}),
+      message,
+    };
+  }
+  return { status: 'failed', message: '未能确认追踪，请核对地址和服务状态。' };
+}
+
+export function resolveDesktopChangeApprovalRoute(
+  item: Pick<ChangeApproval, 'provider'>,
+  bridge?: QuestDesktopBridge | null,
+): DesktopChangeApprovalRoute {
+  if (
+    item.provider === 'github' &&
+    bridge?.isDesktop === true &&
+    typeof bridge.confirmAndApproveChange === 'function'
+  ) {
+    return 'desktop_protected';
+  }
+  return 'legacy_direct';
+}
+
+export function normalizeDesktopChangeApprovalResult(
+  raw: unknown,
+): DesktopChangeApprovalResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'uncertain', message: '审批请求结果待核实，请刷新核对。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.status === 'approved' &&
+    (obj.action === 'approve_only' || obj.action === 'approve_and_merge') &&
+    obj.change &&
+    typeof obj.change === 'object' &&
+    !Array.isArray(obj.change)
+  ) {
+    return {
+      status: 'approved',
+      action: obj.action,
+      change: obj.change as Record<string, unknown>,
+    };
+  }
+  if (
+    obj.status === 'cancelled' ||
+    obj.status === 'unavailable' ||
+    obj.status === 'locked' ||
+    obj.status === 'drifted' ||
+    obj.status === 'rejected' ||
+    obj.status === 'uncertain' ||
+    obj.status === 'failed'
+  ) {
+    const message =
+      typeof obj.message === 'string' && obj.message.trim().length > 0 && obj.message.length <= 400
+        ? redactDispatchText(obj.message.trim())
+        : '本次变更审批未完成，请刷新核对。';
+    const code =
+      typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
+        ? obj.code.trim()
+        : undefined;
+    const pendingRevision =
+      code === 'REVOKE_PENDING_RECONCILE' &&
+      typeof obj.pendingRevision === 'number' &&
+      Number.isSafeInteger(obj.pendingRevision) &&
+      obj.pendingRevision >= 0
+        ? obj.pendingRevision
+        : undefined;
+    return {
+      status: obj.status,
+      ...(code ? { code } : {}),
+      ...(pendingRevision !== undefined ? { pendingRevision } : {}),
+      message,
+    };
+  }
+  return { status: 'uncertain', message: '审批请求结果待核实，请刷新核对。' };
+}
+
+export function normalizeDesktopRetryRevocationResult(
+  raw: unknown,
+): DesktopRetryPendingRevocationResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'uncertain', message: '撤销核对结果未知，请稍后重试精确撤销。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.status === 'revoked' ||
+    obj.status === 'already_resolved' ||
+    obj.status === 'uncertain' ||
+    obj.status === 'locked' ||
+    obj.status === 'cancelled' ||
+    obj.status === 'unavailable' ||
+    obj.status === 'rejected' ||
+    obj.status === 'failed'
+  ) {
+    const message =
+      typeof obj.message === 'string' && obj.message.trim().length > 0 && obj.message.length <= 400
+        ? redactDispatchText(obj.message.trim())
+        : '撤销核对未完成，请稍后重试。';
+    const code =
+      typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
+        ? obj.code.trim()
+        : undefined;
+    const pendingRevision =
+      code === 'REVOKE_PENDING_RECONCILE' &&
+      typeof obj.pendingRevision === 'number' &&
+      Number.isSafeInteger(obj.pendingRevision) &&
+      obj.pendingRevision >= 0
+        ? obj.pendingRevision
+        : undefined;
+    return {
+      status: obj.status,
+      ...(code ? { code } : {}),
+      ...(pendingRevision !== undefined ? { pendingRevision } : {}),
+      message,
+    };
+  }
+  return { status: 'uncertain', message: '撤销核对结果未知，请稍后重试精确撤销。' };
 }

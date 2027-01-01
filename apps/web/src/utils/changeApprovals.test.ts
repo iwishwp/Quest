@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import {
-  canApprove, changeLink, changesOf, displayableChange, matchesResponse, receipt, restoreChanges, reviewIssue, upsertChange,
+  canApprove, changeLink, changesOf, displayableChange, matchesResponse,
+  normalizeDesktopChangeApprovalResult, normalizeDesktopRetryRevocationResult,
+  normalizeDesktopTrackChangeResult, receipt, resolveDesktopChangeApprovalRoute,
+  resolveDesktopTrackChangeRoute, restoreChanges, reviewIssue, upsertChange,
 } from './changeApprovals';
 
 const empty: AssistantState = {
@@ -171,4 +174,102 @@ test('项目合入身份策略字段校验、策略变更冲突阻断与仅批�
   const approvedOnlyReply: ChangeApproval = { ...humanCard, revision: 2, status: 'pending', approvedBy: 'owner-login' };
   assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_only'), true);
   assert.equal(matchesResponse(humanCard, approvedOnlyReply, true, 'approve_and_merge'), false);
+});
+
+test('Desktop GitHub 变更走受保护确认路由，普通 Web、旧桌面端和 GitLab 保持原边界', () => {
+  const desktopBridge = {
+    isDesktop: true as const,
+    platform: 'linux',
+    confirmAndApproveChange: async () => ({ status: 'cancelled' as const, message: '已取消' }),
+  };
+  const legacyDesktopBridge = {
+    isDesktop: true as const,
+    platform: 'linux',
+  };
+  assert.equal(resolveDesktopChangeApprovalRoute(change, desktopBridge), 'desktop_protected');
+  assert.equal(resolveDesktopChangeApprovalRoute(change, undefined), 'legacy_direct');
+  assert.equal(resolveDesktopChangeApprovalRoute(change, legacyDesktopBridge), 'legacy_direct');
+  assert.equal(
+    resolveDesktopChangeApprovalRoute({ provider: 'gitlab' }, desktopBridge),
+    'legacy_direct',
+  );
+
+  assert.equal(normalizeDesktopChangeApprovalResult(null).status, 'uncertain');
+  assert.equal(normalizeDesktopChangeApprovalResult({ status: 'cancelled', message: '已取消' }).status, 'cancelled');
+  const approved = normalizeDesktopChangeApprovalResult({
+    status: 'approved',
+    action: 'approve_only',
+    change: { ...change, revision: 2, approvedBy: 'owner' },
+  });
+  assert.equal(approved.status, 'approved');
+
+  assert.equal(normalizeDesktopRetryRevocationResult(null).status, 'uncertain');
+  assert.equal(
+    normalizeDesktopRetryRevocationResult({ status: 'already_resolved', code: 'NO_PENDING_REVOKE', message: '已清理' }).status,
+    'already_resolved',
+  );
+  assert.equal(
+    normalizeDesktopRetryRevocationResult({ status: 'revoked', code: 'PREVIOUS_DECISION_REVOKED', message: '已确认撤销' }).status,
+    'revoked',
+  );
+
+  // pendingRevision is preserved strictly for REVOKE_PENDING_RECONCILE with safe non-negative integers
+  const revokePending = normalizeDesktopChangeApprovalResult({
+    status: 'uncertain',
+    code: 'REVOKE_PENDING_RECONCILE',
+    pendingRevision: 5,
+    message: '修订 r5 撤销待核对',
+  });
+  assert.equal(revokePending.status, 'uncertain');
+  assert.equal(revokePending.pendingRevision, 5);
+
+  const otherSession = normalizeDesktopChangeApprovalResult({
+    status: 'uncertain',
+    code: 'REVOKE_PENDING_OTHER_SESSION',
+    pendingRevision: 5,
+    message: '其他会话撤销待核对',
+  });
+  assert.equal(otherSession.status, 'uncertain');
+  assert.equal('pendingRevision' in otherSession ? otherSession.pendingRevision : undefined, undefined);
+
+  const badPendingRev = normalizeDesktopChangeApprovalResult({
+    status: 'uncertain',
+    code: 'REVOKE_PENDING_RECONCILE',
+    pendingRevision: -1,
+    message: '无效版本',
+  });
+  assert.equal(badPendingRev.status, 'uncertain');
+  assert.equal('pendingRevision' in badPendingRev ? badPendingRev.pendingRevision : undefined, undefined);
+
+  // Desktop GitHub PR tracking routes through prepareAndTrackChange; Web / legacy / GitLab keep direct route
+  const trackBridge = {
+    isDesktop: true as const,
+    platform: 'linux',
+    prepareAndTrackChange: async () => ({ status: 'cancelled' as const, message: '已取消' }),
+  };
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://github.com/owner/demo/pull/12', trackBridge),
+    'desktop_protected',
+  );
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://gitlab.com/owner/demo/-/merge_requests/12', trackBridge),
+    'legacy_direct',
+  );
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://github.com/owner/demo/pull/12', undefined),
+    'legacy_direct',
+  );
+  assert.equal(
+    resolveDesktopTrackChangeRoute('https://github.com/owner/demo/pull/12', legacyDesktopBridge),
+    'legacy_direct',
+  );
+  assert.equal(normalizeDesktopTrackChangeResult(null).status, 'failed');
+  assert.equal(
+    normalizeDesktopTrackChangeResult({ status: 'tracked', change, reviewerProfileId: 'mingjian_a' }).status,
+    'tracked',
+  );
+  assert.equal(
+    normalizeDesktopTrackChangeResult({ status: 'tracked', change, reviewerProfileId: '' }).status,
+    'failed',
+  );
 });

@@ -10,7 +10,7 @@ import {
   validateRepositoryFullName,
   validateSha,
 } from './policy.js';
-import { GitHubAppBindingStore } from './store.js';
+import { GitHubAppBindingStore, type GitHubAppBindingPersistence } from './store.js';
 import { InstallationTokenManager } from './token-manager.js';
 import {
   GitHubAppSecurityError,
@@ -32,6 +32,7 @@ export interface GitHubAppsCredentialServiceOptions {
   readonly isolation: PlatformIsolationContext;
   readonly http: GitHubHttpClient;
   readonly now?: () => number;
+  readonly storePersistence?: GitHubAppBindingPersistence;
 }
 
 export interface ImportAndBindRequest {
@@ -40,6 +41,7 @@ export interface ImportAndBindRequest {
   readonly pemSource: unknown;
   readonly target: ExpectedGitHubAppTarget;
   readonly userConfirmedReplace?: boolean;
+  readonly expectedReplacedVersion?: number;
   /**
    * Optional synchronous pre-commit verification hook executed immediately before
    * persisting the new binding (after all PEM/network awaits complete).
@@ -52,6 +54,7 @@ export interface RotateBindingKeyRequest {
   readonly pemSource: unknown;
   readonly target: ExpectedGitHubAppTarget;
   readonly userConfirmedReplace: boolean;
+  readonly expectedVersion?: number;
   /**
    * Optional pre-commit verification hook executed immediately before
    * committing the rotated key (after all PEM/network awaits complete).
@@ -172,6 +175,7 @@ export class GitHubAppsCredentialService {
     let tokenManager!: InstallationTokenManager;
     this.#store = new GitHubAppBindingStore({
       onInvalidate: (bindingId) => tokenManager.invalidateBinding(bindingId),
+      persistence: options.storePersistence,
     });
     tokenManager = new InstallationTokenManager({
       store: this.#store,
@@ -256,6 +260,7 @@ export class GitHubAppsCredentialService {
         publicKeyFingerprint: imported.publicKeyFingerprint,
         shouldRemindUserToHandleDownload: imported.shouldRemindUserToHandleDownload,
         userConfirmedReplace: request.userConfirmedReplace,
+        expectedReplacedVersion: request.expectedReplacedVersion,
         nowIso: new Date(this.#now()).toISOString(),
       });
 
@@ -300,6 +305,9 @@ export class GitHubAppsCredentialService {
       if (!existing || existing.status !== 'active') {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '仅可轮换活跃绑定的私钥');
       }
+      if (request.expectedVersion !== undefined && existing.version !== request.expectedVersion) {
+        throw new GitHubAppSecurityError('VERSION_CONFLICT', '目标绑定版本已变更，存在版本冲突，已拒绝轮换');
+      }
       const pinnedVersion = existing.version;
       const pinnedProfileId = existing.profileId;
 
@@ -322,10 +330,12 @@ export class GitHubAppsCredentialService {
       if (
         !liveExisting
         || liveExisting.status !== 'active'
-        || liveExisting.version !== pinnedVersion
         || liveExisting.profileId !== pinnedProfileId
       ) {
         throw new GitHubAppSecurityError('BINDING_NOT_ACTIVE', '目标绑定在核验期间已变更或失效，已阻止轮换');
+      }
+      if (liveExisting.version !== pinnedVersion) {
+        throw new GitHubAppSecurityError('VERSION_CONFLICT', '目标绑定在核验期间已更新，存在版本冲突，已阻止轮换');
       }
 
       const rotated = this.#store.rotateKey({
@@ -335,6 +345,7 @@ export class GitHubAppsCredentialService {
         publicKeyFingerprint: imported.publicKeyFingerprint,
         shouldRemindUserToHandleDownload: imported.shouldRemindUserToHandleDownload,
         userConfirmedReplace: request.userConfirmedReplace,
+        expectedVersion: pinnedVersion,
         nowIso: new Date(this.#now()).toISOString(),
       });
 
@@ -360,14 +371,21 @@ export class GitHubAppsCredentialService {
     }
   }
 
-  disableBinding(bindingId: string): PublicGitHubAppBinding {
+  disableBinding(
+    bindingId: string,
+    options?: { readonly expectedVersion?: number },
+  ): PublicGitHubAppBinding {
     const existing = this.#store.getBinding(bindingId);
     this.#assertIsolation('disable_binding', {
       bindingId,
       profileId: existing?.profileId,
       role: existing?.role,
     });
-    const binding = this.#store.disableBinding(bindingId, new Date(this.#now()).toISOString());
+    const binding = this.#store.disableBinding(
+      bindingId,
+      new Date(this.#now()).toISOString(),
+      { expectedVersion: options?.expectedVersion },
+    );
     this.#recordAudit({
       action: 'disable_binding',
       outcome: 'allowed',
@@ -381,7 +399,10 @@ export class GitHubAppsCredentialService {
 
   unbindBinding(
     bindingId: string,
-    options?: { readonly assertBeforeCommit?: () => void },
+    options?: {
+      readonly assertBeforeCommit?: () => void;
+      readonly expectedVersion?: number;
+    },
   ): {
     readonly binding: PublicGitHubAppBinding;
     readonly gitHubRevocationPrompt: string;
@@ -394,7 +415,11 @@ export class GitHubAppsCredentialService {
     });
     try {
       options?.assertBeforeCommit?.();
-      const result = this.#store.unbindBinding(bindingId, new Date(this.#now()).toISOString());
+      const result = this.#store.unbindBinding(
+        bindingId,
+        new Date(this.#now()).toISOString(),
+        { expectedVersion: options?.expectedVersion },
+      );
       this.#recordAudit({
         action: 'unbind_binding',
         outcome: 'allowed',

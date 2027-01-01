@@ -1,9 +1,11 @@
 import {
   parseBotBrokerIpcResponse,
+  sanitizeGitHubBotHumanVerificationResult,
   sanitizeGitHubBotOperationResult,
   sanitizeGitHubBotStatus,
   serializeBotBrokerIpcMessage,
   type BotBrokerIpcRequest,
+  type GitHubBotHumanVerificationResult,
   type GitHubBotImportRequestPayload,
   type GitHubBotOperationResult,
   type GitHubBotRotateRequestPayload,
@@ -22,6 +24,7 @@ export interface DesktopGitHubBotCallContext {
 
 export interface DesktopIsolatedGitHubBotService {
   getStatus(context: DesktopGitHubBotCallContext): Promise<GitHubBotServiceStatus>;
+  verifyHuman(context: DesktopGitHubBotCallContext): Promise<GitHubBotHumanVerificationResult>;
   importAndBind(
     payload: GitHubBotImportRequestPayload,
     context: DesktopGitHubBotCallContext,
@@ -191,6 +194,7 @@ export function createDesktopGitHubBotServiceAdapter(
     }
     if (
       parsed.method === 'github_bot.get_status'
+      || parsed.method === 'github_bot.verify_human'
       || parsed.method === 'github_bot.get_identity_projection'
       || parsed.method !== request.method
     ) {
@@ -217,7 +221,20 @@ export function createDesktopGitHubBotServiceAdapter(
       }
       if (!parsed.ok) {
         if (parsed.code === 'human_verification_required') {
-          return Object.freeze({ platform: 'linux', state: 'locked', reason: 'human_verification_required', bindings: Object.freeze([]) });
+          return parsed.interactiveHumanVerificationAvailable === true
+            ? Object.freeze({
+              platform: 'linux',
+              state: 'locked',
+              reason: 'human_verification_required',
+              bindings: Object.freeze([]),
+              interactiveHumanVerificationAvailable: true,
+            })
+            : Object.freeze({
+              platform: 'linux',
+              state: 'locked',
+              reason: 'human_verification_required',
+              bindings: Object.freeze([]),
+            });
         }
         if (parsed.code === 'isolation_unverified' || parsed.code === 'peer_untrusted') {
           return Object.freeze({ platform: 'linux', state: 'unavailable', reason: 'isolation_unverified', bindings: Object.freeze([]) });
@@ -231,6 +248,57 @@ export function createDesktopGitHubBotServiceAdapter(
         return Object.freeze({ platform: 'linux', state: 'unavailable', reason: 'unreachable', bindings: Object.freeze([]) });
       }
       return sanitizeGitHubBotStatus(parsed.status, 'linux');
+    },
+
+    async verifyHuman(context: DesktopGitHubBotCallContext): Promise<GitHubBotHumanVerificationResult> {
+      const platform = context?.platform || defaultPlatform;
+      if (platform !== 'linux') {
+        return {
+          status: 'unavailable',
+          code: platform === 'win32' || platform === 'darwin' ? 'service_missing' : 'unsupported',
+          message: '当前平台尚未部署受保护 GitHub Bot 凭据服务，已默认禁用',
+        };
+      }
+
+      const raw = await invokeLinux({ version: 1, method: 'github_bot.verify_human' }, context?.signal);
+      if (!raw.ok || !raw.response) {
+        const mapped = mapLinuxClientFailureToOpResult(raw.code);
+        return {
+          status: mapped.status === 'unavailable' ? 'unavailable' : 'failed',
+          code: 'code' in mapped ? mapped.code : undefined,
+          message: 'message' in mapped ? mapped.message : undefined,
+        };
+      }
+
+      const parsed = parseBotBrokerIpcResponse(raw.response);
+      if (!parsed) {
+        return { status: 'failed', message: '凭据服务返回了无法解析的核验响应' };
+      }
+      if (!parsed.ok) {
+        if (parsed.code === 'human_verification_required') {
+          return {
+            status: 'locked',
+            code: 'human_verification_required',
+            message: '系统级真人核验未通过，请重试',
+          };
+        }
+        if (
+          parsed.code === 'isolation_unverified'
+          || parsed.code === 'peer_untrusted'
+          || parsed.code === 'service_unavailable'
+        ) {
+          return {
+            status: 'unavailable',
+            code: parsed.code,
+            message: '受保护隔离边界未通过核验，已拒绝操作',
+          };
+        }
+        return { status: 'failed', code: parsed.code, message: '系统级真人核验失败' };
+      }
+      if (parsed.method !== 'github_bot.verify_human') {
+        return { status: 'failed', message: '凭据服务核验响应方法不匹配' };
+      }
+      return sanitizeGitHubBotHumanVerificationResult(parsed.result);
     },
 
     importAndBind(
@@ -282,6 +350,7 @@ export type {
   GitHubAppRegistrationGuide,
   GitHubBotBindingRef,
   GitHubBotCommitIdentity,
+  GitHubBotHumanVerificationResult,
   GitHubBotImportRequestPayload,
   GitHubBotOperationResult,
   GitHubBotReason,

@@ -95,6 +95,14 @@ export interface GitHubBotStatus {
   state: GitHubAuthState;
   reason: GitHubAuthReason;
   bindings: GitHubBotBindingRef[];
+  interactiveHumanVerificationAvailable?: boolean;
+  pemHandoffMode?: 'broker_staged_app_id' | 'host_file_picker';
+}
+
+export interface GitHubBotHumanVerificationResult {
+  status: 'verified' | 'cancelled' | 'locked' | 'unavailable' | 'failed';
+  code?: string;
+  message?: string;
 }
 
 export interface GitHubBotImportRequest {
@@ -156,6 +164,7 @@ export interface QuestDesktopBridge {
   getGitHubAuthStatus?: () => Promise<GitHubAuthStatus>;
   requestGitHubAuthorization?: (action: GitHubAuthAction) => Promise<GitHubAuthRequestResult>;
   getGitHubBotStatus?: () => Promise<GitHubBotStatus>;
+  verifyGitHubBotHuman?: () => Promise<GitHubBotHumanVerificationResult>;
   importGitHubBotBinding?: (request: GitHubBotImportRequest) => Promise<GitHubBotOperationResult>;
   rotateGitHubBotKey?: (request: GitHubBotRotateRequest) => Promise<GitHubBotOperationResult>;
   unbindGitHubBotBinding?: (request: GitHubBotUnbindRequest) => Promise<GitHubBotOperationResult>;

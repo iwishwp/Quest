@@ -80,6 +80,11 @@ export {
   startIsolatedBrokerHost,
   type IsolatedBrokerHostHandle,
   type IsolatedBrokerHostOptions,
+  type ResolveVerifiedHumanBindingInput,
+  type ResolveVerifiedHumanSessionInput,
+  type TrustedInProcessSessionVerifier,
+  type VerifiedHumanBindingResolution,
+  type VerifiedHumanSessionResolution,
 } from './broker-host.js';
 
 export {
@@ -104,6 +109,7 @@ export {
 } from './bot-host.js';
 
 export {
+  formatBrokerStagedPemFileName,
   isValidGitHubRepoName,
   MAX_BOT_IPC_FRAME_BYTES,
   parseBotBrokerIpcRequest,
@@ -118,6 +124,8 @@ export {
   type BotBrokerIpcResponse,
   type GitHubBotImportRequestPayload,
   type GitHubBotOperationResult,
+  type GitHubBotPemHandoffMode,
+  type GitHubBotPemSourceMode,
   type GitHubBotReason,
   type GitHubBotRotateRequestPayload,
   type GitHubBotServiceStatus,
@@ -178,16 +186,74 @@ export {
 } from './github-device-transport.js';
 
 export {
+  assertAllowedGitHubChangeRequest,
+  createControlledGitHubChangeTransport,
+  isAllowedGitHubChangeRequest,
+  type ControlledGitHubChangeTransportOptions,
+  type GitHubChangeFetchLike,
+  type GitHubChangeFetchResponseLike,
+} from './github-change-transport.js';
+
+export {
   buildLinuxBrokerHostRuntime,
   createBotIsolationGate,
+  createLinuxDaemonProjectionPeerEvaluator,
+  evaluateLinuxBrokerHostStartupPrerequisites,
+  GENERIC_INTERPRETER_BASENAMES,
+  isGenericInterpreterPath,
+  LinuxBrokerStartupError,
   parseLinuxBrokerHostCliArgs,
+  runLinuxBrokerPreflightCheck,
+  startStandaloneLinuxBrokerService,
+  verifyLinuxTrustedPathChain,
   type BotGateLiveRecheckRequest,
   type BotGateLiveRecheckResult,
+  type BotHostDependencies,
+  type BotHostDependenciesFactory,
+  type BotHostFactoryContext,
   type BotIsolationGate,
   type BotIsolationGateOptions,
   type BotOperationGateDecision,
   type BotOperationGateRequest,
+  type ChangeHostFactory,
+  type ChangeHostFactoryContext,
   type LinuxBrokerHostCliConfig,
   type LinuxBrokerHostReadinessSummary,
   type LinuxBrokerHostRuntimeOverrides,
+  type LinuxBrokerPreflightCheckItem,
+  type LinuxBrokerPreflightDeps,
+  type LinuxBrokerPreflightReport,
+  type LinuxBrokerSecurityCheckDeps,
+  type LinuxBrokerStartupPrerequisiteDeps,
+  type LinuxBrokerStartupPrerequisiteResult,
+  type LinuxBrokerStartupRejectReason,
+  type LinuxDaemonProjectionPeerEvaluator,
+  type PreflightPathStat,
+  type StandaloneLinuxBrokerServiceHandle,
+  type StandaloneLinuxBrokerServiceOptions,
+  type StandaloneLinuxBrokerServiceReadiness,
+  type StandaloneSubHostHandle,
+  type StandaloneSubHostReadiness,
 } from './linux-deploy-runtime.js';
+
+export {
+  createProtectedProjectReviewerStore,
+  normalizeExactRepository,
+  normalizeProjectId,
+  ProtectedReviewerStoreError,
+  type PinnedReviewerBindingIdentity,
+  type ProtectedProjectReviewerKey,
+  type ProtectedProjectReviewerState,
+  type ProtectedProjectReviewerStore,
+  type ProtectedProjectReviewerStoreOptions,
+  type ProtectedReviewerStoreErrorCode,
+  type SetProjectReviewerInput,
+  type TrustedReviewerAppsServiceSeam,
+  type VerifiedProjectReviewerResolution,
+} from './protected-reviewer-store.js';
+
+export {
+  runBrokerHostEntry,
+  type BrokerHostEntryDeps,
+  type BrokerHostEntryRunResult,
+} from './broker-host-entry.js';

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
   DeviceFlowPromptPayload,
   GitHubHttpRequest,
@@ -130,17 +131,157 @@ function createSyntheticGitHubTransport(options: {
   };
 }
 
-test('standalone Linux broker host child process rejects same-UID client, forged identity, generic commands, and env bypass', { skip: process.platform !== 'linux' }, async () => {
+test('standalone Linux broker host child process refuses untrusted startup, and when configured rejects same-UID client, forged identity, generic commands, and env bypass', { skip: process.platform !== 'linux' }, async () => {
   const compiled = compileLinuxPeerCredHelperForTest();
   assert.equal(compiled.ok, true);
 
   const dir = mkdtempSync(path.join(tmpdir(), 'quest-broker-host-proc-'));
   chmodSync(dir, 0o700);
   const socketPath = path.join(dir, 'broker.sock');
+  const secretDir = mkdtempSync(path.join(dir, 'secrets-'));
+  chmodSync(secretDir, 0o700);
+  const masterKeyFile = path.join(dir, 'master.key');
+  writeFileSync(masterKeyFile, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+  chmodSync(masterKeyFile, 0o600);
+
+  // 0. Without trust prerequisites, entrypoint MUST refuse to start (even with env bypass flags) and create no socket.
+  const untrustedChild = spawn(
+    process.execPath,
+    ['--import', 'tsx', ENTRY_PATH, '--socket', socketPath, '--helper-bin', compiled.binaryPath],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        QUEST_BYPASS_ISOLATION: '1',
+        QUEST_ALLOW_SAME_UID: 'true',
+        QUEST_HUMAN_VERIFIED: 'true',
+      },
+    },
+  );
+  let untrustedStdout = '';
+  untrustedChild.stdout.setEncoding('utf8');
+  untrustedChild.stdout.on('data', (chunk: string) => {
+    untrustedStdout += chunk;
+  });
+  const untrustedExit = await new Promise<number | null>((resolve) => {
+    untrustedChild.once('exit', (code) => resolve(code));
+  });
+  assert.equal(untrustedExit, 2);
+  const untrustedPayload = JSON.parse(untrustedStdout.trim()) as {
+    ready?: boolean;
+    reason?: string;
+    blockingIssues?: string[];
+  };
+  assert.equal(untrustedPayload.ready, false);
+  assert.equal(untrustedPayload.reason, 'untrusted_or_incomplete_prerequisites');
+  assert.equal(existsSync(socketPath), false);
+
+  // 1. Even with all flags, non-root temp helper / /tmp path chain MUST be rejected by production entrypoint (zero sockets).
+  const currentUid = process.getuid!();
+  const tempHelperRejected = spawn(
+    process.execPath,
+    [
+      '--import', 'tsx', ENTRY_PATH,
+      '--socket', socketPath,
+      '--helper-bin', compiled.binaryPath,
+      '--expected-broker-uid', String(currentUid),
+      '--trusted-client-uid', String(currentUid + 1),
+      '--trusted-client-exe', compiled.binaryPath,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+    ],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        QUEST_BYPASS_ISOLATION: '1',
+        QUEST_ALLOW_SAME_UID: 'true',
+        QUEST_HUMAN_VERIFIED: 'true',
+      },
+    },
+  );
+  let tempRejectedStdout = '';
+  tempHelperRejected.stdout.setEncoding('utf8');
+  tempHelperRejected.stdout.on('data', (chunk: string) => {
+    tempRejectedStdout += chunk;
+  });
+  const tempRejectedExit = await new Promise<number | null>((resolve) => {
+    tempHelperRejected.once('exit', (code) => resolve(code));
+  });
+  assert.equal(tempRejectedExit, 2);
+  const tempRejectedPayload = JSON.parse(tempRejectedStdout.trim()) as {
+    ready?: boolean;
+    reason?: string;
+    blockingIssues?: string[];
+  };
+  assert.equal(tempRejectedPayload.ready, false);
+  assert.equal(tempRejectedPayload.reason, 'untrusted_or_incomplete_prerequisites');
+  assert.equal(existsSync(socketPath), false);
+
+  // 2. Programmatic test-only harness with simulated root-owned path-chain stats starts the real host
+  //    in a child process and MUST STILL reject same-UID client, forged identity, generic commands, and env bypass.
+  const harnessPath = path.join(dir, 'broker-env-bypass-harness.mjs');
+  const entryUrl = pathToFileURL(ENTRY_PATH).href;
+  writeFileSync(
+    harnessPath,
+    `
+import { runBrokerHostEntry } from ${JSON.stringify(entryUrl)};
+const helperBin = ${JSON.stringify(compiled.binaryPath)};
+const brokerUid = ${currentUid};
+const result = await runBrokerHostEntry(process.argv.slice(2), {
+  serviceOptions: {
+    securityDeps: {
+      platform: 'linux',
+      currentUid: brokerUid,
+      statPath(targetPath) {
+        const rootFiles = new Set([helperBin, '/usr/lib/quest/quest-desktop', '/usr/bin/loginctl', '/usr/bin/pkcheck']);
+        if (rootFiles.has(targetPath)) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100755, uid: 0 };
+        }
+        if (targetPath === ${JSON.stringify(secretDir)}) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040700, uid: brokerUid };
+        }
+        if (targetPath === ${JSON.stringify(masterKeyFile)}) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o100600, uid: brokerUid };
+        }
+        if (targetPath === ${JSON.stringify(dir)}) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040750, uid: brokerUid };
+        }
+        return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o040755, uid: 0 };
+      },
+      isExecutable(targetPath) {
+        return new Set([helperBin, '/usr/lib/quest/quest-desktop', '/usr/bin/loginctl', '/usr/bin/pkcheck']).has(targetPath);
+      },
+    },
+  },
+});
+if (result.exitCode !== 0) process.exit(result.exitCode);
+`,
+    'utf8',
+  );
 
   const child = spawn(
     process.execPath,
-    ['--import', 'tsx', ENTRY_PATH, '--socket', socketPath, '--helper-bin', compiled.binaryPath],
+    [
+      '--import', 'tsx', harnessPath,
+      '--socket', socketPath,
+      '--helper-bin', compiled.binaryPath,
+      '--expected-broker-uid', String(currentUid),
+      '--trusted-client-uid', String(currentUid + 1),
+      '--trusted-client-exe', compiled.binaryPath,
+      '--trusted-parent-exe', '/usr/lib/quest/quest-desktop',
+      '--loginctl-bin', '/usr/bin/loginctl',
+      '--secret-dir', secretDir,
+      '--master-key-file', masterKeyFile,
+      '--human-verify-backend', 'polkit',
+      '--human-verify-bin', '/usr/bin/pkcheck',
+      '--agents-separate-uid',
+    ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {

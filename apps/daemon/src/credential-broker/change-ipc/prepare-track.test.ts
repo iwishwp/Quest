@@ -108,6 +108,21 @@ test('prepare_track protocol rejects caller-supplied identity/repositoryId/revie
     { ok: false, code: 'invalid_request' },
   );
 
+  // set_track_reviewer STRICTLY requires expectedReviewerBinding (missing/malformed rejected with zero write!)
+  assert.deepEqual(
+    parseChangeDecisionIpcRequest(JSON.stringify({
+      version: 1,
+      method: 'change_decision.set_track_reviewer',
+      payload: {
+        projectId: 'proj-prep',
+        repository: 'org/repo',
+        reviewerProfileId: 'mingjian',
+        expectedRevision: 0,
+      },
+    })),
+    { ok: false, code: 'invalid_request' },
+  );
+
   // get_track_reviewer response parser: accepts requiresConfirmation:true without reviewerProfileId,
   // rejects forwarding reviewerProfileId alongside requiresConfirmation:true or leaking internal fields!
   assert.deepEqual(
@@ -413,6 +428,26 @@ test(
       if (!downgradedPrep.ok) assert.equal(downgradedPrep.code, 'unauthorized');
       await worker.sendCmd({ cmd: 'set_force_can_approve_false', value: false });
 
+      const mingjianBinding = (await worker.sendCmd({
+        cmd: 'get_profile_binding_identity',
+        profileId: 'mingjian',
+      })).binding as {
+        bindingId: string;
+        appId: number;
+        appNodeId: string;
+        botId: number;
+        botNodeId: string;
+        installationId: number;
+      };
+      const mingjianAltBinding = (await worker.sendCmd({
+        cmd: 'get_profile_binding_identity',
+        profileId: 'mingjian-alt',
+      })).binding as typeof mingjianBinding;
+      const gongshuBinding = (await worker.sendCmd({
+        cmd: 'get_profile_binding_identity',
+        profileId: 'gongshu',
+      })).binding as typeof mingjianBinding;
+
       // Wrong expectedRevision rejected with policy_conflict
       const wrongRevReviewer = await decisionClient.setTrackReviewer({
         projectId: 'proj-prep',
@@ -420,6 +455,7 @@ test(
         reviewerProfileId: 'mingjian',
         expectedRevision: 5,
         executorProfileId: 'gongshu',
+        expectedReviewerBinding: mingjianBinding,
       });
       assert.equal(wrongRevReviewer.ok, false);
       if (!wrongRevReviewer.ok) assert.equal(wrongRevReviewer.code, 'policy_conflict');
@@ -431,6 +467,7 @@ test(
         reviewerProfileId: 'gongshu',
         expectedRevision: 0,
         executorProfileId: 'gongshu',
+        expectedReviewerBinding: gongshuBinding,
       });
       assert.equal(collidingReviewer.ok, false);
 
@@ -442,6 +479,7 @@ test(
         reviewerProfileId: 'mingjian',
         expectedRevision: 0,
         executorProfileId: 'gongshu',
+        expectedReviewerBinding: mingjianBinding,
       });
       assert.deepEqual(setRev1, {
         ok: true,
@@ -666,6 +704,7 @@ test(
         reviewerProfileId: 'mingjian-alt',
         expectedRevision: 1,
         executorProfileId: 'gongshu',
+        expectedReviewerBinding: mingjianAltBinding,
       });
       assert.deepEqual(setRev2, {
         ok: true,
@@ -762,6 +801,17 @@ test(
 
       const hsessA = 'hsess-midflight-A';
       assert.equal((await decisionClient.linkSession({ questSessionId: hsessA })).ok, true);
+      const mingjianBinding = (await worker.sendCmd({
+        cmd: 'get_profile_binding_identity',
+        profileId: 'mingjian',
+      })).binding as {
+        bindingId: string;
+        appId: number;
+        appNodeId: string;
+        botId: number;
+        botNodeId: string;
+        installationId: number;
+      };
       assert.deepEqual(
         await decisionClient.setTrackReviewer({
           projectId: 'proj-prep',
@@ -769,6 +819,7 @@ test(
           reviewerProfileId: 'mingjian',
           expectedRevision: 0,
           executorProfileId: 'gongshu',
+          expectedReviewerBinding: mingjianBinding,
         }),
         { ok: true, receipt: { reviewerProfileId: 'mingjian', revision: 1 } },
       );
@@ -864,6 +915,7 @@ test(
         reviewerProfileId: 'mingjian',
         expectedRevision: 2,
         executorProfileId: 'gongshu',
+        expectedReviewerBinding: mingjianBinding,
       });
       assert.deepEqual(setMingjian, {
         ok: true,
@@ -910,12 +962,17 @@ test(
       if (!prepAfterRebind.ok) assert.equal(prepAfterRebind.code, 'policy_conflict');
 
       // 4) Explicitly re-confirm same profileId 'mingjian' with expectedRevision: 3 -> revision 4 -> prepareTrack works again!
+      const reboundMingjianBinding = (await worker.sendCmd({
+        cmd: 'get_profile_binding_identity',
+        profileId: 'mingjian',
+      })).binding as typeof mingjianBinding;
       const reconfirmed = await decisionClient.setTrackReviewer({
         projectId: 'proj-prep',
         repository: 'org/repo',
         reviewerProfileId: 'mingjian',
         expectedRevision: 3,
         executorProfileId: 'gongshu',
+        expectedReviewerBinding: reboundMingjianBinding,
       });
       assert.deepEqual(reconfirmed, {
         ok: true,

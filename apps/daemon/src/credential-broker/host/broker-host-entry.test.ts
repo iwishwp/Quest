@@ -785,7 +785,7 @@ test('missing B/D factories stay disabled (no fake success) and partial startup 
       });
       assert.deepEqual(noFactoriesService.readiness.changeHost, {
         enabled: false,
-        reason: 'missing_change_host_factory',
+        reason: 'missing_decision_socket_path',
       });
     } finally {
       await noFactoriesService.close();

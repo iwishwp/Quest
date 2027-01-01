@@ -1110,11 +1110,12 @@ async function main() {
       return;
     }
 
-    if (cmd.cmd === 'get_mingjian_binding_identity') {
-      const active = appsService.getActiveBindingByProfile('mingjian');
+    if (cmd.cmd === 'get_mingjian_binding_identity' || cmd.cmd === 'get_profile_binding_identity') {
+      const profileId = typeof cmd.profileId === 'string' ? cmd.profileId : 'mingjian';
+      const active = appsService.getActiveBindingByProfile(profileId);
       process.stdout.write(`${JSON.stringify({
         ok: true,
-        cmd: 'get_mingjian_binding_identity',
+        cmd: cmd.cmd,
         binding: active ? extractPinned(active) : null,
       })}\n`);
       return;

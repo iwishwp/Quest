@@ -89,7 +89,8 @@ const validUserTokens = new Set<string>();
 const installTokens = new Map<string, { app: typeof GONGSHU_APP; permissions: Record<string, string> }>();
 const checkRuns: SyntheticCheckRun[] = [];
 
-const counters = { approvePosts: 0, mergePuts: 0 };
+const counters = { graphqlInspects: 0, approvePosts: 0, mergePuts: 0 };
+let isolationAllowed = true;
 const platform = {
   headSha: HEAD_SHA,
   title: 'M3.6.8 Linux Assembly PR',
@@ -154,6 +155,7 @@ const userHttp: GitHubHttpTransport = async (req) => {
     };
   }
   if (req.method === 'POST' && parsed.href === 'https://api.github.com/graphql') {
+    counters.graphqlInspects += 1;
     const parsedBody = JSON.parse(req.body ?? '{}') as { query?: string };
     if (parsedBody.query !== QUEST_PULL_QUERY) {
       return { status: 400, redirected: false, async json() { return { message: 'Unexpected query' }; } };
@@ -578,6 +580,24 @@ async function main() {
     githubUserService: userService,
     appsService,
     trustedState,
+    isolationGuard: {
+      verify() {
+        if (!isolationAllowed) {
+          return {
+            allowed: false,
+            code: 'unverified_platform_isolation',
+            reason: 'synthetic_degraded',
+            remediation: 'restore isolation',
+          };
+        }
+        return {
+          allowed: true,
+          platform: 'linux',
+          mode: 'os-isolated',
+          highRiskVerified: false,
+        };
+      },
+    },
     daemonPeerEvaluator: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
   });
 
@@ -626,6 +646,12 @@ async function main() {
         defaultExecutorProfileId: 'gongshu',
       });
       process.stdout.write(`${JSON.stringify({ ok: res.ok, cmd: 'update_project_policy' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'set_isolation_allowed') {
+      isolationAllowed = Boolean(cmd.allowed);
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'set_isolation_allowed' })}\n`);
       return;
     }
 

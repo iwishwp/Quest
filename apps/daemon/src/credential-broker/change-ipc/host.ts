@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { GitHubMergeIdentityMode } from '@quest/protocol';
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import { createChangeAccess } from '../../change-providers/access.js';
+import type { IsolationGuard } from '../core/isolation.js';
 import { redactSensitiveText } from '../core/sanitize.js';
 import type { CallerAttestation, CallerAttestationVerifier } from '../core/types.js';
 import {
@@ -142,6 +143,10 @@ export interface IsolatedChangeIpcHostOptions {
     readonly repository: string;
     readonly number: number;
   }) => boolean;
+  /**
+   * Optional live isolation guard (B3) checked on every request and before dispatch.
+   */
+  readonly isolationGuard?: IsolationGuard;
   readonly writeTimeoutMs?: number;
   readonly now?: () => number;
   /**
@@ -288,9 +293,10 @@ export async function startIsolatedChangeIpcHost(
       }
 
       const req = parsed.request;
+      const liveIsolationOk = !options.isolationGuard || options.isolationGuard.verify().allowed;
 
       if (req.method === 'change.get_status') {
-        const readiness = computeReadiness(true);
+        const readiness = computeReadiness(liveIsolationOk);
         const state = readiness.readyForWrite
           ? 'ready'
           : readiness.readyForRead
@@ -307,6 +313,15 @@ export async function startIsolatedChangeIpcHost(
             readyForWrite: readiness.readyForWrite,
             gaps: readiness.gaps,
           }),
+        });
+      }
+
+      if (!liveIsolationOk) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'isolation_unverified',
+          message: '隔离边界实时核验未通过，已拒绝操作',
         });
       }
 
@@ -610,6 +625,9 @@ export async function startIsolatedChangeIpcHost(
               const nowMs = now();
               if (closed || !Number.isFinite(nowMs) || nowMs >= deadlineMs) {
                 throw new ChangeWriteRejected('写入已超时或服务已关闭，已阻止派发');
+              }
+              if (options.isolationGuard && !options.isolationGuard.verify().allowed) {
+                throw new ChangeWriteRejected('隔离边界已降级，已阻止派发');
               }
               const livePeer = evaluatePeer(selfCred, peerCred);
               if (!livePeer.allowed) {

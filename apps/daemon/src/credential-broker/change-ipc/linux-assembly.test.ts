@@ -140,20 +140,111 @@ test('trusted-state enforces task PR pinning, project-fixed reviewer separation,
   });
   assert.equal(regressionRejected.ok, false);
 
-  // Decision 3: Exact opaque OS session mapping — never auto-selects first session or falls back by UID
+  // M1: Same taskId cannot be pinned to two different projects simultaneously; must revoke old pin first
+  assert.equal(
+    state.upsertProjectPolicy({
+      projectId: 'proj-2',
+      repository: 'org/repo2',
+      repositoryId: 'R_2',
+      mergeIdentityMode: 'agent_profile',
+      mergePolicyRevision: 0,
+      reviewerProfileId: 'mingjian',
+      defaultExecutorProfileId: 'gongshu',
+    }).ok,
+    true,
+  );
+  const crossProjectPin = state.pinTaskPullRequest({
+    projectId: 'proj-2',
+    taskId: 'task-1',
+    repository: 'org/repo2',
+    repositoryId: 'R_2',
+    number: 10,
+    pinnedExecutorProfileId: 'gongshu',
+  });
+  assert.equal(crossProjectPin.ok, false);
+  if (!crossProjectPin.ok) assert.equal(crossProjectPin.code, 'task_project_conflict');
+
+  // After explicit revoke of proj-1 pin, task-1 can be pinned to proj-2 cleanly
+  assert.equal(state.revokeTaskPin('proj-1', 'task-1'), true);
+  assert.equal(
+    state.pinTaskPullRequest({
+      projectId: 'proj-2',
+      taskId: 'task-1',
+      repository: 'org/repo2',
+      repositoryId: 'R_2',
+      number: 10,
+      pinnedExecutorProfileId: 'gongshu',
+    }).ok,
+    true,
+  );
+
+  // Decision 3 & B1: Strict 1:1 opaque OS session mapping — idempotent for exact same params,
+  // rejects hijacking same ID for different subject/user, and forbids resurrecting revoked IDs
+  const subjectA = {
+    osSessionId: 'os-1',
+    desktopSessionId: 'logind-1',
+    subjectPid: 1001,
+    subjectStartTimeTicks: '500',
+    uid: 1000,
+  };
+  const subjectB = {
+    osSessionId: 'os-2',
+    desktopSessionId: 'logind-2',
+    subjectPid: 2002,
+    subjectStartTimeTicks: '600',
+    uid: 1000,
+  };
   const s1 = state.bindOpaqueSession({
-    desktopSubject: {
-      osSessionId: 'os-1',
-      desktopSessionId: 'logind-1',
-      subjectPid: 1001,
-      subjectStartTimeTicks: '500',
-      uid: 1000,
-    },
-    initiatorId: 'init-1',
+    questSessionId: 'qhs_fixed_1',
+    desktopSubject: subjectA,
+    initiatorId: 'init-alice',
     humanId: 'U_alice',
     humanLogin: 'alice',
   });
   assert.equal(s1.ok, true);
+
+  // Exact same params are idempotent
+  const s1Idempotent = state.bindOpaqueSession({
+    questSessionId: 'qhs_fixed_1',
+    desktopSubject: subjectA,
+    initiatorId: 'init-alice',
+    humanId: 'U_alice',
+    humanLogin: 'alice',
+  });
+  assert.equal(s1Idempotent.ok, true);
+
+  // Re-binding same questSessionId to B/bob MUST fail with session_id_conflict
+  const s1Conflict = state.bindOpaqueSession({
+    questSessionId: 'qhs_fixed_1',
+    desktopSubject: subjectB,
+    initiatorId: 'init-bob',
+    humanId: 'U_bob',
+    humanLogin: 'bob',
+  });
+  assert.equal(s1Conflict.ok, false);
+  if (!s1Conflict.ok) assert.equal(s1Conflict.code, 'session_id_conflict');
+  assert.equal(state.getSession('qhs_fixed_1')?.humanLogin, 'alice');
+
+  // Revoking qhs_fixed_1 permanently prevents re-registering/resurrecting the same ID
+  assert.equal(state.revokeSession('qhs_fixed_1'), true);
+  const s1Resurrect = state.bindOpaqueSession({
+    questSessionId: 'qhs_fixed_1',
+    desktopSubject: subjectA,
+    initiatorId: 'init-alice',
+    humanId: 'U_alice',
+    humanLogin: 'alice',
+  });
+  assert.equal(s1Resurrect.ok, false);
+  if (!s1Resurrect.ok) assert.equal(s1Resurrect.code, 'session_id_revoked');
+
+  // New session on subjectA must use a new ID
+  const s1Fresh = state.bindOpaqueSession({
+    desktopSubject: subjectA,
+    initiatorId: 'init-alice',
+    humanId: 'U_alice',
+    humanLogin: 'alice',
+  });
+  assert.equal(s1Fresh.ok, true);
   // Same UID 1000 but different subjectPid MUST NOT match
   const wrongSubject = state.resolveQuestSessionId({
     allowed: true,
@@ -215,6 +306,32 @@ test('createLinuxChangeHostFactory fails closed when platform is non-Linux or an
     decisionSocketPath: '/run/quest-broker/change.sock',
   });
   assert.equal(await dupSocketFactory(baseCtx), undefined);
+
+  // B3: Missing real isolationGuard MUST fail closed (never default to allowed: true)
+  const state = createBrokerTrustedChangeState();
+  try {
+    const noGuardFactory = createLinuxChangeHostFactory({
+      platform: 'linux',
+      decisionSocketPath: '/run/quest-broker/decision.sock',
+      githubUserService: {} as never,
+      appsService: {} as never,
+      trustedState: state,
+      daemonPeerEvaluator: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
+      statSecretStoreDir: () => ({ isDirectory: true, isSymbolicLink: false, mode: 0o40700, uid: 999 }),
+    });
+    assert.equal(
+      await noGuardFactory({
+        ...baseCtx,
+        isolationGate: {
+          verifyPeerForBotOperation: async () => { throw new Error('unused'); },
+          invalidateSession: () => {},
+        },
+      }),
+      undefined,
+    );
+  } finally {
+    state.dispose();
+  }
 });
 
 test(
@@ -239,6 +356,9 @@ test(
         githubUserService: {} as never,
         appsService: {} as never,
         trustedState: state,
+        isolationGuard: {
+          verify: () => ({ allowed: true, platform: 'linux', mode: 'os-isolated', highRiskVerified: false }),
+        },
         daemonPeerEvaluator: () => ({ allowed: true, reason: 'ok', humanVerified: true }),
       });
 
@@ -393,6 +513,73 @@ test(
         }),
         undefined,
       );
+
+      // B2: decision.sock MUST enforce exact PR pin BEFORE any platform inspect (zero GraphQL calls on wrong PR #99)
+      let stats = await sendCmd({ cmd: 'get_counters' });
+      const inspectsBeforeWrongPr = (stats.counters as Record<string, number>).graphqlInspects;
+      const wrongPrDecision = await decisionClient.recordDecision({
+        projectId: 'proj-asm',
+        taskId: 'task-asm',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 99 },
+        mergeIdentityMode: 'agent_profile',
+        mergePolicyRevision: 0,
+        decisionKind: 'approve_and_merge',
+        expectedSnapshot: {
+          baseRef: 'main',
+          baseSha: BASE_SHA,
+          headSha: HEAD_SHA,
+          title: TITLE,
+          review: REVIEW_SUMMARY,
+          impact: IMPACT_SUMMARY,
+          independentReview: 'passed',
+        },
+      });
+      assert.equal(wrongPrDecision.ok, false);
+      if (!wrongPrDecision.ok) assert.equal(wrongPrDecision.code, 'unauthorized');
+      stats = await sendCmd({ cmd: 'get_counters' });
+      assert.equal((stats.counters as Record<string, number>).graphqlInspects, inspectsBeforeWrongPr);
+
+      // B3: Degrading live isolationGuard MUST immediately block BOTH sockets (change.sock & decision.sock)
+      await sendCmd({ cmd: 'set_isolation_allowed', allowed: false });
+      const degradedChangeStatus = await changeClient.getStatus();
+      assert.equal(degradedChangeStatus.state, 'unavailable');
+      assert.equal(
+        changeAccess.authorize({
+          sessionId: questSessionId,
+          projectId: 'proj-asm',
+          taskId: 'task-asm',
+          executorProfileId: 'gongshu',
+          ref: { provider: 'github', repository: 'org/repo', number: 42 },
+          action: 'inspect',
+          assertCurrent: () => {},
+        }),
+        undefined,
+      );
+      const degradedDecisionStatus = await decisionClient.getStatus();
+      assert.equal(degradedDecisionStatus.state, 'unavailable');
+      assert.equal(degradedDecisionStatus.reason, 'isolation_unverified');
+      const degradedDecisionRec = await decisionClient.recordDecision({
+        projectId: 'proj-asm',
+        taskId: 'task-asm',
+        executorProfileId: 'gongshu',
+        ref: { provider: 'github', repository: 'org/repo', number: 42 },
+        mergeIdentityMode: 'agent_profile',
+        mergePolicyRevision: 0,
+        decisionKind: 'approve_and_merge',
+        expectedSnapshot: {
+          baseRef: 'main',
+          baseSha: BASE_SHA,
+          headSha: HEAD_SHA,
+          title: TITLE,
+          review: REVIEW_SUMMARY,
+          impact: IMPACT_SUMMARY,
+          independentReview: 'passed',
+        },
+      });
+      assert.equal(degradedDecisionRec.ok, false);
+      if (!degradedDecisionRec.ok) assert.equal(degradedDecisionRec.code, 'isolation_unverified');
+      await sendCmd({ cmd: 'set_isolation_allowed', allowed: true });
 
       // Register decision via decision.sock, then trigger project policy change -> old decision MUST be invalidated!
       const rec1 = await decisionClient.recordDecision({

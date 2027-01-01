@@ -1,5 +1,6 @@
 import { ChangeWriteRejected } from '../../change-flow/contracts.js';
 import { createChangeAccess } from '../../change-providers/access.js';
+import type { IsolationGuard } from '../core/isolation.js';
 import type { BotIsolationGate, BotOperationGateDecision } from '../host/linux-deploy-runtime.js';
 import {
   startLinuxPeerCredServer,
@@ -43,6 +44,20 @@ export interface IsolatedChangeDecisionHostOptions {
   readonly resolveQuestSessionId?: (
     gateDecision: BotOperationGateDecision,
   ) => string | undefined;
+  /**
+   * Optional exact PR-pin guard (B2) enforced BEFORE any upstream platform inspect
+   * and again before committing the decision record.
+   */
+  readonly isPullRequestPinned?: (input: {
+    readonly projectId: string;
+    readonly taskId: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => boolean;
+  /**
+   * Optional live isolation guard (B3) verified on every request and before commit.
+   */
+  readonly isolationGuard?: IsolationGuard;
   readonly now?: () => number;
 }
 
@@ -144,6 +159,28 @@ export async function startIsolatedChangeDecisionHost(
       const gate = options.isolationGate;
       const resolveQuestSession = options.resolveQuestSessionId;
       const req = parsed.request;
+
+      // B3: Live isolation guard check on every request (degradation immediately blocks).
+      if (options.isolationGuard && !options.isolationGuard.verify().allowed) {
+        if (req.method === 'change_decision.get_status') {
+          return respond({
+            version: 1,
+            ok: true,
+            method: 'change_decision.get_status',
+            status: sanitizeChangeDecisionStatus({
+              platform: process.platform,
+              state: 'unavailable',
+              reason: 'isolation_unverified',
+            }),
+          });
+        }
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'isolation_unverified',
+          message: '隔离边界实时核验未通过，已拒绝操作',
+        });
+      }
 
       if (req.method === 'change_decision.get_status') {
         const gateDecision = await gate.verifyPeerForBotOperation({
@@ -369,6 +406,24 @@ export async function startIsolatedChangeDecisionHost(
       }
 
       const p = req.payload;
+      // B2: Enforce exact PR pin BEFORE any broker/upstream platform inspect (zero platform requests on wrong PR).
+      if (
+        options.isPullRequestPinned
+        && !options.isPullRequestPinned({
+          projectId: p.projectId,
+          taskId: p.taskId,
+          repository: p.ref.repository,
+          number: p.ref.number,
+        })
+      ) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'unauthorized',
+          message: '目标 PR 未与该任务固定绑定，已拒绝登记决定',
+        });
+      }
+
       const result = await options.authority.registerDecision({
         osSession: {
           sessionId: pinnedQuestSessionId,
@@ -391,6 +446,18 @@ export async function startIsolatedChangeDecisionHost(
         startedAtRevocationEpoch,
         inspectLiveTarget: () => runWithChangeIpcReadContext(peerCred, async () => {
           if (closed) return undefined;
+          if (options.isolationGuard && !options.isolationGuard.verify().allowed) return undefined;
+          if (
+            options.isPullRequestPinned
+            && !options.isPullRequestPinned({
+              projectId: p.projectId,
+              taskId: p.taskId,
+              repository: p.ref.repository,
+              number: p.ref.number,
+            })
+          ) {
+            return undefined;
+          }
           // B2: Confirm Quest session mapping has not switched before issuing broker inspect.
           const currentMapped = resolveMappedSessionId(resolveQuestSession, gateDecision);
           if (currentMapped !== pinnedQuestSessionId) return undefined;
@@ -426,6 +493,18 @@ export async function startIsolatedChangeDecisionHost(
 
           const facts = await resolvedAccess.provider.inspect(p.ref);
           if (closed) return undefined;
+          if (options.isolationGuard && !options.isolationGuard.verify().allowed) return undefined;
+          if (
+            options.isPullRequestPinned
+            && !options.isPullRequestPinned({
+              projectId: p.projectId,
+              taskId: p.taskId,
+              repository: p.ref.repository,
+              number: p.ref.number,
+            })
+          ) {
+            return undefined;
+          }
           const resolvedMode = rawBrokerGrant.binding.mergeIdentityMode ?? 'agent_profile';
           return {
             humanId: rawBrokerGrant.binding.humanId,
@@ -441,6 +520,9 @@ export async function startIsolatedChangeDecisionHost(
           if (closed || typeof gate.reverifyLiveSubjectForBotWrite !== 'function') {
             return false;
           }
+          if (options.isolationGuard && !options.isolationGuard.verify().allowed) {
+            return false;
+          }
           const live = await gate.reverifyLiveSubjectForBotWrite({
             selfCred,
             peerCred,
@@ -451,8 +533,22 @@ export async function startIsolatedChangeDecisionHost(
             sessionId: attestedSession.sessionId,
             invalidationEpoch: attestedSession.invalidationEpoch,
           });
-          // B2: Re-check closed AND unchanged Quest session mapping AFTER async reverify.
+          // B2 & B3: Re-check closed, live isolationGuard, exact PR pin, and unchanged Quest session mapping AFTER async reverify.
           if (closed || live.allowed !== true) {
+            return false;
+          }
+          if (options.isolationGuard && !options.isolationGuard.verify().allowed) {
+            return false;
+          }
+          if (
+            options.isPullRequestPinned
+            && !options.isPullRequestPinned({
+              projectId: p.projectId,
+              taskId: p.taskId,
+              repository: p.ref.repository,
+              number: p.ref.number,
+            })
+          ) {
             return false;
           }
           const postReverifyMapped = resolveMappedSessionId(resolveQuestSession, gateDecision);

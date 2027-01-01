@@ -42,6 +42,7 @@ export interface LinuxChangeHostFactoryContext {
   readonly trustedClientUids: readonly number[];
   readonly trustedClientExePaths: readonly string[];
   readonly secretStoreDir: string;
+  readonly isolationGuard?: IsolationGuard;
   readonly isolationGate?: BotIsolationGate;
   readonly daemonPeerEvaluator?: (input: {
     readonly selfCred: KernelPeerCredentials;
@@ -169,6 +170,8 @@ export function createLinuxChangeHostFactory(
     const trustedState = deps.trustedState;
     const isolationGate = ctx.isolationGate;
     const daemonPeerEvaluator = deps.daemonPeerEvaluator ?? ctx.daemonPeerEvaluator;
+    // B3: Require a real live IsolationGuard; NEVER default to `allowed: true`.
+    const rawIsolationGuard = deps.isolationGuard ?? ctx.isolationGuard;
 
     // Strictly fail closed if any real trusted source is missing.
     if (
@@ -177,6 +180,7 @@ export function createLinuxChangeHostFactory(
       || !trustedState
       || !isolationGate
       || !daemonPeerEvaluator
+      || !rawIsolationGuard
     ) {
       return undefined;
     }
@@ -191,13 +195,19 @@ export function createLinuxChangeHostFactory(
     const grantJournalPath = path.join(ctx.secretStoreDir, 'change-grants.journal.json');
     const grantJournal = new FileGrantJournal(grantJournalPath, brokerEpochId, now());
 
-    const isolationGuard: IsolationGuard = deps.isolationGuard ?? {
-      verify: () => ({
-        allowed: true,
-        platform: 'linux',
-        mode: 'os-isolated',
-        highRiskVerified: false,
-      }),
+    let closing = false;
+    const effectiveIsolationGuard: IsolationGuard = {
+      verify(opts) {
+        if (closing) {
+          return {
+            allowed: false,
+            code: 'missing_os_isolation',
+            reason: 'change_host_closing',
+            remediation: 'Restart isolated broker host',
+          };
+        }
+        return rawIsolationGuard.verify(opts);
+      },
     };
 
     const callerVerifier = createChangeIpcCallerVerifier({ now });
@@ -210,7 +220,7 @@ export function createLinuxChangeHostFactory(
     const broker = createGitHubIntegratedBroker({
       githubUserService,
       resolveHumanInitiatorId: (sid) => trustedState.resolveHumanInitiatorId(sid),
-      isolationGuard,
+      isolationGuard: effectiveIsolationGuard,
       callerVerifier,
       sessionProvider: {
         getSession: (sid) => trustedState.getSession(sid),
@@ -230,7 +240,7 @@ export function createLinuxChangeHostFactory(
 
     const authority = createBrokerTrustedHumanDecisionAuthority({
       brokerEpochId,
-      isSessionLive: (sid) => trustedState.isSessionLive(sid),
+      isSessionLive: (sid) => !closing && trustedState.isSessionLive(sid),
       defaultTtlMs: deps.decisionDefaultTtlMs,
       now,
       onDecisionChanged: (event) => {
@@ -260,6 +270,13 @@ export function createLinuxChangeHostFactory(
     let changeHost: IsolatedChangeIpcHostHandle | undefined;
     let decisionHost: IsolatedChangeDecisionHostHandle | undefined;
 
+    const isPullRequestPinned = (input: {
+      readonly projectId: string;
+      readonly taskId: string;
+      readonly repository: string;
+      readonly number: number;
+    }) => !closing && trustedState.isPullRequestPinned(input);
+
     try {
       changeHost = await startIsolatedChangeIpcHost({
         socketPath: changeSocketPath,
@@ -273,7 +290,8 @@ export function createLinuxChangeHostFactory(
         trustedClientExePaths: ctx.trustedClientExePaths,
         secretStoreDir: ctx.secretStoreDir,
         statSecretStoreDir: deps.statSecretStoreDir,
-        isPullRequestPinned: (input) => trustedState.isPullRequestPinned(input),
+        isPullRequestPinned,
+        isolationGuard: effectiveIsolationGuard,
         evaluatePeerPolicy: daemonPeerEvaluator,
         writeTimeoutMs: deps.writeTimeoutMs,
         now,
@@ -286,11 +304,17 @@ export function createLinuxChangeHostFactory(
         broker,
         authority,
         isolationGate,
-        resolveQuestSessionId: (gateDecision) => trustedState.resolveQuestSessionId(gateDecision),
+        resolveQuestSessionId: (gateDecision) =>
+          closing ? undefined : trustedState.resolveQuestSessionId(gateDecision),
+        isPullRequestPinned,
+        isolationGuard: effectiveIsolationGuard,
         now,
       });
     } catch (error) {
       // Partial startup rollback: close any already-bound host and dispose state cleanly.
+      closing = true;
+      authority.dispose();
+      broker.dispose();
       try {
         await decisionHost?.close();
       } catch {
@@ -301,8 +325,6 @@ export function createLinuxChangeHostFactory(
       } catch {
         // ignore rollback cleanup error
       }
-      authority.dispose();
-      broker.dispose();
       throw error;
     }
 
@@ -323,6 +345,10 @@ export function createLinuxChangeHostFactory(
       },
       close(): Promise<void> {
         if (!closePromise) {
+          // B3: Synchronously block all new requests and in-flight writes BEFORE the first await.
+          closing = true;
+          authority.dispose();
+          broker.dispose();
           closePromise = (async () => {
             try {
               await decisionHost?.close();
@@ -334,8 +360,6 @@ export function createLinuxChangeHostFactory(
             } catch {
               // best-effort shutdown
             }
-            authority.dispose();
-            broker.dispose();
           })();
         }
         return closePromise;

@@ -237,6 +237,13 @@ function registerNarrowIpcHandlers(): void {
     return changeDecisionCoordinator.confirmAndApprove(rawInput);
   });
 
+  ipcMain.handle('quest:change-retry-pending-revoke', async (event, rawInput: unknown) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+    return changeDecisionCoordinator.retryPendingRevocation(rawInput);
+  });
+
   ipcMain.handle(
     'quest:select-directory',
     async (event, rawOptions?: { title?: unknown; defaultPath?: unknown }) => {

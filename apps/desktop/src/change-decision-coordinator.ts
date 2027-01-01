@@ -16,6 +16,17 @@ export interface DesktopChangeApprovalRequest {
   readonly requestedAction: DesktopChangeApprovalRequestedAction;
 }
 
+export interface DesktopRetryPendingRevocationRequest {
+  readonly changeId: string;
+  readonly expectedRevision: number;
+}
+
+export type DesktopRetryPendingRevocationResult = {
+  readonly status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
+  readonly code?: string;
+  readonly message: string;
+};
+
 export interface AuthoritativeChangeApprovalRecord {
   readonly id: string;
   readonly taskId: string;
@@ -159,6 +170,32 @@ export function parseDesktopChangeApprovalRequest(raw: unknown): DesktopChangeAp
     changeId: raw.changeId,
     expectedRevision: raw.expectedRevision,
     requestedAction: raw.requestedAction as DesktopChangeApprovalRequestedAction,
+  });
+}
+
+/**
+ * Strict whitelist parser for renderer -> main revoke-only recovery requests.
+ * Accepts ONLY `{ changeId, expectedRevision }` (Main resolves exact `decisionId`
+ * from its internal pendingRevocations map; never accepts decisionId/action/record).
+ */
+export function parseRetryPendingRevocationRequest(
+  raw: unknown,
+): DesktopRetryPendingRevocationRequest | null {
+  if (!isPlainRecord(raw)) return null;
+  const allowedKeys = new Set(['changeId', 'expectedRevision']);
+  if (!Object.keys(raw).every((k) => allowedKeys.has(k))) return null;
+  if (
+    typeof raw.changeId !== 'string'
+    || !SAFE_ID_RE.test(raw.changeId)
+    || typeof raw.expectedRevision !== 'number'
+    || !Number.isSafeInteger(raw.expectedRevision)
+    || raw.expectedRevision < 0
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    changeId: raw.changeId,
+    expectedRevision: raw.expectedRevision,
   });
 }
 
@@ -975,6 +1012,148 @@ export class DesktopChangeDecisionCoordinator {
         status: 'uncertain',
         code: 'DAEMON_SUBMIT_THREW',
         message: '审批请求已发出但连接中断，结果待核实，请刷新核对，切勿重复提交',
+      };
+    } finally {
+      this.confirmInFlight = false;
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Dedicated revoke-only recovery action for an unconfirmed decision revocation.
+   *
+   * Security invariants:
+   * - Pins `(changeId, expectedRevision, sessionId, client)` and resolves the exact
+   *   `decisionId` strictly from Main's `pendingRevocations` map.
+   * - NEVER opens a native confirmation dialog, NEVER calls `recordDecision`, and
+   *   NEVER calls `submitDaemonApproval` — even if the pending revocation was already
+   *   cleared by another UI entry point (`already_resolved`).
+   */
+  async retryPendingRevocation(rawInput: unknown): Promise<DesktopRetryPendingRevocationResult> {
+    const req = parseRetryPendingRevocationRequest(rawInput);
+    if (!req) {
+      return {
+        status: 'rejected',
+        code: 'INVALID_REQUEST',
+        message: '撤销核对请求参数无效（仅接受原变更标识与原修订号）',
+      };
+    }
+
+    if (this.platform !== 'linux') {
+      return {
+        status: 'unavailable',
+        code: 'unsupported_platform',
+        message: '当前平台未启用受保护变更决定通道',
+      };
+    }
+    if (this.shuttingDown || !this.isWindowAlive()) {
+      return { status: 'cancelled', message: '窗口不可用，已取消撤销核对' };
+    }
+    const client = this.client;
+    if (!client || !client.enabled) {
+      return {
+        status: 'unavailable',
+        code: 'service_missing',
+        message: '未配置受保护变更决定通道',
+      };
+    }
+    if (this.confirmInFlight) {
+      return {
+        status: 'rejected',
+        code: 'APPROVAL_IN_PROGRESS',
+        message: '已有变更确认或撤销流程正在进行中，请稍候',
+      };
+    }
+
+    this.confirmInFlight = true;
+    const startEpoch = this.epoch;
+    const initialSyncSessionId = this.getActiveSessionId()?.trim() || null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(this.requestTimeoutMs, 15_000));
+    timer.unref();
+
+    const isHostContextUnchanged = (): boolean =>
+      !this.shuttingDown
+      && this.epoch === startEpoch
+      && this.isWindowAlive()
+      && this.client === client;
+
+    try {
+      const verifiedSessionId = await this.verifyLiveSessionId(controller.signal);
+      if (!isHostContextUnchanged()) {
+        return { status: 'cancelled', message: '窗口或会话状态已变化，已中止撤销核对' };
+      }
+      const pinnedSessionId = initialSyncSessionId ?? verifiedSessionId;
+      const syncNow = this.getActiveSessionId()?.trim() || null;
+      if (
+        !pinnedSessionId
+        || !verifiedSessionId
+        || verifiedSessionId !== pinnedSessionId
+        || (initialSyncSessionId !== null && syncNow !== pinnedSessionId)
+      ) {
+        return { status: 'locked', code: 'SESSION_CHANGED', message: '人类会话已失效或切换，已拒绝撤销核对' };
+      }
+
+      const pending = this.pendingRevocations.get(req.changeId);
+      if (!pending || pending.revision !== req.expectedRevision) {
+        return {
+          status: 'already_resolved',
+          code: 'NO_PENDING_REVOKE',
+          message: '该待撤销决定已由其他入口清理或不存在，无需重复撤销',
+        };
+      }
+      if (pending.sessionId !== pinnedSessionId || pending.client !== client) {
+        return {
+          status: 'uncertain',
+          code: 'REVOKE_PENDING_OTHER_SESSION',
+          message: '该待撤销决定属于原会话，已拒绝当前会话操作',
+        };
+      }
+
+      let confirmed = false;
+      try {
+        const res = await client.revokeDecision({ decisionId: pending.decisionId });
+        confirmed = res.ok === true && Number.isSafeInteger(res.revokedCount) && res.revokedCount >= 1;
+      } catch {
+        confirmed = false;
+      }
+
+      const postSessionId = await this.verifyLiveSessionId(controller.signal);
+      const postSyncId = this.getActiveSessionId()?.trim() || null;
+      if (!isHostContextUnchanged()) {
+        if (confirmed && this.pendingRevocations.get(req.changeId)?.decisionId === pending.decisionId) {
+          this.pendingRevocations.delete(req.changeId);
+        }
+        return { status: 'cancelled', message: '窗口或会话状态已变化' };
+      }
+      if (!postSessionId || postSessionId !== pinnedSessionId || (initialSyncSessionId !== null && postSyncId !== pinnedSessionId)) {
+        if (confirmed && this.pendingRevocations.get(req.changeId)?.decisionId === pending.decisionId) {
+          this.pendingRevocations.delete(req.changeId);
+        }
+        return { status: 'locked', code: 'SESSION_CHANGED', message: '人类会话已失效或切换' };
+      }
+
+      if (confirmed) {
+        if (this.pendingRevocations.get(req.changeId)?.decisionId === pending.decisionId) {
+          this.pendingRevocations.delete(req.changeId);
+        }
+        return {
+          status: 'revoked',
+          code: 'PREVIOUS_DECISION_REVOKED',
+          message: '已确认撤销上次残留决定，请刷新核对',
+        };
+      }
+
+      return {
+        status: 'uncertain',
+        code: 'REVOKE_PENDING_RECONCILE',
+        message: '上次残留决定仍未确认撤销，请待凭据服务恢复后再次点击「重试精确撤销」',
+      };
+    } catch {
+      return {
+        status: 'uncertain',
+        code: 'REVOKE_PENDING_RECONCILE',
+        message: '撤销核对过程异常中断，请待服务恢复后重试精确撤销',
       };
     } finally {
       this.confirmInFlight = false;

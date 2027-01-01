@@ -646,16 +646,39 @@ test('B1 revocation residual: unconfirmed revoke (ok:false / revokedCount:0 / th
   assert.equal(otherSessBlocked.code, 'REVOKE_PENDING_OTHER_SESSION');
   assert.equal(revokeTargets.length, 3, 'other session must never revoke sess-A decision');
 
-  // 6. Original session (sess-A) recovers exact decisionId -> PREVIOUS_DECISION_REVOKED, then fresh waiting_checks succeeds cleanly
+  // 6. Dedicated revoke-only retryPendingRevocation:
+  //    - rejects smuggled decisionId/action
+  //    - other session (sess-B) is rejected
+  //    - original session (sess-A) revokes ONLY dec_exact_1 with ZERO dialog/record/submit
+  //    - repeated call after already cleared by another entry returns already_resolved with ZERO new approval!
+  assert.equal(
+    (await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5, decisionId: 'dec_exact_1' })).status,
+    'rejected',
+  );
+
+  activeSession = 'sess-B';
+  const retryOtherSess = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5 });
+  assert.equal(retryOtherSess.status, 'uncertain');
+  assert.equal(retryOtherSess.code, 'REVOKE_PENDING_OTHER_SESSION');
+  assert.equal(revokeTargets.length, 3);
+
   activeSession = 'sess-A';
-  const recovered = await coord.confirmAndApprove({
-    changeId: 'chg_1',
-    expectedRevision: 5,
-    requestedAction: 'approve_and_merge',
-  });
-  assert.equal(recovered.status, 'rejected');
+  const recovered = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5 });
+  assert.equal(recovered.status, 'revoked');
   assert.equal(recovered.code, 'PREVIOUS_DECISION_REVOKED');
   assert.deepEqual(revokeTargets, ['dec_exact_1', 'dec_exact_1', 'dec_exact_1', 'dec_exact_1']);
+  assert.equal(dialogCalls, 1, 'retryPendingRevocation must never open native dialog');
+  assert.equal(recordCalls, 1, 'retryPendingRevocation must never call recordDecision');
+  assert.equal(submitCalls, 1, 'retryPendingRevocation must never call submitDaemonApproval');
+
+  // Calling retryPendingRevocation again (simulating second UI entry point after first already cleared)
+  // MUST return already_resolved and NEVER fall through into a new approval!
+  const alreadyCleaned = await coord.retryPendingRevocation({ changeId: 'chg_1', expectedRevision: 5 });
+  assert.equal(alreadyCleaned.status, 'already_resolved');
+  assert.equal(alreadyCleaned.code, 'NO_PENDING_REVOKE');
+  assert.equal(dialogCalls, 1);
+  assert.equal(recordCalls, 1);
+  assert.equal(submitCalls, 1);
 
   submitStatus = 'waiting_checks';
   const freshOk = await coord.confirmAndApprove({

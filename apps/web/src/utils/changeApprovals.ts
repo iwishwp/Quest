@@ -1,6 +1,10 @@
 import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import { getTaskPinnedProfiles } from './agentProfiles';
-import type { DesktopChangeApprovalResult, QuestDesktopBridge } from './desktopBridge';
+import type {
+  DesktopChangeApprovalResult,
+  DesktopRetryPendingRevocationResult,
+  QuestDesktopBridge,
+} from './desktopBridge';
 import { hasRedactionOrTruncation, redactDispatchText } from './operationApprovals';
 
 export function changesOf(state: AssistantState) {
@@ -210,4 +214,38 @@ export function normalizeDesktopChangeApprovalResult(
     };
   }
   return { status: 'uncertain', message: '审批请求结果待核实，请刷新核对。' };
+}
+
+export function normalizeDesktopRetryRevocationResult(
+  raw: unknown,
+): DesktopRetryPendingRevocationResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'uncertain', message: '撤销核对结果未知，请稍后重试精确撤销。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.status === 'revoked' ||
+    obj.status === 'already_resolved' ||
+    obj.status === 'uncertain' ||
+    obj.status === 'locked' ||
+    obj.status === 'cancelled' ||
+    obj.status === 'unavailable' ||
+    obj.status === 'rejected' ||
+    obj.status === 'failed'
+  ) {
+    const message =
+      typeof obj.message === 'string' && obj.message.trim().length > 0 && obj.message.length <= 400
+        ? redactDispatchText(obj.message.trim())
+        : '撤销核对未完成，请稍后重试。';
+    const code =
+      typeof obj.code === 'string' && obj.code.trim().length > 0 && obj.code.length <= 64
+        ? obj.code.trim()
+        : undefined;
+    return {
+      status: obj.status,
+      ...(code ? { code } : {}),
+      message,
+    };
+  }
+  return { status: 'uncertain', message: '撤销核对结果未知，请稍后重试精确撤销。' };
 }

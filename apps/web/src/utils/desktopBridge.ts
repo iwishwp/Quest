@@ -185,6 +185,17 @@ export type DesktopChangeApprovalResult =
     message: string;
   };
 
+export interface DesktopRetryPendingRevocationRequest {
+  changeId: string;
+  expectedRevision: number;
+}
+
+export interface DesktopRetryPendingRevocationResult {
+  status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
+  code?: string;
+  message: string;
+}
+
 export interface QuestDesktopBridge {
   readonly isDesktop?: true;
   readonly platform?: string;
@@ -199,6 +210,9 @@ export interface QuestDesktopBridge {
   unbindGitHubBotBinding?: (request: GitHubBotUnbindRequest) => Promise<GitHubBotOperationResult>;
   getChangeDecisionStatus?: () => Promise<ChangeDecisionServiceStatus>;
   confirmAndApproveChange?: (request: DesktopChangeApprovalRequest) => Promise<DesktopChangeApprovalResult>;
+  retryPendingChangeRevocation?: (
+    request: DesktopRetryPendingRevocationRequest,
+  ) => Promise<DesktopRetryPendingRevocationResult>;
 }
 
 declare global {

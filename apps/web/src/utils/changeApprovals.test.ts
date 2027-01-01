@@ -3,8 +3,8 @@ import test from 'node:test';
 import type { AssistantState, ChangeApproval, Task } from '@quest/protocol';
 import {
   canApprove, changeLink, changesOf, displayableChange, matchesResponse,
-  normalizeDesktopChangeApprovalResult, receipt, resolveDesktopChangeApprovalRoute,
-  restoreChanges, reviewIssue, upsertChange,
+  normalizeDesktopChangeApprovalResult, normalizeDesktopRetryRevocationResult, receipt,
+  resolveDesktopChangeApprovalRoute, restoreChanges, reviewIssue, upsertChange,
 } from './changeApprovals';
 
 const empty: AssistantState = {
@@ -201,4 +201,14 @@ test('Desktop GitHub 变更走受保护确认路由，普通 Web、旧桌面端�
     change: { ...change, revision: 2, approvedBy: 'owner' },
   });
   assert.equal(approved.status, 'approved');
+
+  assert.equal(normalizeDesktopRetryRevocationResult(null).status, 'uncertain');
+  assert.equal(
+    normalizeDesktopRetryRevocationResult({ status: 'already_resolved', code: 'NO_PENDING_REVOKE', message: '已清理' }).status,
+    'already_resolved',
+  );
+  assert.equal(
+    normalizeDesktopRetryRevocationResult({ status: 'revoked', code: 'PREVIOUS_DECISION_REVOKED', message: '已确认撤销' }).status,
+    'revoked',
+  );
 });

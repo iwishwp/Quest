@@ -198,6 +198,17 @@ export type DesktopChangeApprovalResult =
     message: string;
   };
 
+export interface DesktopRetryPendingRevocationRequest {
+  changeId: string;
+  expectedRevision: number;
+}
+
+export interface DesktopRetryPendingRevocationResult {
+  status: 'revoked' | 'already_resolved' | 'uncertain' | 'locked' | 'cancelled' | 'unavailable' | 'rejected' | 'failed';
+  code?: string;
+  message: string;
+}
+
 export interface QuestDesktopBridge {
   readonly isDesktop: true;
   readonly platform: string;
@@ -213,6 +224,9 @@ export interface QuestDesktopBridge {
   unbindGitHubBotBinding(request: GitHubBotUnbindRequest): Promise<GitHubBotOperationResult>;
   getChangeDecisionStatus(): Promise<ChangeDecisionServiceStatus>;
   confirmAndApproveChange(request: DesktopChangeApprovalRequest): Promise<DesktopChangeApprovalResult>;
+  retryPendingChangeRevocation(
+    request: DesktopRetryPendingRevocationRequest,
+  ): Promise<DesktopRetryPendingRevocationResult>;
 }
 
 function isAllowedGitHubAuthAction(action: unknown): action is GitHubAuthAction {
@@ -263,6 +277,10 @@ const bridge: QuestDesktopBridge = Object.freeze({
     request: DesktopChangeApprovalRequest,
   ): Promise<DesktopChangeApprovalResult> =>
     ipcRenderer.invoke('quest:change-confirm-approve', request) as Promise<DesktopChangeApprovalResult>,
+  retryPendingChangeRevocation: (
+    request: DesktopRetryPendingRevocationRequest,
+  ): Promise<DesktopRetryPendingRevocationResult> =>
+    ipcRenderer.invoke('quest:change-retry-pending-revoke', request) as Promise<DesktopRetryPendingRevocationResult>,
 });
 
 contextBridge.exposeInMainWorld('questDesktop', bridge);

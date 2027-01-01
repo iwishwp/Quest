@@ -392,7 +392,7 @@ function matchesPrepareTrackReceipt(
     && receipt.reviewerProfileId === expected.reviewerProfileId
     && receipt.mergeIdentityMode === expected.projectPolicy.mergeIdentityMode
     && receipt.mergePolicyRevision === expected.projectPolicy.mergePolicyRevision
-    && receipt.policyConfirmed === true
+    && typeof receipt.policyConfirmed === 'boolean'
   );
 }
 
@@ -1025,6 +1025,28 @@ export class DesktopChangeTrackCoordinator {
           status: 'rejected',
           code: 'PREPARE_RECEIPT_MISMATCH',
           message: '隔离追踪回执字段不完整或与当前目标/策略不匹配，已禁止提交',
+        };
+      }
+
+      // 5b. Re-read authoritative Daemon snapshot AFTER prepareTrack awaits to catch
+      //     any project/member/policy drift that happened while prepareTrack was in flight.
+      const postPrepSnap = await this.readAuthoritativeSnapshot(controller.signal);
+      const afterPostPrepErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterPostPrepErr) return afterPostPrepErr;
+
+      const postPrepScope = resolveAuthoritativeTrackScope(postPrepSnap, req, parsedPr);
+      if (
+        !postPrepScope.ok
+        || postPrepScope.projectId !== latestScope.projectId
+        || postPrepScope.executorName !== latestScope.executorName
+        || postPrepScope.projectPolicy.mergeIdentityMode !== latestScope.projectPolicy.mergeIdentityMode
+        || postPrepScope.projectPolicy.mergePolicyRevision !== latestScope.projectPolicy.mergePolicyRevision
+        || postPrepScope.projectPolicy.defaultExecutorProfileId !== latestScope.projectPolicy.defaultExecutorProfileId
+      ) {
+        return {
+          status: 'drifted',
+          code: 'TRACK_SCOPE_DRIFTED',
+          message: '追踪准备期间任务成员、项目或合入策略已变化，已中止提交，请刷新核对',
         };
       }
 

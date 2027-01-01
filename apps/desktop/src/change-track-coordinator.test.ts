@@ -653,7 +653,7 @@ test('D-contract regressions: strict memberProfiles, project defaultExecutor, fl
   assert.equal(prepPayloads.length, 0);
   assert.equal(daemonTrackCalls, 0);
 
-  // 4. Flat prepareTrack receipt mismatches (wrong sessionId, policyConfirmed:false, empty repositoryId) -> 0 submit
+  // 4. Flat prepareTrack receipt mismatches (wrong sessionId, non-boolean/missing policyConfirmed, empty repositoryId) -> 0 submit
   snap = makeSnapshot({
     projects: [{
       id: 'proj_1',
@@ -665,7 +665,9 @@ test('D-contract regressions: strict memberProfiles, project defaultExecutor, fl
   });
   for (const badPatch of [
     { questSessionId: 'hsess-OLD_SESSION' },
-    { policyConfirmed: false },
+    { policyConfirmed: undefined as unknown as boolean },
+    { policyConfirmed: 'true' as unknown as boolean },
+    { policyConfirmed: 1 as unknown as boolean },
     { repositoryId: '' },
     { pinnedExecutorProfileId: 'wrong_exec' },
     { reviewerProfileId: 'wrong_rev' },
@@ -682,6 +684,112 @@ test('D-contract regressions: strict memberProfiles, project defaultExecutor, fl
     mergePolicyRevision: 4,
     defaultExecutorProfileId: 'gongshu',
   });
+
+  // 5. Dual-PR & same-PR recovery: PR #42 returns policyConfirmed: true (first confirmation),
+  //    PR #43 returns policyConfirmed: false (reusing unchanged confirmed policy) -> BOTH MUST succeed!
+  //    Re-tracking PR #42 again with policyConfirmed: false also succeeds cleanly.
+  receiptOverride = { policyConfirmed: true };
+  const pr42 = await coord.prepareAndTrack({
+    ...VALID_REQ,
+    url: 'https://github.com/acme/quest/pull/42',
+    clientMsgId: 'msg_42',
+  });
+  assert.equal(pr42.status, 'tracked');
+  assert.equal(daemonTrackCalls, 1);
+
+  receiptOverride = { policyConfirmed: false };
+  const pr43 = await coord.prepareAndTrack({
+    ...VALID_REQ,
+    url: 'https://github.com/acme/quest/pull/43',
+    clientMsgId: 'msg_43',
+  });
+  assert.equal(pr43.status, 'tracked');
+  assert.equal(daemonTrackCalls, 2);
+
+  const pr42Retry = await coord.prepareAndTrack({
+    ...VALID_REQ,
+    url: 'https://github.com/acme/quest/pull/42',
+    clientMsgId: 'msg_42_retry',
+  });
+  assert.equal(pr42Retry.status, 'tracked');
+  assert.equal(daemonTrackCalls, 3);
+  receiptOverride = null;
+});
+
+test('in-flight drift during prepareTrack await aborts before submitDaemonTrack', async () => {
+  let snap = makeSnapshot();
+  let submitCalls = 0;
+
+  const client: TrackDecisionClientExtension = {
+    enabled: true,
+    async linkSession(p) {
+      return { ok: true, receipt: { questSessionId: p.questSessionId, humanLogin: 'alice' } };
+    },
+    async unlinkSession() {
+      return { ok: true, unlinked: true };
+    },
+    async getTrackReviewer() {
+      return { ok: true, receipt: { reviewerProfileId: 'mingjian_a', revision: 1 } };
+    },
+    async setTrackReviewer(p) {
+      return { ok: true, receipt: { reviewerProfileId: p.reviewerProfileId, revision: p.expectedRevision + 1 } };
+    },
+    async prepareTrack(p) {
+      // Simulate project policy revision drifting while prepareTrack is in flight!
+      snap = makeSnapshot({
+        projects: [{
+          id: 'proj_1',
+          name: 'Quest',
+          isGitRepo: true,
+          remoteUrl: 'https://github.com/acme/quest.git',
+          githubMergePolicy: { mode: 'human' },
+          githubMergePolicyRevision: 3,
+        }],
+      });
+      return {
+        ok: true,
+        receipt: {
+          questSessionId: 'hsess-drift-01',
+          projectId: p.projectId,
+          taskId: p.taskId,
+          repository: p.ref.repository,
+          repositoryId: 'R_4001',
+          number: p.ref.number,
+          pinnedExecutorProfileId: p.executorProfileId,
+          reviewerProfileId: 'mingjian_a',
+          mergeIdentityMode: p.projectPolicy.mergeIdentityMode,
+          mergePolicyRevision: p.projectPolicy.mergePolicyRevision,
+          policyConfirmed: false,
+        },
+      };
+    },
+  };
+
+  const coord = new DesktopChangeTrackCoordinator({
+    platform: 'linux',
+    client,
+    isManagedDaemon: () => true,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => 'hsess-drift-01',
+    verifyActiveSession: async () => ({ valid: true, sessionId: 'hsess-drift-01' }),
+    getBotStatus: async () => ({
+      platform: 'linux',
+      state: 'ready',
+      reason: 'ok',
+      bindings: [makeReviewerBinding('mingjian_a', '明鉴A', 'acme/quest')],
+    }),
+    readAuthoritativeSnapshot: async () => snap,
+    selectReviewerNative: async () => 'mingjian_a',
+    submitDaemonTrack: async () => {
+      submitCalls += 1;
+      return { ok: true, change: { id: 'chg_drift' } };
+    },
+  });
+
+  const drifted = await coord.prepareAndTrack(VALID_REQ);
+  assert.equal(drifted.status, 'drifted');
+  assert.equal(drifted.code, 'TRACK_SCOPE_DRIFTED');
+  assert.equal(submitCalls, 0);
 });
 
 test('screen-lock & disconnect-reconnect closed-loop: unlink-ok rotates without relying on broker error; unlink-disconnect confirms unlink on reconnect before rotating; generic unauthorized NEVER rotates', async () => {

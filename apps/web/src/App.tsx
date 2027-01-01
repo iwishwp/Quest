@@ -1,6 +1,7 @@
 import { useChangeApprovals } from './components/ChangeApprovals';
 import { restoreChanges, upsertChange } from './utils/changeApprovals';
-import { QuestClient, type ConnectionState } from '@quest/client';
+import { getWindowDesktopBridge } from './utils/githubAuth';
+import { QuestApiError, QuestClient, type ConnectionState } from '@quest/client';
 import type {
   AgentAvailability,
   AgentGroup,
@@ -1057,8 +1058,18 @@ export function App() {
     setPairingError(message);
   }, []);
 
+  const rotationGraceTimerRef = useRef<number | null>(null);
+
+  const clearRotationGraceTimer = useCallback(() => {
+    if (rotationGraceTimerRef.current !== null) {
+      window.clearTimeout(rotationGraceTimerRef.current);
+      rotationGraceTimerRef.current = null;
+    }
+  }, []);
+
   const connectWithHumanToken = useCallback(
     async (token: string, isCancelled: () => boolean) => {
+      clearRotationGraceTimer();
       sessionGenRef.current += 1;
       const gen = sessionGenRef.current;
       approvalsFetchInFlightRef.current = false;
@@ -1076,8 +1087,25 @@ export function App() {
       client.onEvent((event) => {
         if (clientRef.current === client && sessionGenRef.current === gen) applyEvent(event);
       });
-      client.onUnauthorized(() => {
+      client.onUnauthorized((reason) => {
         if (clientRef.current !== client || sessionGenRef.current !== gen) return;
+        const desktopBridge = getWindowDesktopBridge();
+        if (
+          reason === 'session_rotated'
+          && desktopBridge?.isDesktop === true
+          && typeof desktopBridge.onSessionRotated === 'function'
+        ) {
+          // If 4001(session_rotated) raced ahead of Desktop Main's private IPC push,
+          // wait briefly before dropping to pairing so same-user drafts stay mounted.
+          clearRotationGraceTimer();
+          rotationGraceTimerRef.current = window.setTimeout(() => {
+            rotationGraceTimerRef.current = null;
+            if (clientRef.current !== client || sessionGenRef.current !== gen) return;
+            resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
+          }, 1500);
+          return;
+        }
+        clearRotationGraceTimer();
         resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
       });
 
@@ -1174,9 +1202,39 @@ export function App() {
 
     return () => {
       cancelled = true;
+      clearRotationGraceTimer();
       clientRef.current?.disconnect();
     };
-  }, [connectWithHumanToken, resetSessionAndShowPairing]);
+  }, [clearRotationGraceTimer, connectWithHumanToken, resetSessionAndShowPairing]);
+
+  useEffect(() => {
+    const desktopBridge = getWindowDesktopBridge();
+    if (desktopBridge?.isDesktop !== true || typeof desktopBridge.onSessionRotated !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    const unsubscribe = desktopBridge.onSessionRotated((payload) => {
+      if (cancelled) return;
+      const nextToken = typeof payload?.token === 'string' ? payload.token.trim() : '';
+      if (!nextToken.startsWith('qhs_')) return;
+      clearRotationGraceTimer();
+      // Update stored token immediately and reconnect in-place without unmounting
+      // the workbench so same-user drafts and tracking intent are preserved.
+      writeStoredHumanToken(nextToken);
+      void connectWithHumanToken(nextToken, () => cancelled).catch((err) => {
+        if (cancelled) return;
+        if (err instanceof QuestApiError && (err.status === 401 || err.status === 403)) {
+          resetSessionAndShowPairing('轮换后的桌面会话已失效，请重新配对。');
+          return;
+        }
+        setErrorBanner('桌面会话已更新，正在等待本地服务恢复连接…');
+      });
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [clearRotationGraceTimer, connectWithHumanToken, resetSessionAndShowPairing]);
 
   const handleSubmitPairingCode = async () => {
     const code = pairingCodeInput.trim();

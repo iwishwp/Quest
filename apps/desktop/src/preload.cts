@@ -252,6 +252,7 @@ export interface QuestDesktopBridge {
   prepareAndTrackChange(
     request: DesktopTrackChangeRequest,
   ): Promise<DesktopTrackChangeResult>;
+  onSessionRotated(listener: (payload: { readonly token: string }) => void): () => void;
 }
 
 function isAllowedGitHubAuthAction(action: unknown): action is GitHubAuthAction {
@@ -310,6 +311,26 @@ const bridge: QuestDesktopBridge = Object.freeze({
     request: DesktopTrackChangeRequest,
   ): Promise<DesktopTrackChangeResult> =>
     ipcRenderer.invoke('quest:change-prepare-and-track', request) as Promise<DesktopTrackChangeResult>,
+  onSessionRotated: (listener: (payload: { readonly token: string }) => void): (() => void) => {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+      if (
+        raw
+        && typeof raw === 'object'
+        && !Array.isArray(raw)
+        && typeof (raw as { token?: unknown }).token === 'string'
+        && (raw as { token: string }).token.startsWith('qhs_')
+      ) {
+        listener({ token: (raw as { token: string }).token });
+      }
+    };
+    ipcRenderer.on('quest:session-rotated', handler);
+    return () => {
+      ipcRenderer.removeListener('quest:session-rotated', handler);
+    };
+  },
 });
 
 contextBridge.exposeInMainWorld('questDesktop', bridge);

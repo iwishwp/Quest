@@ -239,6 +239,7 @@ export interface QuestDesktopBridge {
   prepareAndTrackChange?: (
     request: DesktopTrackChangeRequest,
   ) => Promise<DesktopTrackChangeResult>;
+  onSessionRotated?: (listener: (payload: { readonly token: string }) => void) => () => void;
 }
 
 declare global {

@@ -4241,15 +4241,27 @@ export async function startDaemonServer(opts: DaemonServerOptions): Promise<Runn
         }
         const previousSessionId = humanCaller.grantId;
         store.revokeHumanSession(previousSessionId);
+        const staleSockets: WebSocket[] = [];
         for (const [ws, sessionId] of wsSessionMap.entries()) {
           if (sessionId === previousSessionId) {
-            ws.close(4001, 'session_rotated');
+            staleSockets.push(ws);
             sockets.delete(ws);
             wsSessionMap.delete(ws);
           }
         }
         const { session, token: nextToken } = store.createHumanSession('desktop-rotated');
         sendJson(res, 200, { sessionId: session.id, token: nextToken });
+        // Close superseded WS sockets after the HTTP 200 response flushes so Desktop Main
+        // can deliver the rotated token over private IPC before or alongside 4001.
+        setImmediate(() => {
+          for (const ws of staleSockets) {
+            try {
+              ws.close(4001, 'session_rotated');
+            } catch {
+              // ignore already-closed sockets
+            }
+          }
+        });
         return;
       }
 

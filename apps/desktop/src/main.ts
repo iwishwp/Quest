@@ -963,8 +963,13 @@ if (gotSingleInstanceLock) {
           void changeTrackCoordinator.handleSessionInvalidated(sessionId);
         },
         onSessionRotated: ({ token }) => {
-          if (uiBridge && mainWindow && !mainWindow.isDestroyed()) {
-            void mainWindow.loadURL(buildInitialWindowUrl(uiBridge.baseUrl, token));
+          if (
+            uiBridge
+            && mainWindow
+            && !mainWindow.isDestroyed()
+            && isAllowedDesktopNavigation(mainWindow.webContents.getURL(), uiBridge.baseUrl)
+          ) {
+            mainWindow.webContents.send('quest:session-rotated', { token });
           }
         },
       });

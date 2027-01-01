@@ -419,10 +419,7 @@ async function main() {
     }),
     sessionVerifier: {
       verifyHumanSession(sessionId, initiatorId) {
-        if (
-          trustedState.isSessionLive(sessionId)
-          && trustedState.resolveHumanInitiatorId(sessionId) === initiatorId
-        ) {
+        if (sessionId === 'os-desktop-asm-1' && initiatorId === 'init-alice-asm') {
           return {
             sessionId,
             initiatorId,
@@ -438,15 +435,17 @@ async function main() {
     clock: now,
   });
 
+  // Track B userService stores bindings under the real OS session ID ('os-desktop-asm-1'),
+  // distinct from Daemon's opaque questSessionId ('qhs_*' / 'hsess-*').
   const started = await userService.startAuthorization({
-    sessionId: opaqueQuestSessionId,
+    sessionId: 'os-desktop-asm-1',
     initiatorId: 'init-alice-asm',
     repository: REPO,
   });
   clock += 6_000;
   const polled = await userService.pollAuthorization({
     flowId: started.flowId,
-    sessionId: opaqueQuestSessionId,
+    sessionId: 'os-desktop-asm-1',
     initiatorId: 'init-alice-asm',
   });
   if (polled.state !== 'completed' || !polled.bindingRef) {

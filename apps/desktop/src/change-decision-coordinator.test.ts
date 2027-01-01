@@ -336,3 +336,178 @@ test('DesktopChangeDecisionCoordinator: blocks drift, silent session switch, con
   assert.equal(replayBlocked.code, 'UNCERTAIN_PENDING_RECONCILE');
   assert.equal(submitCalls, 1, 'must never auto-replay or re-submit on same uncertain revision');
 });
+
+test('B1 & B2 regressions: revokes on pre-submit throw/stale/blocked, preserves waiting_checks, blocks post-submit silent A->B leak, and enforces full impact + strict identity', async () => {
+  let activeSession = 'sess-A';
+  const longImpact = `关键影响全文：${'修改涉及凭据隔离边界与合入策略验证。'.repeat(12)}【末尾关键校验点】`;
+  assert.ok(longImpact.length > 220);
+
+  let currentChange = makeChange({ impact: longImpact });
+  let snapReads = 0;
+  let throwOnThirdSnap = false;
+  let revokedIds: string[] = [];
+  let submitCalls = 0;
+  let capturedPrompt: NativeChangeConfirmationPrompt | undefined;
+  let submitHandler: () => Promise<
+    { ok: true; change: AuthoritativeChangeApprovalRecord }
+    | { ok: false; definitiveNonWrite: boolean }
+  > = async () => ({ ok: true, change: makeChange({ status: 'waiting_checks', revision: 6 }) });
+
+  const client: IsolatedChangeDecisionClientLike = {
+    enabled: true,
+    async getStatus() {
+      return { platform: 'linux', state: 'ready', reason: 'ok' };
+    },
+    async recordDecision(payload) {
+      return {
+        ok: true,
+        receipt: {
+          decisionId: `dec_${snapReads}_${submitCalls}`,
+          bindingId: 'bind_1',
+          decisionKind: payload.decisionKind,
+          headSha: payload.expectedSnapshot.headSha,
+          decidedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        },
+      };
+    },
+    async revokeDecision(payload) {
+      if (payload.decisionId) revokedIds.push(payload.decisionId);
+      return { ok: true, revokedCount: 1 };
+    },
+  };
+
+  const coord = new DesktopChangeDecisionCoordinator({
+    platform: 'linux',
+    client,
+    isWindowAlive: () => true,
+    getActiveSessionId: () => activeSession,
+    verifyActiveSession: async () => ({ valid: true, sessionId: activeSession }),
+    readAuthoritativeSnapshot: async () => {
+      snapReads += 1;
+      if (throwOnThirdSnap && snapReads === 3) {
+        throw new Error('daemon snapshot disconnected');
+      }
+      return makeSnapshot(currentChange);
+    },
+    submitDaemonApproval: async () => {
+      submitCalls += 1;
+      return submitHandler();
+    },
+    confirmNative: async (prompt) => {
+      capturedPrompt = prompt;
+      return 'approve_and_merge';
+    },
+  });
+
+  // 1. Strict identity: human mergeIdentityMode with missing mergeActorLabel is rejected (never silently falls back to executorName)
+  currentChange = makeChange({ mergeIdentityMode: 'human', mergeActorLabel: undefined });
+  const missingActor = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(missingActor.status, 'rejected');
+  assert.equal(submitCalls, 0);
+
+  // 2. B1-a: 3rd readAuthoritativeSnapshot throws AFTER recordDecision succeeds -> exact revoke, 0 submit
+  currentChange = makeChange({ impact: longImpact });
+  snapReads = 0;
+  revokedIds = [];
+  throwOnThirdSnap = true;
+  const threwPreSubmit = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(threwPreSubmit.status, 'failed');
+  assert.equal(submitCalls, 0);
+  assert.equal(revokedIds.length, 1, 'must revoke recorded decision when pre-submit snapshot throws');
+  assert.ok(capturedPrompt?.detail.includes('【末尾关键校验点】'), 'full impact text must be visible in native dialog');
+  throwOnThirdSnap = false;
+
+  // 3. B1-b: HTTP 200 status=stale -> revokes decision, returns drifted (NOT approved)
+  revokedIds = [];
+  submitHandler = async () => ({ ok: true, change: makeChange({ status: 'stale', revision: 6 }) });
+  const staleRes = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(staleRes.status, 'drifted');
+  assert.equal(staleRes.code, 'CHANGE_STALE');
+  assert.equal(revokedIds.length, 1);
+
+  // 4. B1-b: HTTP 200 status=blocked -> revokes decision, returns rejected (NOT approved)
+  revokedIds = [];
+  submitHandler = async () => ({ ok: true, change: makeChange({ status: 'blocked', revision: 6 }) });
+  const blockedRes = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(blockedRes.status, 'rejected');
+  assert.equal(blockedRes.code, 'CHANGE_BLOCKED');
+  assert.equal(revokedIds.length, 1);
+
+  // 5. Positive control: HTTP 200 status=waiting_checks -> preserves decision (0 revoke!) for CI completion
+  revokedIds = [];
+  submitHandler = async () => ({
+    ok: true,
+    change: makeChange({ status: 'waiting_checks', revision: 6, approvedBy: 'octocat' }),
+  });
+  const waitingCiRes = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(waitingCiRes.status, 'approved');
+  assert.equal(waitingCiRes.change.status, 'waiting_checks');
+  assert.equal(revokedIds.length, 0, 'waiting_checks must keep valid registered decision for background CI merge');
+
+  // 6. B2: Silent A->B session switch WHILE submitDaemonApproval is awaiting -> NEVER returns A's approved/change to B
+  activeSession = 'sess-A';
+  revokedIds = [];
+  submitHandler = async () => {
+    activeSession = 'sess-B';
+    return {
+      ok: true,
+      change: makeChange({ status: 'waiting_checks', revision: 6, approvedBy: 'session-A-human' }),
+    };
+  };
+  const leakedRes = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 5,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(leakedRes.status, 'locked');
+  assert.equal(leakedRes.code, 'SESSION_CHANGED_AFTER_SUBMIT');
+  assert.equal('change' in leakedRes, false, 'must never leak session A change payload to session B');
+
+  // 7. Disconnect/throw AFTER submitDaemonApproval initiated -> returns uncertain (not failed) and blocks blind replay
+  activeSession = 'sess-B';
+  currentChange = makeChange({ revision: 7, impact: longImpact });
+  revokedIds = [];
+  submitCalls = 0;
+  submitHandler = async () => {
+    throw new Error('ECONNRESET');
+  };
+  const disconnectRes = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 7,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(disconnectRes.status, 'uncertain');
+  assert.equal(disconnectRes.code, 'DAEMON_SUBMIT_THREW');
+  assert.equal(revokedIds.length, 0);
+  assert.equal(submitCalls, 1);
+
+  const blindRetry = await coord.confirmAndApprove({
+    changeId: 'chg_1',
+    expectedRevision: 7,
+    requestedAction: 'approve_and_merge',
+  });
+  assert.equal(blindRetry.status, 'uncertain');
+  assert.equal(blindRetry.code, 'UNCERTAIN_PENDING_RECONCILE');
+  assert.equal(submitCalls, 1);
+});

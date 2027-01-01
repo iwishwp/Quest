@@ -203,8 +203,9 @@ function validateAuthoritativeChange(
     || (change.checks !== 'pending' && change.checks !== 'passed')
     || !isSafeNonEmptyString(change.executorProfileId, 128)
     || !SAFE_ID_RE.test(change.executorProfileId)
+    || !isSafeNonEmptyString(change.executorName, 160)
   ) {
-    return { ok: false, reason: 'rejected', message: '目标变更缺少完整版本、独立审查通过结论或有效检查状态' };
+    return { ok: false, reason: 'rejected', message: '目标变更缺少完整版本、独立审查通过结论、有效检查状态或执行者身份' };
   }
 
   const hasExistingApproval = Boolean(change.approvedBy?.trim());
@@ -228,6 +229,12 @@ function validateAuthoritativeChange(
 
   const mergeIdentityMode: 'human' | 'agent_profile' =
     change.mergeIdentityMode === 'human' ? 'human' : 'agent_profile';
+  if (mergeIdentityMode === 'human' && !isSafeNonEmptyString(change.mergeActorLabel, 160)) {
+    return { ok: false, reason: 'rejected', message: '本人合入策略缺少可核对的本人账号标识，已拒绝静默回退' };
+  }
+  if (change.mergeActorLabel !== undefined && !isSafeNonEmptyString(change.mergeActorLabel, 160)) {
+    return { ok: false, reason: 'rejected', message: '目标变更的合入账号标识不完整或无效' };
+  }
   const mergePolicyRevision =
     typeof change.mergePolicyRevision === 'number'
     && Number.isSafeInteger(change.mergePolicyRevision)
@@ -284,15 +291,16 @@ export function buildNativeChangeConfirmationPrompt(input: {
   const { change, task, mergeIdentityMode, mergePolicyRevision, requestedAction } = input;
   const checksLabel = change.checks === 'passed' ? '通过' : '进行中';
   const mergeModeLabel = mergeIdentityMode === 'human' ? '本人合入' : '指定智能体合入';
-  const mergeActor = change.mergeActorLabel?.trim() || change.executorName;
-  const reviewSnippet =
-    change.review.trim().length > 260
-      ? `${change.review.trim().slice(0, 260)}…`
-      : change.review.trim();
-  const impactSnippet =
-    change.impact.trim().length > 200
-      ? `${change.impact.trim().slice(0, 200)}…`
-      : change.impact.trim();
+  const mergeActor =
+    mergeIdentityMode === 'human'
+      ? change.mergeActorLabel!.trim()
+      : (change.mergeActorLabel?.trim() || change.executorName.trim());
+  const fullReview = change.review.trim();
+  const reviewDisplay =
+    fullReview.length > 1500
+      ? `${fullReview.slice(0, 1500)}…\n[审查全文共 ${fullReview.length} 字，请先在审批卡片「核对原始报告与变更详情」查看完整原文后再确认]`
+      : fullReview;
+  const fullImpact = change.impact.trim();
 
   const detailLines = [
     `目标仓库：${change.repository} PR #${change.number}`,
@@ -304,8 +312,8 @@ export function buildNativeChangeConfirmationPrompt(input: {
     `  headSha: ${change.headSha}`,
     `  baseSha: ${change.baseSha}`,
     `独立审查：通过 · 检查：${checksLabel}`,
-    `审查摘要：${reviewSnippet}`,
-    `影响说明：${impactSnippet}`,
+    `审查结论：${reviewDisplay}`,
+    `影响说明（全文）：${fullImpact}`,
     `身份与策略：${mergeModeLabel}（策略修订 ${mergePolicyRevision}）`,
     `合入账号：${mergeActor} · 执行者：${change.executorName} (${change.executorProfileId})`,
   ];
@@ -439,6 +447,9 @@ export class DesktopChangeDecisionCoordinator {
       const id = this.getActiveSessionId();
       return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
     }
+    let recordedDecisionId: string | null = null;
+    let daemonSubmitAttempted = false;
+
     try {
       const verified = await this.verifyActiveSession(signal);
       if (verified.valid === true && typeof verified.sessionId === 'string' && verified.sessionId.trim().length > 0) {
@@ -465,6 +476,9 @@ export class DesktopChangeDecisionCoordinator {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.min(this.requestTimeoutMs, 10_000));
     timer.unref();
+    let recordedDecisionId: string | null = null;
+    let daemonSubmitAttempted = false;
+
     try {
       const liveSessionId = await this.verifyLiveSessionId(controller.signal);
       if (this.shuttingDown || this.epoch !== startEpoch || !this.isWindowAlive() || this.client !== client) {
@@ -567,12 +581,18 @@ export class DesktopChangeDecisionCoordinator {
     };
 
     const bestEffortRevoke = async (decisionId: string): Promise<void> => {
-      try {
+      let recordedDecisionId: string | null = null;
+    let daemonSubmitAttempted = false;
+
+    try {
         await client.revokeDecision({ decisionId });
       } catch {
         // Best-effort cleanup only.
       }
     };
+
+    let recordedDecisionId: string | null = null;
+    let daemonSubmitAttempted = false;
 
     try {
       // 1. Verify live pinned human session before reading anything.
@@ -722,9 +742,11 @@ export class DesktopChangeDecisionCoordinator {
       }
 
       const decisionId = recordRes.receipt.decisionId;
+      recordedDecisionId = decisionId;
       const afterRecordErr = await assertPinnedSessionLive(pinnedSessionId);
       if (afterRecordErr) {
         await bestEffortRevoke(decisionId);
+        recordedDecisionId = null;
         return afterRecordErr;
       }
 
@@ -733,6 +755,7 @@ export class DesktopChangeDecisionCoordinator {
       const afterPreSubmitErr = await assertPinnedSessionLive(pinnedSessionId);
       if (afterPreSubmitErr) {
         await bestEffortRevoke(decisionId);
+        recordedDecisionId = null;
         return afterPreSubmitErr;
       }
 
@@ -752,6 +775,7 @@ export class DesktopChangeDecisionCoordinator {
         )
       ) {
         await bestEffortRevoke(decisionId);
+        recordedDecisionId = null;
         return {
           status: 'drifted',
           code: 'CHANGE_DRIFTED',
@@ -760,6 +784,7 @@ export class DesktopChangeDecisionCoordinator {
       }
 
       // 8. Submit existing Daemon approval flow bound to the user's actual choice.
+      daemonSubmitAttempted = true;
       const submitRes = await this.submitDaemonApproval({
         changeId: validatedPreSubmit.change.id,
         expectedRevision: validatedPreSubmit.change.revision,
@@ -771,9 +796,36 @@ export class DesktopChangeDecisionCoordinator {
         signal: controller.signal,
       });
 
+      // Re-verify session, window, and epoch IMMEDIATELY after Daemon returns so
+      // an in-flight silent session switch or window close NEVER leaks old results.
+      const afterSubmitErr = await assertPinnedSessionLive(pinnedSessionId);
+      if (afterSubmitErr) {
+        if (submitRes.ok && (submitRes.change.status === 'stale' || submitRes.change.status === 'blocked')) {
+          await bestEffortRevoke(decisionId);
+          recordedDecisionId = null;
+        } else if (!submitRes.ok && submitRes.definitiveNonWrite) {
+          await bestEffortRevoke(decisionId);
+          recordedDecisionId = null;
+        } else {
+          this.uncertainRevisions.set(req.changeId, req.expectedRevision);
+        }
+        return afterSubmitErr.status === 'locked'
+          ? {
+              status: 'locked',
+              code: 'SESSION_CHANGED_AFTER_SUBMIT',
+              message: '审批请求已发出但期间人类会话已切换或失效，已阻止旧结果回写，请刷新核对',
+            }
+          : {
+              status: 'cancelled',
+              code: 'CONTEXT_CHANGED_AFTER_SUBMIT',
+              message: '审批请求已发出但期间窗口或上下文已变化，已阻止旧结果回写，请刷新核对',
+            };
+      }
+
       if (!submitRes.ok) {
         if (submitRes.definitiveNonWrite) {
           await bestEffortRevoke(decisionId);
+          recordedDecisionId = null;
           return {
             status: 'rejected',
             code: submitRes.statusCode ? `HTTP_${submitRes.statusCode}` : 'DAEMON_REJECTED',
@@ -789,6 +841,48 @@ export class DesktopChangeDecisionCoordinator {
         };
       }
 
+      // Align HTTP 200 ChangeFlow state machine outcomes:
+      // - stale / blocked are terminal non-approvals -> revoke registered decision immediately.
+      // - confirming / waiting_checks / merging / merged (and approve_only -> pending with approvedBy)
+      //   preserve the valid registered decision (e.g. while waiting for CI).
+      const returnedStatus = submitRes.change.status;
+      if (returnedStatus === 'stale') {
+        await bestEffortRevoke(decisionId);
+        recordedDecisionId = null;
+        return {
+          status: 'drifted',
+          code: 'CHANGE_STALE',
+          message: '目标变更版本已失效，已撤销本次登记，请重新追踪并核对',
+        };
+      }
+      if (returnedStatus === 'blocked') {
+        await bestEffortRevoke(decisionId);
+        recordedDecisionId = null;
+        return {
+          status: 'rejected',
+          code: 'CHANGE_BLOCKED',
+          message: '审批或合入受阻，已撤销本次登记，请刷新核对后重新追踪',
+        };
+      }
+      const isValidApprovedState =
+        returnedStatus === 'confirming'
+        || returnedStatus === 'waiting_checks'
+        || returnedStatus === 'merging'
+        || returnedStatus === 'merged'
+        || (
+          userChoice === 'approve_only'
+          && returnedStatus === 'pending'
+          && Boolean(submitRes.change.approvedBy?.trim())
+        );
+      if (!isValidApprovedState) {
+        this.uncertainRevisions.set(req.changeId, req.expectedRevision);
+        return {
+          status: 'uncertain',
+          code: 'UNEXPECTED_CHANGE_STATUS',
+          message: '审批返回状态待核实，请刷新核对，切勿重复提交',
+        };
+      }
+
       this.uncertainRevisions.delete(req.changeId);
       return {
         status: 'approved',
@@ -796,7 +890,20 @@ export class DesktopChangeDecisionCoordinator {
         change: submitRes.change,
       };
     } catch {
-      return { status: 'failed', message: '受保护变更审批流程异常中断，请刷新核对' };
+      if (!daemonSubmitAttempted) {
+        if (recordedDecisionId !== null) {
+          await bestEffortRevoke(recordedDecisionId);
+          recordedDecisionId = null;
+        }
+        return { status: 'failed', message: '受保护变更审批在提交前异常中断，已撤销本次登记，请刷新核对' };
+      }
+      // Exception occurred AFTER Daemon submission was initiated: outcome is unknown -> never claim non-write or replay.
+      this.uncertainRevisions.set(req.changeId, req.expectedRevision);
+      return {
+        status: 'uncertain',
+        code: 'DAEMON_SUBMIT_THREW',
+        message: '审批请求已发出但连接中断，结果待核实，请刷新核对，切勿重复提交',
+      };
     } finally {
       this.confirmInFlight = false;
       clearTimeout(timer);

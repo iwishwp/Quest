@@ -1,6 +1,7 @@
 import { useChangeApprovals } from './components/ChangeApprovals';
 import { restoreChanges, upsertChange } from './utils/changeApprovals';
 import { getWindowDesktopBridge } from './utils/githubAuth';
+import { RendererSessionRotationGuard } from './utils/sessionRotation';
 import { QuestApiError, QuestClient, type ConnectionState } from '@quest/client';
 import type {
   AgentAvailability,
@@ -984,6 +985,11 @@ export function App() {
     }
   }, [invalidateGlobalRoleModels, loadRoleModels, refreshAvailabilitySilent, refreshOperationApprovals]);
 
+  const rotationGraceTimerRef = useRef<number | null>(null);
+  const rotationGuardRef = useRef<RendererSessionRotationGuard>(new RendererSessionRotationGuard());
+  const needsPairingRef = useRef<boolean>(false);
+  needsPairingRef.current = needsPairing;
+
   const resetSessionAndShowPairing = useCallback((message: string) => {
     sessionGenRef.current += 1;
     approvalsFetchInFlightRef.current = false;
@@ -1054,22 +1060,27 @@ export function App() {
     approvalPanelDismissedRef.current = false;
     setClientReady(false);
     setErrorBanner(null);
-    setNeedsPairing(true);
-    setPairingError(message);
-  }, []);
-
-  const rotationGraceTimerRef = useRef<number | null>(null);
-  const activeRotationIdRef = useRef<string | null>(null);
-  const deferredUnauthorizedGenRef = useRef<number | null>(null);
-
-  const clearRotationTransition = useCallback(() => {
+    needsPairingRef.current = true;
     if (rotationGraceTimerRef.current !== null) {
       window.clearTimeout(rotationGraceTimerRef.current);
       rotationGraceTimerRef.current = null;
     }
-    activeRotationIdRef.current = null;
-    deferredUnauthorizedGenRef.current = null;
+    rotationGuardRef.current.invalidateActive();
+    setNeedsPairing(true);
+    setPairingError(message);
   }, []);
+
+  const clearRotationTimerOnly = useCallback(() => {
+    if (rotationGraceTimerRef.current !== null) {
+      window.clearTimeout(rotationGraceTimerRef.current);
+      rotationGraceTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRotationTransition = useCallback(() => {
+    clearRotationTimerOnly();
+    rotationGuardRef.current.invalidateActive();
+  }, [clearRotationTimerOnly]);
 
   const connectWithHumanToken = useCallback(
     async (token: string, isCancelled: () => boolean) => {
@@ -1102,21 +1113,21 @@ export function App() {
         const desktopBridge = getWindowDesktopBridge();
         const hasDesktopRotationBridge =
           desktopBridge?.isDesktop === true && typeof desktopBridge.onSessionRotated === 'function';
-        // During a Desktop-Main-announced trusted rotation transition, absorb old HTTP 401
-        // and WS 4001(session_rotated) without unmounting the workbench or wiping drafts.
-        if (hasDesktopRotationBridge && activeRotationIdRef.current !== null) {
-          deferredUnauthorizedGenRef.current = gen;
+        // During a Desktop-Main-announced trusted rotation transition on THIS exact gen,
+        // absorb old HTTP 401 and WS 4001(session_rotated) without unmounting the workbench.
+        if (hasDesktopRotationBridge && rotationGuardRef.current.markUnauthorizedObserved(gen)) {
           return;
         }
-        // Fallback grace strictly for WS 4001(session_rotated) if IPC arrived slightly after WS close.
-        // Unrelated HTTP 401 outside a trusted rotation transition logs out immediately with 0ms delay.
-        if (reason === 'session_rotated' && hasDesktopRotationBridge) {
+        // Fallback grace strictly for legacy bridges without state channel when WS closes with session_rotated.
+        if (
+          reason === 'session_rotated'
+          && hasDesktopRotationBridge
+          && typeof desktopBridge.onSessionRotationState !== 'function'
+        ) {
           clearRotationTransition();
-          deferredUnauthorizedGenRef.current = gen;
           rotationGraceTimerRef.current = window.setTimeout(() => {
             rotationGraceTimerRef.current = null;
             if (clientRef.current !== client || sessionGenRef.current !== gen) return;
-            deferredUnauthorizedGenRef.current = null;
             resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
           }, 1500);
           return;
@@ -1228,46 +1239,53 @@ export function App() {
     if (desktopBridge?.isDesktop !== true || typeof desktopBridge.onSessionRotated !== 'function') {
       return;
     }
+    const hasStateProtocol = typeof desktopBridge.onSessionRotationState === 'function';
     let cancelled = false;
     const unsubscribeState = desktopBridge.onSessionRotationState?.((payload) => {
       if (cancelled) return;
       if (payload.state === 'started') {
-        clearRotationTransition();
-        activeRotationIdRef.current = payload.rotationId;
         const startedGen = sessionGenRef.current;
+        if (needsPairingRef.current) return;
+        if (!rotationGuardRef.current.begin(payload.rotationId, startedGen)) return;
+        clearRotationTimerOnly();
         // Bounded safety timeout matching DaemonManager's rotate timeout so a lost IPC
-        // never leaves an unauthorized session hanging indefinitely.
+        // permanently retires this rotationId and logs out if unauthorized was observed.
         rotationGraceTimerRef.current = window.setTimeout(() => {
           rotationGraceTimerRef.current = null;
-          if (activeRotationIdRef.current !== payload.rotationId) return;
-          const hadUnauthorized = deferredUnauthorizedGenRef.current === startedGen;
-          activeRotationIdRef.current = null;
-          deferredUnauthorizedGenRef.current = null;
-          if (hadUnauthorized && sessionGenRef.current === startedGen) {
+          const res = rotationGuardRef.current.timeout(payload.rotationId, sessionGenRef.current);
+          if (res.matched && res.shouldResetToPairing) {
             resetSessionAndShowPairing('桌面会话轮换超时，请重新配对。');
           }
         }, 5500);
         return;
       }
       if (payload.state === 'failed') {
-        if (activeRotationIdRef.current !== payload.rotationId) return;
-        const hadUnauthorized = deferredUnauthorizedGenRef.current === sessionGenRef.current;
-        clearRotationTransition();
-        if (hadUnauthorized) {
+        const res = rotationGuardRef.current.fail(payload.rotationId, sessionGenRef.current);
+        if (!res.matched) return;
+        clearRotationTimerOnly();
+        if (res.shouldResetToPairing) {
           resetSessionAndShowPairing('桌面会话轮换失败，原会话已失效，请重新配对。');
         }
       }
     });
     const unsubscribeRotated = desktopBridge.onSessionRotated((payload) => {
       if (cancelled) return;
-      const nextToken = typeof payload?.token === 'string' ? payload.token.trim() : '';
-      if (!nextToken.startsWith('qhs_')) return;
-      clearRotationTransition();
+      const decision = rotationGuardRef.current.consumeRotated({
+        hasStateProtocol,
+        token: typeof payload?.token === 'string' ? payload.token : '',
+        rotationId: payload?.rotationId,
+        currentSessionGen: sessionGenRef.current,
+        isLoggedOut: needsPairingRef.current,
+      });
+      if (!decision.accepted) return;
+      clearRotationTimerOnly();
       // Update stored token immediately and reconnect in-place without unmounting
       // the workbench so same-user drafts and tracking intent are preserved.
-      writeStoredHumanToken(nextToken);
-      void connectWithHumanToken(nextToken, () => cancelled).catch((err) => {
-        if (cancelled) return;
+      writeStoredHumanToken(decision.token);
+      const expectedNextGen = sessionGenRef.current + 1;
+      void connectWithHumanToken(decision.token, () => cancelled).catch((err) => {
+        // Stale async failure MUST NOT clear a newer session or newer rotation round.
+        if (cancelled || sessionGenRef.current !== expectedNextGen) return;
         if (err instanceof QuestApiError && (err.status === 401 || err.status === 403)) {
           resetSessionAndShowPairing('轮换后的桌面会话已失效，请重新配对。');
           return;
@@ -1280,7 +1298,7 @@ export function App() {
       unsubscribeState?.();
       unsubscribeRotated();
     };
-  }, [clearRotationTransition, connectWithHumanToken, resetSessionAndShowPairing]);
+  }, [clearRotationTimerOnly, connectWithHumanToken, resetSessionAndShowPairing]);
 
   const handleSubmitPairingCode = async () => {
     const code = pairingCodeInput.trim();

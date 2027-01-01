@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DesktopConfig } from './config.js';
@@ -24,10 +25,15 @@ export interface DaemonManagerOptions {
   startupTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   onSessionInvalidated?: (sessionId?: string) => void;
+  onSessionRotationState?: (info: {
+    readonly state: 'started' | 'failed';
+    readonly rotationId: string;
+  }) => void;
   onSessionRotated?: (info: {
     readonly previousSessionId: string;
     readonly sessionId: string;
     readonly token: string;
+    readonly rotationId: string;
   }) => void;
 }
 
@@ -108,6 +114,7 @@ export class DaemonManager {
   private readonly startupTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly onSessionInvalidated?: (sessionId?: string) => void;
+  private readonly onSessionRotationState?: DaemonManagerOptions['onSessionRotationState'];
   private readonly onSessionRotated?: DaemonManagerOptions['onSessionRotated'];
 
   private child: ChildProcess | null = null;
@@ -125,6 +132,7 @@ export class DaemonManager {
     this.startupTimeoutMs = opts.startupTimeoutMs ?? 15000;
     this.baseEnv = opts.env ?? process.env;
     this.onSessionInvalidated = opts.onSessionInvalidated;
+    this.onSessionRotationState = opts.onSessionRotationState;
     this.onSessionRotated = opts.onSessionRotated;
   }
 
@@ -528,6 +536,7 @@ export class DaemonManager {
 
     const previousSessionId = this.sessionId;
     const currentToken = this.sessionToken;
+    const rotationId = randomUUID();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     timer.unref();
@@ -540,6 +549,10 @@ export class DaemonManager {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    // Explicitly announce trusted rotation transition BEFORE revoking old token on Daemon
+    // so in-flight old HTTP 401 / WS 4001 responses never wipe same-user drafts.
+    this.onSessionRotationState?.({ state: 'started', rotationId });
+    let completed = false;
     try {
       const res = await this.fetchImpl(`${this.baseUrl}/api/auth/sessions/rotate`, {
         method: 'POST',
@@ -574,15 +587,20 @@ export class DaemonManager {
       }
       this.sessionId = data.sessionId;
       this.sessionToken = data.token;
+      completed = true;
       this.onSessionRotated?.({
         previousSessionId,
         sessionId: data.sessionId,
         token: data.token,
+        rotationId,
       });
       return { valid: true, sessionId: data.sessionId };
     } catch {
       return { valid: false };
     } finally {
+      if (!completed) {
+        this.onSessionRotationState?.({ state: 'failed', rotationId });
+      }
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
     }

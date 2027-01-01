@@ -1059,17 +1059,21 @@ export function App() {
   }, []);
 
   const rotationGraceTimerRef = useRef<number | null>(null);
+  const activeRotationIdRef = useRef<string | null>(null);
+  const deferredUnauthorizedGenRef = useRef<number | null>(null);
 
-  const clearRotationGraceTimer = useCallback(() => {
+  const clearRotationTransition = useCallback(() => {
     if (rotationGraceTimerRef.current !== null) {
       window.clearTimeout(rotationGraceTimerRef.current);
       rotationGraceTimerRef.current = null;
     }
+    activeRotationIdRef.current = null;
+    deferredUnauthorizedGenRef.current = null;
   }, []);
 
   const connectWithHumanToken = useCallback(
     async (token: string, isCancelled: () => boolean) => {
-      clearRotationGraceTimer();
+      clearRotationTransition();
       sessionGenRef.current += 1;
       const gen = sessionGenRef.current;
       approvalsFetchInFlightRef.current = false;
@@ -1089,23 +1093,35 @@ export function App() {
       });
       client.onUnauthorized((reason) => {
         if (clientRef.current !== client || sessionGenRef.current !== gen) return;
+        // Explicit active revocation ALWAYS logs out immediately — never delayed.
+        if (reason === 'session_revoked') {
+          clearRotationTransition();
+          resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
+          return;
+        }
         const desktopBridge = getWindowDesktopBridge();
-        if (
-          reason === 'session_rotated'
-          && desktopBridge?.isDesktop === true
-          && typeof desktopBridge.onSessionRotated === 'function'
-        ) {
-          // If 4001(session_rotated) raced ahead of Desktop Main's private IPC push,
-          // wait briefly before dropping to pairing so same-user drafts stay mounted.
-          clearRotationGraceTimer();
+        const hasDesktopRotationBridge =
+          desktopBridge?.isDesktop === true && typeof desktopBridge.onSessionRotated === 'function';
+        // During a Desktop-Main-announced trusted rotation transition, absorb old HTTP 401
+        // and WS 4001(session_rotated) without unmounting the workbench or wiping drafts.
+        if (hasDesktopRotationBridge && activeRotationIdRef.current !== null) {
+          deferredUnauthorizedGenRef.current = gen;
+          return;
+        }
+        // Fallback grace strictly for WS 4001(session_rotated) if IPC arrived slightly after WS close.
+        // Unrelated HTTP 401 outside a trusted rotation transition logs out immediately with 0ms delay.
+        if (reason === 'session_rotated' && hasDesktopRotationBridge) {
+          clearRotationTransition();
+          deferredUnauthorizedGenRef.current = gen;
           rotationGraceTimerRef.current = window.setTimeout(() => {
             rotationGraceTimerRef.current = null;
             if (clientRef.current !== client || sessionGenRef.current !== gen) return;
+            deferredUnauthorizedGenRef.current = null;
             resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
           }, 1500);
           return;
         }
-        clearRotationGraceTimer();
+        clearRotationTransition();
         resetSessionAndShowPairing('当前人类会话已失效或被撤销，请重新输入引导码配对。');
       });
 
@@ -1202,10 +1218,10 @@ export function App() {
 
     return () => {
       cancelled = true;
-      clearRotationGraceTimer();
+      clearRotationTransition();
       clientRef.current?.disconnect();
     };
-  }, [clearRotationGraceTimer, connectWithHumanToken, resetSessionAndShowPairing]);
+  }, [clearRotationTransition, connectWithHumanToken, resetSessionAndShowPairing]);
 
   useEffect(() => {
     const desktopBridge = getWindowDesktopBridge();
@@ -1213,11 +1229,40 @@ export function App() {
       return;
     }
     let cancelled = false;
-    const unsubscribe = desktopBridge.onSessionRotated((payload) => {
+    const unsubscribeState = desktopBridge.onSessionRotationState?.((payload) => {
+      if (cancelled) return;
+      if (payload.state === 'started') {
+        clearRotationTransition();
+        activeRotationIdRef.current = payload.rotationId;
+        const startedGen = sessionGenRef.current;
+        // Bounded safety timeout matching DaemonManager's rotate timeout so a lost IPC
+        // never leaves an unauthorized session hanging indefinitely.
+        rotationGraceTimerRef.current = window.setTimeout(() => {
+          rotationGraceTimerRef.current = null;
+          if (activeRotationIdRef.current !== payload.rotationId) return;
+          const hadUnauthorized = deferredUnauthorizedGenRef.current === startedGen;
+          activeRotationIdRef.current = null;
+          deferredUnauthorizedGenRef.current = null;
+          if (hadUnauthorized && sessionGenRef.current === startedGen) {
+            resetSessionAndShowPairing('桌面会话轮换超时，请重新配对。');
+          }
+        }, 5500);
+        return;
+      }
+      if (payload.state === 'failed') {
+        if (activeRotationIdRef.current !== payload.rotationId) return;
+        const hadUnauthorized = deferredUnauthorizedGenRef.current === sessionGenRef.current;
+        clearRotationTransition();
+        if (hadUnauthorized) {
+          resetSessionAndShowPairing('桌面会话轮换失败，原会话已失效，请重新配对。');
+        }
+      }
+    });
+    const unsubscribeRotated = desktopBridge.onSessionRotated((payload) => {
       if (cancelled) return;
       const nextToken = typeof payload?.token === 'string' ? payload.token.trim() : '';
       if (!nextToken.startsWith('qhs_')) return;
-      clearRotationGraceTimer();
+      clearRotationTransition();
       // Update stored token immediately and reconnect in-place without unmounting
       // the workbench so same-user drafts and tracking intent are preserved.
       writeStoredHumanToken(nextToken);
@@ -1232,9 +1277,10 @@ export function App() {
     });
     return () => {
       cancelled = true;
-      unsubscribe();
+      unsubscribeState?.();
+      unsubscribeRotated();
     };
-  }, [clearRotationGraceTimer, connectWithHumanToken, resetSessionAndShowPairing]);
+  }, [clearRotationTransition, connectWithHumanToken, resetSessionAndShowPairing]);
 
   const handleSubmitPairingCode = async () => {
     const code = pairingCodeInput.trim();

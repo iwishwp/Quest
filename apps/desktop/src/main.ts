@@ -962,14 +962,24 @@ if (gotSingleInstanceLock) {
           changeDecisionCoordinator.handleSessionInvalidated();
           void changeTrackCoordinator.handleSessionInvalidated(sessionId);
         },
-        onSessionRotated: ({ token }) => {
+        onSessionRotationState: ({ state, rotationId }) => {
           if (
             uiBridge
             && mainWindow
             && !mainWindow.isDestroyed()
             && isAllowedDesktopNavigation(mainWindow.webContents.getURL(), uiBridge.baseUrl)
           ) {
-            mainWindow.webContents.send('quest:session-rotated', { token });
+            mainWindow.webContents.send('quest:session-rotation-state', { state, rotationId });
+          }
+        },
+        onSessionRotated: ({ token, rotationId }) => {
+          if (
+            uiBridge
+            && mainWindow
+            && !mainWindow.isDestroyed()
+            && isAllowedDesktopNavigation(mainWindow.webContents.getURL(), uiBridge.baseUrl)
+          ) {
+            mainWindow.webContents.send('quest:session-rotated', { token, rotationId });
           }
         },
       });

@@ -239,7 +239,10 @@ export interface QuestDesktopBridge {
   prepareAndTrackChange?: (
     request: DesktopTrackChangeRequest,
   ) => Promise<DesktopTrackChangeResult>;
-  onSessionRotated?: (listener: (payload: { readonly token: string }) => void) => () => void;
+  onSessionRotationState?: (
+    listener: (payload: { readonly state: 'started' | 'failed'; readonly rotationId: string }) => void,
+  ) => () => void;
+  onSessionRotated?: (listener: (payload: { readonly token: string; readonly rotationId?: string }) => void) => () => void;
 }
 
 declare global {

@@ -1026,10 +1026,12 @@ test('DaemonManager.rotateHumanSession rotates managed hsess-*, invokes onSessio
     homeDir: tmpHome,
   });
 
-  const rotated: Array<{ previousSessionId: string; sessionId: string; token: string }> = [];
+  const rotationStates: Array<{ state: 'started' | 'failed'; rotationId: string }> = [];
+  const rotated: Array<{ previousSessionId: string; sessionId: string; token: string; rotationId: string }> = [];
   const mgr = new DaemonManager({
     config: cfg,
     env: daemonEnv,
+    onSessionRotationState: (info) => rotationStates.push(info),
     onSessionRotated: (info) => rotated.push(info),
   });
 
@@ -1043,7 +1045,10 @@ test('DaemonManager.rotateHumanSession rotates managed hsess-*, invokes onSessio
     assert.equal(rotRes.valid, true);
     assert.ok(rotRes.sessionId && rotRes.sessionId.startsWith('hsess-'));
     assert.notEqual(rotRes.sessionId, oldSessionId);
+    assert.equal(rotationStates.length, 1);
+    assert.equal(rotationStates[0]!.state, 'started');
     assert.equal(rotated.length, 1);
+    assert.equal(rotated[0]!.rotationId, rotationStates[0]!.rotationId);
     assert.equal(rotated[0]!.previousSessionId, oldSessionId);
     assert.equal(rotated[0]!.sessionId, rotRes.sessionId);
     assert.ok(rotated[0]!.token.startsWith('qhs_'));
@@ -1058,6 +1063,19 @@ test('DaemonManager.rotateHumanSession rotates managed hsess-*, invokes onSessio
       headers: { Authorization: `Bearer ${rotated[0]!.token}` },
     });
     assert.equal(newCheck.status, 200);
+
+    // Revoke current session then attempt rotate -> must emit started + failed!
+    const revokeRes = await fetch(`${started.baseUrl}/api/auth/sessions/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rotated[0]!.token}` },
+    });
+    assert.equal(revokeRes.status, 200);
+    const failedRot = await mgr.rotateHumanSession();
+    assert.equal(failedRot.valid, false);
+    assert.equal(rotationStates.length, 3);
+    assert.equal(rotationStates[1]!.state, 'started');
+    assert.equal(rotationStates[2]!.state, 'failed');
+    assert.equal(rotationStates[2]!.rotationId, rotationStates[1]!.rotationId);
   } finally {
     await mgr.stop();
     removeTempDir(rootTmp);

@@ -252,7 +252,10 @@ export interface QuestDesktopBridge {
   prepareAndTrackChange(
     request: DesktopTrackChangeRequest,
   ): Promise<DesktopTrackChangeResult>;
-  onSessionRotated(listener: (payload: { readonly token: string }) => void): () => void;
+  onSessionRotationState(
+    listener: (payload: { readonly state: 'started' | 'failed'; readonly rotationId: string }) => void,
+  ): () => void;
+  onSessionRotated(listener: (payload: { readonly token: string; readonly rotationId?: string }) => void): () => void;
 }
 
 function isAllowedGitHubAuthAction(action: unknown): action is GitHubAuthAction {
@@ -311,7 +314,34 @@ const bridge: QuestDesktopBridge = Object.freeze({
     request: DesktopTrackChangeRequest,
   ): Promise<DesktopTrackChangeResult> =>
     ipcRenderer.invoke('quest:change-prepare-and-track', request) as Promise<DesktopTrackChangeResult>,
-  onSessionRotated: (listener: (payload: { readonly token: string }) => void): (() => void) => {
+  onSessionRotationState: (
+    listener: (payload: { readonly state: 'started' | 'failed'; readonly rotationId: string }) => void,
+  ): (() => void) => {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+      if (
+        raw
+        && typeof raw === 'object'
+        && !Array.isArray(raw)
+        && ((raw as { state?: unknown }).state === 'started' || (raw as { state?: unknown }).state === 'failed')
+        && typeof (raw as { rotationId?: unknown }).rotationId === 'string'
+        && (raw as { rotationId: string }).rotationId.trim().length > 0
+        && (raw as { rotationId: string }).rotationId.length <= 128
+      ) {
+        listener({
+          state: (raw as { state: 'started' | 'failed' }).state,
+          rotationId: (raw as { rotationId: string }).rotationId.trim(),
+        });
+      }
+    };
+    ipcRenderer.on('quest:session-rotation-state', handler);
+    return () => {
+      ipcRenderer.removeListener('quest:session-rotation-state', handler);
+    };
+  },
+  onSessionRotated: (listener: (payload: { readonly token: string; readonly rotationId?: string }) => void): (() => void) => {
     if (typeof listener !== 'function') {
       return () => {};
     }
@@ -323,7 +353,15 @@ const bridge: QuestDesktopBridge = Object.freeze({
         && typeof (raw as { token?: unknown }).token === 'string'
         && (raw as { token: string }).token.startsWith('qhs_')
       ) {
-        listener({ token: (raw as { token: string }).token });
+        const rotationId =
+          typeof (raw as { rotationId?: unknown }).rotationId === 'string'
+          && (raw as { rotationId: string }).rotationId.trim().length > 0
+            ? (raw as { rotationId: string }).rotationId.trim()
+            : undefined;
+        listener({
+          token: (raw as { token: string }).token,
+          ...(rotationId ? { rotationId } : {}),
+        });
       }
     };
     ipcRenderer.on('quest:session-rotated', handler);

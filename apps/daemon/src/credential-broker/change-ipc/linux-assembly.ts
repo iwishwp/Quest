@@ -1,0 +1,345 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { FileGrantJournal, type AuditSink, type IsolationGuard } from '../core/index.js';
+import type { GitHubAppsCredentialService } from '../github-apps/index.js';
+import type { GitHubUserCredentialService } from '../github-user/index.js';
+import type { BotIsolationGate } from '../host/linux-deploy-runtime.js';
+import type { SecretStoreDirStat } from '../host/linux-peercred.js';
+import type { KernelPeerCredentials, PeerIsolationDecision } from '../host/types.js';
+import {
+  createGitHubAppsBrokerAdapter,
+  createGitHubIntegratedBroker,
+  type GitHubIntegratedBroker,
+} from '../integration/index.js';
+import {
+  createBrokerTrustedHumanDecisionAuthority,
+  type BrokerTrustedHumanDecisionAuthority,
+} from './decision-authority.js';
+import {
+  startIsolatedChangeDecisionHost,
+  type IsolatedChangeDecisionHostHandle,
+} from './decision-host.js';
+import {
+  createChangeIpcCallerVerifier,
+  startIsolatedChangeIpcHost,
+  type IsolatedChangeIpcHostHandle,
+} from './host.js';
+import type { BrokerTrustedChangeState } from './trusted-state.js';
+
+/**
+ * Structural context compatible with Track A's `ChangeHostFactoryContext` on
+ * `dev/m368-host-vault`, extended with optional `decisionSocketPath` and
+ * `daemonPeerEvaluator` fields so both branches integrate cleanly without type conflicts.
+ */
+export interface LinuxChangeHostFactoryContext {
+  readonly socketPath: string;
+  readonly socketModeOctal: string;
+  readonly decisionSocketPath?: string;
+  readonly decisionSocketModeOctal?: string;
+  readonly helperBinaryPath: string;
+  readonly expectedBrokerUid: number;
+  readonly trustedClientUids: readonly number[];
+  readonly trustedClientExePaths: readonly string[];
+  readonly secretStoreDir: string;
+  readonly isolationGate?: BotIsolationGate;
+  readonly daemonPeerEvaluator?: (input: {
+    readonly selfCred: KernelPeerCredentials;
+    readonly peerCred: KernelPeerCredentials;
+  }) => PeerIsolationDecision;
+  readonly botHost?: {
+    readonly appsService?: GitHubAppsCredentialService;
+  };
+  readonly authHost?: {
+    readonly githubUserService?: GitHubUserCredentialService;
+  };
+  readonly clock?: () => number;
+}
+
+/**
+ * Structural handle compatible with Track A's `StandaloneSubHostHandle`.
+ */
+export interface LinuxChangeHostHandle {
+  readonly socketPath: string;
+  readonly decisionSocketPath: string;
+  readonly brokerEpochId: string;
+  readonly grantJournalPath: string;
+  readonly authority: BrokerTrustedHumanDecisionAuthority;
+  readonly broker: GitHubIntegratedBroker;
+  revokeSession(sessionId: string): void;
+  close(): Promise<void>;
+}
+
+export type LinuxChangeHostFactory = (
+  ctx: LinuxChangeHostFactoryContext,
+) => Promise<LinuxChangeHostHandle | undefined>;
+
+/**
+ * Explicit trusted dependencies injected by the standalone broker host entrypoint.
+ *
+ * Fail-closed invariant:
+ * Missing ANY required trusted source (`githubUserService`, `appsService`, `trustedState`,
+ * `decisionSocketPath`, `daemonPeerEvaluator`, `isolationGate`, or verified `secretStoreDir`)
+ * causes the factory to return `undefined` (disabled) rather than substituting test data
+ * or falling back to same-UID/Daemon self-reported state.
+ */
+export interface CreateLinuxChangeHostFactoryDeps {
+  readonly platform?: string;
+  readonly decisionSocketPath?: string;
+  readonly decisionSocketModeOctal?: string;
+  readonly githubUserService?: GitHubUserCredentialService;
+  readonly appsService?: GitHubAppsCredentialService;
+  readonly trustedState?: BrokerTrustedChangeState;
+  readonly daemonPeerEvaluator?: (input: {
+    readonly selfCred: KernelPeerCredentials;
+    readonly peerCred: KernelPeerCredentials;
+  }) => PeerIsolationDecision;
+  readonly isolationGuard?: IsolationGuard;
+  readonly auditSink?: AuditSink;
+  readonly brokerEpochId?: string;
+  readonly grantTtlMs?: number;
+  readonly writeTimeoutMs?: number;
+  readonly decisionDefaultTtlMs?: number;
+  readonly statSecretStoreDir?: (dir: string) => SecretStoreDirStat | undefined;
+}
+
+function defaultStatSecretStoreDir(dir: string): SecretStoreDirStat | undefined {
+  try {
+    const st = fs.lstatSync(dir);
+    return {
+      isDirectory: st.isDirectory(),
+      isSymbolicLink: st.isSymbolicLink(),
+      mode: st.mode,
+      uid: st.uid,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function isVerifiedSecretStoreDir(
+  dir: string | undefined,
+  expectedBrokerUid: number,
+  statFn: (d: string) => SecretStoreDirStat | undefined,
+): dir is string {
+  if (!dir || !path.isAbsolute(dir)) return false;
+  if (!Number.isInteger(expectedBrokerUid) || expectedBrokerUid < 0) return false;
+  const st = statFn(dir);
+  if (!st || !st.isDirectory || st.isSymbolicLink) return false;
+  const ownerOnly = (st.mode & 0o077) === 0;
+  return ownerOnly && st.uid === expectedBrokerUid;
+}
+
+/**
+ * Creates a fail-closed `ChangeHostFactory` compatible with Track A's
+ * `startStandaloneLinuxBrokerService` (`dev/m368-host-vault`).
+ *
+ * Composes:
+ * - Protected `FileGrantJournal` inside `secretStoreDir` (0700, brokerUid-owned)
+ * - Per-process monotonic `brokerEpochId`
+ * - `createGitHubAppsBrokerAdapter` (project-fixed Mingjian reviewer + Gongshu executor)
+ * - `createGitHubIntegratedBroker`
+ * - `createBrokerTrustedHumanDecisionAuthority`
+ * - Dual Unix sockets: `changeSocketPath` (Daemon) + `decisionSocketPath` (Desktop Main)
+ * - Partial startup rollback and idempotent shutdown + revocation cleanup
+ */
+export function createLinuxChangeHostFactory(
+  deps: CreateLinuxChangeHostFactoryDeps,
+): LinuxChangeHostFactory {
+  return async (ctx: LinuxChangeHostFactoryContext): Promise<LinuxChangeHostHandle | undefined> => {
+    const platform = deps.platform ?? process.platform;
+    if (platform !== 'linux') {
+      return undefined;
+    }
+
+    const changeSocketPath = ctx.socketPath?.trim();
+    const decisionSocketPath = (deps.decisionSocketPath ?? ctx.decisionSocketPath)?.trim();
+    const helperBinaryPath = ctx.helperBinaryPath?.trim();
+    if (
+      !changeSocketPath
+      || !decisionSocketPath
+      || !helperBinaryPath
+      || changeSocketPath === decisionSocketPath
+    ) {
+      return undefined;
+    }
+
+    const githubUserService = deps.githubUserService ?? ctx.authHost?.githubUserService;
+    const appsService = deps.appsService ?? ctx.botHost?.appsService;
+    const trustedState = deps.trustedState;
+    const isolationGate = ctx.isolationGate;
+    const daemonPeerEvaluator = deps.daemonPeerEvaluator ?? ctx.daemonPeerEvaluator;
+
+    // Strictly fail closed if any real trusted source is missing.
+    if (
+      !githubUserService
+      || !appsService
+      || !trustedState
+      || !isolationGate
+      || !daemonPeerEvaluator
+    ) {
+      return undefined;
+    }
+
+    const statFn = deps.statSecretStoreDir ?? defaultStatSecretStoreDir;
+    if (!isVerifiedSecretStoreDir(ctx.secretStoreDir, ctx.expectedBrokerUid, statFn)) {
+      return undefined;
+    }
+
+    const now = ctx.clock ?? (() => Date.now());
+    const brokerEpochId = deps.brokerEpochId ?? `epoch_${randomUUID()}`;
+    const grantJournalPath = path.join(ctx.secretStoreDir, 'change-grants.journal.json');
+    const grantJournal = new FileGrantJournal(grantJournalPath, brokerEpochId, now());
+
+    const isolationGuard: IsolationGuard = deps.isolationGuard ?? {
+      verify: () => ({
+        allowed: true,
+        platform: 'linux',
+        mode: 'os-isolated',
+        highRiskVerified: false,
+      }),
+    };
+
+    const callerVerifier = createChangeIpcCallerVerifier({ now });
+    const appsAdapter = createGitHubAppsBrokerAdapter({
+      appsService,
+      githubMergeMethod: 'squash',
+      resolveReviewerProfileId: (input) => trustedState.resolveReviewerProfileId(input),
+    });
+
+    const broker = createGitHubIntegratedBroker({
+      githubUserService,
+      resolveHumanInitiatorId: (sid) => trustedState.resolveHumanInitiatorId(sid),
+      isolationGuard,
+      callerVerifier,
+      sessionProvider: {
+        getSession: (sid) => trustedState.getSession(sid),
+      },
+      taskProvider: {
+        getTask: (pid, tid) => trustedState.getTask(pid, tid),
+      },
+      reviewVerifier: appsAdapter.reviewVerifier,
+      executorProvider: appsAdapter.executorProvider,
+      grantJournal,
+      auditSink: deps.auditSink,
+      brokerEpochId,
+      grantTtlMs: deps.grantTtlMs,
+      writeTimeoutMs: deps.writeTimeoutMs,
+      now,
+    });
+
+    const authority = createBrokerTrustedHumanDecisionAuthority({
+      brokerEpochId,
+      isSessionLive: (sid) => trustedState.isSessionLive(sid),
+      defaultTtlMs: deps.decisionDefaultTtlMs,
+      now,
+      onDecisionChanged: (event) => {
+        trustedState.applyDecisionStateChange(event);
+      },
+    });
+
+    // Wire Decision 2 & 3 invalidation: any policy change, task unpin, or session revocation
+    // immediately invalidates prior decisions and broker grants.
+    trustedState.setInvalidationListeners({
+      onProjectPolicyInvalidated: ({ projectId, affectedTaskIds }) => {
+        authority.revokeDecisions({ projectId });
+        for (const taskId of affectedTaskIds) {
+          broker.revokeTask(taskId);
+        }
+      },
+      onTaskInvalidated: ({ projectId, taskId }) => {
+        authority.revokeTask(projectId, taskId);
+        broker.revokeTask(taskId);
+      },
+      onSessionInvalidated: (questSessionId) => {
+        authority.revokeSession(questSessionId);
+        broker.revokeSession(questSessionId);
+      },
+    });
+
+    let changeHost: IsolatedChangeIpcHostHandle | undefined;
+    let decisionHost: IsolatedChangeDecisionHostHandle | undefined;
+
+    try {
+      changeHost = await startIsolatedChangeIpcHost({
+        socketPath: changeSocketPath,
+        socketModeOctal: ctx.socketModeOctal ?? '0600',
+        helperBinaryPath,
+        broker,
+        decisionAuthority: authority,
+        hasIndependentReviewSource: true,
+        expectedBrokerUid: ctx.expectedBrokerUid,
+        trustedClientUids: ctx.trustedClientUids,
+        trustedClientExePaths: ctx.trustedClientExePaths,
+        secretStoreDir: ctx.secretStoreDir,
+        statSecretStoreDir: deps.statSecretStoreDir,
+        isPullRequestPinned: (input) => trustedState.isPullRequestPinned(input),
+        evaluatePeerPolicy: daemonPeerEvaluator,
+        writeTimeoutMs: deps.writeTimeoutMs,
+        now,
+      });
+
+      decisionHost = await startIsolatedChangeDecisionHost({
+        socketPath: decisionSocketPath,
+        socketModeOctal: deps.decisionSocketModeOctal ?? ctx.decisionSocketModeOctal ?? '0600',
+        helperBinaryPath,
+        broker,
+        authority,
+        isolationGate,
+        resolveQuestSessionId: (gateDecision) => trustedState.resolveQuestSessionId(gateDecision),
+        now,
+      });
+    } catch (error) {
+      // Partial startup rollback: close any already-bound host and dispose state cleanly.
+      try {
+        await decisionHost?.close();
+      } catch {
+        // ignore rollback cleanup error
+      }
+      try {
+        await changeHost?.close();
+      } catch {
+        // ignore rollback cleanup error
+      }
+      authority.dispose();
+      broker.dispose();
+      throw error;
+    }
+
+    let closePromise: Promise<void> | undefined;
+
+    return Object.freeze({
+      socketPath: changeHost.socketPath,
+      decisionSocketPath: decisionHost.socketPath,
+      brokerEpochId,
+      grantJournalPath,
+      authority,
+      broker,
+      revokeSession(sessionId: string): void {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+        trustedState.revokeSession(sessionId);
+        authority.revokeSession(sessionId);
+        broker.revokeSession(sessionId);
+      },
+      close(): Promise<void> {
+        if (!closePromise) {
+          closePromise = (async () => {
+            try {
+              await decisionHost?.close();
+            } catch {
+              // best-effort shutdown
+            }
+            try {
+              await changeHost?.close();
+            } catch {
+              // best-effort shutdown
+            }
+            authority.dispose();
+            broker.dispose();
+          })();
+        }
+        return closePromise;
+      },
+    });
+  };
+}

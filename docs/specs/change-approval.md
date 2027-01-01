@@ -55,7 +55,13 @@ M3.6.8 新增受限的独立凭据宿主↔Daemon 变更操作边界（`apps/dae
   - **严格主体隔离**：登记通道强制依赖 Linux 桌面主进程 OS 会话证明与新鲜的 OS 级高风险真人核验（`isolationGate`），拒绝 Daemon、渲染层与普通进程自行登记、冒认会话或升级 `approve_only`。缺少 OS 门禁或非 Linux 平台时保持禁用（fail-closed）。
   - **Broker 侧重读绑定**：客户端仅传入目标范围、用户明确选择（`approve_only` / `approve_and_merge`）与期望快照；Broker 必须自行重读实时 PR 事实、独立审查结论、实时真人与执行者身份、固定 `bindingId` 及项目合入策略，逐项核对一致后才签发不可变冻结决定并撤销旧 `decisionId`。
   - **生命周期与防重放**：撤销、桌面锁屏/会话失效、TTL 到期或 Broker 重启（新 `brokerEpochId`）后禁止无依据重放；`approve_and_merge` 决定在批准后等待 CI（`pending -> passed`）期间于有效期内同版本可续办合入。
-- **当前生产前置与待决项**：独立宿主未接入独立可信决定来源或未提供 OS 桌面会话/真人核验门禁时，服务端明确拒绝写入并报告 `trusted_decision_source_missing` / `isolation_unverified`。A/C 线后续接线需在独立宿主侧接入 `decisionSocketPath`（独立于 `changeSocketPath`）、桌面会话到 Quest `sessionId` 的服务端映射及任务策略实时镜像源；Linux 跨进程端到端验证见 [Change IPC 集成测试](../../apps/daemon/src/credential-broker/change-ipc/change-ipc.test.ts) 与 [决定来源端到端测试](../../apps/daemon/src/credential-broker/change-ipc/decision.test.ts)，跨 OS 用户实机隔离与 Windows/macOS 隔离通道待验收。
+- **Broker 侧最小可信状态与 Linux 双 Socket 装配（`trusted-state.ts`、`linux-assembly.ts`）**：
+  - **任务 PR 固定与防漂移**：首次追踪 PR 只读前，由受信桌面固定 `(projectId, taskId, repository, repositoryId, number, pinnedExecutorProfileId)` 并核对项目策略，后续漂移直接拒绝；禁止仅凭 Daemon 自报授权。
+  - **项目级固定明鉴与策略失效**：按项目固定 `reviewerProfileId` 并强制与执行者分离；项目合入策略或审查者发生实质变更时，立即撤销受影响任务的旧决定与旧授权，禁止策略修订号回退。
+  - **独立不透明会话关联**：Broker 维护活跃 OS 桌面主体与不透明 Quest `sessionId` 的精确映射；ID 本身无授权效力，严禁自动选首个会话、同 UID 回退或暴露令牌。
+  - **批准前只读 `inspect` 边界**：已有可信项目策略与任务绑定时，允许在批准前对**仅限已固定编号的指定 PR** 执行只读 `inspect`，绝不授予写权限。
+  - **双 Socket 装配工厂（`createLinuxChangeHostFactory`）**：通过结构类型兼容独立宿主 `ChangeHostFactory`，在 `secretStoreDir`（0700，brokerUid 独占）内装配受保护 `FileGrantJournal` 与每进程唯一 `brokerEpochId`，同时管理 `changeSocketPath`（Daemon）与 `decisionSocketPath`（Desktop Main），具备部分启动回滚与单飞幂等关闭撤销；缺少任一真实受信来源时 fail-closed 返回禁用。
+- **当前生产前置与待决项**：独立宿主未注入真实 `githubUserService`、`appsService`、`trustedState`、`isolationGate`、`daemonPeerEvaluator` 或独立 `decisionSocketPath` 时保持禁用。A/C 线后续对接需完成：A 线在 `authHost` 暴露同进程只读 `githubUserService` 与活跃会话绑定入口，并在 `ChangeHostFactoryContext` 传入 `decisionSocketPath` 与 `daemonPeerEvaluator`；C 线在 `/etc/quest/broker-client.json` 解析可选 `decisionSocketPath` 并在桌面侧同步项目策略与任务 PR 固定。Linux 跨进程端到端验证见 [Change IPC 集成测试](../../apps/daemon/src/credential-broker/change-ipc/change-ipc.test.ts)、[决定来源端到端测试](../../apps/daemon/src/credential-broker/change-ipc/decision.test.ts) 与 [Linux 双 Socket 装配测试](../../apps/daemon/src/credential-broker/change-ipc/linux-assembly.test.ts)；跨 OS 用户实机隔离与 Windows/macOS 隔离通道待验收。
 
 ## 浏览器复验
 

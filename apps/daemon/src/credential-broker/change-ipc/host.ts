@@ -132,6 +132,16 @@ export interface IsolatedChangeIpcHostOptions {
   readonly secretStoreDir?: string;
   readonly isTrustedDaemonAttested?: (peerCred: KernelPeerCredentials) => boolean;
   readonly statSecretStoreDir?: (dir: string) => SecretStoreDirStat | undefined;
+  /**
+   * Optional exact PR-pin guard enforcing Decision 4 (read-only inspect and write
+   * operations are limited strictly to the exact PR pinned for `(projectId, taskId)`).
+   */
+  readonly isPullRequestPinned?: (input: {
+    readonly projectId: string;
+    readonly taskId: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => boolean;
   readonly writeTimeoutMs?: number;
   readonly now?: () => number;
   /**
@@ -302,6 +312,17 @@ export async function startIsolatedChangeIpcHost(
 
       if (req.method === 'change.resolve') {
         const scope = req.payload;
+        if (
+          options.isPullRequestPinned
+          && !options.isPullRequestPinned({
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            repository: scope.ref.repository,
+            number: scope.ref.number,
+          })
+        ) {
+          return respond({ version: 1, ok: false, code: 'unauthorized' });
+        }
         if (scope.action !== 'inspect' && !options.decisionAuthority) {
           return respond({
             version: 1,
@@ -401,6 +422,17 @@ export async function startIsolatedChangeIpcHost(
 
       if (req.method === 'change.inspect') {
         const { scope, expectedBindingId } = req.payload;
+        if (
+          options.isPullRequestPinned
+          && !options.isPullRequestPinned({
+            projectId: scope.projectId,
+            taskId: scope.taskId,
+            repository: scope.ref.repository,
+            number: scope.ref.number,
+          })
+        ) {
+          return respond({ version: 1, ok: false, code: 'unauthorized' });
+        }
         return requestContextStorage.run({ peerCred }, async () => {
           const resolved = changeAccess.authorize({
             sessionId: scope.sessionId,
@@ -462,6 +494,22 @@ export async function startIsolatedChangeIpcHost(
       }
 
       const { scope, expectedBindingId, expectedFacts } = req.payload;
+      if (
+        options.isPullRequestPinned
+        && !options.isPullRequestPinned({
+          projectId: scope.projectId,
+          taskId: scope.taskId,
+          repository: scope.ref.repository,
+          number: scope.ref.number,
+        })
+      ) {
+        return respond({
+          version: 1,
+          ok: false,
+          code: 'write_rejected',
+          message: '目标 PR 未与该任务固定绑定，已拒绝写入',
+        });
+      }
       const operation: 'approve' | 'merge' = req.method === 'change.approve' ? 'approve' : 'merge';
       const mergeMode: GitHubMergeIdentityMode = scope.mergeIdentityMode ?? 'agent_profile';
       const mergePolicyRevision = scope.mergePolicyRevision ?? 0;

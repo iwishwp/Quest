@@ -53,6 +53,26 @@ export {
   type IsolatedChangeIpcHostOptions,
 } from './host.js';
 export {
+  createLinuxChangeHostFactory,
+  type CreateLinuxChangeHostFactoryDeps,
+  type LinuxChangeHostFactory,
+  type LinuxChangeHostFactoryContext,
+  type LinuxChangeHostHandle,
+} from './linux-assembly.js';
+export {
+  createBrokerTrustedChangeState,
+  type BindOpaqueHumanSessionInput,
+  type BrokerTrustedChangeState,
+  type BrokerTrustedChangeStateOptions,
+  type OpaqueHumanSessionRecord,
+  type TrustedOsDesktopSubject,
+  type TrustedProjectPolicyInput,
+  type TrustedProjectPolicyRecord,
+  type TrustedStateMutationResult,
+  type TrustedTaskPinInput,
+  type TrustedTaskPinRecord,
+} from './trusted-state.js';
+export {
   evaluateChangeIpcHostPrerequisites,
   isTrustedHumanDecisionRecordValidForOperation,
   snapshotTrustedHumanDecisionRecord,

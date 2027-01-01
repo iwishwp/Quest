@@ -47,6 +47,7 @@ export {
   type ChangeDecisionIpcRequest,
   type ChangeDecisionIpcResponse,
   type ChangeDecisionServiceStatus,
+  type ExpectedReviewerBindingPayload,
   type GetTrackReviewerPayload,
   type LinkedHumanSessionReceipt,
   type LinkHumanSessionPayload,

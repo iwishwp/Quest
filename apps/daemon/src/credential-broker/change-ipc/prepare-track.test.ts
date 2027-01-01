@@ -935,3 +935,168 @@ test(
     }
   },
 );
+
+test(
+  'B1 & B2 cross-process E2E: rebind during setTrackReviewer high_risk prompt or prepareTrack final reverify writes ZERO state; pure PEM rotation and normal controls pass',
+  { skip: !compiled.ok },
+  async () => {
+    const worker = await startPrepareWorker(compiled.ok ? compiled.binaryPath : '');
+    try {
+      const decisionClient = createIsolatedChangeDecisionClient({
+        platform: 'linux',
+        decisionSocketPath: worker.decisionSocketPath,
+        brokerUid: worker.brokerUid,
+        helperBinaryPath: compiled.ok ? compiled.binaryPath : '',
+        forbidSameUid: false,
+      });
+
+      const hsess1 = 'hsess-b1b2-1';
+      assert.equal((await decisionClient.linkSession({ questSessionId: hsess1 })).ok, true);
+
+      const initialBindingResp = await worker.sendCmd({ cmd: 'get_mingjian_binding_identity' });
+      const initialBinding = initialBindingResp.binding as {
+        bindingId: string;
+        appId: number;
+        appNodeId: string;
+        botId: number;
+        botNodeId: string;
+        installationId: number;
+      };
+      assert.ok(initialBinding);
+
+      // B1 negative: arm rebind of 'mingjian' to a different App DURING high_risk OS prompt ->
+      // MUST fail with policy_conflict and ZERO write (revision stays 0)!
+      await worker.sendCmd({ cmd: 'arm_high_risk_mutation', mutation: 'rebind_mingjian' });
+      const b1ReboundDuringPrompt = await decisionClient.setTrackReviewer({
+        projectId: 'proj-prep',
+        repository: 'org/repo',
+        reviewerProfileId: 'mingjian',
+        expectedRevision: 0,
+        executorProfileId: 'gongshu',
+        expectedReviewerBinding: initialBinding,
+      });
+      assert.equal(b1ReboundDuringPrompt.ok, false);
+      if (!b1ReboundDuringPrompt.ok) assert.equal(b1ReboundDuringPrompt.code, 'policy_conflict');
+
+      // Zero write verified: store still at revision 0, unset
+      assert.deepEqual(
+        await decisionClient.getTrackReviewer({ projectId: 'proj-prep', repository: 'org/repo' }),
+        { ok: true, receipt: { revision: 0 } },
+      );
+
+      // B1 negative (pre-prompt expectedReviewerBinding check): stale initialBinding rejected BEFORE OS prompt!
+      const summaryBeforeStale = await worker.sendCmd({ cmd: 'get_state_summary' });
+      const promptsBeforeStale = (summaryBeforeStale.counters as Record<string, number>).osHighRiskVerifications;
+      const staleBindingRes = await decisionClient.setTrackReviewer({
+        projectId: 'proj-prep',
+        repository: 'org/repo',
+        reviewerProfileId: 'mingjian',
+        expectedRevision: 0,
+        executorProfileId: 'gongshu',
+        expectedReviewerBinding: initialBinding,
+      });
+      assert.equal(staleBindingRes.ok, false);
+      if (!staleBindingRes.ok) assert.equal(staleBindingRes.code, 'policy_conflict');
+      const summaryAfterStale = await worker.sendCmd({ cmd: 'get_state_summary' });
+      assert.equal(
+        (summaryAfterStale.counters as Record<string, number>).osHighRiskVerifications,
+        promptsBeforeStale,
+      );
+
+      // B1 positive control: pure PEM key rotation on the SAME App during high_risk prompt SUCCEEDS!
+      const reboundBindingResp = await worker.sendCmd({ cmd: 'get_mingjian_binding_identity' });
+      const reboundBinding = reboundBindingResp.binding as typeof initialBinding;
+      assert.notEqual(reboundBinding.appId, initialBinding.appId);
+
+      await worker.sendCmd({ cmd: 'arm_high_risk_mutation', mutation: 'rotate_mingjian_key' });
+      const setRev1 = await decisionClient.setTrackReviewer({
+        projectId: 'proj-prep',
+        repository: 'org/repo',
+        reviewerProfileId: 'mingjian',
+        expectedRevision: 0,
+        executorProfileId: 'gongshu',
+        expectedReviewerBinding: reboundBinding,
+      });
+      assert.deepEqual(setRev1, {
+        ok: true,
+        receipt: { reviewerProfileId: 'mingjian', revision: 1 },
+      });
+
+      // B2 negative: arm rebind of 'mingjian' DURING final reverifyLiveSubjectForBotWrite in prepareTrack ->
+      // MUST fail with policy_conflict and ZERO policy/pin committed!
+      await worker.sendCmd({ cmd: 'arm_reverify_mutation', mutation: 'rebind_mingjian' });
+      const b2ReboundDuringReverify = await decisionClient.prepareTrack(makePreparePayload());
+      assert.equal(b2ReboundDuringReverify.ok, false);
+      if (!b2ReboundDuringReverify.ok) assert.equal(b2ReboundDuringReverify.code, 'policy_conflict');
+
+      const summaryAfterB2 = await worker.sendCmd({ cmd: 'get_state_summary' });
+      assert.equal(summaryAfterB2.hasProject, false);
+      assert.equal(summaryAfterB2.hasPin1, false);
+      assert.deepEqual(
+        await decisionClient.getTrackReviewer({ projectId: 'proj-prep', repository: 'org/repo' }),
+        {
+          ok: true,
+          receipt: {
+            revision: 1,
+            requiresConfirmation: true,
+            reason: 'binding_rebound_confirmation_required',
+          },
+        },
+      );
+
+      // B2 negative on setTrackReviewer's assertBeforeCommit: session revoked during final reverify ->
+      // MUST fail with ZERO write (revision stays 1)!
+      const latestBindingResp = await worker.sendCmd({ cmd: 'get_mingjian_binding_identity' });
+      const latestBinding = latestBindingResp.binding as typeof initialBinding;
+      await worker.sendCmd({
+        cmd: 'arm_reverify_mutation',
+        mutation: 'revoke_session',
+        sessionId: hsess1,
+      });
+      const setRevokedInCommit = await decisionClient.setTrackReviewer({
+        projectId: 'proj-prep',
+        repository: 'org/repo',
+        reviewerProfileId: 'mingjian',
+        expectedRevision: 1,
+        executorProfileId: 'gongshu',
+        expectedReviewerBinding: latestBinding,
+      });
+      assert.equal(setRevokedInCommit.ok, false);
+      assert.deepEqual(
+        await decisionClient.getTrackReviewer({ projectId: 'proj-prep', repository: 'org/repo' }),
+        {
+          ok: true,
+          receipt: {
+            revision: 1,
+            requiresConfirmation: true,
+            reason: 'binding_rebound_confirmation_required',
+          },
+        },
+      );
+
+      // Normal positive control: link fresh hsess2 -> confirm latestBinding (rev 1 -> 2) -> prepareTrack succeeds!
+      const hsess2 = 'hsess-b1b2-2';
+      assert.equal((await decisionClient.linkSession({ questSessionId: hsess2 })).ok, true);
+      const setRev2 = await decisionClient.setTrackReviewer({
+        projectId: 'proj-prep',
+        repository: 'org/repo',
+        reviewerProfileId: 'mingjian',
+        expectedRevision: 1,
+        executorProfileId: 'gongshu',
+        expectedReviewerBinding: latestBinding,
+      });
+      assert.deepEqual(setRev2, {
+        ok: true,
+        receipt: { reviewerProfileId: 'mingjian', revision: 2 },
+      });
+
+      const prepOk = await decisionClient.prepareTrack(makePreparePayload());
+      assert.equal(prepOk.ok, true);
+      const summaryFinal = await worker.sendCmd({ cmd: 'get_state_summary' });
+      assert.equal(summaryFinal.hasProject, true);
+      assert.equal(summaryFinal.hasPin1, true);
+    } finally {
+      await worker.close();
+    }
+  },
+);

@@ -92,12 +92,27 @@ export interface TrackReviewerReceipt {
   readonly reason?: TrackReviewerUnavailableReason;
 }
 
+export interface ExpectedReviewerBindingPayload {
+  readonly bindingId: string;
+  readonly appId: number;
+  readonly appNodeId: string;
+  readonly botId: number;
+  readonly botNodeId: string;
+  readonly installationId: number;
+}
+
 export interface SetTrackReviewerPayload {
   readonly projectId: string;
   readonly repository: string;
   readonly reviewerProfileId: string;
   readonly expectedRevision: number;
   readonly executorProfileId?: string;
+  /**
+   * Optional immutable GitHub App/Bot binding identity confirmed by the user in Desktop UI.
+   * Verified BEFORE OS high-risk prompt and again right before atomic commit so a concurrent
+   * rebind of the same `reviewerProfileId` to another GitHub App can NEVER be silently confirmed.
+   */
+  readonly expectedReviewerBinding?: ExpectedReviewerBindingPayload;
 }
 
 export interface SetTrackReviewerReceipt {
@@ -564,9 +579,50 @@ export function parseChangeDecisionIpcRequest(
       'reviewerProfileId',
       'expectedRevision',
       'executorProfileId',
+      'expectedReviewerBinding',
     ]);
     if (!Object.keys(p).every((k) => allowed.has(k))) {
       return { ok: false, code: 'invalid_request' };
+    }
+    let expectedReviewerBinding: ExpectedReviewerBindingPayload | undefined;
+    if (p.expectedReviewerBinding !== undefined) {
+      const eb = p.expectedReviewerBinding;
+      if (!isPlainObject(eb)) {
+        return { ok: false, code: 'invalid_request' };
+      }
+      const allowedEb = new Set([
+        'bindingId',
+        'appId',
+        'appNodeId',
+        'botId',
+        'botNodeId',
+        'installationId',
+      ]);
+      if (
+        !Object.keys(eb).every((k) => allowedEb.has(k))
+        || !isSafeId(eb.bindingId)
+        || typeof eb.appId !== 'number'
+        || !Number.isSafeInteger(eb.appId)
+        || eb.appId <= 0
+        || !isSafeSingleLine(eb.appNodeId, 128)
+        || typeof eb.botId !== 'number'
+        || !Number.isSafeInteger(eb.botId)
+        || eb.botId <= 0
+        || !isSafeSingleLine(eb.botNodeId, 128)
+        || typeof eb.installationId !== 'number'
+        || !Number.isSafeInteger(eb.installationId)
+        || eb.installationId <= 0
+      ) {
+        return { ok: false, code: 'invalid_request' };
+      }
+      expectedReviewerBinding = Object.freeze({
+        bindingId: eb.bindingId,
+        appId: eb.appId,
+        appNodeId: eb.appNodeId,
+        botId: eb.botId,
+        botNodeId: eb.botNodeId,
+        installationId: eb.installationId,
+      });
     }
     if (
       !isSafeId(p.projectId)
@@ -590,6 +646,7 @@ export function parseChangeDecisionIpcRequest(
           reviewerProfileId: p.reviewerProfileId,
           expectedRevision: p.expectedRevision,
           ...(p.executorProfileId !== undefined ? { executorProfileId: p.executorProfileId } : {}),
+          ...(expectedReviewerBinding !== undefined ? { expectedReviewerBinding } : {}),
         },
       },
     };

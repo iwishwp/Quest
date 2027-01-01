@@ -83,7 +83,19 @@ const MINGJIAN_REBOUND_APP = {
   installationId: 74404,
 };
 
-const ALL_APPS = [GONGSHU_APP, MINGJIAN_APP, MINGJIAN_ALT_APP, MINGJIAN_REBOUND_APP] as const;
+const MINGJIAN_REBOUND2_APP = {
+  appId: 94505,
+  appNodeId: 'APP_mingjian_rebound2_prep',
+  clientId: 'Iv1.mingjianRebound2Prep5',
+  slug: 'quest-mingjian-rebound2',
+  name: 'Quest Mingjian Rebound 2',
+  botId: 84505,
+  botNodeId: 'BOT_mingjian_rebound2_prep',
+  botLogin: 'quest-mingjian-rebound2[bot]',
+  installationId: 74505,
+};
+
+const ALL_APPS = [GONGSHU_APP, MINGJIAN_APP, MINGJIAN_ALT_APP, MINGJIAN_REBOUND_APP, MINGJIAN_REBOUND2_APP] as const;
 
 const GONGSHU_PEM = generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -110,6 +122,12 @@ const MINGJIAN_ROTATED_PEM = generateKeyPairSync('rsa', {
 }).privateKey;
 
 const MINGJIAN_REBOUND_PEM = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+}).privateKey;
+
+const MINGJIAN_REBOUND2_PEM = generateKeyPairSync('rsa', {
   modulusLength: 2048,
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -151,6 +169,9 @@ const osGateState = {
   postBindingMutation: 'none' as 'none' | 'change_reviewer' | 'revoke_session' | 'lock_screen',
   postBindingTargetSession: 'hsess-desktop-prep-1',
   bindingCallsSinceReset: 0,
+  highRiskMutation: 'none' as 'none' | 'rebind_mingjian' | 'rotate_mingjian_key',
+  reverifyMutation: 'none' as 'none' | 'rebind_mingjian' | 'revoke_session',
+  reverifyTargetSession: 'hsess-desktop-prep-1',
 };
 
 const platform = {
@@ -547,6 +568,49 @@ async function main() {
     assertSessionLive: () => {},
   });
 
+  let rebindCycle = 0;
+  async function rebindMingjianToNextApp(): Promise<void> {
+    const active = appsService.getActiveBindingByProfile('mingjian');
+    if (active) {
+      appsService.unbindBinding(active.bindingId);
+    }
+    rebindCycle += 1;
+    const nextApp = rebindCycle % 2 === 1 ? MINGJIAN_REBOUND_APP : MINGJIAN_REBOUND2_APP;
+    const nextPem = rebindCycle % 2 === 1 ? MINGJIAN_REBOUND_PEM : MINGJIAN_REBOUND2_PEM;
+    await appsService.importAndBind({
+      profileId: 'mingjian',
+      role: 'reviewer',
+      pemSource: createTrustedPemImportFromBytes(Buffer.from(nextPem, 'utf8'), {
+        sourceKind: 'host-file-dialog',
+      }),
+      target: {
+        expectedAppId: nextApp.appId,
+        expectedClientId: nextApp.clientId,
+        installationId: nextApp.installationId,
+        repositories: [{ fullName: REPO, id: REPO_NUMERIC_ID, nodeId: REPO_NODE_ID }],
+      },
+    });
+  }
+
+  async function rotateCurrentMingjianKey(): Promise<void> {
+    const active = appsService.getActiveBindingByProfile('mingjian');
+    if (!active) throw new Error('missing_mingjian_binding');
+    const appDef = ALL_APPS.find((a) => a.appId === active.appId) ?? MINGJIAN_APP;
+    await appsService.rotateBindingKey({
+      bindingId: active.bindingId,
+      pemSource: createTrustedPemImportFromBytes(Buffer.from(MINGJIAN_ROTATED_PEM, 'utf8'), {
+        sourceKind: 'host-file-dialog',
+      }),
+      target: {
+        expectedAppId: appDef.appId,
+        expectedClientId: appDef.clientId,
+        installationId: appDef.installationId,
+        repositories: [{ fullName: REPO, id: REPO_NUMERIC_ID, nodeId: REPO_NODE_ID }],
+      },
+      userConfirmedReplace: true,
+    });
+  }
+
   const isolationGate: BotIsolationGate = {
     async verifyPeerForBotOperation(req) {
       if (osGateState.screenLocked) {
@@ -568,6 +632,18 @@ async function main() {
       const activeStartTicks = osGateState.alternateSubject ? '888' : '777';
       if (req.tier === 'high_risk') {
         counters.osHighRiskVerifications += 1;
+        if (
+          req.action === 'change_decision.set_track_reviewer'
+          && osGateState.highRiskMutation !== 'none'
+        ) {
+          const mut = osGateState.highRiskMutation;
+          osGateState.highRiskMutation = 'none';
+          if (mut === 'rebind_mingjian') {
+            await rebindMingjianToNextApp();
+          } else if (mut === 'rotate_mingjian_key') {
+            await rotateCurrentMingjianKey();
+          }
+        }
         if (osGateState.cancelHighRisk) {
           return {
             allowed: false,
@@ -646,6 +722,15 @@ async function main() {
       };
     },
     async reverifyLiveSubjectForBotWrite() {
+      if (osGateState.reverifyMutation !== 'none') {
+        const mut = osGateState.reverifyMutation;
+        osGateState.reverifyMutation = 'none';
+        if (mut === 'rebind_mingjian') {
+          await rebindMingjianToNextApp();
+        } else if (mut === 'revoke_session') {
+          trustedState.revokeSession(osGateState.reverifyTargetSession);
+        }
+      }
       if (osGateState.screenLocked) {
         return { allowed: false, reason: 'human_verification_required' };
       }
@@ -999,46 +1084,39 @@ async function main() {
     }
 
     if (cmd.cmd === 'rotate_mingjian_key') {
-      // Pure PEM key rotation on the SAME GitHub App (same bindingId/appId/installationId).
-      const active = appsService.getActiveBindingByProfile('mingjian');
-      if (!active) throw new Error('missing_mingjian_binding');
-      await appsService.rotateBindingKey({
-        bindingId: active.bindingId,
-        pemSource: createTrustedPemImportFromBytes(Buffer.from(MINGJIAN_ROTATED_PEM, 'utf8'), {
-          sourceKind: 'host-file-dialog',
-        }),
-        target: {
-          expectedAppId: MINGJIAN_APP.appId,
-          expectedClientId: MINGJIAN_APP.clientId,
-          installationId: MINGJIAN_APP.installationId,
-          repositories: [{ fullName: REPO, id: REPO_NUMERIC_ID, nodeId: REPO_NODE_ID }],
-        },
-        userConfirmedReplace: true,
-      });
+      await rotateCurrentMingjianKey();
       process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'rotate_mingjian_key' })}\n`);
       return;
     }
 
     if (cmd.cmd === 'rebind_mingjian_to_new_app') {
-      // Rebind same profileId 'mingjian' to a DIFFERENT GitHub App/installation!
-      const active = appsService.getActiveBindingByProfile('mingjian');
-      if (active) {
-        appsService.unbindBinding(active.bindingId);
-      }
-      await appsService.importAndBind({
-        profileId: 'mingjian',
-        role: 'reviewer',
-        pemSource: createTrustedPemImportFromBytes(Buffer.from(MINGJIAN_REBOUND_PEM, 'utf8'), {
-          sourceKind: 'host-file-dialog',
-        }),
-        target: {
-          expectedAppId: MINGJIAN_REBOUND_APP.appId,
-          expectedClientId: MINGJIAN_REBOUND_APP.clientId,
-          installationId: MINGJIAN_REBOUND_APP.installationId,
-          repositories: [{ fullName: REPO, id: REPO_NUMERIC_ID, nodeId: REPO_NODE_ID }],
-        },
-      });
+      await rebindMingjianToNextApp();
       process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'rebind_mingjian_to_new_app' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'arm_high_risk_mutation') {
+      osGateState.highRiskMutation = (cmd.mutation as typeof osGateState.highRiskMutation) ?? 'none';
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'arm_high_risk_mutation' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'arm_reverify_mutation') {
+      osGateState.reverifyMutation = (cmd.mutation as typeof osGateState.reverifyMutation) ?? 'none';
+      if (typeof cmd.sessionId === 'string') {
+        osGateState.reverifyTargetSession = cmd.sessionId;
+      }
+      process.stdout.write(`${JSON.stringify({ ok: true, cmd: 'arm_reverify_mutation' })}\n`);
+      return;
+    }
+
+    if (cmd.cmd === 'get_mingjian_binding_identity') {
+      const active = appsService.getActiveBindingByProfile('mingjian');
+      process.stdout.write(`${JSON.stringify({
+        ok: true,
+        cmd: 'get_mingjian_binding_identity',
+        binding: active ? extractPinned(active) : null,
+      })}\n`);
       return;
     }
 

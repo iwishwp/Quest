@@ -328,17 +328,39 @@ export function createLinuxChangeHostFactory(
       const protectedReviewerStore =
         deps.protectedReviewerStore ?? ctx.protectedReviewerStore;
 
-      const verifyActiveReviewerBinding: NonNullable<ChangeDecisionPrepareTrackDeps['verifyActiveReviewerBinding']> =
+      const resolveActiveReviewerBindingIdentity: NonNullable<ChangeDecisionPrepareTrackDeps['resolveActiveReviewerBindingIdentity']> =
         ({ reviewerProfileId, repository, repositoryId, humanId }) => {
           const reviewerBinding = appsService.getActiveBindingByProfile(reviewerProfileId);
           if (!reviewerBinding || reviewerBinding.status !== 'active' || reviewerBinding.role !== 'reviewer') {
-            return false;
+            return undefined;
           }
-          if (reviewerBinding.botNodeId === humanId) return false;
-          return reviewerBinding.repositories.some(
-            (r) => r.fullName.toLowerCase() === repository.toLowerCase() && r.nodeId === repositoryId,
+          if (humanId !== undefined && reviewerBinding.botNodeId === humanId) {
+            return undefined;
+          }
+          const repoMatched = reviewerBinding.repositories.some(
+            (r) =>
+              r.fullName.toLowerCase() === repository.toLowerCase()
+              && (repositoryId === undefined || r.nodeId === repositoryId),
           );
+          if (!repoMatched) return undefined;
+          return Object.freeze({
+            bindingId: reviewerBinding.bindingId,
+            appId: reviewerBinding.appId,
+            appNodeId: reviewerBinding.appNodeId,
+            botId: reviewerBinding.botId,
+            botNodeId: reviewerBinding.botNodeId,
+            installationId: reviewerBinding.installationId,
+          });
         };
+
+      const verifyActiveReviewerBinding: NonNullable<ChangeDecisionPrepareTrackDeps['verifyActiveReviewerBinding']> =
+        ({ reviewerProfileId, repository, repositoryId, humanId }) =>
+          resolveActiveReviewerBindingIdentity({
+            reviewerProfileId,
+            repository,
+            repositoryId,
+            humanId,
+          }) !== undefined;
 
       const verifyRepositoryBindings: ChangeDecisionPrepareTrackDeps['verifyRepositoryBindings'] =
         ({ binding, repository, repositoryId, mergeIdentityMode, executorProfileId, reviewerProfileId }) => {
@@ -376,6 +398,7 @@ export function createLinuxChangeHostFactory(
               closing ? undefined : resolveVerifiedHumanBinding(input),
             protectedReviewerStore,
             verifyRepositoryBindings,
+            resolveActiveReviewerBindingIdentity,
             verifyActiveReviewerBinding,
           }
           : undefined;

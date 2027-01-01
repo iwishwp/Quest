@@ -115,7 +115,7 @@ export interface ProtectedReviewerStore {
     readonly projectId: string;
     readonly repository: string;
     readonly executorProfileId?: string;
-  }): Promise<VerifiedProjectReviewerResolution> | VerifiedProjectReviewerResolution;
+  }): VerifiedProjectReviewerResolution;
 }
 
 function pinnedBindingsEqual(
@@ -162,6 +162,18 @@ export interface ChangeDecisionPrepareTrackDeps {
     readonly executorProfileId: string;
     readonly reviewerProfileId: string;
   }) => Promise<boolean> | boolean;
+  /**
+   * Synchronously resolves the current active reviewer Bot's immutable binding identity
+   * for `(reviewerProfileId, repository)` inside the broker (used before OS prompt and
+   * synchronously before final commit to block mid-flight App rebinds while preserving
+   * pure same-App PEM key rotation).
+   */
+  readonly resolveActiveReviewerBindingIdentity?: (input: {
+    readonly reviewerProfileId: string;
+    readonly repository: string;
+    readonly repositoryId?: string;
+    readonly humanId?: string;
+  }) => PinnedReviewerBindingIdentity | undefined;
   /**
    * Verifies that `reviewerProfileId` currently has an active reviewer Bot binding for `repository`
    * and does not collide with `humanId`.
@@ -625,7 +637,7 @@ export async function startIsolatedChangeDecisionHost(
         }
         try {
           // NEVER forward raw stored reviewerProfileId as valid when verification fails!
-          const verified = await prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
+          const verified = prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
             projectId: req.payload.projectId,
             repository: req.payload.repository,
           });
@@ -724,6 +736,36 @@ export async function startIsolatedChangeDecisionHost(
             uid: preAttest.attestation.desktopSession.uid,
           });
           const preInvalidationEpoch = preAttest.invalidationEpoch;
+          const preLinkedQuestSessionId = prep.trustedState.resolveQuestSessionId(preAttest);
+
+          // B1: Snapshot the active reviewer's immutable binding identity BEFORE the high-risk OS
+          // prompt (and verify caller's `expectedReviewerBinding` if provided) so a concurrent
+          // rebind of the same `reviewerProfileId` to a different GitHub App during the OS prompt
+          // can NEVER be silently confirmed! Pure PEM key rotation on the same App keeps the same
+          // immutable identity and remains allowed.
+          const prePromptReviewerBinding = prep.resolveActiveReviewerBindingIdentity?.({
+            reviewerProfileId: p.reviewerProfileId,
+            repository: p.repository,
+          });
+          if (prep.resolveActiveReviewerBindingIdentity && !prePromptReviewerBinding) {
+            return respond({
+              version: 1,
+              ok: false,
+              code: 'unauthorized',
+              message: '所选审查者当前未绑定该仓库的活跃 Reviewer Bot，已拒绝修改',
+            });
+          }
+          if (
+            p.expectedReviewerBinding
+            && (!prePromptReviewerBinding || !pinnedBindingsEqual(prePromptReviewerBinding, p.expectedReviewerBinding))
+          ) {
+            return respond({
+              version: 1,
+              ok: false,
+              code: 'policy_conflict',
+              message: '所选审查者的不可变绑定身份与界面确认目标不一致，请刷新后重新确认',
+            });
+          }
 
           // High-risk OS human verification required for setting/changing project reviewer.
           const verified = await gate.verifyPeerForBotOperation({
@@ -750,6 +792,13 @@ export async function startIsolatedChangeDecisionHost(
             || verified.attestation.session.subjectPid !== preSubject.subjectPid
             || verified.attestation.session.subjectStartTimeTicks !== preSubject.subjectStartTimeTicks
             || verified.attestation.desktopSession?.uid !== preSubject.uid
+            || (
+              preLinkedQuestSessionId !== undefined
+              && (
+                !prep.trustedState.isSessionLive(preLinkedQuestSessionId)
+                || prep.trustedState.resolveQuestSessionId(verified) !== preLinkedQuestSessionId
+              )
+            )
           ) {
             return respond({
               version: 1,
@@ -780,7 +829,32 @@ export async function startIsolatedChangeDecisionHost(
             });
           }
 
-          if (
+          // B1: Verify the reviewer's immutable binding identity did NOT change during the OS prompt
+          // or human binding lookup (blocks App rebind while allowing same-App PEM key rotation).
+          if (prep.resolveActiveReviewerBindingIdentity && prePromptReviewerBinding) {
+            const postPromptReviewerBinding = prep.resolveActiveReviewerBindingIdentity({
+              reviewerProfileId: p.reviewerProfileId,
+              repository: p.repository,
+              repositoryId: repoBinding.repositoryId,
+              humanId: repoBinding.humanId,
+            });
+            if (!postPromptReviewerBinding) {
+              return respond({
+                version: 1,
+                ok: false,
+                code: 'unauthorized',
+                message: '所选审查者当前未绑定该仓库的活跃 Reviewer Bot 或与本人账号冲突',
+              });
+            }
+            if (!pinnedBindingsEqual(postPromptReviewerBinding, prePromptReviewerBinding)) {
+              return respond({
+                version: 1,
+                ok: false,
+                code: 'policy_conflict',
+                message: 'OS 核验期间所选审查者已换绑至其他 GitHub App，请重新明确确认',
+              });
+            }
+          } else if (
             prep.verifyActiveReviewerBinding
             && !prep.verifyActiveReviewerBinding({
               reviewerProfileId: p.reviewerProfileId,
@@ -840,11 +914,38 @@ export async function startIsolatedChangeDecisionHost(
                 sessionId: preSubject.osSessionId,
                 invalidationEpoch: preInvalidationEpoch,
               });
+              // B1 & B2: Final synchronous checks AFTER the last await inside assertBeforeCommit
+              // (ZERO awaits between these checks and Track A's atomic disk write):
               if (closed || live.allowed !== true) {
                 throw new Error('desktop_session_lost');
               }
               if (options.isolationGuard && !options.isolationGuard.verify().allowed) {
                 throw new Error('isolation_degraded');
+              }
+              if (options.authority.getRevocationEpoch() !== startedAtRevocationEpoch) {
+                throw new Error('revoked_during_set_reviewer');
+              }
+              if (
+                preLinkedQuestSessionId !== undefined
+                && (
+                  !prep.trustedState.isSessionLive(preLinkedQuestSessionId)
+                  || prep.trustedState.resolveQuestSessionId(verified) !== preLinkedQuestSessionId
+                )
+              ) {
+                throw new Error('session_revoked_during_set_reviewer');
+              }
+              if (prep.resolveActiveReviewerBindingIdentity && prePromptReviewerBinding) {
+                const finalBinding = prep.resolveActiveReviewerBindingIdentity({
+                  reviewerProfileId: p.reviewerProfileId,
+                  repository: p.repository,
+                  repositoryId: repoBinding.repositoryId,
+                  humanId: repoBinding.humanId,
+                });
+                if (!finalBinding || !pinnedBindingsEqual(finalBinding, prePromptReviewerBinding)) {
+                  const err = new Error('reviewer_binding_changed') as Error & { code: string };
+                  err.code = 'REVIEWER_BINDING_CHANGED';
+                  throw err;
+                }
               }
             },
           });
@@ -1009,7 +1110,7 @@ export async function startIsolatedChangeDecisionHost(
 
           // Resolve protected `(projectId, repository)` Mingjian reviewer from Track A store.
           // MUST check strict discriminated `ok === true` (NEVER accept `ok: false` even if `reviewerProfileId` is present!).
-          const protectedReviewer = await prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
+          const protectedReviewer = prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
             projectId: p.projectId,
             repository: p.ref.repository,
             executorProfileId: p.executorProfileId,
@@ -1152,7 +1253,7 @@ export async function startIsolatedChangeDecisionHost(
 
           // Re-verify protected reviewer strict `ok === true`, identity, revision, AND pinnedBinding
           // did NOT change during async awaits (allows same-App PEM key rotation, blocks App rebind).
-          const postReviewer = await prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
+          const postReviewer = prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
             projectId: p.projectId,
             repository: p.ref.repository,
             executorProfileId: p.executorProfileId,
@@ -1204,27 +1305,74 @@ export async function startIsolatedChangeDecisionHost(
             sessionId: preSubject.osSessionId,
             invalidationEpoch: preSubject.invalidationEpoch,
           });
+          // B2: Final SYNCHRONOUS checks AFTER the last await with ZERO awaits before `prepareTrackAtomic`!
           if (
             closed
             || reverify.allowed !== true
             || (options.isolationGuard && !options.isolationGuard.verify().allowed)
             || options.authority.getRevocationEpoch() !== startedAtRevocationEpoch
+            || !prep.trustedState.isSessionLive(linkedQuestSessionId)
             || prep.trustedState.resolveQuestSessionId(activeGateDecision) !== linkedQuestSessionId
-            || (
-              prep.verifyActiveReviewerBinding
-              && !prep.verifyActiveReviewerBinding({
-                reviewerProfileId: protectedReviewerProfileId,
-                repository: p.ref.repository,
-                repositoryId: verifiedRepoId,
-                humanId: postBinding.humanId,
-              })
-            )
           ) {
             return respond({
               version: 1,
               ok: false,
               code: 'human_verification_required',
               message: '追踪准备期间会话已撤销、锁屏、关闭或隔离降级，已中止且无半成品状态',
+            });
+          }
+
+          const finalReviewer = prep.protectedReviewerStore.resolveVerifiedProjectReviewer({
+            projectId: p.projectId,
+            repository: p.ref.repository,
+            executorProfileId: p.executorProfileId,
+          });
+          if (
+            finalReviewer.ok !== true
+            || finalReviewer.reviewerProfileId !== protectedReviewerProfileId
+            || finalReviewer.revision !== protectedReviewerRevision
+            || !pinnedBindingsEqual(finalReviewer.pinnedBinding, protectedReviewerPinnedBinding)
+          ) {
+            return respond({
+              version: 1,
+              ok: false,
+              code: 'policy_conflict',
+              message: '最终写前核验期间受保护明鉴审查者配置或绑定已变更，已中止且无半成品状态',
+            });
+          }
+
+          if (prep.resolveActiveReviewerBindingIdentity) {
+            const finalActiveBinding = prep.resolveActiveReviewerBindingIdentity({
+              reviewerProfileId: protectedReviewerProfileId,
+              repository: p.ref.repository,
+              repositoryId: verifiedRepoId,
+              humanId: postBinding.humanId,
+            });
+            if (
+              !finalActiveBinding
+              || !pinnedBindingsEqual(finalActiveBinding, protectedReviewerPinnedBinding)
+            ) {
+              return respond({
+                version: 1,
+                ok: false,
+                code: 'policy_conflict',
+                message: '最终写前核验期间审查者 Bot 绑定已变更或失效，已中止且无半成品状态',
+              });
+            }
+          } else if (
+            prep.verifyActiveReviewerBinding
+            && !prep.verifyActiveReviewerBinding({
+              reviewerProfileId: protectedReviewerProfileId,
+              repository: p.ref.repository,
+              repositoryId: verifiedRepoId,
+              humanId: postBinding.humanId,
+            })
+          ) {
+            return respond({
+              version: 1,
+              ok: false,
+              code: 'policy_conflict',
+              message: '最终写前核验期间审查者 Bot 绑定已失效，已中止且无半成品状态',
             });
           }
 
